@@ -96,7 +96,7 @@ def _make_upload(
         byte_size=128,
         sha256="c" * 64,
     )
-    cache.save_cache(
+    published = cache.save_cache(
         platform="local_upload",
         url="https://source.example.test/media?id=7",
         media_id=media_id,
@@ -113,12 +113,14 @@ def _make_upload(
             media_id=media_id,
             use_speaker_recognition=False,
             llm_type="summary",
+            expected_files_loc=published["files_loc"],
             content="A real public summary.",
         )
     cache.save_llm_status(
         platform="local_upload",
         media_id=media_id,
         use_speaker_recognition=False,
+        expected_files_loc=published["files_loc"],
         summary_status=(
             SummaryStatus.GENERATED if include_summary else SummaryStatus.FAILED
         ),
@@ -133,7 +135,7 @@ def _make_upload(
             media_id=media_id,
             title=title,
         )
-    return cache.get_local_upload_by_id(upload["upload_id"])
+    return {**cache.get_local_upload_by_id(upload["upload_id"]), "files_loc": published["files_loc"]}
 
 
 def _make_expired_upload(cache, *, title):
@@ -429,16 +431,19 @@ def test_public_read_summary_exports_and_owner_history_close_without_content_byp
     cache.save_llm_result(
         platform="local_upload", media_id=upload["media_id"],
         use_speaker_recognition=False, llm_type="calibrated",
+        expected_files_loc=upload["files_loc"],
         content="A calibrated public body.",
     )
     cache.save_llm_result(
         platform="local_upload", media_id=upload["media_id"],
         use_speaker_recognition=False, llm_type="notes",
+        expected_files_loc=upload["files_loc"],
         content="A detailed public note.",
     )
     cache.save_llm_status(
         platform="local_upload", media_id=upload["media_id"],
         use_speaker_recognition=False, notes_status=NotesStatus.GENERATED,
+        expected_files_loc=upload["files_loc"],
     )
     content_by_type = {
         "calibrated": "A calibrated public body.",
@@ -1261,6 +1266,7 @@ def test_public_view_language_isolated_across_concurrent_requests(lifecycle_clie
             media_id=upload["media_id"],
             use_speaker_recognition=False,
             llm_type="calibrated",
+            expected_files_loc=upload["files_loc"],
             content="中文校对正文，原样保留。",
         )
         cache.save_llm_result(
@@ -1268,6 +1274,7 @@ def test_public_view_language_isolated_across_concurrent_requests(lifecycle_clie
             media_id=upload["media_id"],
             use_speaker_recognition=False,
             llm_type="summary",
+            expected_files_loc=upload["files_loc"],
             content="原始摘要保持中文。",
         )
         token = upload["view_token"]

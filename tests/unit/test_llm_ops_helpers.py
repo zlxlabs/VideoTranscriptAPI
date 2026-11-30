@@ -6,7 +6,6 @@ Covers:
 - _prepare_llm_content
 - _build_result_dict
 - _build_calibration_warning
-- _sanitize_title
 
 All console output must be in English only (no emoji, no Chinese).
 """
@@ -1525,6 +1524,7 @@ class TestNameRestorationNoOpOnPlainStructuredArtifact:
 
         result = llm_ops._refresh_speaker_names_in_existing_structured_artifact(
             task_id="plain-refresh",
+            expected_files_loc="plain-generation",
             platform="youtube",
             media_id="abc",
             use_speaker_recognition=False,

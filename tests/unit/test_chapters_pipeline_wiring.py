@@ -526,6 +526,7 @@ class TestRecalibrateChaptersSkipGate:
             # + normalized default processing_options (chapters_requested is
             # therefore always True on this path).
             "task_id": "task-recal",
+            "expected_files_loc": "recalibration-generation",
             "url": "https://example.com/v/1",
             "platform": "youtube",
             "media_id": "vid-1",
@@ -624,7 +625,7 @@ class TestRealCacheManagerChaptersRoundtrip:
 
         cm = CacheManager(cache_dir=str(tmp_path / "cache"))
         monkeypatch.setattr(llm_ops, "cache_manager", cm)
-        cm.save_cache(
+        published = cm.save_cache(
             platform="youtube",
             url="https://example.com/v",
             media_id="vid-chapters",
@@ -652,6 +653,7 @@ class TestRealCacheManagerChaptersRoundtrip:
             media_id="vid-chapters",
             use_speaker_recognition=False,
             result_dict={
+                "expected_files_loc": published["files_loc"],
                 "校对文本": "calibrated",
                 "内容总结": "summary",
                 "skip_summary": False,

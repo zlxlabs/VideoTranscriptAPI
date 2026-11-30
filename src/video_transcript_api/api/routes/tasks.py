@@ -33,6 +33,7 @@ from ..services.view_token_resolver import ViewTokenResolver
 from ...utils.busy_lock import acquire_for_task, release_for_task
 from ...utils.llm_status import ChaptersStatus, NotesStatus, SummaryStatus
 from ...cache.cache_manager import language_mismatched_generation_layers
+from ...cache.variant_isolation import generation_from_exact_snapshot
 from ...utils.notifications import get_notification_router
 from ...utils.notifications.targets import resolve_notify_targets
 from ...utils.task_status import TaskStatus
@@ -562,9 +563,8 @@ async def recalibrate(
         logger.warning(f"用户 {user_id} 无 recalibrate 权限")
         raise ApiError(403, "recalibration_permission_denied")
 
-    # 通过 view_token 获取缓存数据
     cache_data = ViewTokenResolver(cache_manager).get_cache_by_view_token(view_token)
-    if not cache_data:
+    if not (expected_files_loc := generation_from_exact_snapshot(cache_data)):
         logger.warning(f"view_token 对应的缓存不存在: {view_token}")
         raise ApiError(404, "transcript_not_found")
 
@@ -617,7 +617,6 @@ async def recalibrate(
     video_title = cache_data.get("title", "")
     author = cache_data.get("author", "")
     description = cache_data.get("description", "")
-    cache_file_path = cache_data.get("file_path")
 
     # recalibrate 没有对应的请求级 processing_options 字段（RecalibrateRequest
     # 只有 view_token/wechat_webhook）：管线语义固定为"校对必跑"，总结层是否
@@ -729,6 +728,7 @@ async def recalibrate(
             "description": description,
             "transcript": transcript_text,
             "use_speaker_recognition": use_speaker_recognition,
+            "expected_files_loc": expected_files_loc,
             "transcription_data": transcription_data_for_llm if use_speaker_recognition else None,
             "is_generic": False,
             "wechat_webhook": recal_webhooks.get("wechat"),
@@ -850,9 +850,8 @@ async def resummarize(
         logger.warning(f"用户 {user_id} 无 recalibrate 权限")
         raise ApiError(403, "resummary_permission_denied")
 
-    # 通过 view_token 获取缓存数据
     cache_data = ViewTokenResolver(cache_manager).get_cache_by_view_token(view_token)
-    if not cache_data:
+    if not (expected_files_loc := generation_from_exact_snapshot(cache_data)):
         logger.warning(f"view_token 对应的缓存不存在: {view_token}")
         raise ApiError(404, "transcript_not_found")
 
@@ -904,7 +903,6 @@ async def resummarize(
     video_title = cache_data.get("title", "")
     author = cache_data.get("author", "")
     description = cache_data.get("description", "")
-    cache_file_path = cache_data.get("file_path")
 
     # resummarize 与 RecalibrateRequest 一样没有请求级 processing_options
     # 字段：管线语义固定为"只跑总结层"——校对层不动（calibrate=False，供
@@ -1025,6 +1023,7 @@ async def resummarize(
             # 强制纯文本路由（transcription_data=None），避免二次说话人推断
             # 浪费 LLM 调用；真实说话人数由上面的 cached_speaker_count 回传。
             "transcription_data": None,
+            "expected_files_loc": expected_files_loc,
             "cached_speaker_count": cached_speaker_count,
             "is_generic": False,
             "wechat_webhook": resum_webhooks.get("wechat"),
@@ -1118,7 +1117,7 @@ async def generate_notes(
         raise ApiError(403, "notes_permission_denied")
 
     cache_data = ViewTokenResolver(cache_manager).get_cache_by_view_token(view_token)
-    if not cache_data:
+    if not (expected_files_loc := generation_from_exact_snapshot(cache_data)):
         logger.warning(f"view_token 对应的缓存不存在，无法生成详细笔记: {view_token}")
         raise ApiError(404, "transcript_not_found")
 
@@ -1291,6 +1290,7 @@ async def generate_notes(
             "transcription_data": None,
             "is_generic": False,
             "cache_dir": cache_file_path,
+            "expected_files_loc": expected_files_loc,
             "wechat_webhook": notes_webhooks.get("wechat"),
             "notification_webhooks": notes_webhooks,
             "processing_options": notes_processing_options,

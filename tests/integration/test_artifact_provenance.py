@@ -81,13 +81,14 @@ def _calibration_result(text, status=CalibrationStatus.FULL):
 
 
 def _seed_identity_mapping(cache):
-    cache.save_cache(
+    published = cache.save_cache(
         platform=PLATFORM, url=f"https://example.invalid/{MEDIA_ID}", media_id=MEDIA_ID,
         use_speaker_recognition=True, transcript_data=TRANSCRIPTION_DATA,
         transcript_type="funasr", title="Demo video", author="Channel",
     )
     cache.save_llm_result(
         platform=PLATFORM, media_id=MEDIA_ID, use_speaker_recognition=True,
+        expected_files_loc=published["files_loc"],
         llm_type="structured", content={"dialogs": [], "speaker_mapping": REAL_NAMES},
     )
     speakers = SpeakerInferencer.extract_speaker_labels(SEGMENTS)
@@ -109,6 +110,7 @@ def _produce_and_save(
     cache, coordinator, *, text, summarize=True, speaker_recognition=True,
     title="Demo video", calibration_status=CalibrationStatus.FULL,
 ):
+    snapshot = cache.get_cache(PLATFORM, MEDIA_ID, use_speaker_recognition=speaker_recognition, exact_variant=True)
     if speaker_recognition:
         coordinator.speaker_aware_processor.process.return_value = _calibration_result(
             text, calibration_status
@@ -130,6 +132,7 @@ def _produce_and_save(
     sources = produced["artifact_sources"]
     # Avoid task-database setup; the captured sources still come from the real producer.
     result["models_used"] = {}
+    result["expected_files_loc"] = snapshot["files_loc"]
     llm_ops._save_llm_results(
         task_id="artifact-provenance-test", platform=PLATFORM, media_id=MEDIA_ID,
         use_speaker_recognition=speaker_recognition, result_dict=result,
@@ -155,7 +158,7 @@ def test_only_a_valid_source_requires_readable_saved_bytes(
     artifact_store, monkeypatch, has_source, file_exists,
 ):
     cache, _coordinator = artifact_store
-    cache.save_cache(
+    published = cache.save_cache(
         platform=PLATFORM, url=f"https://example.invalid/{MEDIA_ID}", media_id=MEDIA_ID,
         use_speaker_recognition=False, transcript_data="raw", transcript_type="capswriter",
     )
@@ -179,6 +182,7 @@ def test_only_a_valid_source_requires_readable_saved_bytes(
         "task_id": "source-boundary-test", "platform": PLATFORM, "media_id": MEDIA_ID,
         "use_speaker_recognition": False,
         "result_dict": {
+            "expected_files_loc": published["files_loc"],
             "校对文本": "calibrated", "内容总结": None, "skip_summary": True,
             "summary_status": SummaryStatus.DISABLED,
             "stats": {"calibration_status": CalibrationStatus.FULL},
@@ -255,6 +259,7 @@ def test_real_coordinator_files_and_cli_verify_final_restored_bytes_and_layer_up
     assert updated_layers["summary"] == summary_record
 
     legacy_result = {
+        "expected_files_loc": cache.get_cache(PLATFORM, MEDIA_ID, use_speaker_recognition=True, exact_variant=True)["files_loc"],
         "校对文本": "legacy caller rewrote calibration", "内容总结": None,
         "skip_summary": True, "stats": {"calibration_status": CalibrationStatus.FULL},
         "models_used": {},

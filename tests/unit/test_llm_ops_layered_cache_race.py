@@ -61,8 +61,9 @@ def real_cm(tmp_path, monkeypatch):
     cm.close()
 
 
-def _result_dict(calibrated_text, summary_text, calibration_status):
+def _result_dict(calibrated_text, summary_text, calibration_status, generation):
     return {
+        "expected_files_loc": generation,
         "校对文本": calibrated_text,
         "内容总结": summary_text,
         "skip_summary": False,
@@ -83,6 +84,7 @@ class TestSaveLLMResultsConcurrentSuppressCheck:
         b_started = threading.Event()
 
         orig_get_cache = real_cm.get_cache
+        generation = orig_get_cache("youtube", "vidRace", exact_variant=True)["files_loc"]
 
         def patched_get_cache(*args, **kwargs):
             # Only the FIRST call made by task A's thread is the layered-cache
@@ -112,6 +114,7 @@ class TestSaveLLMResultsConcurrentSuppressCheck:
                     "DISABLED PLACEHOLDER (formatted raw text)",
                     "summary from A",
                     CalibrationStatus.DISABLED,
+                    generation,
                 ),
                 calibrate_only=False,
                 summary_backfill=False,
@@ -130,6 +133,7 @@ class TestSaveLLMResultsConcurrentSuppressCheck:
                     "REAL CALIBRATED TEXT FROM B",
                     "summary from B",
                     CalibrationStatus.FULL,
+                    generation,
                 ),
                 calibrate_only=False,
                 summary_backfill=False,

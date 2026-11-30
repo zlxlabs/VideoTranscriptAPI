@@ -109,7 +109,7 @@ def _new_task(cm):
 
 
 def _seed_cache(cm, full):
-    cm.save_cache(
+    published = cm.save_cache(
         platform="youtube", url="https://www.youtube.com/watch?v=budget",
         media_id="budget", use_speaker_recognition=False,
         transcript_data="cached transcript fixture", transcript_type="capswriter",
@@ -119,10 +119,12 @@ def _seed_cache(cm, full):
         for layer, text in (("calibrated", CALIBRATED), ("summary", SUMMARY)):
             cm.save_llm_result(
                 platform="youtube", media_id="budget", use_speaker_recognition=False,
+                expected_files_loc=published["files_loc"],
                 llm_type=layer, content=text,
             )
         cm.save_llm_status(
             platform="youtube", media_id="budget", use_speaker_recognition=False,
+            expected_files_loc=published["files_loc"],
             calibration_status=CalibrationStatus.FULL, summary_status="generated",
             chapters_status=ChaptersStatus.SKIPPED_SHORT,
         )

@@ -97,7 +97,7 @@ def _seed_prior_successful_speaker_round(cm, *, transcript_data):
     (llm_processed.json, what dialog rendering actually reads) and in the
     authoritative speaker_mapping.json artifact (what carries
     input_fingerprint -- llm_processed.json itself does not)."""
-    cm.save_cache(
+    published = cm.save_cache(
         platform=PLATFORM,
         url=f"https://example.com/{MEDIA_ID}",
         media_id=MEDIA_ID,
@@ -121,6 +121,7 @@ def _seed_prior_successful_speaker_round(cm, *, transcript_data):
     ]
     cm.save_llm_result(
         platform=PLATFORM, media_id=MEDIA_ID, use_speaker_recognition=True,
+        expected_files_loc=published["files_loc"],
         llm_type="structured",
         content={"dialogs": old_dialogs, "speaker_mapping": dict(OLD_REAL_NAMES)},
     )
@@ -130,9 +131,11 @@ def _seed_prior_successful_speaker_round(cm, *, transcript_data):
     cm.save_llm_result(
         platform=PLATFORM, media_id=MEDIA_ID, use_speaker_recognition=True,
         llm_type="calibrated", content=old_calibrated_text,
+        expected_files_loc=published["files_loc"],
     )
     cm.save_llm_status(
         platform=PLATFORM, media_id=MEDIA_ID, use_speaker_recognition=True,
+        expected_files_loc=published["files_loc"],
         calibration_status=CalibrationStatus.FULL, summary_status=SummaryStatus.GENERATED,
     )
 
@@ -165,9 +168,11 @@ def _seed_prior_successful_speaker_round(cm, *, transcript_data):
     return fingerprint
 
 
-def _identity_fallback_task(task_id, *, transcription_data):
+def _identity_fallback_task(cm, task_id, *, transcription_data):
+    snapshot = cm.get_cache(PLATFORM, MEDIA_ID, use_speaker_recognition=True, exact_variant=True)
     return {
         "task_id": task_id,
+        "expected_files_loc": snapshot["files_loc"],
         "url": f"https://example.com/{MEDIA_ID}",
         "display_url": f"https://example.com/{MEDIA_ID}",
         "platform": PLATFORM,
@@ -263,7 +268,7 @@ class TestIdentityFallbackRestorationReachesAllConsumers:
             c.start()
         try:
             llm_ops._handle_llm_task(
-                _identity_fallback_task(task_id, transcription_data=TRANSCRIPT_DATA_ROUND_1)
+                _identity_fallback_task(cm, task_id, transcription_data=TRANSCRIPT_DATA_ROUND_1)
             )
         finally:
             for c in ctxs:
@@ -322,7 +327,7 @@ class TestIdentityFallbackRestorationRespectsFingerprintBoundary:
             c.start()
         try:
             llm_ops._handle_llm_task(
-                _identity_fallback_task(task_id, transcription_data=TRANSCRIPT_DATA_ROUND_1)
+                _identity_fallback_task(cm, task_id, transcription_data=TRANSCRIPT_DATA_ROUND_1)
             )
         finally:
             for c in ctxs:
@@ -378,7 +383,7 @@ class TestIdentityFallbackRestorationRespectsFingerprintBoundary:
         try:
             llm_ops._handle_llm_task(
                 _identity_fallback_task(
-                    task_id, transcription_data=TRANSCRIPT_DATA_ROUND_2_DIFFERENT_INPUT
+                    cm, task_id, transcription_data=TRANSCRIPT_DATA_ROUND_2_DIFFERENT_INPUT
                 )
             )
         finally:
@@ -428,7 +433,7 @@ def _seed_prior_round_with_diverging_old_and_verified_mappings(cm):
     that refresh) -- the fingerprint check passing must NOT be read as
     "old_mapping's contents are trustworthy", only "verified_mapping is".
     """
-    cm.save_cache(
+    published = cm.save_cache(
         platform=PLATFORM,
         url=f"https://example.com/{MEDIA_ID}",
         media_id=MEDIA_ID,
@@ -453,6 +458,7 @@ def _seed_prior_round_with_diverging_old_and_verified_mappings(cm):
     ]
     cm.save_llm_result(
         platform=PLATFORM, media_id=MEDIA_ID, use_speaker_recognition=True,
+        expected_files_loc=published["files_loc"],
         llm_type="structured",
         content={"dialogs": stale_dialogs, "speaker_mapping": dict(STALE_EMBEDDED_NAMES)},
     )
@@ -463,9 +469,11 @@ def _seed_prior_round_with_diverging_old_and_verified_mappings(cm):
     cm.save_llm_result(
         platform=PLATFORM, media_id=MEDIA_ID, use_speaker_recognition=True,
         llm_type="calibrated", content=stale_calibrated_text,
+        expected_files_loc=published["files_loc"],
     )
     cm.save_llm_status(
         platform=PLATFORM, media_id=MEDIA_ID, use_speaker_recognition=True,
+        expected_files_loc=published["files_loc"],
         calibration_status=CalibrationStatus.FULL, summary_status=SummaryStatus.GENERATED,
     )
 
@@ -533,7 +541,7 @@ class TestIdentityFallbackRestorationSourcesFromVerifiedMapping:
             c.start()
         try:
             llm_ops._handle_llm_task(
-                _identity_fallback_task(task_id, transcription_data=TRANSCRIPT_DATA_ROUND_1)
+                _identity_fallback_task(cm, task_id, transcription_data=TRANSCRIPT_DATA_ROUND_1)
             )
         finally:
             for c in ctxs:

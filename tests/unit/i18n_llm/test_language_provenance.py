@@ -261,7 +261,7 @@ def test_generate_notes_allows_language_mismatch(tmp_path, monkeypatch, language
             media_id="notes-media",
             submitted_by="notes-owner",
         )
-        manager.save_cache(
+        generation = manager.save_cache(
             platform="youtube",
             url="https://example.com/notes",
             media_id="notes-media",
@@ -271,11 +271,12 @@ def test_generate_notes_allows_language_mismatch(tmp_path, monkeypatch, language
             title="Notes demo",
             author="Owner",
             description="Demo description",
-        )
+        )["files_loc"]
         manager.save_llm_result(
             platform="youtube",
             media_id="notes-media",
             use_speaker_recognition=False,
+            expected_files_loc=generation,
             llm_type="chapters",
             content={
                 "format_version": "v1",
@@ -298,6 +299,7 @@ def test_generate_notes_allows_language_mismatch(tmp_path, monkeypatch, language
             platform="youtube",
             media_id="notes-media",
             use_speaker_recognition=False,
+            expected_files_loc=generation,
             llm_type="notes",
             content="existing notes",
         )
@@ -305,6 +307,7 @@ def test_generate_notes_allows_language_mismatch(tmp_path, monkeypatch, language
             platform="youtube",
             media_id="notes-media",
             use_speaker_recognition=False,
+            expected_files_loc=generation,
             chapters_status=ChaptersStatus.GENERATED,
             notes_status=NotesStatus.GENERATED,
             artifact_provenance={

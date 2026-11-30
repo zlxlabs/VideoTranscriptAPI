@@ -279,11 +279,11 @@ class TestSaveLLMResult:
     """Tests for CacheManager.save_llm_result."""
 
     def test_save_calibrated(self, cm, cache_dir):
-        _save_sample_capswriter(cm)
+        published = _save_sample_capswriter(cm)
         ok = cm.save_llm_result(
             platform="youtube",
             media_id="vid1",
-            use_speaker_recognition=False,
+            use_speaker_recognition=False, expected_files_loc=published["files_loc"],
             llm_type="calibrated",
             content="Calibrated text here.",
         )
@@ -293,11 +293,11 @@ class TestSaveLLMResult:
         assert files[0].read_text(encoding="utf-8") == "Calibrated text here."
 
     def test_save_summary(self, cm, cache_dir):
-        _save_sample_capswriter(cm)
+        published = _save_sample_capswriter(cm)
         ok = cm.save_llm_result(
             platform="youtube",
             media_id="vid1",
-            use_speaker_recognition=False,
+            use_speaker_recognition=False, expected_files_loc=published["files_loc"],
             llm_type="summary",
             content="Summary bullet points.",
         )
@@ -306,12 +306,12 @@ class TestSaveLLMResult:
         assert len(files) == 1
 
     def test_save_structured(self, cm, cache_dir):
-        _save_sample_capswriter(cm)
+        published = _save_sample_capswriter(cm)
         structured = {"sections": [{"title": "Intro", "content": "Hello"}]}
         ok = cm.save_llm_result(
             platform="youtube",
             media_id="vid1",
-            use_speaker_recognition=False,
+            use_speaker_recognition=False, expected_files_loc=published["files_loc"],
             llm_type="structured",
             content=structured,
         )
@@ -323,11 +323,11 @@ class TestSaveLLMResult:
         assert data["sections"][0]["title"] == "Intro"
 
     def test_structured_rejects_non_dict(self, cm):
-        _save_sample_capswriter(cm)
+        published = _save_sample_capswriter(cm)
         ok = cm.save_llm_result(
             platform="youtube",
             media_id="vid1",
-            use_speaker_recognition=False,
+            use_speaker_recognition=False, expected_files_loc=published["files_loc"],
             llm_type="structured",
             content="not a dict",
         )
@@ -337,36 +337,36 @@ class TestSaveLLMResult:
         ok = cm.save_llm_result(
             platform="youtube",
             media_id="nonexistent",
-            use_speaker_recognition=False,
+            use_speaker_recognition=False, expected_files_loc="missing-generation",
             llm_type="calibrated",
             content="text",
         )
         assert ok is False
 
     def test_unknown_llm_type_returns_false(self, cm):
-        _save_sample_capswriter(cm)
+        published = _save_sample_capswriter(cm)
         ok = cm.save_llm_result(
             platform="youtube",
             media_id="vid1",
-            use_speaker_recognition=False,
+            use_speaker_recognition=False, expected_files_loc=published["files_loc"],
             llm_type="unknown_type",
             content="text",
         )
         assert ok is False
 
     def test_get_cache_includes_llm_results(self, cm):
-        _save_sample_capswriter(cm)
+        published = _save_sample_capswriter(cm)
         cm.save_llm_result(
             platform="youtube",
             media_id="vid1",
-            use_speaker_recognition=False,
+            use_speaker_recognition=False, expected_files_loc=published["files_loc"],
             llm_type="calibrated",
             content="Calibrated.",
         )
         cm.save_llm_result(
             platform="youtube",
             media_id="vid1",
-            use_speaker_recognition=False,
+            use_speaker_recognition=False, expected_files_loc=published["files_loc"],
             llm_type="summary",
             content="Summary.",
         )
@@ -382,25 +382,25 @@ class TestSaveLLMResult:
         )
         from video_transcript_api.utils.logging.logger import load_config
 
-        _save_sample_capswriter(cm)
+        published = _save_sample_capswriter(cm)
         cm.save_llm_result(
             platform="youtube",
             media_id="vid1",
-            use_speaker_recognition=False,
+            use_speaker_recognition=False, expected_files_loc=published["files_loc"],
             llm_type="calibrated",
             content="Calibrated.",
         )
         cm.save_llm_result(
             platform="youtube",
             media_id="vid1",
-            use_speaker_recognition=False,
+            use_speaker_recognition=False, expected_files_loc=published["files_loc"],
             llm_type="summary",
             content="Chinese summary.",
         )
         cm.save_llm_status(
             platform="youtube",
             media_id="vid1",
-            use_speaker_recognition=False,
+            use_speaker_recognition=False, expected_files_loc=published["files_loc"],
             calibration_status="full",
             summary_status="generated",
             artifact_provenance={
@@ -430,11 +430,11 @@ class TestSaveLLMResult:
                 config.pop("language", None)
 
     def test_get_cache_keeps_legacy_summary_when_language_is_zh_cn(self, cm):
-        _save_sample_capswriter(cm)
+        published = _save_sample_capswriter(cm)
         cm.save_llm_result(
             platform="youtube",
             media_id="vid1",
-            use_speaker_recognition=False,
+            use_speaker_recognition=False, expected_files_loc=published["files_loc"],
             llm_type="summary",
             content="Legacy summary.",
         )
@@ -442,32 +442,32 @@ class TestSaveLLMResult:
         assert result["llm_summary"] == "Legacy summary."
 
     def test_notes_layer_preserves_existing_artifacts_and_status(self, cm):
-        _save_sample_capswriter(cm)
+        published = _save_sample_capswriter(cm)
         cm.save_llm_result(
             platform="youtube",
             media_id="vid1",
-            use_speaker_recognition=False,
+            use_speaker_recognition=False, expected_files_loc=published["files_loc"],
             llm_type="calibrated",
             content="Calibrated layer.",
         )
         cm.save_llm_result(
             platform="youtube",
             media_id="vid1",
-            use_speaker_recognition=False,
+            use_speaker_recognition=False, expected_files_loc=published["files_loc"],
             llm_type="summary",
             content="Summary layer.",
         )
         cm.save_llm_result(
             platform="youtube",
             media_id="vid1",
-            use_speaker_recognition=False,
+            use_speaker_recognition=False, expected_files_loc=published["files_loc"],
             llm_type="chapters",
             content={"chapters": [{"title": "Chapter"}]},
         )
         cm.save_llm_status(
             platform="youtube",
             media_id="vid1",
-            use_speaker_recognition=False,
+            use_speaker_recognition=False, expected_files_loc=published["files_loc"],
             calibration_status="full",
             summary_status="generated",
             chapters_status="generated",
@@ -476,14 +476,14 @@ class TestSaveLLMResult:
         assert cm.save_llm_result(
             platform="youtube",
             media_id="vid1",
-            use_speaker_recognition=False,
+            use_speaker_recognition=False, expected_files_loc=published["files_loc"],
             llm_type="notes",
             content="Notes layer.",
         ) is True
         status = cm.save_llm_status(
             platform="youtube",
             media_id="vid1",
-            use_speaker_recognition=False,
+            use_speaker_recognition=False, expected_files_loc=published["files_loc"],
             notes_status="generated",
         )
 
@@ -499,7 +499,7 @@ class TestSaveLLMResult:
 
     def test_save_chapters_and_get_cache(self, cm, cache_dir):
         """llm_type=chapters writes llm_chapters.json and get_cache reads it back."""
-        _save_sample_capswriter(cm)
+        published = _save_sample_capswriter(cm)
         payload = {
             "source": {
                 "kind": "segments",
@@ -522,7 +522,7 @@ class TestSaveLLMResult:
         ok = cm.save_llm_result(
             platform="youtube",
             media_id="vid1",
-            use_speaker_recognition=False,
+            use_speaker_recognition=False, expected_files_loc=published["files_loc"],
             llm_type="chapters",
             content=payload,
         )
@@ -538,11 +538,11 @@ class TestSaveLLMResult:
         assert result["llm_chapters"]["chapters"][0]["title"] == "Intro"
 
     def test_chapters_rejects_non_dict(self, cm):
-        _save_sample_capswriter(cm)
+        published = _save_sample_capswriter(cm)
         ok = cm.save_llm_result(
             platform="youtube",
             media_id="vid1",
-            use_speaker_recognition=False,
+            use_speaker_recognition=False, expected_files_loc=published["files_loc"],
             llm_type="chapters",
             content="not a dict",
         )
@@ -550,18 +550,18 @@ class TestSaveLLMResult:
 
     def test_save_llm_status_merges_chapters_status(self, cm):
         """chapters_status merges without wiping calibration/summary."""
-        _save_sample_capswriter(cm)
+        published = _save_sample_capswriter(cm)
         cm.save_llm_status(
             platform="youtube",
             media_id="vid1",
-            use_speaker_recognition=False,
+            use_speaker_recognition=False, expected_files_loc=published["files_loc"],
             calibration_status="full",
             summary_status="generated",
         )
         cm.save_llm_status(
             platform="youtube",
             media_id="vid1",
-            use_speaker_recognition=False,
+            use_speaker_recognition=False, expected_files_loc=published["files_loc"],
             chapters_status="generated",
         )
         result = cm.get_cache(platform="youtube", media_id="vid1")
@@ -617,11 +617,11 @@ class TestSaveLLMResultAtomicWrite:
         partway through -- proving the target llm_processed.json (which
         still holds a complete, real result from an earlier run) is left
         byte-for-byte untouched, not truncated to empty/partial JSON."""
-        _save_sample_capswriter(cm)
+        published = _save_sample_capswriter(cm)
         ok = cm.save_llm_result(
             platform="youtube",
             media_id="vid1",
-            use_speaker_recognition=False,
+            use_speaker_recognition=False, expected_files_loc=published["files_loc"],
             llm_type="structured",
             content={"sections": [{"title": "Original", "content": "Good real result"}]},
         )
@@ -637,7 +637,7 @@ class TestSaveLLMResultAtomicWrite:
         ok2 = cm.save_llm_result(
             platform="youtube",
             media_id="vid1",
-            use_speaker_recognition=False,
+            use_speaker_recognition=False, expected_files_loc=published["files_loc"],
             llm_type="structured",
             content={"sections": [{"title": "Corrupted", "content": "should never land"}]},
         )
@@ -654,10 +654,10 @@ class TestSaveLLMResultAtomicWrite:
     def test_calibrated_write_failure_preserves_existing_file(
         self, cm, cache_dir, monkeypatch
     ):
-        _save_sample_capswriter(cm)
+        published = _save_sample_capswriter(cm)
         cm.save_llm_result(
             platform="youtube", media_id="vid1", use_speaker_recognition=False,
-            llm_type="calibrated", content="Original good calibrated text.",
+            llm_type="calibrated", content="Original good calibrated text.", expected_files_loc=published["files_loc"],
         )
         target = next(cache_dir.rglob("llm_calibrated.txt"))
         original_bytes = target.read_bytes()
@@ -669,7 +669,7 @@ class TestSaveLLMResultAtomicWrite:
 
         ok = cm.save_llm_result(
             platform="youtube", media_id="vid1", use_speaker_recognition=False,
-            llm_type="calibrated", content="corrupted replacement",
+            llm_type="calibrated", content="corrupted replacement", expected_files_loc=published["files_loc"],
         )
 
         assert ok is False
@@ -679,10 +679,10 @@ class TestSaveLLMResultAtomicWrite:
     def test_summary_write_failure_preserves_existing_file(
         self, cm, cache_dir, monkeypatch
     ):
-        _save_sample_capswriter(cm)
+        published = _save_sample_capswriter(cm)
         cm.save_llm_result(
             platform="youtube", media_id="vid1", use_speaker_recognition=False,
-            llm_type="summary", content="Original good summary.",
+            llm_type="summary", content="Original good summary.", expected_files_loc=published["files_loc"],
         )
         target = next(cache_dir.rglob("llm_summary.txt"))
         original_bytes = target.read_bytes()
@@ -694,7 +694,7 @@ class TestSaveLLMResultAtomicWrite:
 
         ok = cm.save_llm_result(
             platform="youtube", media_id="vid1", use_speaker_recognition=False,
-            llm_type="summary", content="corrupted replacement",
+            llm_type="summary", content="corrupted replacement", expected_files_loc=published["files_loc"],
         )
 
         assert ok is False
@@ -1603,11 +1603,11 @@ class TestSaveLLMStatus:
     """Tests for CacheManager.save_llm_status / llm_status.json persistence."""
 
     def test_writes_new_status_file(self, cm, cache_dir):
-        _save_sample_capswriter(cm)
+        published = _save_sample_capswriter(cm)
         ok = cm.save_llm_status(
             platform="youtube",
             media_id="vid1",
-            use_speaker_recognition=False,
+            use_speaker_recognition=False, expected_files_loc=published["files_loc"],
             calibration_status="full",
             calibration_stats={
                 "total_segments": 2, "calibrated_segments": 2,
@@ -1630,14 +1630,14 @@ class TestSaveLLMStatus:
         the summary_status written by a previous call. This is what makes the
         calibrate_only recalibrate path (no summary re-run) safe: it can update
         calibration_status without accidentally erasing a prior GENERATED summary_status."""
-        _save_sample_capswriter(cm)
+        published = _save_sample_capswriter(cm)
         cm.save_llm_status(
             platform="youtube", media_id="vid1", use_speaker_recognition=False,
-            calibration_status="full", summary_status="generated",
+            calibration_status="full", summary_status="generated", expected_files_loc=published["files_loc"],
         )
         cm.save_llm_status(
             platform="youtube", media_id="vid1", use_speaker_recognition=False,
-            calibration_status="partial",
+            calibration_status="partial", expected_files_loc=published["files_loc"],
             # summary_status intentionally omitted (None) -> must be preserved
         )
         files = list(cache_dir.rglob("llm_status.json"))
@@ -1648,10 +1648,10 @@ class TestSaveLLMStatus:
     def test_base_status_restores_unknown_fields_and_clears_explicit_fields(
         self, cm, cache_dir
     ):
-        _save_sample_capswriter(cm)
+        published = _save_sample_capswriter(cm)
         cm.save_llm_status(
             platform="youtube", media_id="vid1", use_speaker_recognition=False,
-            calibration_status="full", notes_status="generated",
+            calibration_status="full", notes_status="generated", expected_files_loc=published["files_loc"],
         )
         status_file = list(cache_dir.rglob("llm_status.json"))[0]
         persisted = json.loads(status_file.read_text(encoding="utf-8"))
@@ -1659,11 +1659,11 @@ class TestSaveLLMStatus:
         status_file.write_text(json.dumps(persisted), encoding="utf-8")
 
         base_status = cm.invalidate_llm_status(
-            "youtube", "vid1", use_speaker_recognition=False,
+            "youtube", "vid1", use_speaker_recognition=False, expected_files_loc=published["files_loc"],
         )
         result = cm.save_llm_status(
             platform="youtube", media_id="vid1", use_speaker_recognition=False,
-            summary_status="generated", base_status=base_status,
+            summary_status="generated", base_status=base_status, expected_files_loc=published["files_loc"],
             clear_fields=("notes_status",),
         )
 
@@ -1676,7 +1676,7 @@ class TestSaveLLMStatus:
         with pytest.raises(FileNotFoundError):
             cm.save_llm_status(
                 platform="youtube", media_id="does-not-exist",
-                use_speaker_recognition=False, calibration_status="full",
+                use_speaker_recognition=False, calibration_status="full", expected_files_loc="missing-generation",
             )
 
     def test_concurrent_updates_to_different_fields_do_not_lose_either(
@@ -1701,13 +1701,13 @@ class TestSaveLLMStatus:
         until the first's read-modify-write has fully completed, so its read
         always observes the first thread's write and neither field is lost.
         """
-        _save_sample_capswriter(cm)
+        published = _save_sample_capswriter(cm)
         # Seed a baseline file so both threads' reads hit an *existing*
         # llm_status.json (the slow-read hook only fires on json.load, which
         # is only invoked when there is a file to parse).
         cm.save_llm_status(
             platform="youtube", media_id="vid1", use_speaker_recognition=False,
-            calibration_status="none",
+            calibration_status="none", expected_files_loc=published["files_loc"],
         )
 
         original_load = json.load
@@ -1727,7 +1727,7 @@ class TestSaveLLMStatus:
                 barrier.wait()
                 cm.save_llm_status(
                     platform="youtube", media_id="vid1",
-                    use_speaker_recognition=False,
+                    use_speaker_recognition=False, expected_files_loc=published["files_loc"],
                     calibration_status="full",
                 )
             except Exception as exc:  # pragma: no cover - failure path
@@ -1738,7 +1738,7 @@ class TestSaveLLMStatus:
                 barrier.wait()
                 cm.save_llm_status(
                     platform="youtube", media_id="vid1",
-                    use_speaker_recognition=False,
+                    use_speaker_recognition=False, expected_files_loc=published["files_loc"],
                     summary_status="generated",
                 )
             except Exception as exc:  # pragma: no cover - failure path
@@ -1777,10 +1777,10 @@ class TestSaveLLMStatus:
         entire write duration -- exactly the window this test probes by
         slowing down json.dump and busy-polling the file from another thread.
         """
-        _save_sample_capswriter(cm)
+        published = _save_sample_capswriter(cm)
         cm.save_llm_status(
             platform="youtube", media_id="vid1", use_speaker_recognition=False,
-            calibration_status="none",
+            calibration_status="none", expected_files_loc=published["files_loc"],
         )
         status_file = list(cache_dir.rglob("llm_status.json"))[0]
 
@@ -1811,7 +1811,7 @@ class TestSaveLLMStatus:
         try:
             cm.save_llm_status(
                 platform="youtube", media_id="vid1", use_speaker_recognition=False,
-                calibration_status="full",
+                calibration_status="full", expected_files_loc=published["files_loc"],
             )
         finally:
             stop.set()
@@ -1832,17 +1832,17 @@ class TestSaveLLMStatus:
         """save_llm_status's own read-merge-write must tolerate a corrupted
         (e.g. truncated by a crash mid-write) existing llm_status.json by
         treating it as empty and rewriting cleanly, rather than raising."""
-        _save_sample_capswriter(cm)
+        published = _save_sample_capswriter(cm)
         cm.save_llm_status(
             platform="youtube", media_id="vid1", use_speaker_recognition=False,
-            calibration_status="full",
+            calibration_status="full", expected_files_loc=published["files_loc"],
         )
         status_files = list(cache_dir.rglob("llm_status.json"))
         status_files[0].write_text("{not valid json!!", encoding="utf-8")
 
         ok = cm.save_llm_status(
             platform="youtube", media_id="vid1", use_speaker_recognition=False,
-            summary_status="generated",
+            summary_status="generated", expected_files_loc=published["files_loc"],
         )
         assert ok["summary_status"] == "generated"
         data = json.loads(status_files[0].read_text(encoding="utf-8"))
@@ -1850,12 +1850,12 @@ class TestSaveLLMStatus:
 
     def test_corrupted_status_file_does_not_crash_get_cache(self, cm, cache_dir):
         """A hand-corrupted llm_status.json must not raise from get_cache;
-        downstream readers (e.g. _resolve_summary_state) see no llm_status key
-        and fall back to their legacy-compat inference instead of crashing."""
-        _save_sample_capswriter(cm)
+        downstream readers see no llm_status key and fall back to their
+        legacy-compat inference instead of crashing."""
+        published = _save_sample_capswriter(cm)
         cm.save_llm_status(
             platform="youtube", media_id="vid1", use_speaker_recognition=False,
-            calibration_status="full", summary_status="generated",
+            calibration_status="full", summary_status="generated", expected_files_loc=published["files_loc"],
         )
         status_files = list(cache_dir.rglob("llm_status.json"))
         status_files[0].write_text("{not valid json!!", encoding="utf-8")
@@ -1873,10 +1873,10 @@ class TestSaveLLMStatusChaptersError:
     GENERATED (a stale error next to a generated status would be a new silent
     contradiction)."""
 
-    def _write(self, cm, **kwargs):
+    def _write(self, cm, published, **kwargs):
         return cm.save_llm_status(
             platform="youtube", media_id="vid1",
-            use_speaker_recognition=False, **kwargs,
+            use_speaker_recognition=False, expected_files_loc=published["files_loc"], **kwargs,
         )
 
     def _status_data(self, cache_dir):
@@ -1885,9 +1885,9 @@ class TestSaveLLMStatusChaptersError:
         return json.loads(files[0].read_text(encoding="utf-8"))
 
     def test_failed_status_persists_chapters_error(self, cm, cache_dir):
-        _save_sample_capswriter(cm)
+        published = _save_sample_capswriter(cm)
         self._write(
-            cm,
+            cm, published,
             chapters_status="failed",
             chapters_error="Semantic validation failed after retry: ...",
         )
@@ -1900,13 +1900,13 @@ class TestSaveLLMStatusChaptersError:
     def test_generated_after_failed_clears_stale_error(self, cm, cache_dir):
         """Re-run reaching GENERATED must not leave the old failure reason in
         llm_status.json (jq must read null / key absent)."""
-        _save_sample_capswriter(cm)
+        published = _save_sample_capswriter(cm)
         self._write(
-            cm,
+            cm, published,
             chapters_status="failed",
             chapters_error="Semantic validation failed after retry: ...",
         )
-        self._write(cm, chapters_status="generated")  # re-run, no error passed
+        self._write(cm, published, chapters_status="generated")  # re-run, no error passed
         data = self._status_data(cache_dir)
         assert data["chapters_status"] == "generated"
         assert "chapters_error" not in data
@@ -1914,14 +1914,14 @@ class TestSaveLLMStatusChaptersError:
     def test_generated_forces_clear_even_if_error_passed(self, cm, cache_dir):
         """The invariant lives in save_llm_status: a caller mistakenly passing
         an error alongside generated status cannot produce the contradiction."""
-        _save_sample_capswriter(cm)
+        published = _save_sample_capswriter(cm)
         self._write(
-            cm,
+            cm, published,
             chapters_status="failed",
             chapters_error="Semantic validation failed after retry: ...",
         )
         self._write(
-            cm,
+            cm, published,
             chapters_status="generated",
             chapters_error="stale mistake",
         )
@@ -1932,13 +1932,13 @@ class TestSaveLLMStatusChaptersError:
     def test_untouched_layers_preserve_status_and_error(self, cm, cache_dir):
         """A call that touches neither chapters field (e.g. recalibrate-only)
         must preserve both the old status and the old error unchanged."""
-        _save_sample_capswriter(cm)
+        published = _save_sample_capswriter(cm)
         self._write(
-            cm,
+            cm, published,
             chapters_status="failed",
             chapters_error="Semantic validation failed after retry: ...",
         )
-        self._write(cm, summary_status="generated")
+        self._write(cm, published, summary_status="generated")
         data = self._status_data(cache_dir)
         assert data["chapters_status"] == "failed"
         assert data["chapters_error"] == (
@@ -1954,10 +1954,10 @@ class TestInvalidateLLMStatus:
     products."""
 
     def test_returns_old_content_and_deletes_file(self, cm, cache_dir):
-        _save_sample_capswriter(cm)
+        published = _save_sample_capswriter(cm)
         cm.save_llm_status(
             platform="youtube", media_id="vid1", use_speaker_recognition=False,
-            calibration_status="full",
+            calibration_status="full", expected_files_loc=published["files_loc"],
             calibration_stats={"total_segments": 2},
             summary_status="generated",
         )
@@ -1965,7 +1965,7 @@ class TestInvalidateLLMStatus:
         assert len(status_files) == 1
 
         old = cm.invalidate_llm_status(
-            platform="youtube", media_id="vid1", use_speaker_recognition=False,
+            platform="youtube", media_id="vid1", use_speaker_recognition=False, expected_files_loc=published["files_loc"],
         )
 
         assert old["calibration_status"] == "full"
@@ -1976,9 +1976,9 @@ class TestInvalidateLLMStatus:
     def test_no_existing_status_file_returns_empty_dict(self, cm, cache_dir):
         """Cache exists but no llm_status.json has ever been written (first
         LLM pass for this media) -- nothing to revoke, no error."""
-        _save_sample_capswriter(cm)
+        published = _save_sample_capswriter(cm)
         old = cm.invalidate_llm_status(
-            platform="youtube", media_id="vid1", use_speaker_recognition=False,
+            platform="youtube", media_id="vid1", use_speaker_recognition=False, expected_files_loc=published["files_loc"],
         )
         assert old == {}
 
@@ -1987,7 +1987,7 @@ class TestInvalidateLLMStatus:
         "nothing to invalidate", not an error (mirrors invalidate_speaker_mapping's
         precedent for the same situation)."""
         old = cm.invalidate_llm_status(
-            platform="youtube", media_id="does-not-exist", use_speaker_recognition=False,
+            platform="youtube", media_id="does-not-exist", use_speaker_recognition=False, expected_files_loc="missing-generation",
         )
         assert old == {}
 
@@ -1997,10 +1997,10 @@ class TestInvalidateLLMStatus:
         """A real deletion failure (e.g. permission error) must propagate so
         the caller aborts the rewrite instead of proceeding with a status
         file that could not actually be revoked."""
-        _save_sample_capswriter(cm)
+        published = _save_sample_capswriter(cm)
         cm.save_llm_status(
             platform="youtube", media_id="vid1", use_speaker_recognition=False,
-            calibration_status="full", summary_status="generated",
+            calibration_status="full", summary_status="generated", expected_files_loc=published["files_loc"],
         )
         status_files = list(cache_dir.rglob("llm_status.json"))
         assert len(status_files) == 1
@@ -2012,7 +2012,7 @@ class TestInvalidateLLMStatus:
 
         with pytest.raises(OSError):
             cm.invalidate_llm_status(
-                platform="youtube", media_id="vid1", use_speaker_recognition=False,
+                platform="youtube", media_id="vid1", use_speaker_recognition=False, expected_files_loc=published["files_loc"],
             )
 
         # The mocked unlink never actually removed the file.
@@ -2058,10 +2058,10 @@ class TestInvalidateLLMStatusVariantTargeting:
         (the only row that exists) and both return its content as if it
         belonged to the speaker variant AND delete it -- collateral damage
         to a variant this round never touches."""
-        _save_sample_capswriter(cm, media_id="vid1", platform="youtube")
+        published = _save_sample_capswriter(cm, media_id="vid1", platform="youtube")
         cm.save_llm_status(
             platform="youtube", media_id="vid1", use_speaker_recognition=False,
-            calibration_status="full",
+            calibration_status="full", expected_files_loc=published["files_loc"],
             calibration_stats={"total_segments": 1, "variant": "plain"},
             summary_status="generated",
         )
@@ -2069,7 +2069,7 @@ class TestInvalidateLLMStatusVariantTargeting:
         assert len(status_files) == 1
 
         old = cm.invalidate_llm_status(
-            platform="youtube", media_id="vid1", use_speaker_recognition=True,
+            platform="youtube", media_id="vid1", use_speaker_recognition=True, expected_files_loc="missing-speaker-generation",
         )
 
         assert old == {}, (
@@ -2090,16 +2090,16 @@ class TestInvalidateLLMStatusVariantTargeting:
         platform/media_id, asking to invalidate it must hit its own status
         file -- both before and after the V1 fix, since DESC-first already
         agreed with the strict filter whenever only one row exists."""
-        _save_sample_funasr(cm, media_id="vid1", platform="youtube")
+        published = _save_sample_funasr(cm, media_id="vid1", platform="youtube")
         cm.save_llm_status(
             platform="youtube", media_id="vid1", use_speaker_recognition=True,
-            calibration_status="full",
+            calibration_status="full", expected_files_loc=published["files_loc"],
             calibration_stats={"total_segments": 1, "variant": "speaker"},
             summary_status="generated",
         )
 
         old = cm.invalidate_llm_status(
-            platform="youtube", media_id="vid1", use_speaker_recognition=True,
+            platform="youtube", media_id="vid1", use_speaker_recognition=True, expected_files_loc=published["files_loc"],
         )
 
         assert old["calibration_stats"]["variant"] == "speaker"
@@ -2111,16 +2111,16 @@ class TestInvalidateLLMStatusVariantTargeting:
         """Same sanity check for the plain variant: False's lenient (no
         extra filter) resolution must still correctly find and revoke its
         own status file when it is the only row present."""
-        _save_sample_capswriter(cm, media_id="vid1", platform="youtube")
+        published = _save_sample_capswriter(cm, media_id="vid1", platform="youtube")
         cm.save_llm_status(
             platform="youtube", media_id="vid1", use_speaker_recognition=False,
-            calibration_status="full",
+            calibration_status="full", expected_files_loc=published["files_loc"],
             calibration_stats={"total_segments": 1, "variant": "plain"},
             summary_status="generated",
         )
 
         old = cm.invalidate_llm_status(
-            platform="youtube", media_id="vid1", use_speaker_recognition=False,
+            platform="youtube", media_id="vid1", use_speaker_recognition=False, expected_files_loc=published["files_loc"],
         )
 
         assert old["calibration_stats"]["variant"] == "plain"
@@ -2137,7 +2137,7 @@ class TestGetViewDataSummaryState:
     the four honest states plus the legacy (no llm_status.json) fallback."""
 
     def _make_success_task(self, cm, media_id="vidX"):
-        _save_sample_capswriter(cm, media_id=media_id)
+        published = _save_sample_capswriter(cm, media_id=media_id)
         task = cm.create_task(
             url=f"https://example.com/{media_id}",
             platform="youtube", media_id=media_id,
@@ -2145,17 +2145,17 @@ class TestGetViewDataSummaryState:
         cm.update_task_status(
             task["task_id"], "success", platform="youtube", media_id=media_id,
         )
-        return task
+        return {**task, "files_loc": published["files_loc"]}
 
     def test_generated_state_returns_real_summary(self, cm):
         task = self._make_success_task(cm, "vidgen")
         cm.save_llm_result(
             platform="youtube", media_id="vidgen", use_speaker_recognition=False,
-            llm_type="summary", content="A real generated summary.",
+            llm_type="summary", content="A real generated summary.", expected_files_loc=task["files_loc"],
         )
         cm.save_llm_status(
             platform="youtube", media_id="vidgen", use_speaker_recognition=False,
-            summary_status="generated",
+            summary_status="generated", expected_files_loc=task["files_loc"],
         )
 
         view_data = cm.get_view_data_by_token(task["view_token"])
@@ -2166,7 +2166,7 @@ class TestGetViewDataSummaryState:
         task = self._make_success_task(cm, "vidskip")
         cm.save_llm_status(
             platform="youtube", media_id="vidskip", use_speaker_recognition=False,
-            summary_status="skipped_short",
+            summary_status="skipped_short", expected_files_loc=task["files_loc"],
         )
 
         view_data = cm.get_view_data_by_token(task["view_token"])
@@ -2177,7 +2177,7 @@ class TestGetViewDataSummaryState:
         task = self._make_success_task(cm, "vidfail")
         cm.save_llm_status(
             platform="youtube", media_id="vidfail", use_speaker_recognition=False,
-            summary_status="failed",
+            summary_status="failed", expected_files_loc=task["files_loc"],
         )
 
         view_data = cm.get_view_data_by_token(task["view_token"])
@@ -2188,7 +2188,7 @@ class TestGetViewDataSummaryState:
         task = self._make_success_task(cm, "vidpending")
         cm.save_llm_status(
             platform="youtube", media_id="vidpending", use_speaker_recognition=False,
-            summary_status="pending",
+            summary_status="pending", expected_files_loc=task["files_loc"],
         )
 
         view_data = cm.get_view_data_by_token(task["view_token"])
@@ -2202,7 +2202,7 @@ class TestGetViewDataSummaryState:
         task = self._make_success_task(cm, "viddisabled")
         cm.save_llm_status(
             platform="youtube", media_id="viddisabled", use_speaker_recognition=False,
-            summary_status="disabled",
+            summary_status="disabled", expected_files_loc=task["files_loc"],
         )
 
         view_data = cm.get_view_data_by_token(task["view_token"])
@@ -2215,7 +2215,7 @@ class TestGetViewDataSummaryState:
         task = self._make_success_task(cm, "vidlegacy1")
         cm.save_llm_result(
             platform="youtube", media_id="vidlegacy1", use_speaker_recognition=False,
-            llm_type="summary", content="Legacy summary text.",
+            llm_type="summary", content="Legacy summary text.", expected_files_loc=task["files_loc"],
         )
 
         view_data = cm.get_view_data_by_token(task["view_token"])

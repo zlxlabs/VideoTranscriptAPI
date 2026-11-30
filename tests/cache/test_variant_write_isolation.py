@@ -160,10 +160,11 @@ def test_integer_one_does_not_fall_back_to_false_variant_write(cm):
         "generic", "false-only", use_speaker_recognition=1
     ) is None
     assert cm._resolve_variant_artifact_dir(
-        "generic", "false-only", use_speaker_recognition=1
+        "generic", "false-only", use_speaker_recognition=1, expected_files_loc=false_cache["files_loc"],
     ) is None
     assert not cm.save_llm_result(
-        "generic", "false-only", 1, "summary", "must not land in false variant"
+        "generic", "false-only", 1, "summary", "must not land in false variant",
+        expected_files_loc=false_cache["files_loc"],
     )
     assert not (
         cm.cache_dir / false_cache["files_loc"] / "llm_summary.txt"
@@ -191,7 +192,7 @@ def test_old_generation_handoff_is_rejected_after_same_variant_republish(cm):
     assert (new_dir / "transcript_capswriter.txt").read_text(encoding="utf-8") == "new transcript"
 
 
-def test_notes_fallback_pins_cache_generation_before_concurrent_republish(
+def test_notes_handoff_pins_cache_generation_before_concurrent_republish(
     cm, monkeypatch
 ):
     old = _save_variant(cm, False, "old transcript")
@@ -223,11 +224,12 @@ def test_notes_fallback_pins_cache_generation_before_concurrent_republish(
     with pytest.raises(CacheGenerationMismatch, match="CACHE-GENERATION-MISMATCH"):
         llm_ops._handle_notes_generation(
             llm_task={
-                "task_id": "notes-fallback-generation",
+                "task_id": "notes-handoff-generation",
                 "platform": "generic",
                 "media_id": "same-generic-media",
                 "use_speaker_recognition": False,
             },
+            expected_files_loc=old["files_loc"],
             tracker=MagicMock(),
             processing_options={"notes": True},
             notes_outcome={},
@@ -241,10 +243,9 @@ def test_notes_fallback_pins_cache_generation_before_concurrent_republish(
     assert not (new_dir / "llm_notes.txt").exists()
 
 
-def test_notes_supplied_old_cache_dir_is_pinned_after_republish(cm, monkeypatch):
+def test_notes_supplied_old_generation_is_pinned_after_republish(cm, monkeypatch):
     old = _save_variant(cm, False, "old transcript")
     assert old is not None
-    old_cache_dir = cm.cache_dir / old["files_loc"]
     new = _save_variant(cm, False, "new transcript")
     assert new is not None and new["files_loc"] != old["files_loc"]
     new_dir = cm.cache_dir / new["files_loc"]
@@ -277,8 +278,8 @@ def test_notes_supplied_old_cache_dir_is_pinned_after_republish(cm, monkeypatch)
                 "platform": "generic",
                 "media_id": "same-generic-media",
                 "use_speaker_recognition": False,
-                "cache_dir": old_cache_dir,
             },
+            expected_files_loc=old["files_loc"],
             tracker=MagicMock(),
             processing_options={"notes": True},
             notes_outcome={},
@@ -332,8 +333,8 @@ def test_notes_rejects_cache_dir_outside_cache_root_without_writing(
                 "platform": "generic",
                 "media_id": "same-generic-media",
                 "use_speaker_recognition": False,
-                "cache_dir": outside_cache_dir,
             },
+            expected_files_loc=str(outside_cache_dir),
             tracker=MagicMock(),
             processing_options={"notes": True},
             notes_outcome={},

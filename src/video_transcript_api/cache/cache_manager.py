@@ -14,7 +14,7 @@ import time
 from ..utils.logging import setup_logger
 from ..utils.task_status import TaskStatus
 from ..llm.prompts.schemas.speaker_mapping import SPEAKER_MAPPING_SCHEMA_VERSION
-from .variant_isolation import CacheGenerationMismatch, resolve_variant_artifact_dir
+from .variant_isolation import CacheGenerationMismatch, require_cache_generation, resolve_variant_artifact_dir
 
 logger = setup_logger("cache_manager")
 
@@ -1510,12 +1510,12 @@ class CacheManager:
         return self.cache_dir / Path(row[0]) if row else None
 
     def _resolve_variant_artifact_dir(
-        self, platform: str, media_id: str, use_speaker_recognition: bool,
-        expected_files_loc: Optional[str] = None,
+        self, platform: str, media_id: str, use_speaker_recognition: bool, *,
+        expected_files_loc: str,
     ) -> Optional[Path]:
-        """Resolve the exact write variant and, when supplied, its generation."""
+        """Resolve the exact write variant and verify its generation."""
         return resolve_variant_artifact_dir(
-            self, platform, media_id, use_speaker_recognition, expected_files_loc,
+            self, platform, media_id, use_speaker_recognition, expected_files_loc=expected_files_loc,
         )
 
     @staticmethod
@@ -1742,8 +1742,8 @@ class CacheManager:
             logger.warning(f"回滚说话人映射缓存失败，忽略: {platform}/{media_id}: {exc}")
 
     def invalidate_llm_status(
-        self, platform: str, media_id: str, use_speaker_recognition: bool,
-        expected_files_loc: Optional[str] = None,
+        self, platform: str, media_id: str, use_speaker_recognition: bool, *,
+        expected_files_loc: str,
     ) -> Dict[str, Any]:
         """Write-ahead 撤销 llm_status.json：删除前先读出旧内容返回给调用方。
 
@@ -1785,9 +1785,10 @@ class CacheManager:
                 应据此中止整段重写，避免在一个连撤销都做不干净的目录里
                 继续写入更多产物，制造更难排查的混合态。
         """
+        expected_files_loc = require_cache_generation(expected_files_loc, platform, media_id, caller="invalidate_llm_status")
         with self.media_lock(platform, media_id):
             artifact_dir = self._resolve_variant_artifact_dir(
-                platform, media_id, use_speaker_recognition, expected_files_loc,
+                platform, media_id, use_speaker_recognition, expected_files_loc=expected_files_loc,
             )
             if artifact_dir is None:
                 return {}
@@ -1863,8 +1864,8 @@ class CacheManager:
                         media_id: str,
                         use_speaker_recognition: bool,
                         llm_type: str,
-                        content: Union[str, Dict],
-                        expected_files_loc: Optional[str] = None) -> bool:
+                        content: Union[str, Dict], *,
+                        expected_files_loc: str) -> bool:
         """
         保存 LLM 处理结果
 
@@ -1877,14 +1878,16 @@ class CacheManager:
                 - calibrated/summary: 纯文本字符串
                 - structured: 结构化数据字典（自动添加 format_version）
                 - chapters: 章节产物字典（format_version / source / chapters）
+            expected_files_loc: 任务取得正文时对应的精确变体代次。
 
         Returns:
             bool: 是否保存成功
         """
+        expected_files_loc = require_cache_generation(expected_files_loc, platform, media_id, caller="save_llm_result")
         try:
             with self.media_lock(platform, media_id):
                 file_path = self._resolve_variant_artifact_dir(
-                    platform, media_id, use_speaker_recognition, expected_files_loc,
+                    platform, media_id, use_speaker_recognition, expected_files_loc=expected_files_loc,
                 )
                 if file_path is None:
                     logger.warning(f"未找到精确变体缓存记录: {platform}/{media_id}")
@@ -1948,9 +1951,10 @@ class CacheManager:
         notes_status: Optional[str] = None,
         artifact_provenance: Optional[Dict[str, Any]] = None,
         chapters_error: Optional[str] = None,
-        expected_files_loc: Optional[str] = None,
         base_status: Optional[Dict[str, Any]] = None,
         clear_fields: Optional[Collection[str]] = None,
+        *,
+        expected_files_loc: str,
     ) -> Dict[str, Any]:
         """写入/合并 llm_status.json（"诚实状态模型"统一落盘文件）。
 
@@ -1976,17 +1980,19 @@ class CacheManager:
                 chapters_error（见下方合并逻辑注释）
             base_status: write-ahead 撤销前读取的完整状态；仅在状态文件不存在时用作基底。
             clear_fields: 本次状态写入时显式删除的顶层字段。
+            expected_files_loc: 任务取得正文时对应的精确变体代次。
 
         Returns:
             dict: 锁内完成写入后的完整合并快照
         """
+        expected_files_loc = require_cache_generation(expected_files_loc, platform, media_id, caller="save_llm_status")
         try:
             # 全程持锁：同一媒体的读-改-写不能被另一个任务的并发调用打断，
             # 否则两个任务各自读到旧快照后先后写回，后写者会用自己那份
             # 缺字段的旧快照覆盖先写者刚合并进去的字段（见 media_lock 文档）。
             with self.media_lock(platform, media_id):
                 file_path = self._resolve_variant_artifact_dir(
-                    platform, media_id, use_speaker_recognition, expected_files_loc,
+                    platform, media_id, use_speaker_recognition, expected_files_loc=expected_files_loc,
                 )
                 if file_path is None:
                     raise FileNotFoundError(
@@ -3756,14 +3762,6 @@ class CacheManager:
         with self._get_cursor() as cursor:
             cursor.execute("SELECT 1 FROM task_status WHERE task_id=?", (task_id,))
             return cursor.fetchone() is not None
-    
-    def _resolve_summary_state(
-        self, task_info: Dict[str, Any], cache_data: Dict[str, Any]
-    ) -> tuple:
-        # Deprecated: use ViewTokenResolver
-        from ..api.services.view_token_resolver import ViewTokenResolver
-
-        return ViewTokenResolver(self)._resolve_summary_state(task_info, cache_data)
 
     def get_view_data_by_token(self, view_token: str) -> Optional[Dict[str, Any]]:
         # Deprecated: use ViewTokenResolver
@@ -3860,9 +3858,3 @@ class CacheManager:
         except Exception as e:
             logger.error(f"获取LLM配置失败: {e}")
             return None
-
-    def _get_llm_config_by_view_token(self, view_token: str) -> Optional[Dict[str, Any]]:
-        # Deprecated: use ViewTokenResolver
-        from ..api.services.view_token_resolver import ViewTokenResolver
-
-        return ViewTokenResolver(self)._get_llm_config_by_view_token(view_token)
