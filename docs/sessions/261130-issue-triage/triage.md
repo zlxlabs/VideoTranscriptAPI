@@ -1,0 +1,181 @@
+# 2026-11-30 缺陷 issue 分诊与分批根治
+
+- 主脑：Claude Opus 5.5（lead worktree `lead-261130-9a154750`）
+- 基线：`origin/main` = `8a1e18199e60e3255be325a1a038f068c55ee24b`（与 11-26/27 各审计基线相同；`8c8f2733..8a1e1819` 只改部署 workflow 环境绑定）
+- 接续：上一轮 `docs/sessions/20261125-issue-triage/design.md`（#327/#328/#329，已全部结案）。本轮 7 个 bug issue 全部为 11-26 之后新开，无重分诊条目。
+- 范围：open + `bug` 标签：#337 #338 #340 #341 #342 #343 #344。#339 为 `enhancement` 减法清理，非缺陷，不纳入（未改标签）。
+- risk-tier：personal（P1 红线：数据丢失、静默出错、崩溃）。部署：合并即自动部署，全绿自主合并。
+- 执行器纪律（盯守 11-30 纠偏）：所有卡显式 `--executor codex-pi-sol`；续修轮用完升 `--executor codex`；仅当 delegate 因在途上限/水位拒派这两条腿才退回其他池，并在此抄录拒派原文。
+
+## 1. 逐条核实（R1 只读卡）
+
+核实卡 `dlg-20261130-034721-732df1`（grok-pi，盯守纠偏前派出），在 `/tmp` 干净检出 @ `8a1e1819` 复跑全部既有 `rerun.sh`/replay，报告 `~/.local/state/delegate/20261130-034737-big-grok-pi-VideoTranscriptAPI/report.md`。
+
+| issue | 子项 | 仍成立 | 关键证据 | 根机制 |
+|---|---|---|---|---|
+| #337 | CE-1 LLM 永不返回 → 永久 calibrating | yes | `REPLAY-OK task still calibrating after 10h (reconciled=0)` | `app.py:198-199` 对账排除本进程登记表；登记槽只在 future 完成时释放 |
+| #337 | OBS-1 去重读失败吞异常 | yes | `OBS-1 by_url=None by_media=None` | `task_dedup.py:67-69,123-125` `except Exception: return None` |
+| #337 | CE-2 同变体迟到写者 Mismatch 假失败 | yes（安全，响亮失败） | `REPLAY-OK CacheGenerationMismatch raised`，B 内容未动 | `variant_isolation.py:40-43` |
+| #337 | CE-3 对账排除名单仅进程内存 | yes（单实例部署下不触发） | `second_registry=set()` | `context.py:913-921` |
+| #338 | funasr 死配置段被接受 | yes | `PASS F-A` | `context.py:342` vs 全部消费者读 `funasr_spk_server` |
+| #338 | `send_terms` 不在 allowlist | yes | `PASS F-D` + 变异翻红 | `context.py:343-351` vs `funasr_client.py:641` |
+| #338 | `VTA_UPLOADS_ENABLED` 宽严两套解析 | yes | `PASS F-B` + 变异翻红 | 严：`uploads.py:178`、`local_upload_check.py:186`；宽：`tasks.py:118`、`view_token_resolver.py:324` |
+| #338 | CapsWriter 默认端口 6016/6006 | yes | `PASS F-C` | `health.py:49` vs `capswriter_client.py:38,58,66`、`transcriber.py:52,64` |
+| #340 | `/api/resummarize`、`/api/recalibrate` 入队无代次 | yes | `worker wrote A summary beside B transcript and marked success` | `tasks.py:721-742,1014-1035`；`variant_isolation.py:40` None 即不校验 |
+| #341 | CapsWriter 同 stem 串写 | yes | `same stem persisted B text and timing sidecar under A` | `capswriter_client.py:880-909` 按音频 stem；`transcriber.py:129-131` 丢弃已算好的 `output_base` |
+| #342 | D1 旧笔记失败污染新代次状态 | yes | `replacement status absent -> failed` | `llm_ops.py:588-595` 失败 `save_llm_status` 不带代次 |
+| #342 | D3 失败总结判全命中 | yes | `no LLM work on resubmission; old summary included` | `transcription.py:1236-1239,1293` 只看文件存在不看状态 |
+| #342 | D4 通知与查看页变体不一致 | yes | `plain request completes with speaker summary` | `transcription.py:1194-1198` 未传 `exact_variant`；`cache_manager.py:1415-1421` 默认 `ORDER BY use_speaker_recognition DESC` |
+| #342 | 死代码 3 项 | yes | `cx references` 仅定义/测试 | `llm_ops.py:2834`、`cache_manager.py:3760,3864` |
+| #343 | F1 接受 `finish_reason=length` | yes | `stop and length -> GENERATED` | `llm.py:468-470` 丢弃 finish_reason；`summary_processor.py:312-314` |
+| #343 | F2 校对丢正文仍 FULL | yes | `7-character condensed answers both report FULL` | `speaker_aware_processor.py:884` 只数锚点 ID |
+| #343 | F3 末块超上限 | yes | `1550 above cap` | `dialog_segmenter.py:94-100` |
+| #343 | F4 章节语言整篇统计 | yes | `English + Chinese -> GENERATED` | `chapters_validation.py:150-155` |
+| #343 | F5 重叠区间坐标错位 | yes | `overlapping spans remove unrelated YZ` | `text_sanitizer.py:198-208` |
+| #343 | 死代码 2 项 | yes | 仅定义 | `llm.py:63`、`unified_quality_validator.py:255` |
+| #344 | D2 FunASR total_timeout 失效 | yes | `accepted completed at t=11; late first delay returned at t=120` | `funasr_client.py:538,555-556` |
+| #344 | D3 通道构造失败仍写 notified_at | yes | `declared missing-only and mixed targets retired` | `router.py:37-43,70-72`；`terminal_status.py:333-353` `{}` 当合法零目标 |
+| #344 | D4 链接清洗删 B 站 `p` | yes | `identify Bilibili page 1 rather than page 2` | `channel.py:82` 一律 `split("?")[0]` |
+| #344 | D5 Markdown 破坏代码缩进 | yes | `valid Python fence ... invalid displayed indentation` | `markdown_renderer.py:23-54` 不跟踪围栏 |
+| #344 | 死代码 2 项 | yes | 仅测试引用 / 只写不读 | `wechat.py:296-340`；`capswriter_client.py:44-45`、`transcriber.py:73-74` |
+
+R1 新发现（同类，未在 issue 正文）：
+- N1：`/api/generate_notes` 入队同样不带 `expected_files_loc`（`tasks.py:1280-1298`），worker `llm_ops.py:415-435` 用当前快照回填——即 #342 D1 的上游入口，与 #340 同型。并入 #340 的根治卡。
+- N2：失败任务查看页 `view_token_resolver.py:380-384` 的 `get_cache` 也不传 `exact_variant`，与成功页不一致。并入 #342 D4 的根治卡。
+
+结论：无已修复/重复项可直接关闭。#337 CE-3 单独处置见 §2 G7。
+
+## 2. 根因归并
+
+（初稿；§3 双顾问挑战后的修订以 §3 裁决为准，§4 为定稿）
+
+### G1 代次快照是可选参数而不是写入前置条件 —— #340、#342 D1、N1、（#337 CE-2）
+- 根因：LLM 写 API（`save_llm_result` / `save_llm_status` / `invalidate_llm_status`）的 `expected_files_loc` 默认 `None`，`variant_isolation.py:40` 把 None 解释为「写当前代次、不校验」。生产者漏传即跨代次静默成功。
+- 为何反复：闸门在最底层，但每个生产者（API 入队 dict、worker 失败分支、notes 回填）各自手写，类型系统和测试都不要求它存在；11-25 的 #328-A 只补了当时已知的 handoff 点。
+- 根治：把代次从「可选校验」改成「写入必填契约」——LLM 写 API 对 `expected_files_loc=None` fail-fast（抛错并记日志），全部生产者（三个 API 入队点、notes 失败分支、worker 拷贝）在入队时快照当前精确变体行的 `files_loc`。之后任何新入口漏传都会在测试/首次运行时响亮失败，而不是静默串代。
+- 只修症状会漏：只给 #340 两个入口补键，会漏 N1 与 D1，且下一个新入口照样漏。
+- CE-2（迟到写者假失败）是这条契约「过期即拒写」的预期结果，安全；频率由 G7 OBS-1 修复降低。不单独修。
+
+### G2 读缓存默认「回退到说话人变体」—— #342 D4、N2
+- 根因：`get_cache(exact_variant=False)` 默认按 `use_speaker_recognition DESC` 选行，普通任务会读到 speaker=1 结果。
+- 为何反复：正确性靠每个调用点记得传 `exact_variant=True`；llm_ops 与成功页已逐点补上，完成通知与失败页漏了。
+- 根治：默认改为精确变体；回退复用改为显式参数，仅 `view_token_resolver.py:175-180` 那一处有意的 0→1 回退使用。
+- 只修症状会漏：只改 `transcription.py:1194` 会漏 N2 与未来新调用点。
+
+### G3 缓存命中/产物合格判据不以状态为真相源 —— #342 D3
+- 根因：总结层命中判定 `"llm_summary" in cache_data`（看字节），而状态已转 `failed`；失败写路径不删旧字节，二者组合让失败被判命中。校对、章节层已状态敏感，唯独总结层没有。
+- 根治：命中判定统一以 `llm_status.json` 的层状态为准（GENERATED 才算命中），字节存在只是必要条件。
+- 只修症状会漏：只在失败时删旧文件，读侧仍把「字节在」当真相，其他路径残留照样误判。
+
+### G4 LLM 产物质量门各层各判、互不一致 —— #343 F1、F2、F4
+- 根因：没有共享的「这一层产物算不算合格」判据：总结不看传输层 `finish_reason`，校对只数锚点 ID 不比正文保留率，章节语言按整篇合并统计。
+- 根治：传输层把 `finish_reason` 透传出来；总结把 `length` 一律判截断；校对质量判据加正文保留率下限（逐段比对）；章节语言逐条校验 title/gist。三者放进各自 processor 的验证出口，不新造跨层抽象（第二消费者不成立）。
+- 只修症状会漏：F1 若只在 summary 里补判断而传输层仍丢弃 finish_reason，校对/章节/笔记同样会接受截断。
+
+### G5 转录器工作区产物按输入文件名而非任务身份命名 —— #341
+- 根因：`Transcriber.transcribe` 已算出带 task_id 的 `output_base`，但未传入 `transcribe_file`，CapsWriter 写盘仍用音频 stem + 共享目录。
+- 根治：写盘路径由调用方传入的任务级 `output_base` 唯一决定；SDK 内部不再自行按 stem 命名（无 `output_base` 时 fail-fast）。顺带删 `generate_srt/generate_lrc` 只写不读标志（#344 死代码）。
+
+### G6 超时只是单跳局部，没有任务级墙钟 —— #337 CE-1、#344 D2
+- 根因：每段 I/O 各自 timeout，FunASR 的 `total_timeout` 不约束 sleep/完成帧；而运行期对账把登记表内任务永久豁免，没有墙钟上限。
+- 根治：(a) FunASR 每次 sleep/recv 前按剩余 deadline 截断、完成帧到达时再核 deadline；(b) 在途登记记录 `started_at`，对账对超过最大墙钟的登记任务也 CAS 到 `failed` 并释放槽位（不依赖外部调用返回）。
+- 两处文件不重叠，分两张卡。
+
+### G7 静默降级 / 单实例假设 —— #337 OBS-1、CE-3
+- OBS-1：`task_dedup` 读失败 `return None` → 改为上抛，去重失败即请求失败（符合 fail-fast 红线）。并入 G6(b) 同卡（同属任务生命周期子域）。
+- CE-3：只在双实例部署下触发，本仓 personal 单实例部署，按设计约束记录，不修；关闭时在 #337 写明「若改双实例须先迁移登记表到 SQLite」。
+
+### G8 通知结清只看已注册通道，不看已声明目标完备性 —— #344 D3
+- 根因：通道构造失败即从路由表消失，`已注册 ∩ 已声明` 变小，`{}` 被当合法零目标，`notified_at` 被写死。
+- 根治：结清条件改为「每个持久化声明目标都显式返回 True」；声明了但未装配 = 未送达，不写 `notified_at`，留给补发。
+
+### G9 配置校验器 allowlist 手抄、与消费者两套现实 —— #338 全部
+- 根因：校验器词表与 `config.get` 读取点独立维护；同一环境变量各处自写解析；默认值各处硬编码。
+- 根治：删死 `funasr` 段、补 `send_terms`；增加一条测试从消费者侧收集被读取的键，断言「allowlist == 被读取键」（双向）；`VTA_UPLOADS_ENABLED` 收敛为单一解析函数；CapsWriter 默认 URL 收敛为单一常量（以客户端实际使用的 6006 为准还是 6016 需核对生产配置——见 memory `prod-config-and-asr-facts`）。
+
+### G10 文本处理不识别结构（各自独立算法缺陷）—— #343 F3、F5，#344 D4、D5
+- 无共同深层根因，按算法逐个修：末块合并前复核上限；重叠区间先并集再删；B 站链接保留 `p`（白名单式保留查询参数）；Markdown 表格预处理跳过代码围栏。
+
+死代码 7 项随所在模块的根治卡一起删除（#339 的独立清理不在本轮范围）。
+
+## 3. 双顾问咨询
+
+载荷：`~/projects/personal/agent-records/sessions/2611/261130-vta-triage/consult-payload.md`（§1+§2+拆卡草案）。
+- Codex：`consult.sh --advisor codex`，报告 `/tmp/vta-consult/codex.md`（已归档至 consult 事件目录）。
+- agy neon：`consult.sh --advisor gemini-neon --via agy`。首轮失败（无头模式仍尝试执行命令被自动拒绝，见 §6），原样重试成功，报告 `/tmp/vta-consult/neon2.md`。
+
+### 逐条采纳 / 驳回
+
+| # | 来源 | 意见 | 裁决 | 理由 |
+|---|---|---|---|---|
+| 1 | 两家 | G6 拆开：FunASR 截止（#344 D2）与任务墙钟（#337 CE-1）不是同一根因 | 采纳 | 修复契约不同，分别成卡 D2、G |
+| 2 | 两家 | OBS-1 不该与 CE-3 绑组；Codex：OBS-1 修了也不会降低 CE-2 频率 | 采纳 | OBS-1 单独成卡 H；删去「OBS-1 降低 CE-2 频率」的说法 |
+| 3 | agy | CE-1 与 CE-3 同组，考虑以 SQLite 租约替代进程内登记表 | 驳回租约，部分采纳 | 单实例部署下租约是无第二消费者的新机制；但采纳其两条前提：超时后旧执行者只能从运行态 CAS 迁出（不得回写终态/发布结果），并核查 LLM 底层 HTTP 超时以防线程泄漏 |
+| 4 | Codex | G 的验收要含「迟到结果不得发布 + 执行容量能回收」 | 采纳 | 写进卡 G 完成条件 |
+| 5 | agy | F1 在 `llm.py` 传输出口对 `finish_reason=length` 默认 fail-fast，而非各 processor 各自检查 | 采纳（与 Codex 冲突，见裁决 A） | 传输层有 4+ 消费者，第二消费者成立；「透传后各自记得检查」重演 G1/G2 的靠调用方自律 |
+| 6 | Codex | F1 透传 finish_reason，核实各消费者都拒绝截断 | 部分采纳 | 以 #5 为实现，以本条为验收：校对/章节/笔记各一条截断用例 |
+| 7 | 两家 | C 拆开：质量门收紧（F1/F2/F4）与确定性算法修复（F3/F5）分卡，独立回滚 | 采纳 | C1、C2 |
+| 8 | 两家 | D 拆开：CapsWriter 串写与 FunASR 截止分卡 | 采纳 | D1、D2 |
+| 9 | 两家 | A2 在 A1 合并后立即补位，不排到第 6 | 采纳 | §4 优先级 |
+| 10 | 两家 | G9「allowlist == 被读取键」全仓扫描测试脆弱/过度设计 | 采纳 | 改为定向测试 + 单一解析函数/常量；agy 提议的 Pydantic schema 驳回（新机制无第二消费者） |
+| 11 | agy | G1 用无默认值 keyword-only 参数，签名层面即报错；禁止 worker 回填 | 采纳 | 已写入 A1 锁定决策 |
+| 12 | 两家 | CE-2 的迟到写者被拒后不得发误导性失败通知 | 采纳 | A1 要求失败文案明示「被更新代次取代」、不重试 |
+| 13 | agy | G8 还要改 router：已声明通道构造失败不得静默消失；区分合法零目标与未送达；多目标部分成功不得重复推送已成功目标 | 采纳 | 写进 F1 卡 |
+| 14 | agy | A2 把「按状态判命中」放 `cache_manager.py`，`transcription.py` 只改调用点（零增长棘轮） | 采纳 | 写进 A2 卡 |
+| 15 | 两家 | 存量风险：无 `llm_status.json` 的老缓存、旧链接、跨重启持久化队列 | 采纳为验收项 | A1/A2 卡要求执行器核实并在报告写明；不做数据迁移 |
+| 16 | agy | E 合并前核实生产配置（funasr 段残留、端口、`VTA_UPLOADS_ENABLED` 写法），否则可能部署即崩 | 采纳 | E 卡前置主脑只读核查（grep 单键，不外泄值） |
+| 17 | agy | F2 保留率门槛对短口语段误杀；F4 中文标题夹英文专名误杀；F1 截断后同 max_tokens 重试空转 | 采纳为验收项 | C1 卡加对照用例 |
+| 18 | agy | D4 只对 B 站保留 `p`，不影响 YouTube 等平台既有处理 | 采纳 | F2 卡 |
+| 19 | agy | OBS-1 fail-fast 后 SQLite `database is locked` 会变 500 | 采纳为核查项，不改方向 | fail-fast 是红线要求；H 卡核实 `busy_timeout` 已配置 |
+| 20 | Codex | CE-3 延期前核实实际进程数与滚动重启是否重叠 | 采纳 | 关 #337 前主脑核查部署形态 |
+
+### 裁决 A（F1 截断判定放哪一层）
+Codex 主张透传 `finish_reason` 由各处理器判定，agy 主张传输层默认抛截断异常。裁决：采用 agy 方案——`llm.py` 对 `finish_reason == "length"` 抛专用截断异常；既有压缩重试（#329 已有）改为捕获该专用异常类型。理由：让「截断输出被判 GENERATED」在所有消费者上物理不可能，而不是靠每个消费者记得检查；Codex 的「逐消费者验证」保留为验收条件。
+
+### 两家各改变了哪些决策
+- Codex：G 卡验收加「迟到结果不得发布、容量回收」；取消固定串行队列改为按释放补位；CE-3 关闭前核查部署形态；删除「OBS-1 降 CE-2 频率」的错误推论。
+- agy：F1 下沉到传输层；C/D 各拆两卡；G1 签名级必填；G8 同时改 router；A2 判定函数下沉到 cache_manager；E 合并前核生产配置。
+
+## 4. 分批计划（定稿）
+
+在途实现卡 ≤ 2（本仓上限）。只按产物依赖与文件重叠排串行；P1 优先；一张合并/封存即补一张。
+
+| 卡 | 覆盖 issue | 主要文件 | 依赖 | 验收判据（摘要） |
+|---|---|---|---|---|
+| A1 代次必填契约 | #340、#345（#342 D1 + N1 + 3 死代码） | cache_manager.py 写 API、variant_isolation.py、llm_ops.py、routes/tasks.py | 无 | 三入口入队 payload 带精确代次；A→B 后旧任务成功/失败/失效写全部被拒且 B 字节不变；None 即抛错 |
+| D1 CapsWriter 任务级输出 | #341（+ #344 死标志） | capswriter_client.py、transcriber.py | 无 | 同 stem 双任务各自落盘字节属于各自任务；缺 output base 抛错 |
+| A2 读侧精确变体与状态真相 | #346（#342 D3、D4、N2） | cache_manager.get_cache、transcription.py（只改调用点）、view_token_resolver.py | A1（同改 cache_manager.py） | 普通任务通知与查看页同一变体；失败总结不判命中且不交付旧总结 |
+| C1 LLM 质量门 | #343 F1、F2、F4 + 2 死代码 | llm/llm.py、summary/speaker_aware/chapters_validation | 视是否需改 llm_ops.py 决定是否等 A1 | length 截断在总结/校对/章节/笔记均被拒；丢正文校对非 FULL；中英混章节被拒，中文含英文专名不误杀 |
+| F1 通知结清 | #348（#344 D3） | notifications/router.py、terminal_status.py | 无 | 声明未装配目标不写 notified_at；恢复后补发；已成功目标不重复推送；零目标仍结清 |
+| G 任务墙钟 | #350（#337 CE-1） | app.py、api/context.py 登记表 | 无（与 E 同改 context.py，G 先） | 超墙钟登记任务被 CAS 到 failed、槽位释放；迟到结果不得发布/改终态 |
+| D2 FunASR 截止 | #347（#344 D2） | funasr_client.py | 无 | t>total_timeout 的完成帧被拒；首轮等待不超过剩余预算 |
+| H 去重 fail-fast | #351（#337 OBS-1） | api/services/task_dedup.py | 无 | 读失败上抛不新建任务 |
+| C2 文本算法 | #343 F3、F5 | dialog_segmenter.py、text_sanitizer.py | 无 | 末块不超上限；重叠区间按并集删除 |
+| F2 链接与渲染 | #349（#344 D4、D5 + wechat 死代码） | notifications/channel.py、wechat.py、rendering/markdown_renderer.py | F1 完成后（同目录，避免冲突） | B 站 `?p=2` 保留；代码围栏内含 `|` 的行缩进不变 |
+| E 配置契约 | #338 | api/context.py allowlist、health.py、uploads.py、tasks.py、view_token_resolver.py、capswriter 默认值 | A1、A2、D1、G（文件重叠）；合并前主脑核生产配置 | 死 funasr 段被拒；send_terms 可配置并传到客户端；上传开关单一解析；健康检查与客户端同一默认端点 |
+
+补位顺序：第 1 波 A1 + D1（两张 P1，已派）→ A1 合并即补 A2 → 其余按 C1、F1、G、D2、H、C2、F2、E 顺序补位，遇文件冲突跳过取下一张。
+
+不修并带理由关闭：#337 CE-2（迟到写者被拒是 A1 契约的预期行为，A1 锁回归并修文案）、#337 CE-3（仅双实例触发；核查部署形态后关闭）。
+
+### 拒派记录（Codex 两腿被拒时退回其他池的原文）
+
+| 时间 | 卡 | 命令 | 拒派原文 |
+|---|---|---|---|
+| 2026-11-30T12:44+08:00 | D1 | `delegate --executor codex-pi-sol ... --dry-run` | `would_refuse:executor_inflight_limit(20/20,pool=codex)` |
+| 2026-11-30T12:44+08:00 | D1 | `delegate --executor codex ... --dry-run` | `would_refuse:executor_inflight_limit(20/20,pool=codex)` |
+
+## 5. 打回明细
+
+| 卡号 | PR | 轮次 | 打回来源 | 问题类型 | 一句话原因 | 返修方式 |
+|---|---|---|---|---|---|---|
+
+## 6. 流程摩擦记录
+
+（进行中，收尾时补全耗时与结论）
+
+- consult.sh 三连拒：`--payload` 须绝对路径；`--payload`/`--out` 不得位于任何主 checkout（含私有 agent-records 仓），只能放 /tmp 或 linked worktree——简报未提，耗 3 轮。delegate 卡文件却允许放 agent-records 主 checkout，两工具口径不一致。
+- agy neon 首轮：载荷首行已写「只基于载荷作答、不要执行命令」，无头 agy 仍尝试调用 command 工具被自动拒绝、exit 1；原样重试成功。简报的首行约束不足以保证一次成功。
+- R1 只读卡用 `--class big` 被路由到 grok-pi，与盯守「优先烧 Codex」意图冲突，盯守中途纠偏（之后全部显式 `--executor codex-pi-sol`）。
+- A1 首发卡写了 `Scope-Globs: tests/**`，导致并行 D1 被 `scope_conflict_active_dispatch` 拒派；停掉 A1 重派时又被 `issue_conflict_active_dispatch` 拒（died 派发仍持有 issue 认领），需先 `delegate seal --decision died`，封存本身耗时 >2 分钟。教训：并行卡的测试范围必须逐文件列出，不能用 `tests/**`。
+- Codex 池 20/20 满额，本仓第一波两张 P1 卡均无法上 Codex 两腿。
