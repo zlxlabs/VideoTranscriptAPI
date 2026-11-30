@@ -72,7 +72,9 @@ def test_real_payload_and_worker_generation(cache, producer, monkeypatch, route,
     assert response.status_code == 200 and response.json()["code"] == 202
     payload = llm_queue.get_nowait()
     assert payload["task_id"] == response.json()["data"]["task_id"]
-    assert payload["expected_files_loc"] == generation
+    assert payload["expected_files_loc"] == generation == cache.get_cache(
+        PLATFORM, MEDIA_ID, use_speaker_recognition=False, exact_variant=True,
+    )["files_loc"]
     assert payload["transcript"] == "transcript A"
 
     def process(*, content, **_):
@@ -86,7 +88,8 @@ def test_real_payload_and_worker_generation(cache, producer, monkeypatch, route,
     monkeypatch.setattr(llm_ops, "NotesProcessor", lambda **_: notes)
     monkeypatch.setattr(llm_ops, "cache_manager", cache)
     monkeypatch.setattr(llm_ops, "llm_task_queue", llm_queue)
-    monkeypatch.setattr(llm_ops, "get_notification_router", MagicMock())
+    router = MagicMock()
+    monkeypatch.setattr(llm_ops, "get_notification_router", lambda: router)
     monkeypatch.setattr(llm_ops, "llm_coordinator", SimpleNamespace(process=process, llm_client=MagicMock(), config=SimpleNamespace(get_models=dict)))
 
     if replace:
@@ -105,6 +108,7 @@ def test_real_payload_and_worker_generation(cache, producer, monkeypatch, route,
     if replace:
         assert terminal["status"] == "failed"
         assert "superseded" in terminal["error_message"]
+        assert "superseded" in router.notify_task_status.call_args.kwargs["error"]
         assert disk_bytes(directory) == before
     else:
         assert terminal["status"] == "success"

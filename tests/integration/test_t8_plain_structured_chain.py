@@ -166,9 +166,10 @@ def _install_llm_double(coordinator, seen_task_types):
     coordinator.llm_client.call = MagicMock(side_effect=_fake_call)
 
 
-def _make_task(task_id):
+def _make_task(task_id, generation):
     return {
         "task_id": task_id,
+        "expected_files_loc": generation,
         "url": URL,
         "display_url": URL,
         "platform": PLATFORM,
@@ -207,7 +208,8 @@ def _run_llm_task(cm, coordinator, task_id, *, switch_on, extra_patches=()):
     for p in patches:
         p.start()
     try:
-        llm_ops._handle_llm_task(_make_task(task_id))
+        snapshot = cm.get_cache(PLATFORM, MEDIA_ID, exact_variant=True)
+        llm_ops._handle_llm_task(_make_task(task_id, snapshot["files_loc"]))
     finally:
         for p in patches:
             p.stop()

@@ -1021,7 +1021,7 @@ def _handle_llm_task(llm_task: dict):
                         error_message=fail_message,
                         url=display_url,
                         title=video_title,
-                        notify_error=f"【LLM API调用异常】{exc}",
+                        notify_error=str(exc) if isinstance(exc, CacheGenerationMismatch) else f"【LLM API调用异常】{exc}",
                         terminal_snapshot=failure_snapshot,
                         channel_name=notification_channel,
                         webhooks=notification_webhooks,
