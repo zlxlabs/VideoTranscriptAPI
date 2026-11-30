@@ -74,7 +74,7 @@ def _llm_task(task_id):
         "url": "https://example.com/v1",
         "display_url": "https://example.com/v1",
         "platform": "youtube",
-        "media_id": "vid1",
+        "media_id": "vid1", "expected_files_loc": "notification-fixture-generation",
         "video_title": "Demo",
         "author": "Alice",
         "description": "",
