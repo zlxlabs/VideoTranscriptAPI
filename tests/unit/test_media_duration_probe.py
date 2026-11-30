@@ -94,7 +94,7 @@ def _run(wired, monkeypatch, tmp_path, *, duration=NO_DURATION, last_media_durat
     monkeypatch.setattr(transcription, "create_downloader", lambda u: downloader)
     runner = SingleProbeRunner(proc if proc is not None else _probe_completed(duration))
     monkeypatch.setattr(subprocess, "run", runner)
-    result = transcription.process_transcription(
+    result = wired["run_task"](
         task_id=task_id, url=URL, use_speaker_recognition=False
     )
     return result, downloader, runner

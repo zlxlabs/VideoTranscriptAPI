@@ -99,7 +99,7 @@ def _run(wired, monkeypatch, tmp_path, *, duration=NO_DURATION, proc=None,
     monkeypatch.setattr(transcription, "create_downloader", lambda u: downloader)
     runner = SingleProbeRunner(proc if proc is not None else _probe_completed(duration))
     monkeypatch.setattr(subprocess, "run", runner)
-    result = transcription.process_transcription(
+    result = wired["run_task"](
         task_id=task_id, url=YT_URL, use_speaker_recognition=speaker
     )
     return result, rec, runner
