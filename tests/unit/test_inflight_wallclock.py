@@ -217,6 +217,7 @@ class TestWallclockReconcileSqlite:
     def test_late_coordinator_cache_writes_are_rejected(self, tmp_path, monkeypatch, stage, has_speaker):
         from types import SimpleNamespace
 
+        from video_transcript_api.api.app import fail_inflight_wallclock_exceeded as sweep
         from tests.integration.test_llm_stage_terminal_state import _llm_task
 
         runtime = RuntimeContext(_minimal_config(tmp_path))
@@ -261,7 +262,7 @@ class TestWallclockReconcileSqlite:
             )
             try:
                 assert arrived.wait(5)
-                assert _fail_wallclock(cm, runtime.inflight_registry, now=10**9, max_wallclock=60) == 1
+                assert sweep(cm, runtime.inflight_registry, runtime.logger, now=10**9, max_wallclock_seconds=60) == 1
             finally:
                 release.set()
             late.result(timeout=5)
