@@ -9,10 +9,14 @@ Console output: English only.
 import concurrent.futures
 import datetime
 import importlib
+import threading
 from pathlib import Path
 from unittest.mock import MagicMock
 
-from video_transcript_api.api.context import RuntimeContext, _InflightTaskRegistry
+from video_transcript_api.api.context import (
+    RuntimeContext, _InflightTaskRegistry, run_inflight_with_runtime, validate_config,
+)
+from video_transcript_api.api.services import llm_ops
 from video_transcript_api.cache.cache_manager import (
     MAX_EXPECTED_TASK_DURATION_SECONDS,
     RUNTIME_RECONCILE_GRACE_SECONDS,
@@ -112,14 +116,23 @@ class TestInflightRegistryWallclock:
         assert registry.overdue_entries(50, now=140.0) == []
         assert registry.overdue_entries(50, now=160.0) == [("llm", "t1")]
 
-    def test_track_future_records_started_at(self, tmp_path):
+    def test_worker_records_start_only_after_executor_queue(self, tmp_path):
         runtime = RuntimeContext(_minimal_config(tmp_path, queue_size=1))
         registry = runtime.inflight_registry
         assert registry.try_register("transcription", "t1") is True
-        future = concurrent.futures.Future()
-        runtime.track_future(future, task_id="t1")
-        assert registry.overdue_entries(0, now=10**9) == [("transcription", "t1")]
-        future.set_result(None)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            blocker = concurrent.futures.Future()
+            pool.submit(blocker.result, timeout=5)
+            future = pool.submit(
+                run_inflight_with_runtime, runtime, "transcription", "t1",
+                registry.overdue_entries, 0,
+            )
+            runtime.track_future(future, task_id="t1")
+            try:
+                assert registry.overdue_entries(0, now=10**9) == []
+            finally:
+                blocker.set_result(None)
+            assert future.result(timeout=5) == [("transcription", "t1")]
         assert registry.overdue_entries(0, now=10**9) == []
 
 
@@ -152,18 +165,46 @@ class TestWallclockReconcileSqlite:
             MAX_EXPECTED_TASK_DURATION_SECONDS, now=1.0,
         ) == []
 
-    def test_late_success_does_not_overwrite_or_notify_success(self, tmp_path):
-        cm = _cache(tmp_path)
-        registry = _registry()
-        task_id = _calibrating(cm, "https://example.com/late")
-        registry.register_internal("llm", task_id)
-        registry.mark_started("llm", task_id, now=0.0)
-        _fail_wallclock(
-            cm, registry,
-            now=float(MAX_EXPECTED_TASK_DURATION_SECONDS) + 1.0,
-            max_wallclock=float(MAX_EXPECTED_TASK_DURATION_SECONDS),
-        )
+    def test_late_success_does_not_overwrite_or_notify_success(self, tmp_path, monkeypatch):
+        from tests.integration.test_llm_stage_terminal_state import _llm_task
 
+        cm = _cache(tmp_path)
+        runtime = RuntimeContext(_minimal_config(tmp_path))
+        runtime.inflight_registry = registry = _registry()
+        task_id = _calibrating(cm, "https://example.com/late")
+        task = _llm_task(task_id)
+        generation = cm.save_cache(
+            platform="youtube", media_id="vid1", url=task["url"],
+            transcript_data="Original", transcript_type="capswriter",
+        )["files_loc"]
+        task["expected_files_loc"] = generation
+        artifact = cm.cache_dir / generation / "llm_calibrated.txt"
+        artifact.write_bytes(b"Previous result")
+        arrived, release = threading.Event(), threading.Event()
+
+        def process(**_kwargs):
+            arrived.set()
+            assert release.wait(5)
+            return {"calibrated_text": "Late result"}
+
+        monkeypatch.setattr(llm_ops, "llm_coordinator", MagicMock(process=process))
+        monkeypatch.setattr(llm_ops, "cache_manager", cm)
+        monkeypatch.setattr(llm_ops, "llm_task_queue", MagicMock())
+        registry.register_internal("llm", task_id)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            late = pool.submit(run_inflight_with_runtime, runtime, "llm", task_id, llm_ops._handle_llm_task, task)
+            try:
+                assert arrived.wait(5)
+                assert _fail_wallclock(cm, registry, now=10**9, max_wallclock=60) == 1
+                assert registry.try_register("llm", "fresh")
+                fresh = pool.submit(run_inflight_with_runtime, runtime, "llm", "fresh", registry.size, "llm")
+                assert fresh.result(timeout=5) == 1
+                assert not late.done()
+            finally:
+                release.set()
+            late.result(timeout=5)
+
+        assert artifact.read_bytes() == b"Previous result"
         assert cm.update_task_status(task_id, TaskStatus.SUCCESS) is False
         row = cm.get_task_by_id(task_id)
         assert row["status"] == "failed"
@@ -218,7 +259,7 @@ class TestWallclockReconcileSqlite:
 
 
 class TestMaintenanceWiresWallclock:
-    def test_maintenance_runs_wallclock_before_orphan_reconcile(self, monkeypatch):
+    def test_maintenance_runs_wallclock_before_orphan_reconcile(self, monkeypatch, tmp_path):
         from tests.cache.test_periodic_maintenance import (
             _FakeRuntimeForMaintenance,
             _build_fake_managers,
@@ -243,10 +284,10 @@ class TestMaintenanceWiresWallclock:
         cache_manager.reconcile_runtime_orphaned_tasks.side_effect = fake_reconcile
         runtime = _FakeRuntimeForMaintenance()
 
-        _run_one_maintenance_pass(
-            monkeypatch, {"storage": {}}, cache_manager, audit_logger,
-            runtime=runtime,
-        )
+        config = validate_config(_minimal_config(tmp_path))
+        assert config["concurrent"]["task_wallclock_seconds"] == 86400
+        config["concurrent"]["task_wallclock_seconds"] = 80000
+        _run_one_maintenance_pass(monkeypatch, validate_config(config), cache_manager, audit_logger, runtime=runtime)
 
-        assert order[0] == ("wallclock", MAX_EXPECTED_TASK_DURATION_SECONDS)
+        assert order[0] == ("wallclock", 80000)
         assert order[1][0] == "reconcile"

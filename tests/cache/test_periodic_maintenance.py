@@ -140,9 +140,8 @@ def _run_one_maintenance_pass(monkeypatch, config, cache_manager, audit_logger, 
     module-level names imported into app_module via `from .context import
     (...)`, so they are patched directly on app_module. asyncio.sleep is
     patched on the shared `asyncio` module object (app_module.asyncio is
-    that same module) to raise _StopLoop, which stands in for "the 24h wait
-    between passes" and lets the test observe exactly one iteration's call
-    arguments.
+    that same module) to raise _StopLoop at the first wall-clock sweep wait.
+    This lets the test observe exactly one iteration's call arguments.
 
     `runtime` defaults to a bare _FakeRuntimeForMaintenance() (no
     recovery_pending/startup_recovery_task_ids) so every pre-existing
@@ -157,6 +156,7 @@ def _run_one_maintenance_pass(monkeypatch, config, cache_manager, audit_logger, 
     )
     monkeypatch.setattr(app_module.asyncio, "sleep", _raise_stop_loop)
 
+    config = {"concurrent": {"task_wallclock_seconds": 86400}, **config}
     with pytest.raises(_StopLoop):
         asyncio.run(app_module._periodic_maintenance(config))
 

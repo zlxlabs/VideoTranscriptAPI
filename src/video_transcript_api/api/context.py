@@ -199,9 +199,12 @@ def validate_config(config: Any) -> dict:
 
     concurrent = _require_dict(config, "concurrent")
     _reject_unknown(
-        concurrent, {"max_workers", "queue_size", "llm_max_workers"}, "concurrent"
+        concurrent,
+        {"max_workers", "queue_size", "llm_max_workers", "task_wallclock_seconds"},
+        "concurrent",
     )
-    for field in ("max_workers", "queue_size", "llm_max_workers"):
+    concurrent.setdefault("task_wallclock_seconds", 86400)
+    for field in ("max_workers", "queue_size", "llm_max_workers", "task_wallclock_seconds"):
         value = concurrent.get(field)
         if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
             raise ConfigError(f"concurrent.{field} must be a positive integer")
@@ -710,6 +713,9 @@ WORKER_STOP_TIMEOUT_SECONDS = 20.0
 LLM_QUEUE_MAXSIZE = 100
 
 
+TASK_WALLCLOCK_EXCEEDED = "TASK-WALLCLOCK-EXCEEDED"
+
+
 class _InflightTaskRegistry:
     """进程内在途任务登记表：按 kind 分桶记录 task_id -> 受理时间戳
     (time.monotonic())，是背压闭环的核心（本地 codex review 第 12 轮 P1，
@@ -808,8 +814,8 @@ class _InflightTaskRegistry:
 
     def __init__(self, capacities: Dict[str, int]):
         self._capacities = dict(capacities)
-        # task_id -> (admitted_at monotonic, started_at monotonic | None)
-        self._entries: Dict[str, Dict[str, tuple[float, float | None]]] = {
+        # task_id -> monotonic execution start; None while awaiting first execution.
+        self._entries: Dict[str, Dict[str, float | None]] = {
             kind: {} for kind in self._capacities
         }
         self._guard = threading.Lock()
@@ -826,7 +832,7 @@ class _InflightTaskRegistry:
                 return True
             if len(bucket) >= self._capacities[kind]:
                 return False
-            bucket[task_id] = (time.monotonic(), None)
+            bucket[task_id] = None
             return True
 
     def register_internal(self, kind: str, task_id: str) -> None:
@@ -898,8 +904,8 @@ class _InflightTaskRegistry:
             task_id: 待登记的任务 ID，幂等——已登记过直接返回。
         """
         with self._guard:
-            bucket = self._entries[kind]
-            bucket.setdefault(task_id, (time.monotonic(), None))
+            started_at = self._entries.get("transcription", {}).get(task_id)
+            self._entries[kind].setdefault(task_id, started_at)
 
     def release(self, kind: str, task_id: str) -> None:
         """注销 task_id 在 kind 桶里的登记，归还一个名额。
@@ -918,28 +924,21 @@ class _InflightTaskRegistry:
         started = time.monotonic() if now is None else now
         with self._guard:
             bucket = self._entries.get(kind)
-            entry = None if bucket is None else bucket.get(task_id)
-            if entry is None:
-                return
-            admitted_at, started_at = entry
-            if started_at is None:
-                bucket[task_id] = (admitted_at, started)
+            if bucket is not None and task_id in bucket and bucket[task_id] is None:
+                bucket[task_id] = started
 
     def overdue_entries(
         self, max_wallclock_seconds: float, *, now: float | None = None,
-    ) -> list:
+    ) -> list[tuple[str, str]]:
         """(kind, task_id) pairs whose started_at exceeded max_wallclock_seconds."""
         clock = time.monotonic() if now is None else now
         with self._guard:
-            found = []
-            for kind, bucket in self._entries.items():
-                for task_id, (_admitted, started_at) in bucket.items():
-                    if (
-                        started_at is not None
-                        and (clock - started_at) > max_wallclock_seconds
-                    ):
-                        found.append((kind, task_id))
-            return found
+            return [
+                (kind, task_id)
+                for kind, bucket in self._entries.items()
+                for task_id, started_at in bucket.items()
+                if started_at is not None and clock - started_at > max_wallclock_seconds
+            ]
 
     def all_task_ids(self) -> set:
         """当前所有 kind 登记的 task_id 并集快照，供孤儿对账作排除名单。
@@ -1192,8 +1191,6 @@ class RuntimeContext:
         """
         with self._worker_futures_condition:
             self.worker_futures.add((kind, future))
-        if task_id is not None:
-            self.inflight_registry.mark_started(kind, task_id)
 
         def discard(done_future):
             try:
@@ -2120,6 +2117,35 @@ def task_lock(task_id: str | None):
                 _task_locks.pop(key, None)
             else:
                 _task_lock_refcounts[key] = remaining
+
+
+def run_inflight_with_runtime(runtime, kind, task_id, work, *args):
+    """Executor entry for both pipeline stages, after the executor's own queue."""
+    runtime.inflight_registry.mark_started(kind, task_id)
+    return run_with_runtime(runtime, work, *args)
+
+
+def inflight_publication_lock(task_id: str):
+    # Separate from the LLM task lock, which covers upstream calls as well.
+    return task_lock(f"publish:{task_id}")
+
+
+@contextmanager
+def inflight_result_guard(cache_manager, task_id: str):
+    with inflight_publication_lock(task_id):
+        if _runtime_var.get() is not None:
+            row = cache_manager.get_task_by_id(task_id)
+            if row is None or (
+                row.get("status") == TaskStatus.FAILED
+                and (row.get("error_message") or "").startswith(TASK_WALLCLOCK_EXCEEDED + ":")
+            ):
+                raise RuntimeError(f"{TASK_WALLCLOCK_EXCEEDED}: publication rejected for {task_id}")
+        yield
+
+
+def publish_inflight_result(cache_manager, task_id: str, publish, /, **kwargs):
+    with inflight_result_guard(cache_manager, task_id):
+        return publish(**kwargs)
 
 
 def get_template_dir() -> Path:

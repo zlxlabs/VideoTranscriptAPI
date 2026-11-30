@@ -27,7 +27,9 @@ from ..context import (
     get_llm_queue,
     get_logger,
     get_runtime,
-    run_with_runtime,
+    inflight_result_guard,
+    publish_inflight_result,
+    run_inflight_with_runtime,
     task_lock,
     lazy_resource,
 )
@@ -264,7 +266,8 @@ def process_llm_queue():
                     f"提交到线程池（当前队列任务完成数: {getattr(llm_task_queue, 'completed', '未知')}）"
                 )
                 future = llm_executor.submit(
-                    run_with_runtime, runtime, _handle_llm_task, llm_task
+                    run_inflight_with_runtime, runtime, "llm", llm_task.get("task_id"),
+                    _handle_llm_task, llm_task,
                 )
                 runtime.track_future(future, kind="llm", task_id=llm_task.get("task_id"))
             except Exception as exc:
@@ -491,7 +494,7 @@ def _handle_notes_generation(
         # status merge in the existing per-media critical section. Normal
         # chapters writers use this same lock, so they cannot change the source
         # snapshot between this check and the notes commit.
-        with cache_manager.media_lock(platform, media_id):
+        with inflight_result_guard(cache_manager, task_id), cache_manager.media_lock(platform, media_id):
             _validate_notes_commit_fingerprint(
                 cache_dir=cache_dir,
                 generated_fingerprint=notes_result.fingerprint,
@@ -582,7 +585,8 @@ def _handle_notes_generation(
     except Exception:
         if notes_outcome.get("notes_status") != NotesStatus.GENERATED:
             try:
-                cache_manager.save_llm_status(
+                publish_inflight_result(
+                    cache_manager, task_id, cache_manager.save_llm_status,
                     platform=platform,
                     media_id=media_id,
                     use_speaker_recognition=use_speaker_recognition,
@@ -834,7 +838,8 @@ def _handle_llm_task(llm_task: dict):
                 # 本轮未真正处理的层会被抑制为 None，避免污染已有的真实状态）——
                 # 用它覆盖 result_dict.stats，确保随后的通知与任务状态更新看到的是
                 # 一致的、真实反映落盘结果的状态，而不是协调器这一轮的原始输出。
-                effective_status = _save_llm_results(
+                effective_status = publish_inflight_result(
+                    cache_manager, task_id, _save_llm_results,
                     task_id=task_id,
                     platform=platform,
                     media_id=media_id,

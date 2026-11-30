@@ -68,7 +68,10 @@
     "concurrent": {
         "max_workers": 3,                // 转录任务最大并发数 / Maximum number of concurrent transcription tasks
         "queue_size": 10,                // 任务队列大小 / Task queue size
-        "llm_max_workers": 10            // LLM 处理最大并发数 / Maximum number of concurrent LLM jobs
+        "llm_max_workers": 10,           // LLM 处理最大并发数 / Maximum number of concurrent LLM jobs
+        // 全任务墙钟上限（秒），从实际开始执行计；长于默认预算的媒体或阶段须调高。
+        // Total wall-clock limit in seconds, starting at execution; raise it for longer media or stage budgets.
+        "task_wallclock_seconds": 86400
     },
 
     // ============================================================
