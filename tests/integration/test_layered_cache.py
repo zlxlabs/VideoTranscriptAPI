@@ -340,6 +340,7 @@ class TestLayeredCacheMatrix:
             "llm_summary": "done",
             "llm_status": {
                 "calibration_status": CalibrationStatus.FULL,
+                "summary_status": SummaryStatus.GENERATED,
                 "chapters_status": ChaptersStatus.SKIPPED_NO_TIMELINE,
             },
             "llm_processed": {
@@ -388,6 +389,7 @@ class TestLayeredCacheMatrix:
             "llm_summary": "done",
             "llm_status": {
                 "calibration_status": CalibrationStatus.FULL,
+                "summary_status": SummaryStatus.GENERATED,
                 "chapters_status": ChaptersStatus.SKIPPED_NO_TIMELINE,
             },
             "llm_processed": {
