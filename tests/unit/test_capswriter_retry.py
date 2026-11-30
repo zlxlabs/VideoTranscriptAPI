@@ -45,7 +45,7 @@ def test_retryable_asr_error_reaches_max_retries():
     ) as sdk_call, patch(
         "video_transcript_api.transcriber.capswriter_client.time.sleep"
     ) as sleep:
-        success, files = client.transcribe_file("audio.mp4")
+        success, files = client.transcribe_file("audio.mp4", "audio")
 
     assert (success, files) == (False, [])
     assert sdk_call.call_count == 3
@@ -62,7 +62,7 @@ def test_non_retryable_asr_error_calls_sdk_once_and_logs_code():
     ) as sdk_call, patch(
         "video_transcript_api.transcriber.capswriter_client.time.sleep"
     ) as sleep:
-        success, files = client.transcribe_file("audio.mp4")
+        success, files = client.transcribe_file("audio.mp4", "audio")
 
     assert (success, files) == (False, [])
     assert sdk_call.call_count == 1
@@ -86,7 +86,7 @@ def test_non_asr_error_calls_sdk_once():
     ) as sdk_call, patch(
         "video_transcript_api.transcriber.capswriter_client.time.sleep"
     ) as sleep:
-        success, files = client.transcribe_file("audio.mp4")
+        success, files = client.transcribe_file("audio.mp4", "audio")
 
     assert (success, files) == (False, [])
     assert sdk_call.call_count == 1
@@ -103,7 +103,7 @@ def test_success_returns_immediately_after_saving_results():
     ) as sdk_call, patch(
         "video_transcript_api.transcriber.capswriter_client.time.sleep"
     ) as sleep:
-        success, files = client.transcribe_file("audio.mp4")
+        success, files = client.transcribe_file("audio.mp4", "audio")
 
     assert (success, files) == (True, [Path("result.txt")])
     assert sdk_call.call_count == 1
@@ -120,7 +120,7 @@ def test_missing_output_is_deterministic_failure_without_retry():
     ) as sdk_call, patch(
         "video_transcript_api.transcriber.capswriter_client.time.sleep"
     ) as sleep:
-        success, files = client.transcribe_file("audio.mp4")
+        success, files = client.transcribe_file("audio.mp4", "audio")
 
     assert (success, files) == (False, [])
     assert sdk_call.call_count == 1

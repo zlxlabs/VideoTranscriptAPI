@@ -41,8 +41,6 @@ class Config:
     enable_hot_words = True
     generate_txt = True
     generate_merge_txt = False
-    generate_srt = False
-    generate_lrc = False
     generate_json = False
     generate_funasr_compat = True  # 生成 FunASR 兼容格式的 JSON
     verbose = True
@@ -104,6 +102,9 @@ CONTRACT_ERROR_LITERAL = "CAPSWRITER_CONTRACT_FAILED condition="
 COND_TEXT_ACCU = "text_accu_missing_or_empty"
 COND_LENGTH_MISMATCH = "tokens_timestamps_length_mismatch"
 COND_JOIN_MISMATCH = "tokens_join_text_accu_mismatch"
+# 写盘路径缺调用方 output base（#341）：产物基名只由任务级 base 决定，缺失即
+# fail fast，禁止回退到音频 stem——同 stem 任务共享 output_dir 时会互相串写产物。
+COND_OUTPUT_BASE_REQUIRED = "CAPSWRITER-OUTPUT-BASE-REQUIRED"
 
 
 # ============================================================================
@@ -864,9 +865,12 @@ class CapsWriterClient:
         return json.dumps(funasr_data, ensure_ascii=False, indent=2)
 
     async def _save_results(
-        self, file_path: Path, result: Dict[str, Any]
+        self, file_path: Path, result: Dict[str, Any], output_base: str
     ) -> List[Path]:
         """校验契约、在内存构建全部产物，全部就绪后才落盘。
+
+        ``output_base`` 是全部产物文件基名的唯一来源（调用方传入的任务级身份，
+        含 task_id）；不按音频 stem 自行命名（#341）。
 
         不变式：任何构建失败都在写盘前上抛，因此失败时磁盘上不会留下本次任务
         的任何产物。否则「任务标记成功却没有产物」会被报成成功。
@@ -877,7 +881,6 @@ class CapsWriterClient:
         # 契约校验在前，fail fast
         text_accu, tokens, timestamps = _validate_capswriter_contract(result)
 
-        base_path = file_path.with_suffix("")
         out_dir = Path(self.output_dir)
 
         # 先全部在内存里构建完成
@@ -886,7 +889,7 @@ class CapsWriterClient:
         if Config.generate_json:
             products.append(
                 (
-                    out_dir / f"{base_path.name}.json",
+                    out_dir / f"{output_base}.json",
                     json.dumps(
                         {"timestamps": timestamps, "tokens": tokens},
                         ensure_ascii=False,
@@ -896,17 +899,17 @@ class CapsWriterClient:
             )
 
         if Config.generate_txt:
-            products.append((out_dir / f"{base_path.name}.txt", text_accu))
+            products.append((out_dir / f"{output_base}.txt", text_accu))
 
         if Config.generate_merge_txt:
             products.append(
-                (out_dir / f"{base_path.name}.merge.txt", text_accu)
+                (out_dir / f"{output_base}.merge.txt", text_accu)
             )
 
         if Config.generate_funasr_compat:
             products.append(
                 (
-                    out_dir / f"{base_path.name}_funasr.json",
+                    out_dir / f"{output_base}_funasr.json",
                     self._build_funasr_payload(
                         file_path, result, tokens, timestamps, text_accu
                     ),
@@ -928,13 +931,19 @@ class CapsWriterClient:
         return [path for path, _ in products]
 
     def transcribe_file(
-        self, file_path: str, media_duration: Optional[float] = None
+        self,
+        file_path: str,
+        output_base: Optional[str] = None,
+        media_duration: Optional[float] = None,
     ) -> Tuple[bool, List[Path]]:
         """
         同步转录文件（官方 SDK 负责传输，按错误契约重试）
 
         参数:
             file_path: 要转录的文件路径
+            output_base: 产物文件基名，由调用方传入的任务级身份（含 task_id，
+                见 transcription.py 的 temp_output_base）；缺失即抛
+                CapsWriterContractError，绝不按音频 stem 自行命名（#341）
             media_duration: 媒体时长（秒），由下载阶段的探测给出；为 None 时
                 不传 deadline_total，保持 SDK 自动预算（见
                 :func:`_transcription_deadline`）
@@ -943,6 +952,18 @@ class CapsWriterClient:
             tuple: (bool成功状态, list生成的文件)
         """
         file_path = Path(file_path)
+        # 契约前置校验：产物命名只认调用方的任务级 base（#341）。进重试循环
+        # 之前 fail fast——不联网、不落盘、不重试。
+        if not output_base:
+            self.log(
+                f"{COND_OUTPUT_BASE_REQUIRED}: transcribe_file 缺少调用方指定的 "
+                f"output base, file={file_path}",
+                "error",
+            )
+            raise CapsWriterContractError(
+                COND_OUTPUT_BASE_REQUIRED,
+                f"file={file_path} 调用方必须传入任务级 output base",
+            )
         attempts = 0
         last_error = None
         last_error_code = None
@@ -994,7 +1015,9 @@ class CapsWriterClient:
                         "duration": transcript.duration,
                     }
                 )
-                generated_files = asyncio.run(self._save_results(file_path, result))
+                generated_files = asyncio.run(
+                    self._save_results(file_path, result, output_base)
+                )
 
                 if generated_files:
                     self.log(f"转录完成，生成文件: {[str(f) for f in generated_files]}")
@@ -1094,8 +1117,11 @@ def main():
         max_retries=args.retries,
     )
 
-    # 执行转录
-    success, files = client.transcribe_file(args.file)
+    # 执行转录。CLI 是自己的调用方：命令行场景没有任务级 base，显式取音频
+    # stem 作为本次调用的 output base（命名决策在调用方，不在写盘路径）。
+    success, files = client.transcribe_file(
+        args.file, output_base=Path(args.file).stem
+    )
 
     if success:
         if files:
