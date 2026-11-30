@@ -24,6 +24,8 @@ from video_transcript_api.cache.cache_manager import (
 )
 from video_transcript_api.utils.task_status import TaskStatus
 
+from tests.unit.test_inflight_registry import _minimal_config
+
 app_module = importlib.import_module("src.video_transcript_api.api.app")
 
 
@@ -68,27 +70,6 @@ def _reconcile_pair(cm, registry, *, now_mono: float, now_dt, max_wallclock: flo
         exclude_task_ids=registry.all_task_ids(), now=now_dt,
     )
     return n_wall, n_orphan
-
-
-def _minimal_config(tmp_path: Path, *, queue_size: int = 1) -> dict:
-    return {
-        "api": {"host": "127.0.0.1", "port": 8000, "auth_token": "t"},
-        "concurrent": {
-            "max_workers": 1, "queue_size": queue_size, "llm_max_workers": 1,
-        },
-        "storage": {
-            "cache_dir": str(tmp_path / "cache"),
-            "workspace_dir": str(tmp_path / "workspace"),
-            "temp_dir": str(tmp_path / "temp"),
-            "audit_db": str(tmp_path / "audit.db"),
-        },
-        "web": {"base_url": "http://localhost:8000"},
-        "llm": {
-            "api_key": "k", "base_url": "http://127.0.0.1:1/v1",
-            "calibrate_model": "m", "summary_model": "m",
-        },
-        "log": {"file": str(tmp_path / "app.log")},
-    }
 
 
 class TestInflightRegistryWallclock:
