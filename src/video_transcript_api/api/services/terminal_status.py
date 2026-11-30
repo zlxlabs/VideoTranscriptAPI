@@ -264,6 +264,7 @@ def _emit_status_notification(
             task_id=task_id,
             completion_body=completion_body,
             completion_receipt=completion_receipt,
+            webhooks=webhooks,
         )
 
     sender = router if router is not None else get_notification_router()

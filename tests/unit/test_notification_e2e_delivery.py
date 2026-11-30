@@ -300,10 +300,12 @@ def test_reopened_task_replay_uses_persisted_targets_after_user_change(
         reopened.close()
 
 
+@pytest.mark.parametrize("replay_first", [False, True], ids=["inline", "replay-first"])
 def test_process_transcription_notify_via_reaches_both_real_channels(
-    cm, delivery, monkeypatch,
+    cm, delivery, monkeypatch, replay_first,
 ):
     """Exercise the real local _TaskNotifier adapter; no notify_via mock."""
+    from video_transcript_api.api.services import terminal_status
     from video_transcript_api.api.services import transcription as implementation
     from video_transcript_api.utils import rendering as runtime_rendering
 
@@ -346,6 +348,32 @@ def test_process_transcription_notify_via_reaches_both_real_channels(
     monkeypatch.setattr(implementation, "get_notification_router", lambda: delivery["router"])
     monkeypatch.setattr(implementation, "create_downloader", lambda _url: CachedPlatformDownloader())
 
+    if replay_first:
+        router = delivery["router"]
+        inline = terminal_status.deliver_terminal_notification
+
+        def replay_before_inline(*args, **kwargs):
+            # The real producer has committed the terminal CAS but has not taken
+            # the delivery lock. Age its row and let the regular dispatcher win.
+            with sqlite3.connect(cm.db_path) as connection:
+                connection.execute(
+                    "UPDATE task_terminal_notifications SET created_at = datetime('now', '-10 seconds') "
+                    "WHERE task_id = ?", (task_id,),
+                )
+            with monkeypatch.context() as step:
+                step.setattr(router, "channels", [ch for ch in router.channels if ch.name == "feishu"])
+                assert terminal_status.deliver_terminal_notification_dispatcher_round(cm, router=router) == 0
+            with sqlite3.connect(cm.db_path) as connection:
+                notified_at, channel_sent = connection.execute(
+                    "SELECT notified_at, channel_sent FROM task_terminal_notifications WHERE task_id = ?",
+                    (task_id,),
+                ).fetchone()
+            assert notified_at is None
+            assert json.loads(channel_sent) == {"feishu": True}
+            return inline(*args, **kwargs)
+
+        monkeypatch.setattr(terminal_status, "deliver_terminal_notification", replay_before_inline)
+
     result = implementation.process_transcription(
         task_id=task_id,
         url=original_url,
@@ -360,6 +388,18 @@ def test_process_transcription_notify_via_reaches_both_real_channels(
     assert result["status"] == "success"
     row = cm.get_task_by_id(task_id)
     assert row["status"] == TaskStatus.SUCCESS
+    if replay_first:
+        managers = (
+            delivery["wecom_notifier"].webhook_managers[TENANT_WECHAT],
+            delivery["feishu_notifier"]._managers[TENANT_FEISHU],
+        )
+        for manager in managers:
+            queue = manager.message_queue
+            with queue.all_tasks_done:
+                assert queue.all_tasks_done.wait_for(lambda: queue.unfinished_tasks == 0, timeout=10)
+        assert sorted(url for url, _payload in delivery["records"]) == sorted(
+            [TENANT_WECHAT, TENANT_WECHAT, TENANT_FEISHU, TENANT_FEISHU]
+        )
     _assert_ordered_summary_receipt(delivery, task_id, original_url, row["view_token"])
     assert cm.is_terminal_notification_pending(task_id) is False
 
