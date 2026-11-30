@@ -40,7 +40,9 @@ class _RecordingCacheManager:
     def __init__(self):
         self.saved = []
 
-    def get_cache(self, platform=None, media_id=None, url=None, use_speaker_recognition=None):
+    def get_cache(
+        self, platform=None, media_id=None, url=None, use_speaker_recognition=None, *, exact_variant=False
+    ):
         return None
 
     def save_cache(self, **kwargs):

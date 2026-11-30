@@ -42,7 +42,7 @@ class DummyCacheManager:
         self.tasks = {}
         self._outbox = {}
 
-    def get_cache(self, platform, media_id, use_speaker_recognition):
+    def get_cache(self, platform, media_id, use_speaker_recognition, *, exact_variant=False):
         return self.cache_data
 
     def save_cache(self, **kwargs):
@@ -243,6 +243,7 @@ def test_flow_cache_hit(monkeypatch, patch_runtime):
         # 不是缺状态文件那条独立路径（后者见
         # test_layered_cache.py::test_missing_llm_status_does_not_trust_existing_calibrated_file）。
         "llm_status": {"calibration_status": CalibrationStatus.FULL,
+                       "summary_status": "generated",
                        "chapters_status": ChaptersStatus.SKIPPED_SHORT},
     }
     cache_manager = DummyCacheManager(cache_data=cache_data)

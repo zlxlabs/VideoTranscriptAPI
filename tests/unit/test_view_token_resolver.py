@@ -412,6 +412,25 @@ class TestViewTokenResolver:
         assert view_data["llm_config"] is None or isinstance(view_data["llm_config"], dict)
         assert view_data["cache_dir"]
 
+    @pytest.mark.parametrize("has_plain_cache", [True, False])
+    def test_failed_plain_task_reads_only_its_variant(self, cm, resolver, has_plain_cache):
+        media_id = "vid-failed-variant"
+        reason = "summary failed"
+        assert _save_variant_cache(cm, media_id, True, "speaker transcript")
+        if has_plain_cache:
+            assert _save_variant_cache(cm, media_id, False, "plain transcript")
+        task = _make_failed_task(cm, media_id, reason)
+
+        view = resolver.get_view_data_by_token(task["view_token"])
+
+        if has_plain_cache:
+            assert view["status"] == "interrupted"
+            assert view["transcript"].encode("utf-8") == b"plain transcript"
+        else:
+            assert view["status"] == "failed"
+            assert "transcript" not in view
+            assert view["message"] == reason
+
     def test_failed_task_with_calibrated_text_returns_interrupted(
         self, cm, resolver
     ):

@@ -1196,6 +1196,7 @@ def process_transcription(
                     platform=platform,
                     media_id=video_id,
                     use_speaker_recognition=use_speaker_recognition,
+                    exact_variant=True,
                 )
             else:
                 logger.info(
@@ -1212,7 +1213,6 @@ def process_transcription(
             # 缓存命中时，is_from_generic 必然是 False（第 365 行条件保证了 generic 不会被缓存）
             is_from_generic = False
 
-            transcript = ""
             transcription_data = None
             if cache_data["transcript_type"] == "funasr":
                 transcription_data = cache_data["transcript_data"]
@@ -1234,10 +1234,6 @@ def process_transcription(
                     cache_data
                 )
             }
-            has_llm_summary = (
-                "llm_summary" in cache_data
-                and "summary" not in mismatched_generation_layers
-            )
 
             # ---- 分层缓存命中判定（相对本次请求的 processing_options）----
             # 缓存产物只增不减：required = {transcript} ∪ (calibrate→calibrated) ∪
@@ -1247,9 +1243,8 @@ def process_transcription(
             # calibrate=False，llm_calibrated.txt 仍会被写入（内容是本地格式化的
             # 原文，calibration_status=disabled），此时若本轮请求 calibrate=True，
             # 必须视为"缺失"以触发真实校对，而不是把 disabled 占位文本误当成
-            # 已完成的校对结果直接返回。summary 层没有这个问题：disabled/failed
-            # 都不落盘 llm_summary.txt（见 llm_ops._save_llm_results），因此文件
-            # 存在即代表该层已有确定性产物（generated 或 skipped_short）。
+            # 已完成的校对结果直接返回。总结层同样不能只看文件：即使状态
+            # 已被撤销或变为 failed，之前写入的 llm_summary.txt 仍可能残留。
             #
             # NONE 与 disabled 同理需要排除（codex-review R4 #2）：全降级 NONE 现在
             # 也会落盘一份兜底格式化文本（见 llm_ops._save_llm_results 的
@@ -1291,9 +1286,19 @@ def process_transcription(
             )
             calibrate_requested = processing_options.get("calibrate", True)
             need_calibrated = calibrate_requested and not calibrated_layer_satisfied
-            need_summary = processing_options.get("summarize", True) and not has_llm_summary
-            # need_chapters：状态敏感（设计 §5.1 / R3），不要抄 need_summary 的
-            # 「有文件即满足」。满足态：
+            cached_summary_status = cached_llm_status.get("summary_status")
+            summary_layer_satisfied = (
+                cached_summary_status in (SummaryStatus.GENERATED, SummaryStatus.SKIPPED_SHORT)
+                and "llm_summary" in cache_data
+                and "summary" not in mismatched_generation_layers
+            )
+            need_summary = processing_options.get("summarize", True) and not summary_layer_satisfied
+            if need_summary:
+                logger.info(
+                    "CACHE-LAYER-UNSATISFIED "
+                    f"task_id={task_id} layer=summary status={cached_summary_status}"
+                )
+            # need_chapters：状态敏感（设计 §5.1 / R3）。满足态：
             # - GENERATED 且 llm_chapters.json 存在
             # - SKIPPED_SHORT / SKIPPED_NO_TIMELINE（诚实终态，不必重跑）
             # 不满足（可重跑）：FAILED / DISABLED（仅当本轮 chapters=true）/
@@ -1439,10 +1444,7 @@ def process_transcription(
             # 的原因，has_llm_calibrated 仍是 False——不能把它和"层已满足"混为
             # 一谈，否则下面会把从未存在的 llm_calibrated 读成空字符串，发出
             # 空校对通知，任务行也不会被标记为 disabled（codex-review R5 #2）。
-            # summary 层不需要同样处理：summary 的 disabled/failed 本来就不落盘
-            # llm_summary.txt（见上面的分层命中判定注释），has_llm_summary=False
-            # 在 calibrate=True 场景下的展示分支已经能正确回退（用 calibrated_text
-            # 兜底），不存在"读空字符串"的问题。
+            # 总结层不满足时，即使本轮不要求补跑，也只展示校对内容而非残留总结。
             calibration_effectively_missing = not calibrate_requested and not has_llm_calibrated
 
             if (
@@ -1455,10 +1457,9 @@ def process_transcription(
                 logger.info("缓存中已有 LLM 结果，直接使用")
                 calibrated_text = cache_data.get("llm_calibrated", "")
                 summary_text = (
-                    cache_data["llm_summary"] if has_llm_summary else calibrated_text
+                    cache_data["llm_summary"] if summary_layer_satisfied else calibrated_text
                 )
-                skip_summary = not has_llm_summary or summary_text == calibrated_text
-                cached_summary_status = cached_llm_status.get("summary_status")
+                skip_summary = not summary_layer_satisfied or summary_text == calibrated_text
                 completion_result = {
                     "校对文本": calibrated_text,
                     "内容总结": summary_text,
@@ -1478,21 +1479,11 @@ def process_transcription(
                 # 分层缓存命中判定）镜像进这条新建的 task_status 行——否则
                 # create_task 建出的行 calibration_status/summary_status 默认为
                 # NULL，/api/audit/history 对全命中任务会返回空状态，与缓存目录
-                # 里的真实状态不一致（codex-review R2）。沿用 llm_ops 里"从
-                # llm_status.json 读回未触碰层"的同一模式：优先用 llm_status.json
-                # 里的显式值；缺失时（早于诚实状态模型上线的旧缓存）按现有产物
-                # 文件推导合理默认——calibrated_layer_satisfied 已排除 disabled
-                # 占位符，此时真实存在校对文件即可推断为 full；summary 无法
-                # 可靠区分 generated 与 skipped_short，缺失时保持 None，不瞎编。
-                # calibrated_layer_satisfied 现在已经把“状态文件缺失”纳入
-                # 判定（见上方定义处的注释），意味着只要走到这条“完全命中”
-                # 分支，cached_calibration_status 就不可能再是 None——不再
-                # 需要（也不应该）在这里把“缺失”悄悄补成 FULL：那正是本地
-                # codex review 第 16 轮 Q2 指出的“缺失状态被推断为 FULL”
-                # 问题本身。直接镜像状态文件里的真实值，缺失时保持 None
-                # （保守值，如实反映“未确认”），不再编造。
-                mirrored_calibration_status = cached_calibration_status
-                mirrored_summary_status = cached_llm_status.get("summary_status")
+                # 里的真实状态不一致（codex-review R2）。请求可以关闭某一层，
+                # 因此全命中不代表每层都有状态。与 llm_ops 读回未触碰层一样，
+                # 这里只镜像已读的值。旧缓存或半提交若没有状态，保留 None，
+                # 不从校对文件推断 FULL，也不从总结文件推断 GENERATED 或
+                # SKIPPED_SHORT。
 
                 # 先写终态、检查 CAS 返回值，赢了才发送通知（本地 codex review
                 # 第 7 轮 H2）：update_task_status 是 compare-and-set，终态黏性会
@@ -1512,15 +1503,15 @@ def process_transcription(
                     media_id=cache_data.get("media_id"),
                     cache_id=cache_data.get("cache_id"),
                     download_url=download_url,
-                    calibration_status=mirrored_calibration_status,
-                    summary_status=mirrored_summary_status,
+                    calibration_status=cached_calibration_status,
+                    summary_status=cached_summary_status,
                     terminal_snapshot={
                         "title": video_title,
                         "author": author,
                         "platform": cache_data.get("platform"),
                         "media_id": cache_data.get("media_id"),
-                        "calibration_status": mirrored_calibration_status,
-                        "summary_status": mirrored_summary_status,
+                        "calibration_status": cached_calibration_status,
+                        "summary_status": cached_summary_status,
                         "result": completion_result,
                         "use_speaker_recognition": has_speaker_recognition,
                         "processing_options": processing_options,

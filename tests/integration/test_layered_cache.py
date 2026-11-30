@@ -76,7 +76,7 @@ class DummyCacheManager:
         self.tasks = {}
         self._outbox = {}
 
-    def get_cache(self, platform, media_id, use_speaker_recognition):
+    def get_cache(self, platform, media_id, use_speaker_recognition, *, exact_variant=False):
         return self.cache_data
 
     def get_speaker_mapping(self, *args, **kwargs):
@@ -171,6 +171,65 @@ def _run(monkeypatch, patch_runtime, cache_data, processing_options, task_id="t"
     return result, patch_runtime.items
 
 
+@pytest.fixture
+def real_cache(monkeypatch, tmp_path):
+    cache = CacheManager(cache_dir=str(tmp_path / "cache"))
+    monkeypatch.setattr(transcription, "cache_manager", cache)
+    yield cache
+    cache.close()
+
+
+@pytest.mark.parametrize("status", [SummaryStatus.FAILED, SummaryStatus.DISABLED, None])
+def test_residual_summary_with_unsatisfied_status_is_requeued(real_cache, patch_runtime, status):
+    url = "https://www.youtube.com/watch?v=abc123"
+    variant = dict(platform="youtube", media_id="abc123", use_speaker_recognition=False)
+    published = real_cache.save_cache(
+        url=url, transcript_data="raw transcript", transcript_type="capswriter", **variant
+    )
+    generation = {**variant, "expected_files_loc": published["files_loc"]}
+    real_cache.save_llm_result(llm_type="calibrated", content="calibrated text", **generation)
+    real_cache.save_llm_result(llm_type="summary", content="stale summary", **generation)
+    if status is not None:
+        real_cache.save_llm_status(summary_status=status, **generation)
+    task = real_cache.create_task(url=url, **variant)
+
+    with patch.object(transcription.logger, "info", wraps=transcription.logger.info) as log_info:
+        result = transcription.process_transcription(
+            task_id=task["task_id"], url=url, use_speaker_recognition=False,
+            processing_options={"calibrate": False, "summarize": True, "chapters": False},
+        )
+
+    assert result["data"]["cached"] is True
+    queued, = patch_runtime.items
+    assert queued["task_id"] == task["task_id"]
+    assert queued["expected_files_loc"] == published["files_loc"]
+    assert queued["processing_options"]["summarize"] is True
+    assert queued["transcript"] == "calibrated text"
+    log_info.assert_any_call(
+        f"CACHE-LAYER-UNSATISFIED task_id={task['task_id']} layer=summary status={status}"
+    )
+
+
+def test_plain_transcription_reads_exact_variant(real_cache, patch_runtime):
+    url = "https://www.youtube.com/watch?v=abc123"
+    media = dict(platform="youtube", media_id="abc123", url=url)
+    for speaker, body in [(False, "plain transcript"), (True, "speaker transcript")]:
+        assert real_cache.save_cache(
+            **media, use_speaker_recognition=speaker,
+            transcript_data=body, transcript_type="capswriter",
+        )
+    task = real_cache.create_task(**media, use_speaker_recognition=False)
+
+    result = transcription.process_transcription(
+        task_id=task["task_id"], url=url, use_speaker_recognition=False,
+        processing_options={"calibrate": False, "summarize": False},
+    )
+
+    assert result["data"]["cached"] is True
+    assert result["data"]["transcript"].encode("utf-8") == b"plain transcript"
+    assert result["data"]["speaker_recognition"] is False
+
+
 class TestLayeredCacheMatrix:
     def test_full_flow_then_transcript_only_is_full_hit(self, monkeypatch, patch_runtime):
         """(1) Cache already has both layers (a prior full-flow run). A
@@ -233,6 +292,7 @@ class TestLayeredCacheMatrix:
             "llm_summary": "done",
             "llm_status": {
                 "calibration_status": CalibrationStatus.FULL,
+                "summary_status": SummaryStatus.GENERATED,
                 "chapters_status": ChaptersStatus.SKIPPED_NO_TIMELINE,
             },
             # 故意不带 "speaker_mapping"（mapping 缺失）和 "llm_processed"
@@ -547,6 +607,7 @@ class TestLayeredCacheMatrix:
             "llm_summary": "REAL summary",
             "llm_status": {
                 "calibration_status": CalibrationStatus.FULL,
+                "summary_status": SummaryStatus.GENERATED,
                 "chapters_status": ChaptersStatus.SKIPPED_NO_TIMELINE,
             },
             "llm_processed": {
@@ -616,6 +677,7 @@ class TestLayeredCacheMatrix:
             "llm_summary": "REAL summary",
             "llm_status": {
                 "calibration_status": CalibrationStatus.FULL,
+                "summary_status": SummaryStatus.GENERATED,
                 "chapters_status": ChaptersStatus.SKIPPED_NO_TIMELINE,
             },
             # 故意不带 "llm_processed"。
@@ -688,12 +750,12 @@ class TestLayeredCacheMatrix:
             },
         }
         cache_data["llm_status"] = {
+            "summary_status": SummaryStatus.GENERATED,
             "chapters_status": ChaptersStatus.SKIPPED_NO_TIMELINE,
         }
         if calibration_status is not None:
             cache_data["llm_status"]["calibration_status"] = calibration_status
-        # calibration_status is None -> 只保留已经满足的章节层，模拟校对
-        # 状态缺失的旧缓存。
+        # calibration_status is None -> 模拟仅缺校对状态的旧缓存；章节与总结已满足。
 
         # calibrate=False（用户本轮未请求重新校对）——单独把 need_speaker_names
         # 的判定隔离出来验证，不被 need_calibrated 一起触发的重排队掩盖。
@@ -755,12 +817,12 @@ class TestLayeredCacheMatrix:
             # need_speaker_names 走"映射缺失"这条腿。
         }
         cache_data["llm_status"] = {
+            "summary_status": SummaryStatus.GENERATED,
             "chapters_status": ChaptersStatus.SKIPPED_NO_TIMELINE,
         }
         if calibration_status is not None:
             cache_data["llm_status"]["calibration_status"] = calibration_status
-        # calibration_status is None -> 只保留已经满足的章节层，模拟校对
-        # 状态缺失的旧缓存。
+        # calibration_status is None -> 模拟仅缺校对状态的旧缓存；章节与总结已满足。
 
         result, queued = _run(
             monkeypatch, patch_runtime, cache_data,
@@ -794,6 +856,7 @@ class TestLayeredCacheMatrix:
             "llm_summary": "REAL summary",
             "llm_status": {
                 "calibration_status": CalibrationStatus.FULL,
+                "summary_status": SummaryStatus.GENERATED,
                 "chapters_status": ChaptersStatus.SKIPPED_NO_TIMELINE,
             },
             "llm_processed": {
@@ -844,6 +907,7 @@ class TestLayeredCacheMatrix:
             "llm_summary": "real summary",
             "llm_status": {
                 "calibration_status": CalibrationStatus.FULL,
+                "summary_status": SummaryStatus.GENERATED,
                 "chapters_status": ChaptersStatus.SKIPPED_NO_TIMELINE,
             },
         }
@@ -1068,8 +1132,9 @@ class TestFullHitMirrorsCacheStatusOnTaskRow:
     llm_status.json file on disk.
     """
 
+    @pytest.mark.parametrize("summary_status", [SummaryStatus.GENERATED, SummaryStatus.SKIPPED_SHORT])
     def test_full_hit_task_row_mirrors_llm_status_json(
-        self, monkeypatch, patch_runtime, tmp_path
+        self, monkeypatch, patch_runtime, tmp_path, summary_status
     ):
         real_cm = CacheManager(cache_dir=str(tmp_path / "cache"))
         try:
@@ -1102,7 +1167,7 @@ class TestFullHitMirrorsCacheStatusOnTaskRow:
             real_cm.save_llm_status(
                 platform="youtube", media_id="abc123", use_speaker_recognition=False,
                 expected_files_loc=published["files_loc"], calibration_status=CalibrationStatus.PARTIAL,
-                summary_status=SummaryStatus.GENERATED,
+                summary_status=summary_status,
                 chapters_status=ChaptersStatus.SKIPPED_NO_TIMELINE,
             )
 
@@ -1145,7 +1210,8 @@ class TestFullHitMirrorsCacheStatusOnTaskRow:
             assert row["calibration_status"] == llm_status["calibration_status"]
             assert row["summary_status"] == llm_status["summary_status"]
             assert row["calibration_status"] == CalibrationStatus.PARTIAL
-            assert row["summary_status"] == SummaryStatus.GENERATED
+            assert row["summary_status"] == summary_status
+            assert patch_runtime.items == []
         finally:
             real_cm.close()
 
