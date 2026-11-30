@@ -190,20 +190,20 @@ def deliver_terminal_notification(
             )
             return
         cache_manager.mark_terminal_notification_attempted(task_id)
-        task = cache_manager.get_task_by_id(task_id)
-        if task is None:
-            logger.error(f"NOTIFY-TASK-MISSING task_id={task_id}")
-            return
-        task = _prepare_local_upload_notification_task(cache_manager, task)
-        webhooks = _task_notify_targets(task)
-        channel_name = None
-        display_url = url or task.get("url") or ""
-        if title is None:
-            title = task.get("title")
-        if author is None:
-            author = task.get("author")
-        view_url = _resolve_view_url(cache_manager, task_id, task)
         try:
+            task = cache_manager.get_task_by_id(task_id)
+            if task is None:
+                logger.error(f"NOTIFY-TASK-MISSING task_id={task_id}")
+                return
+            task = _prepare_local_upload_notification_task(cache_manager, task)
+            webhooks = _task_notify_targets(task)
+            channel_name = None
+            display_url = url or task.get("url") or ""
+            if title is None:
+                title = task.get("title")
+            if author is None:
+                author = task.get("author")
+            view_url = _resolve_view_url(cache_manager, task_id, task)
             completion_body = _render_success_body(task, view_url, status)
             completion_receipt = _render_success_receipt(task, view_url, status)
 

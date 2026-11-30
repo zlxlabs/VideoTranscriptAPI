@@ -274,6 +274,54 @@ def test_sqlite_task_read_failure_keeps_outbox_pending(cm, entry_point):
     assert _outbox_notified_at(cm, task_id) is not None
 
 
+def test_inline_task_decode_error_is_logged_and_replayed(cm):
+    wechat = _make_channel("wechat")
+    router = _router_with([wechat])
+    targets = {"wechat": WECHAT_HOOK}
+    task_id = cm.create_task(
+        url="https://example.test/corrupt-targets", notify_targets=targets,
+    )["task_id"]
+    cm.update_task_status(task_id, TaskStatus.PROCESSING)
+
+    # Corrupt the row at the first delivery attempt, not during terminal archival.
+    with sqlite3.connect(cm.db_path) as connection:
+        connection.execute("""
+            CREATE TRIGGER corrupt_targets_on_first_attempt
+            AFTER UPDATE OF attempts ON task_terminal_notifications
+            WHEN NEW.attempts = 1
+            BEGIN
+                UPDATE task_status SET notify_targets = '{' WHERE task_id = NEW.task_id;
+            END
+        """)
+
+    records = []
+    sink_id = loguru_logger.add(lambda message: records.append(message.record), level="ERROR")
+    try:
+        assert finalize_terminal_status_and_notify(
+            task_id, TaskStatus.FAILED, cache_manager=cm, router=router,
+        ) is True
+    finally:
+        loguru_logger.remove(sink_id)
+
+    assert _outbox_notified_at(cm, task_id) is None
+    wechat.notify_task_status.assert_not_called()
+    assert any(
+        record["message"] == f"status notification failed (terminal already persisted): {task_id}"
+        and record["exception"] is not None
+        and record["exception"].type is json.JSONDecodeError
+        for record in records
+    )
+
+    with sqlite3.connect(cm.db_path) as connection:
+        connection.execute(
+            "UPDATE task_status SET notify_targets = ? WHERE task_id = ?",
+            (json.dumps(targets), task_id),
+        )
+    assert deliver_pending_terminal_notifications(cm, router=router) == 1
+    wechat.notify_task_status.assert_called_once()
+    assert _outbox_notified_at(cm, task_id) is not None
+
+
 def test_zero_declared_targets_settle_and_leave_replay(cm):
     wechat = _make_channel("wechat")
     feishu = _make_channel("feishu")
