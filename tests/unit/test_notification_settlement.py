@@ -229,7 +229,9 @@ def test_retention_discards_pending_notification_and_expires_old_view_token(cm, 
         new_task["task_id"], TaskStatus.SUCCESS, cache_manager=cm, router=router,
     ) is True
     assert resolver.get_view_data_by_token(old_view_token) is None
-    assert resolver.get_view_data_by_token(new_task["view_token"])["status"] == "success"
+    new_view = resolver.get_view_data_by_token(new_task["view_token"])
+    assert new_view["status"] == "success"
+    assert new_view["transcript"] == "Fresh transcript after retention cleanup."
 
 
 @pytest.mark.parametrize("entry_point", ["inline", "replay"])
