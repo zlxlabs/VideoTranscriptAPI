@@ -1,5 +1,6 @@
 """Issue #243: empty producer output must not become a successful cache entry."""
 
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -48,7 +49,9 @@ def _process_fixture(
 
     if segments is not None:
         client = FunASRSpeakerClient()
-        producer_result = client._finalize({"segments": segments, "speakers": []}, 0)
+        start_time = time.monotonic()
+        deadline = start_time + client.total_timeout
+        producer_result = client._finalize({"segments": segments, "speakers": []}, start_time, deadline)
         monkeypatch.setattr(transcription, "FunASRSpeakerClient", lambda: client)
         monkeypatch.setattr(
             client, "transcribe_with_speaker_recognition",
