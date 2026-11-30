@@ -1,0 +1,203 @@
+"""D3/#348: settle only when every declared target is explicitly True.
+
+Unassembled declared channels must appear as False (NOTIFY-TARGET-UNASSEMBLED),
+must not write notified_at, and replay must not re-push already-True targets.
+Zero declared targets still settle once. Cross-process proof is SQLite bytes.
+"""
+
+import json
+import sqlite3
+from unittest.mock import MagicMock, patch
+
+import pytest
+from loguru import logger as loguru_logger
+
+from src.video_transcript_api.api.services.terminal_status import (
+    _notification_accepted,
+    deliver_pending_terminal_notifications,
+    finalize_terminal_status_and_notify,
+)
+from src.video_transcript_api.cache.cache_manager import CacheManager
+from src.video_transcript_api.utils.notifications.router import NotificationRouter
+from src.video_transcript_api.utils.task_status import TaskStatus
+
+
+MODULE = "src.video_transcript_api.utils.notifications.router"
+WECHAT_HOOK = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=d3-w"
+FEISHU_HOOK = "https://open.feishu.cn/open-apis/bot/v2/hook/d3-f"
+
+
+def _make_channel(name: str, send_ok: bool = True):
+    ch = MagicMock()
+    ch.name = name
+    ch.is_enabled = True
+    ch.webhook = f"https://global.example/{name}"
+    ch.send_text.return_value = send_ok
+    ch.send_rich.return_value = send_ok
+    ch.notify_task_status.return_value = send_ok
+    return ch
+
+
+def _router_with(channels):
+    router = NotificationRouter.__new__(NotificationRouter)
+    router.channels = list(channels)
+    return router
+
+
+@pytest.fixture
+def cm(tmp_path):
+    manager = CacheManager(cache_dir=str(tmp_path / "cache"))
+    yield manager
+    manager.close()
+
+
+def _outbox_notified_at(cm, task_id):
+    with sqlite3.connect(cm.db_path) as connection:
+        row = connection.execute(
+            "SELECT notified_at FROM task_terminal_notifications WHERE task_id = ?",
+            (task_id,),
+        ).fetchone()
+    assert row is not None
+    return row[0]
+
+
+def _outbox_channel_sent(cm, task_id):
+    with sqlite3.connect(cm.db_path) as connection:
+        payload = connection.execute(
+            "SELECT channel_sent FROM task_terminal_notifications WHERE task_id = ?",
+            (task_id,),
+        ).fetchone()[0]
+    return json.loads(payload) if payload else {}
+
+
+def test_init_failure_emits_unassembled_false_and_error_log():
+    records = []
+    sink_id = loguru_logger.add(lambda message: records.append(message.record), level="ERROR")
+    try:
+        with patch(f"{MODULE}.load_config", return_value={}), \
+             patch(f"{MODULE}.WeComChannel", side_effect=RuntimeError("boom")), \
+             patch(f"{MODULE}.FeishuChannel", return_value=_make_channel("feishu")):
+            router = NotificationRouter()
+        result = router.notify_task_status(
+            url="https://example.test/video",
+            status="【任务完成】",
+            webhooks={"wechat": WECHAT_HOOK, "feishu": FEISHU_HOOK},
+            task_id="task_unassembled001",
+        )
+    finally:
+        loguru_logger.remove(sink_id)
+
+    assert result == {"wechat": False, "feishu": True}
+    errors = [
+        record["message"] for record in records
+        if "NOTIFY-TARGET-UNASSEMBLED" in record["message"]
+    ]
+    assert len(errors) == 1
+    assert "channel=wechat" in errors[0]
+    assert "task_id=task_unassembled001" in errors[0]
+
+
+def test_mixed_unassembled_does_not_write_notified_at_replay_skips_feishu(cm):
+    """Declared wechat+feishu, wechat missing: feishu delivered, outbox stays pending.
+
+    After wechat is assembled, replay pushes wechat only and then settles.
+    """
+    wechat = _make_channel("wechat")
+    feishu = _make_channel("feishu")
+    router = _router_with([feishu])
+    task_id = cm.create_task(
+        url="https://example.test/mixed",
+        notify_targets={"wechat": WECHAT_HOOK, "feishu": FEISHU_HOOK},
+    )["task_id"]
+    cm.update_task_status(task_id, TaskStatus.PROCESSING)
+
+    assert finalize_terminal_status_and_notify(
+        task_id, TaskStatus.SUCCESS, cache_manager=cm, router=router,
+    ) is True
+    assert _outbox_notified_at(cm, task_id) is None
+    assert cm.is_terminal_notification_pending(task_id) is True
+    feishu.notify_task_status.assert_called_once()
+    wechat.notify_task_status.assert_not_called()
+    assert _outbox_channel_sent(cm, task_id) == {"feishu": True}
+
+    router.channels = [feishu, wechat]
+    assert deliver_pending_terminal_notifications(cm, router=router) == 1
+    assert _outbox_notified_at(cm, task_id) is not None
+    wechat.notify_task_status.assert_called_once()
+    feishu.notify_task_status.assert_called_once()
+    assert _outbox_channel_sent(cm, task_id) == {"feishu": True, "wechat": True}
+
+
+def test_single_declared_unassembled_stays_pending_for_replay(cm):
+    wechat = _make_channel("wechat")
+    router = _router_with([])
+    task_id = cm.create_task(
+        url="https://example.test/solo",
+        notify_targets={"wechat": WECHAT_HOOK},
+    )["task_id"]
+    cm.update_task_status(task_id, TaskStatus.PROCESSING)
+
+    assert finalize_terminal_status_and_notify(
+        task_id, TaskStatus.FAILED, error_message="boom",
+        cache_manager=cm, router=router,
+    ) is True
+    assert _outbox_notified_at(cm, task_id) is None
+    assert cm.is_terminal_notification_pending(task_id) is True
+    wechat.notify_task_status.assert_not_called()
+
+    router.channels = [wechat]
+    assert deliver_pending_terminal_notifications(cm, router=router) == 1
+    assert _outbox_notified_at(cm, task_id) is not None
+    wechat.notify_task_status.assert_called_once()
+
+
+def test_zero_declared_targets_settle_and_leave_replay(cm):
+    wechat = _make_channel("wechat")
+    feishu = _make_channel("feishu")
+    router = _router_with([wechat, feishu])
+    task_id = cm.create_task(
+        url="https://example.test/silent",
+        notify_targets={},
+    )["task_id"]
+    cm.update_task_status(task_id, TaskStatus.PROCESSING)
+
+    assert finalize_terminal_status_and_notify(
+        task_id, TaskStatus.SUCCESS, cache_manager=cm, router=router,
+    ) is True
+    assert _outbox_notified_at(cm, task_id) is not None
+    wechat.notify_task_status.assert_not_called()
+    feishu.notify_task_status.assert_not_called()
+    assert deliver_pending_terminal_notifications(cm, router=router) == 0
+    wechat.notify_task_status.assert_not_called()
+    feishu.notify_task_status.assert_not_called()
+
+
+def test_all_declared_success_settles(cm):
+    wechat = _make_channel("wechat")
+    feishu = _make_channel("feishu")
+    router = _router_with([wechat, feishu])
+    task_id = cm.create_task(
+        url="https://example.test/ok",
+        notify_targets={"wechat": WECHAT_HOOK, "feishu": FEISHU_HOOK},
+    )["task_id"]
+    cm.update_task_status(task_id, TaskStatus.PROCESSING)
+
+    assert finalize_terminal_status_and_notify(
+        task_id, TaskStatus.SUCCESS, cache_manager=cm, router=router,
+    ) is True
+    assert _outbox_notified_at(cm, task_id) is not None
+    wechat.notify_task_status.assert_called_once()
+    feishu.notify_task_status.assert_called_once()
+    assert _outbox_channel_sent(cm, task_id) == {"feishu": True, "wechat": True}
+
+
+def test_missing_declared_key_in_result_is_not_accepted():
+    assert _notification_accepted(
+        {"feishu": True},
+        declared_targets={"wechat": WECHAT_HOOK, "feishu": FEISHU_HOOK},
+    ) is False
+    assert _notification_accepted(
+        {},
+        declared_targets={"wechat": WECHAT_HOOK},
+    ) is False
+    assert _notification_accepted({}, declared_targets={}) is True

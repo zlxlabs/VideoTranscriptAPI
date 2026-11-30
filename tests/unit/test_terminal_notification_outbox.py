@@ -64,7 +64,7 @@ def _bind_declared_targets(monkeypatch):
 
 def _accepted_router():
     router = MagicMock()
-    router.notify_task_status.return_value = {"wechat": True}
+    router.notify_task_status.return_value = {"feishu": True}
     return router
 
 
@@ -713,7 +713,7 @@ class TestOutboxSchema:
             manager.close()
         assert columns == [
             "task_id", "status", "error_message", "created_at",
-            "completed_at", "notified_at", "attempts",
+            "completed_at", "notified_at", "attempts", "channel_sent",
         ]
 
 
@@ -854,7 +854,7 @@ class TestSerialDeliveryIsExclusive:
         def _gated_notify(*args, **kwargs):
             helper_in_router.set()
             assert release_helper.wait(5), "helper gate never released"
-            return {"wechat": True}
+            return {"feishu": True}
 
         router.notify_task_status.side_effect = _gated_notify
         helper_error = []

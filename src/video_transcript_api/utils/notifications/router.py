@@ -52,31 +52,51 @@ class NotificationRouter:
     def is_enabled(self) -> bool:
         return len(self.channels) > 0
 
-    def _tenant_targets(
+    def _deliver_declared(
         self,
-        webhooks: Optional[Dict[str, str]] = None,
-        channel_name: Optional[str] = None,
+        webhooks: Optional[Dict[str, str]],
+        channel_name: Optional[str],
         *,
         method_name: str,
         task_id: str = None,
-    ) -> List[NotificationChannel]:
-        """Channels this tenant call may use: those with a declared address.
+        send,
+    ) -> Dict[str, bool]:
+        """Send to every declared address; unassembled declared names are False.
 
-        A channel without an address in ``webhooks`` is skipped silently. When
-        NO declared channel has an address (zero-target task), one
-        NOTIFY_TARGET_MISSING line is logged and the caller gets no targets.
+        Zero declared addresses log NOTIFY_TARGET_MISSING and return {}. A
+        declared name with no assembled channel object logs
+        NOTIFY-TARGET-UNASSEMBLED and is an explicit failure, not an omission.
         """
-        declared = webhooks or {}
-        targets = [
-            ch for ch in self.channels
-            if declared.get(ch.name) and (channel_name is None or ch.name == channel_name)
-        ]
-        if not targets:
+        declared = {
+            name: address for name, address in (webhooks or {}).items() if address
+        }
+        if channel_name is not None:
+            address = declared.get(channel_name)
+            declared = {channel_name: address} if address else {}
+        if not declared:
             details = f"method={method_name}"
             if task_id is not None:
                 details += f" task_id={task_id}"
             logger.warning(f"NOTIFY_TARGET_MISSING {details}")
-        return targets
+            return {}
+        assembled = {ch.name: ch for ch in self.channels}
+        results: Dict[str, bool] = {}
+        for name, address in declared.items():
+            ch = assembled.get(name)
+            if ch is None:
+                extra = f" task_id={task_id}" if task_id is not None else ""
+                logger.error(
+                    f"NOTIFY-TARGET-UNASSEMBLED method={method_name} "
+                    f"channel={name}{extra}"
+                )
+                results[name] = False
+                continue
+            try:
+                results[name] = send(ch, address)
+            except Exception as e:
+                logger.error(f"[router] [{name}] {method_name} exception: {e}")
+                results[name] = False
+        return results
 
     def send_ops_alert(self, message: str) -> Dict[str, bool]:
         """Send an ops alert (ASR monitor, service health) to the global group
@@ -100,20 +120,14 @@ class NotificationRouter:
         webhooks: Dict[str, str] = None,
     ) -> Dict[str, bool]:
         """Send text only to channels declared in ``webhooks``."""
-        targets = self._tenant_targets(
-            webhooks, channel_name, method_name="send_text",
+        def _send(ch, address):
+            ok = ch.send_text(content, webhook=address)
+            logger.debug(f"[router] [{ch.name}] send_text: {ok}")
+            return ok
+
+        return self._deliver_declared(
+            webhooks, channel_name, method_name="send_text", send=_send,
         )
-        results = {}
-
-        for ch in targets:
-            try:
-                results[ch.name] = ch.send_text(content, webhook=webhooks[ch.name])
-                logger.debug(f"[router] [{ch.name}] send_text: {results[ch.name]}")
-            except Exception as e:
-                logger.error(f"[router] [{ch.name}] send_text exception: {e}")
-                results[ch.name] = False
-
-        return results
 
     def send_rich(
         self,
@@ -126,21 +140,15 @@ class NotificationRouter:
     ) -> Dict[str, bool]:
         """Send rich content only to channels declared in ``webhooks``."""
         task_id = _task_id if _task_id is not None else kwargs.get("task_id")
-        targets = self._tenant_targets(
-            webhooks, channel_name, method_name=_router_method, task_id=task_id,
+        return self._deliver_declared(
+            webhooks,
+            channel_name,
+            method_name=_router_method,
+            task_id=task_id,
+            send=lambda ch, address: ch.send_rich(
+                content, webhook=address, **kwargs
+            ),
         )
-        results = {}
-
-        for ch in targets:
-            try:
-                results[ch.name] = ch.send_rich(
-                    content, webhook=webhooks[ch.name], **kwargs
-                )
-            except Exception as e:
-                logger.error(f"[router] [{ch.name}] {_router_method} exception: {e}")
-                results[ch.name] = False
-
-        return results
 
     def notify_task_status(
         self,
@@ -151,24 +159,15 @@ class NotificationRouter:
         **kwargs,
     ) -> Dict[str, bool]:
         """Send task status only to channels declared in ``webhooks``."""
-        targets = self._tenant_targets(
+        return self._deliver_declared(
             webhooks,
             channel_name,
             method_name="notify_task_status",
             task_id=kwargs.get("task_id"),
+            send=lambda ch, address: ch.notify_task_status(
+                url=url, status=status, webhook=address, **kwargs
+            ),
         )
-        results = {}
-
-        for ch in targets:
-            try:
-                results[ch.name] = ch.notify_task_status(
-                    url=url, status=status, webhook=webhooks[ch.name], **kwargs
-                )
-            except Exception as e:
-                logger.error(f"[router] [{ch.name}] notify_task_status exception: {e}")
-                results[ch.name] = False
-
-        return results
 
     def send_long_text(
         self,

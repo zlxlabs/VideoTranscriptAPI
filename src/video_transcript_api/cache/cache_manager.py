@@ -497,7 +497,8 @@ class CacheManager:
                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                     completed_at TIMESTAMP,
                     notified_at TIMESTAMP,
-                    attempts INTEGER NOT NULL DEFAULT 0
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    channel_sent TEXT
                 )
             ''')
             cursor.execute(
@@ -624,6 +625,13 @@ class CacheManager:
                 if 'notify_targets' not in columns:
                     logger.info("Adding notify_targets field to task_status table")
                     cursor.execute("ALTER TABLE task_status ADD COLUMN notify_targets TEXT")
+
+                cursor.execute("PRAGMA table_info(task_terminal_notifications)")
+                tn_columns = [col[1] for col in cursor.fetchall()]
+                if "channel_sent" not in tn_columns:
+                    cursor.execute(
+                        "ALTER TABLE task_terminal_notifications ADD COLUMN channel_sent TEXT"
+                    )
 
                 if all(c in columns for c in ('calibration_status', 'summary_status', 'error_message')):
                     logger.debug("数据库结构正常，无需迁移")
@@ -3136,6 +3144,38 @@ class CacheManager:
                    SET notified_at = CURRENT_TIMESTAMP
                    WHERE task_id = ? AND notified_at IS NULL''',
                 (task_id,),
+            )
+
+    def get_terminal_channel_sent(self, task_id: str) -> Dict[str, bool]:
+        """Return channels already recorded True for this outbox row."""
+        with self._get_cursor() as cursor:
+            cursor.execute(
+                '''SELECT channel_sent FROM task_terminal_notifications
+                   WHERE task_id = ?''',
+                (task_id,),
+            )
+            row = cursor.fetchone()
+        if row is None or not row["channel_sent"]:
+            return {}
+        payload = json.loads(row["channel_sent"])
+        if not isinstance(payload, dict):
+            raise ValueError(f"channel_sent must be a JSON object for task {task_id}")
+        return {name: True for name, ok in payload.items() if ok is True}
+
+    def record_terminal_channel_sent(
+        self, task_id: str, channel_sent: Dict[str, bool],
+    ) -> None:
+        """Replace persisted True-channel map for a still-pending outbox row."""
+        payload = json.dumps(
+            {name: True for name, ok in channel_sent.items() if ok is True},
+            sort_keys=True,
+        )
+        with self._get_cursor() as cursor:
+            cursor.execute(
+                '''UPDATE task_terminal_notifications
+                   SET channel_sent = ?
+                   WHERE task_id = ? AND notified_at IS NULL''',
+                (payload, task_id),
             )
 
     def update_task_progress(self, task_id: str, progress: dict) -> bool:

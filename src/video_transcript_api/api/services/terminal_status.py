@@ -205,28 +205,27 @@ def deliver_terminal_notification(
         try:
             completion_body = _render_success_body(task, view_url, status)
             completion_receipt = _render_success_receipt(task, view_url, status)
-            result = _emit_status_notification(
-                display_url=display_url or "",
-                notify_status=notify_status,
-                error_for_notify=error_for_notify,
-                title=title,
-                author=author,
-                channel_name=channel_name,
-                webhooks=webhooks,
-                router=router,
-                notify_via=notify_via,
-                view_url=view_url,
-                task_id=task_id,
-                completion_body=completion_body,
-                completion_receipt=completion_receipt,
-            )
-            zero_target = isinstance(result, dict) and result == {}
-            if zero_target:
-                logger.info(
-                    f"NOTIFY_TARGET_SKIPPED task_id={task_id}: "
-                    "no declared notify target, outbox row processed"
+
+            def emit(remaining):
+                return _emit_status_notification(
+                    display_url=display_url or "",
+                    notify_status=notify_status,
+                    error_for_notify=error_for_notify,
+                    title=title,
+                    author=author,
+                    channel_name=channel_name,
+                    webhooks=remaining,
+                    router=router,
+                    notify_via=notify_via,
+                    view_url=view_url,
+                    task_id=task_id,
+                    completion_body=completion_body,
+                    completion_receipt=completion_receipt,
                 )
-            accepted = _notification_accepted(result, zero_target=zero_target)
+
+            accepted = _attempt_declared_delivery(
+                cache_manager, task_id, webhooks, emit,
+            )
         except Exception:
             logger.exception(
                 f"status notification failed (terminal already persisted): {task_id}"
@@ -330,17 +329,57 @@ def _render_success_body(task, view_url, status):
     )
 
 
-def _notification_accepted(result, *, zero_target: bool = False) -> bool:
+def _declared_target_names(declared_targets) -> list:
+    return [
+        name for name, address in (declared_targets or {}).items() if address
+    ]
+
+
+def _attempt_declared_delivery(cache_manager, task_id: str, declared_targets, emit) -> bool:
+    """Send remaining declared targets and decide whether to write notified_at.
+
+    Inline delivery and dispatcher replay both call this so a declared-but-
+    unassembled miss cannot be treated as a legal zero-target, and a later
+    replay does not re-push targets already recorded as True.
+    """
+    already = cache_manager.get_terminal_channel_sent(task_id)
+    remaining = {
+        name: address
+        for name, address in (declared_targets or {}).items()
+        if address and already.get(name) is not True
+    }
+    declared_names = set(_declared_target_names(declared_targets))
+    if remaining or not declared_names:
+        result = emit(remaining)
+        if isinstance(result, dict):
+            for name, ok in result.items():
+                if ok is True and name in declared_names:
+                    already[name] = True
+        else:
+            logger.warning(
+                f"terminal notification result rejected: "
+                f"type={type(result).__name__} value={result!r}"
+            )
+        cache_manager.record_terminal_channel_sent(task_id, already)
+    zero_target = not _declared_target_names(declared_targets)
+    if zero_target:
+        logger.info(
+            f"NOTIFY_TARGET_SKIPPED task_id={task_id}: "
+            "no declared notify target, outbox row processed"
+        )
+    return _notification_accepted(already, declared_targets=declared_targets)
+
+
+def _notification_accepted(result, *, declared_targets) -> bool:
     """Decide the outbox sent/skip disposition for a router result.
 
-    Returns True only when EVERY declared channel explicitly accepted the
-    enqueue (any single non-True value keeps the row pending for retry; the
-    retry re-sends to already-accepted channels, an accepted semantic).
-    Truthy objects or strings can represent queued or other intermediate
-    states; treating them as success would prevent the outbox from retrying
-    the row. A zero-target task (no declared channel had an address) is
-    permanently skipped, not retried (C1)."""
-    if zero_target:
+    Returns True only when EVERY persisted declared target is explicitly True
+    in ``result``. A declared name that is missing, False, or any non-True
+    value keeps the row pending. A zero-target task (no declared channel had
+    an address, including notify:none) is permanently skipped, not retried.
+    """
+    names = _declared_target_names(declared_targets)
+    if not names:
         return True
     if not isinstance(result, dict):
         logger.warning(
@@ -348,9 +387,7 @@ def _notification_accepted(result, *, zero_target: bool = False) -> bool:
             f"type={type(result).__name__} value={result!r}"
         )
         return False
-    if not result:
-        return False
-    return all(value is True for value in result.values())
+    return all(result.get(name) is True for name in names)
 
 
 DISPATCH_POLL_SECONDS = 0.5
@@ -431,25 +468,24 @@ def deliver_pending_terminal_notifications(
             try:
                 completion_body = _render_success_body(task, view_url, row["status"])
                 completion_receipt = _render_success_receipt(task, view_url, row["status"])
-                result = router.notify_task_status(
-                    url=task.get("url") or "",
-                    status=notify_status,
-                    error=error_for_notify,
-                    title=task.get("title"),
-                    author=task.get("author"),
-                    webhooks=webhooks,
-                    view_url=view_url,
-                    task_id=task_id,
-                    completion_body=completion_body,
-                    completion_receipt=completion_receipt,
-                )
-                zero_target = isinstance(result, dict) and result == {}
-                if zero_target:
-                    logger.info(
-                        f"NOTIFY_TARGET_SKIPPED task_id={task_id}: "
-                        "no declared notify target, outbox row processed"
+
+                def emit(remaining):
+                    return router.notify_task_status(
+                        url=task.get("url") or "",
+                        status=notify_status,
+                        error=error_for_notify,
+                        title=task.get("title"),
+                        author=task.get("author"),
+                        webhooks=remaining,
+                        view_url=view_url,
+                        task_id=task_id,
+                        completion_body=completion_body,
+                        completion_receipt=completion_receipt,
                     )
-                accepted = _notification_accepted(result, zero_target=zero_target)
+
+                accepted = _attempt_declared_delivery(
+                    cache_manager, task_id, webhooks, emit,
+                )
             except Exception:
                 logger.exception(
                     f"dispatcher status notification failed: {task_id}"
@@ -457,7 +493,7 @@ def deliver_pending_terminal_notifications(
             else:
                 if accepted:
                     cache_manager.mark_terminal_notification_sent(task_id)
-                    if not zero_target:
+                    if _declared_target_names(webhooks):
                         sent += 1
     _warn_repeatedly_failing_rows(cache_manager)
     return sent
