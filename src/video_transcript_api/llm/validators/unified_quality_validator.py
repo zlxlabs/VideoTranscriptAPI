@@ -5,6 +5,7 @@ from typing import Any, Dict, List, Optional, Union
 
 from ...utils.logging import setup_logger
 from ..core.llm_client import LLMClient
+from ..llm import LLMTruncatedError
 from ..prompts.unified_validation_prompts import (
     UNIFIED_VALIDATION_SYSTEM_PROMPT,
     build_unified_validation_user_prompt,
@@ -185,6 +186,8 @@ class UnifiedQualityValidator:
                 "structure_check": structure_check,
             }
 
+        except LLMTruncatedError:
+            raise
         except Exception as e:
             logger.error(f"Unified quality validation failed: {e}")
             return {

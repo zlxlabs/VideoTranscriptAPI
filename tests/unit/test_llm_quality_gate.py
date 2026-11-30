@@ -25,6 +25,9 @@ from video_transcript_api.llm.processors.speaker_aware_processor import (
     SpeakerAwareProcessor,
 )
 from video_transcript_api.llm.processors.summary_processor import SummaryProcessor
+from video_transcript_api.llm.validators.unified_quality_validator import (
+    UnifiedQualityValidator,
+)
 from video_transcript_api.utils.llm_status import (
     CalibrationStatus,
     ChaptersStatus,
@@ -38,7 +41,10 @@ _LONG_TURN = "这是一段足够长的口播原文，校对应当保留主体内
 _TRUNC = LLMTruncatedError("LLM-TRUNCATED: finish_reason=length")
 
 
-def _chat_body(content: str, finish_reason: str) -> dict:
+def _chat_body(content: str, finish_reason: str, *, refusal: str | None = None) -> dict:
+    message = {"role": "assistant", "content": content}
+    if refusal is not None:
+        message["refusal"] = refusal
     return {
         "id": "chatcmpl-quality-gate",
         "object": "chat.completion",
@@ -46,7 +52,7 @@ def _chat_body(content: str, finish_reason: str) -> dict:
         "model": "test-model",
         "choices": [{
             "index": 0,
-            "message": {"role": "assistant", "content": content},
+            "message": message,
             "finish_reason": finish_reason,
         }],
         "usage": {"prompt_tokens": 16, "completion_tokens": 48, "total_tokens": 64},
@@ -70,18 +76,15 @@ def _install_http(bodies: list[dict]) -> list[httpx.Request]:
     return captured
 
 
-@pytest.fixture
-def llm_http():
+def _llm_http_config(**llm_extra):
     from video_transcript_api.llm import llm as llm_mod
     saved = (llm_mod._default_config, llm_mod._sync_client)
-    set_default_config({
-        "llm": {
-            "api_key": "test-key",
-            "base_url": "https://api.test.invalid/v1",
-            "max_retries": 0,
-            "text_output": {"max_retries": 0},
-        }
-    })
+    llm_cfg = {
+        "api_key": "test-key",
+        "base_url": "https://api.test.invalid/v1",
+        **llm_extra,
+    }
+    set_default_config({"llm": llm_cfg})
     try:
         yield
     finally:
@@ -89,6 +92,18 @@ def llm_http():
         if current is not None and current is not saved[1]:
             current.close()
         llm_mod._default_config, llm_mod._sync_client = saved
+
+
+@pytest.fixture
+def llm_http():
+    yield from _llm_http_config(max_retries=0, text_output={"max_retries": 0})
+
+
+@pytest.fixture
+def llm_http_default_retries():
+    yield from _llm_http_config(
+        content_fallbacks={"deepseek-v4-pro": ["deepseek-v4-flash"]},
+    )
 
 
 def _summary_processor() -> SummaryProcessor:
@@ -268,12 +283,45 @@ def test_one_chinese_chapter_fails_english():
 
 def test_chinese_title_with_english_proper_noun_passes():
     raw = [
-        {"title": "FastAPI 中间件", "gist": "本章介绍 FastAPI 请求处理链路与中间件注册方式。", "start_seg": 0},
+        {"title": "FastAPI 缓存", "gist": "本章介绍 FastAPI 请求处理链路与中间件注册方式。", "start_seg": 0},
         {"title": "部署与观测", "gist": "说明生产环境的日志、指标与告警配置。", "start_seg": 1},
     ]
     normalized, error = _validate_and_normalize_start_segs(raw, [0, 1], expected_language="zh")
     assert error is None
-    assert normalized[0]["title"] == "FastAPI 中间件"
+    assert normalized[0]["title"] == "FastAPI 缓存"
+
+
+def test_english_gist_with_one_cjk_term_fails_zh():
+    raw = [
+        {
+            "title": "部署与观测",
+            "gist": "This chapter covers the 缓存 layer for production traffic.",
+            "start_seg": 0,
+        },
+        {"title": "方案设计", "gist": "本章说明实施方案与阶段安排。", "start_seg": 1},
+    ]
+    normalized, error = _validate_and_normalize_start_segs(raw, [0, 1], expected_language="zh")
+    assert normalized is None
+    assert CHAPTERS_LANGUAGE_MISMATCH in error
+    assert "field=gist" in error
+
+
+def test_only_gist_language_mismatch_fails_en():
+    raw = [
+        {
+            "title": "Project goals",
+            "gist": "本章节介绍项目启动的背景，并说明团队希望解决的核心问题。",
+            "start_seg": 0,
+        },
+        {
+            "title": "Implementation plan",
+            "gist": "This chapter describes the proposed approach and next steps.",
+            "start_seg": 1,
+        },
+    ]
+    normalized, error = _validate_and_normalize_start_segs(raw, [0, 1], expected_language="en")
+    assert normalized is None
+    assert "field=gist" in error
 
 
 def test_chapters_truncated_is_not_generated():
@@ -334,3 +382,176 @@ def test_notes_truncated_is_not_generated():
         )
     assert result.status is NotesStatus.FAILED
     assert "LLM-TRUNCATED" in (result.error or "")
+
+
+_CORR_JSON = json.dumps(
+    {"corrections": [{"id": 0, "text": _LONG_TURN}, {"id": 1, "text": _LONG_TURN}]},
+    ensure_ascii=False,
+)
+_LENGTH_BODIES = [_chat_body(_CORR_JSON, "length")] * 3
+
+
+def _http_speaker(*, validate: bool = False) -> SpeakerAwareProcessor:
+    client = LLMClient(api_key="test-key", base_url="https://api.test.invalid/v1")
+    weights = {
+        "accuracy": 0.4, "completeness": 0.3, "fluency": 0.2, "format": 0.1,
+    }
+    validator = UnifiedQualityValidator(
+        llm_client=client,
+        model="test-model",
+        reasoning_effort=None,
+        score_weights=weights,
+        overall_score_threshold=8.0,
+        minimum_single_score=7.0,
+    )
+    config = LLMConfig(
+        api_key="test-key",
+        base_url="https://api.test.invalid/v1",
+        calibrate_model="test-model",
+        summary_model="test-model",
+        calibration_concurrent_limit=1,
+        structured_fallback_strategy="original",
+        structured_validation_enabled=validate,
+    )
+    return SpeakerAwareProcessor(
+        config=config,
+        llm_client=client,
+        key_info_extractor=MagicMock(),
+        speaker_inferencer=MagicMock(),
+        quality_validator=validator,
+    )
+
+
+def _http_calibrate(processor: SpeakerAwareProcessor):
+    chunk = [_dialog(_LONG_TURN), _dialog(_LONG_TURN)]
+    return processor._calibrate_chunks(
+        chunks=[chunk],
+        original_chunks=[chunk],
+        key_info=KeyInfo(
+            names=[], places=[], technical_terms=[], brands=[],
+            abbreviations=[], foreign_terms=[], other_entities=[],
+        ),
+        speaker_mapping={"A": "Alice"},
+        title="t",
+        description="",
+        selected_models={
+            "calibrate_model": processor.config.calibrate_model,
+            "calibrate_reasoning_effort": None,
+        },
+        language="zh",
+    )[1]
+
+
+def test_calibration_length_does_not_replay(llm_http_default_retries):
+    captured = _install_http(list(_LENGTH_BODIES))
+    stats = _http_calibrate(_http_speaker())
+    assert len(captured) == 1
+    assert stats["failed_count"] == 1
+    assert stats["calibration_status"] is not CalibrationStatus.FULL
+
+
+def test_validation_length_does_not_replay(llm_http_default_retries):
+    captured = _install_http([
+        _chat_body(_CORR_JSON, "stop"),
+        _chat_body(_CORR_JSON, "length"),
+        _chat_body(_CORR_JSON, "length"),
+        _chat_body(_CORR_JSON, "length"),
+    ])
+    stats = _http_calibrate(_http_speaker(validate=True))
+    assert len(captured) == 2
+    assert captured[0].content != captured[1].content
+    assert stats["calibration_status"] is not CalibrationStatus.FULL
+
+
+def test_length_plus_text_refusal_raises_once(llm_http_default_retries):
+    captured = _install_http([
+        _chat_body("I cannot assist with this request.", "length"),
+        _chat_body(_LONG_ZH, "stop"),
+    ])
+    with pytest.raises(LLMTruncatedError, match="LLM-TRUNCATED"):
+        call_llm_api(
+            model="deepseek-v4-pro",
+            prompt="p",
+            system_prompt="s",
+            task_type="summary",
+        )
+    assert len(captured) == 1
+
+
+def test_length_plus_message_refusal_raises_once(llm_http_default_retries):
+    captured = _install_http([
+        _chat_body("", "length", refusal="I cannot assist with this request."),
+        _chat_body(_LONG_ZH, "stop"),
+    ])
+    with pytest.raises(LLMTruncatedError, match="LLM-TRUNCATED"):
+        call_llm_api(
+            model="deepseek-v4-pro",
+            prompt="p",
+            system_prompt="s",
+            task_type="summary",
+        )
+    assert len(captured) == 1
+
+
+def _zh_chapters_processor():
+    client = Mock()
+    processor = ChaptersProcessor(
+        client,
+        LLMConfig(
+            api_key="test-key",
+            base_url="https://api.test.invalid/v1",
+            calibrate_model="test-model",
+            summary_model="test-model",
+            chapters_model="test-model",
+            min_chapters_threshold=1,
+        ),
+    )
+    return processor, client
+
+
+def _zh_segments():
+    return [
+        {"text": "分段一内容足够长用于生成章节。", "start_time": 0, "end_time": 120},
+        {"text": "分段二内容足够长用于生成章节。", "start_time": 120, "end_time": 240},
+    ]
+
+
+def test_chapters_processor_zh_mixed_fails():
+    processor, client = _zh_chapters_processor()
+    client.call.return_value = Mock(structured_output={"chapters": [
+        {"title": "FastAPI 缓存", "gist": "本章介绍 FastAPI 请求处理链路。", "start_seg": 0},
+        {
+            "title": "Project goals",
+            "gist": "This chapter explains the project goals in English.",
+            "start_seg": 1,
+        },
+    ]})
+    result = processor.process(_zh_segments(), title="视频")
+    assert result.status is ChaptersStatus.FAILED
+    assert CHAPTERS_LANGUAGE_MISMATCH in (result.error or "")
+
+
+def test_chapters_processor_zh_fastapi_cache_title_passes():
+    processor, client = _zh_chapters_processor()
+    client.call.return_value = Mock(structured_output={"chapters": [
+        {"title": "FastAPI 缓存", "gist": "本章介绍 FastAPI 请求处理链路。", "start_seg": 0},
+        {"title": "部署与观测", "gist": "说明生产环境的日志、指标与告警配置。", "start_seg": 1},
+    ]})
+    result = processor.process(_zh_segments(), title="视频")
+    assert result.status is ChaptersStatus.GENERATED
+    assert result.chapters[0].title == "FastAPI 缓存"
+
+
+def test_chapters_processor_zh_gist_only_mismatch_fails():
+    processor, client = _zh_chapters_processor()
+    client.call.return_value = Mock(structured_output={"chapters": [
+        {
+            "title": "项目背景",
+            "gist": "This chapter explains the project goals in English.",
+            "start_seg": 0,
+        },
+        {"title": "方案设计", "gist": "本章说明实施方案与阶段安排。", "start_seg": 1},
+    ]})
+    result = processor.process(_zh_segments(), title="视频")
+    assert result.status is ChaptersStatus.FAILED
+    assert "field=gist" in (result.error or "")

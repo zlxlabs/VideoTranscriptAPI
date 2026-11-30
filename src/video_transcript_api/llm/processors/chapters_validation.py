@@ -20,14 +20,20 @@ def _contains_cjk(text: str) -> bool:
     return any("\u4e00" <= char <= "\u9fff" for char in text)
 
 
-def _field_matches_expected_language(text: str, expected_language: str) -> bool:
-    """Match one title/gist against the requested chapter language."""
+def _field_matches_expected_language(
+    text: str, expected_language: str, *, field: str
+) -> bool:
+    """Match one title/gist; only short zh titles may embed Latin proper nouns."""
     detected = detect_language(text)
     if detected == expected_language:
         return True
-    # Short Chinese titles that embed Latin proper nouns can fall below the
-    # detector's CJK-ratio threshold; any CJK still counts as Chinese.
-    if expected_language == "zh" and _contains_cjk(text):
+    # "FastAPI 缓存" falls below the detector CJK-ratio threshold.
+    if (
+        expected_language == "zh"
+        and field == "title"
+        and len(text) <= 16
+        and _contains_cjk(text)
+    ):
         return True
     return False
 
@@ -168,7 +174,9 @@ def _validate_and_normalize_start_segs(
         for idx, chapter in enumerate(deduped):
             for field in ("title", "gist"):
                 text = chapter[field]
-                if _field_matches_expected_language(text, expected_language):
+                if _field_matches_expected_language(
+                    text, expected_language, field=field
+                ):
                     continue
                 detected_language = detect_language(text)
                 error = (

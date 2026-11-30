@@ -59,8 +59,7 @@ _sync_client: Optional[SyncLLMClient] = None
 # 默认 API 请求超时（秒）
 DEFAULT_LLM_TIMEOUT = 180
 
-# Defined here so set_default_config() can wrap the client before LLMCallError
-# is declared below. The runtime class is installed after the exception exists.
+# Guard helpers sit above LLMTruncatedError; the class exists before any call.
 _LLM_TRUNCATED_MESSAGE = "LLM-TRUNCATED: finish_reason=length"
 
 
@@ -87,14 +86,15 @@ def _raise_if_finish_reason_length(data: Any) -> None:
 
 
 def _install_length_truncation_guard(client: SyncLLMClient) -> None:
-    """Reject finish_reason=length at the HTTP JSON parse entry, after HTTP retries."""
-    original = client._extract_result
+    """Reject finish_reason=length after HTTP retries, before refusal routing."""
+    original = client._single_chat
 
-    def _guarded_extract(data: Dict[str, Any], **kwargs: Any):
+    def _guarded_single_chat(*args: Any, **kwargs: Any):
+        data, latency_ms = original(*args, **kwargs)
         _raise_if_finish_reason_length(data)
-        return original(data, **kwargs)
+        return data, latency_ms
 
-    client._extract_result = _guarded_extract  # type: ignore[method-assign]
+    client._single_chat = _guarded_single_chat  # type: ignore[method-assign]
 
 
 def _build_sensitive_detector(config: Dict[str, Any]):

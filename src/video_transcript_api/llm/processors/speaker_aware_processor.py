@@ -11,6 +11,7 @@ from ...utils.logging import setup_logger
 from ...utils.llm_status import CalibrationStatus, derive_calibration_status
 from ..core.config import LLMConfig
 from ..core.llm_client import LLMClient
+from ..llm import LLMTruncatedError
 from ..core.contradiction_scanner import ContradictionScanner
 from ..core.key_info_extractor import KeyInfoExtractor, KeyInfo
 from ..core.speaker_inferencer import SpeakerInferencer
@@ -36,7 +37,6 @@ logger = setup_logger(__name__)
 # filler like "嗯那个对对" → "对" is not treated as a content drop.
 _MIN_RETENTION_SEGMENT_CHARS = 12
 _MIN_BODY_RETENTION_RATIO = 0.5
-
 
 class SpeakerAwareProcessor:
     """有说话人文本处理器"""
@@ -975,7 +975,7 @@ class SpeakerAwareProcessor:
                     return
 
                 except Exception as e:
-                    if attempt < max_attempts - 1:
+                    if not isinstance(e, LLMTruncatedError) and attempt < max_attempts - 1:
                         logger.warning(
                             f"Chunk {index + 1} calibration failed: {e}, "
                             f"retrying ({attempt + 1}/{max_attempts - 1})"
