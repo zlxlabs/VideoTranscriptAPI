@@ -185,10 +185,13 @@ class FunASRSpeakerClient:
 
     async def _supports_terms(self, ws_capabilities, deadline):
         """Fail closed unless HTTP and this WebSocket connection agree."""
-        try:
+        async def fetch():
             async with httpx.AsyncClient(follow_redirects=True) as client:
-                url = self._capabilities_url(self.server_url)
-                response = await self._wait_within(lambda: client.get(url), deadline, "terms", 5)
+                self._remaining(deadline, "terms")
+                return await client.get(self._capabilities_url(self.server_url))
+
+        try:
+            response = await self._wait_within(fetch, deadline, "terms", 5)
             response.raise_for_status()
         except FunASRTimeout:
             raise
