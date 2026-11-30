@@ -141,9 +141,9 @@ class _FileBackedCacheManager:
 
 
 CHAPTER_OUTLINE = [
-    {"title": "Opening", "gist": "intro", "start_seg": 0},
-    {"title": "Middle", "gist": "core", "start_seg": 5},
-    {"title": "Closing", "gist": "outro", "start_seg": 10},
+    {"title": "开场引言", "gist": "引入", "start_seg": 0},
+    {"title": "中间展开", "gist": "核心", "start_seg": 5},
+    {"title": "收尾总结", "gist": "结尾", "start_seg": 10},
 ]
 
 

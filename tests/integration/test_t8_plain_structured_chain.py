@@ -156,8 +156,8 @@ def _install_llm_double(coordinator, seen_task_types):
                 text="",
                 structured_output={
                     "chapters": [
-                        {"title": "Opening", "gist": "first part", "start_seg": indices[0]},
-                        {"title": "Deep dive", "gist": "second part", "start_seg": indices[-1]},
+                        {"title": "开场引言", "gist": "第一部分内容", "start_seg": indices[0]},
+                        {"title": "深入讨论", "gist": "第二部分内容", "start_seg": indices[-1]},
                     ]
                 },
             )
