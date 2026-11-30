@@ -34,7 +34,8 @@ from ..context import (
     get_temp_manager,
     get_user_manager,
     lazy_resource,
-    run_with_runtime,
+    publish_inflight_result,
+    run_inflight_with_runtime,
 )
 from ...downloaders import create_downloader
 from ...errors import (
@@ -623,8 +624,8 @@ async def process_task_queue():
                         )
 
                 future = executor.submit(
-                    run_with_runtime,
-                    runtime,
+                    run_inflight_with_runtime,
+                    runtime, "transcription", task_id,
                     run_and_finalize,
                 )
                 runtime.track_future(future, task_id=task_id)
@@ -1922,8 +1923,7 @@ def process_transcription(
                         )
 
                         _finalize_presentation_fields()
-                        # 保存到缓存
-                        cache_result = cache_manager.save_cache(
+                        cache_result = publish_inflight_result(cache_manager, task_id, cache_manager.save_cache,
                             platform=platform,
                             url=url,
                             media_id=media_id,
@@ -2037,7 +2037,7 @@ def process_transcription(
                                 transcription_data = funasr_result["transcription_result"]
 
                                 _finalize_presentation_fields()
-                                cache_result = cache_manager.save_cache(
+                                cache_result = publish_inflight_result(cache_manager, task_id, cache_manager.save_cache,
                                     platform=platform,
                                     url=url,
                                     media_id=media_id,
@@ -2077,7 +2077,7 @@ def process_transcription(
                                 # *_funasr.json 读入 funasr_json_data，接通
                                 # extra_json_data 落盘为 transcript_capswriter.json
                                 _finalize_presentation_fields()
-                                cache_result = cache_manager.save_cache(
+                                cache_result = publish_inflight_result(cache_manager, task_id, cache_manager.save_cache,
                                     platform=platform,
                                     url=url,
                                     media_id=media_id,
@@ -2250,7 +2250,7 @@ def process_transcription(
 
                 _finalize_presentation_fields()
                 # 使用新的缓存系统保存平台字幕（有 segments 则写侧车 JSON）
-                cache_result = cache_manager.save_cache(
+                cache_result = publish_inflight_result(cache_manager, task_id, cache_manager.save_cache,
                     platform=platform,
                     url=url,
                     media_id=video_id,
@@ -2482,7 +2482,7 @@ def process_transcription(
 
                                 _finalize_presentation_fields()
                                 # 使用新缓存系统保存
-                                cache_result = cache_manager.save_cache(
+                                cache_result = publish_inflight_result(cache_manager, task_id, cache_manager.save_cache,
                                     platform=platform,
                                     url=url,
                                     media_id=media_id,
@@ -2538,7 +2538,7 @@ def process_transcription(
                                 # CapsWriter timeline：接通 funasr_json_data 落盘
                                 # 为 transcript_capswriter.json（缺省时 None 诚实降级）
                                 _finalize_presentation_fields()
-                                cache_result = cache_manager.save_cache(
+                                cache_result = publish_inflight_result(cache_manager, task_id, cache_manager.save_cache,
                                     platform=platform,
                                     url=url,
                                     media_id=media_id,

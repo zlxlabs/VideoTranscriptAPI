@@ -1,6 +1,7 @@
 """无说话人文本处理器"""
 
 import contextvars
+from contextlib import nullcontext
 from typing import Dict, List, Optional
 from concurrent.futures import ThreadPoolExecutor
 import concurrent.futures
@@ -58,6 +59,7 @@ class PlainTextProcessor:
         media_id: str = "",
         selected_models: Optional[Dict] = None,
         skip_calibration: bool = False,
+        publication_guard=nullcontext,
     ) -> Dict:
         """处理无说话人文本
 
@@ -115,6 +117,7 @@ class PlainTextProcessor:
             description=description,
             platform=platform,
             media_id=media_id,
+            publication_guard=publication_guard,
         )
 
         # 步骤2: 分段

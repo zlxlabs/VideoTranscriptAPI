@@ -1354,7 +1354,7 @@ def test_llm_pump_gate_bounds_sustained_backlog_and_chains_backpressure_to_trans
     # own thread do NOT propagate to a plain threading.Thread, so the target
     # itself must bind the runtime from inside the new thread.
     pump_thread = threading.Thread(
-        target=llm_ops.run_with_runtime, args=(runtime, llm_ops.process_llm_queue),
+        target=context_module.run_with_runtime, args=(runtime, llm_ops.process_llm_queue),
     )
     pump_thread.start()
 

@@ -1001,6 +1001,7 @@ def test_dispatcher_uses_real_transcriber_then_cleans_owned_media_before_llm(
         inflight_registry=SimpleNamespace(
             release=lambda *_args: None,
             register_internal=lambda *_args: None,
+            mark_started=lambda *_args: None,
         ),
         reserve_upload_temp=lambda _task, size, budget, _dir: (
             reservations.append(size) or size <= budget

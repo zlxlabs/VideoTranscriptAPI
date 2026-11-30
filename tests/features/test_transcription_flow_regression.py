@@ -1105,6 +1105,7 @@ class TestLlmHandoffRegistersBeforePut:
     ):
         """Platform-subtitle branch (transcription.py's fourth site)."""
         cache_manager = DummyCacheManager(cache_data=None)
+        cache_manager.tasks["task_subtitle_handoff"] = {"status": transcription.TaskStatus.PROCESSING}
         monkeypatch.setattr(transcription, "cache_manager", cache_manager)
         downloader = YoutubeDownloader(subtitle="subtitle text")
         monkeypatch.setattr(transcription, "create_downloader", lambda url: downloader)
@@ -1129,6 +1130,7 @@ class TestLlmHandoffRegistersBeforePut:
         """Actual download+transcribe branch (transcription.py's fifth,
         last site)."""
         cache_manager = DummyCacheManager(cache_data=None)
+        cache_manager.tasks["task_download_handoff"] = {"status": transcription.TaskStatus.PROCESSING}
         monkeypatch.setattr(transcription, "cache_manager", cache_manager)
         downloader = YoutubeDownloader(
             subtitle=None, download_url="http://example.com/audio.mp3", filename="audio.mp3"

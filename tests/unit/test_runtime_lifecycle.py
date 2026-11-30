@@ -514,7 +514,8 @@ def test_worker_runtime_binding_is_scoped_to_its_owner(tmp_path):
     assert set(observed) == {runtime_one, runtime_two}
 
 
-def test_task_queue_tolerates_null_webhooks_and_does_not_forward(monkeypatch):
+def test_task_queue_tolerates_null_webhooks_and_does_not_forward(monkeypatch, tmp_path):
+    from video_transcript_api.api.context import RuntimeContext
     from video_transcript_api.api.services import transcription
 
     observed = []
@@ -524,9 +525,7 @@ def test_task_queue_tolerates_null_webhooks_and_does_not_forward(monkeypatch):
         def update_task_status(self, *args, **kwargs):
             pass
 
-    class Runtime:
-        def track_future(self, future):
-            pass
+    runtime = RuntimeContext(_minimal_config(tmp_path))
 
     class ImmediateExecutor:
         def submit(self, function, *args):
@@ -540,7 +539,7 @@ def test_task_queue_tolerates_null_webhooks_and_does_not_forward(monkeypatch):
     monkeypatch.setattr(transcription, "task_queue", work_queue)
     monkeypatch.setattr(transcription, "cache_manager", Cache())
     monkeypatch.setattr(transcription, "executor", ImmediateExecutor())
-    monkeypatch.setattr(transcription, "get_runtime", lambda: Runtime())
+    monkeypatch.setattr(transcription, "get_runtime", lambda: runtime)
     monkeypatch.setattr(
         transcription,
         "process_transcription",
@@ -563,8 +562,9 @@ def test_task_queue_tolerates_null_webhooks_and_does_not_forward(monkeypatch):
     assert observed == [False]
 
 
-def test_task_queue_forwards_api_preparsed_url_without_reparsing(monkeypatch):
+def test_task_queue_forwards_api_preparsed_url_without_reparsing(monkeypatch, tmp_path):
     """The worker passes the API's canonical URL fact to transcription."""
+    from video_transcript_api.api.context import RuntimeContext
     from video_transcript_api.api.services import transcription
     from video_transcript_api.utils.url_parser import ParsedURL
 
@@ -582,9 +582,7 @@ def test_task_queue_forwards_api_preparsed_url_without_reparsing(monkeypatch):
         def update_task_status(self, *args, **kwargs):
             pass
 
-    class Runtime:
-        def track_future(self, *args, **kwargs):
-            pass
+    runtime = RuntimeContext(_minimal_config(tmp_path))
 
     class ImmediateExecutor:
         def submit(self, function, *args):
@@ -598,7 +596,7 @@ def test_task_queue_forwards_api_preparsed_url_without_reparsing(monkeypatch):
     monkeypatch.setattr(transcription, "task_queue", work_queue)
     monkeypatch.setattr(transcription, "cache_manager", Cache())
     monkeypatch.setattr(transcription, "executor", ImmediateExecutor())
-    monkeypatch.setattr(transcription, "get_runtime", lambda: Runtime())
+    monkeypatch.setattr(transcription, "get_runtime", lambda: runtime)
     monkeypatch.setattr(
         transcription,
         "process_transcription",

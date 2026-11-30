@@ -1,5 +1,6 @@
 """关键信息提取器"""
 
+from contextlib import nullcontext
 from typing import Dict, List, Optional
 from dataclasses import dataclass
 
@@ -106,6 +107,7 @@ class KeyInfoExtractor:
         description: str = "",
         platform: str = "",
         media_id: str = "",
+        publication_guard=nullcontext,
     ) -> KeyInfo:
         """提取关键信息
 
@@ -144,13 +146,6 @@ class KeyInfoExtractor:
             # 解析结果
             key_info = KeyInfo.from_dict(result.structured_output)
 
-            # 缓存结果
-            if self.cache_manager and platform and media_id:
-                self.cache_manager.save_key_info(
-                    platform, media_id, key_info.to_dict()
-                )
-                logger.info(f"Key_info cached: {platform}/{media_id}")
-
             logger.info(
                 f"Key_info extraction completed: "
                 f"{len(key_info.names)} names, "
@@ -168,9 +163,13 @@ class KeyInfoExtractor:
             logger.debug(f"[KEY_INFO]   Foreign terms: {key_info.foreign_terms}")
             logger.debug(f"[KEY_INFO]   Other entities: {key_info.other_entities}")
 
-            return key_info
-
         except Exception as e:
             logger.error(f"Key_info extraction failed: {e}")
             # 返回空的关键信息
             return KeyInfo([], [], [], [], [], [], [])
+
+        if self.cache_manager and platform and media_id:
+            with publication_guard():
+                self.cache_manager.save_key_info(platform, media_id, key_info.to_dict())
+            logger.info(f"Key_info cached: {platform}/{media_id}")
+        return key_info
