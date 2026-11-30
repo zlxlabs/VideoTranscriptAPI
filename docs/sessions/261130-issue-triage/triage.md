@@ -248,3 +248,23 @@ F2 dry-run 两次报 `scope_conflict_active_dispatch`：在途 A2（dlg-20261130
 ### 摩擦：在途卡宽 Scope-Globs 迫使后续卡改放测试位置
 
 A2 卡写了 `tests/unit/** tests/integration/**`，在途期间任何并行卡只要动这两个目录都会被 `scope_conflict_active_dispatch` 拒派。F2 只能把回归测试放到 `tests/features/`，并把需要改 `tests/unit/` 的死代码项移到 E。教训：实现卡的测试 glob 写到具体文件或子目录，不要整目录占用。
+
+### 进度（12-01 00:4x）：全部卡合并
+
+- E #374：完整门禁主审（run 46456462356）拒合，blocker `test_integrity.removed_wechat_status_emoji_coverage`：删 WeChat 死方法时连带删掉了生产仍在用的状态表情映射断言。codex-pi-sol 续修第 1 轮（dlg-20261130-161252-c5e7f3）把 17 条映射改挂共享函数 `channel._get_status_emoji`，并补走 WeChat `notify_task_status` 真实入口的断言；本地三目录 4626 通过。门禁全绿后合并（cddb37eca30f73ea137912ec1692244b157e3f5b），主干 quality-main 46464531468、deploy 46464532028 均 success。卡累计 263 行超硬预算 200，超出部分为主审要求恢复的测试覆盖，主脑接受。
+- 关闭 issue（附修复 PR）：#340 #345（#354）、#341（#355）、#351（#363）、#347（#360）、#348（#358）、#350（#367）、#346（#371）；父单 #342 #343 #344 #337。#349（#372）、#338（#374）由 Fixes 自动关闭。
+- #337 CE-3 关闭前只读核对生产 n305：单容器 video-transcript-api，容器内仅 `uv run` 外壳 + 1 个 `main.py --start` 进程，无多 worker。
+
+### 本轮新开、未修（跟进项）
+
+| issue | 内容 | 来源 |
+|---|---|---|
+| #353 | 说话人映射 speaker_mapping.json 写入未绑定缓存代次 | A1 范围申请 seq2 拒绝后另建 |
+| #366 | 长对话拆分丢失句间空白 | C2 终审 |
+| #368 | FunASR 术语探测读 NETRC；py3.11 wait_for 吞取消 | D2 复审 |
+| #370 | get_task_by_id 把读失败和缺行混为 None | G 终审 |
+| #373 | test_funasr_deadline 大文件写入计时断言偶发超时 | A2 合并后主干 quality-main 46444978893 attempt 1 |
+
+### 摩擦：门禁主审与卡面「删死代码」口径不一致
+
+卡面要求「删死方法及只为它写的对比断言」，执行器把整组映射用例一起删了；主审判为测试完整性 blocker。教训：删死代码的卡要写明「被删方法的测试若描述的是仍在用的行为，改挂到现存实现，不得删减断言条目」。
