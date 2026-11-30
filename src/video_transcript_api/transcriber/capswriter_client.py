@@ -30,12 +30,15 @@ from ..utils.text_split import split_oversized_text
 from .segments import interpolate_segment_times, parse_time_to_seconds
 
 
+DEFAULT_SERVER_PORT = 6016
+
+
 class Config:
     """配置类"""
 
     # 默认配置
     server_addr = "localhost"
-    server_port = 6006
+    server_port = DEFAULT_SERVER_PORT
     file_seg_duration = 25
     file_seg_overlap = 2
     enable_hot_words = True
@@ -53,7 +56,7 @@ class Config:
             capswriter_config = config.get("capswriter", {})
 
             # 解析服务器URL
-            server_url = capswriter_config.get("server_url", "ws://localhost:6006")
+            server_url = capswriter_config.get("server_url", "ws://localhost")
             if server_url.startswith("ws://"):
                 server_url = server_url[5:]
             if ":" in server_url:
@@ -61,7 +64,7 @@ class Config:
                 cls.server_port = int(port_str)
             else:
                 cls.server_addr = server_url
-                cls.server_port = 6006
+                cls.server_port = DEFAULT_SERVER_PORT
 
             # 其他配置
             cls.file_seg_duration = capswriter_config.get("file_seg_duration", 25)

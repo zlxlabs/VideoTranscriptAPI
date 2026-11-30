@@ -471,7 +471,36 @@ class TestRouterIsEnabled:
 
 
 class TestStatusEmojiMatchesLayeredCopy:
-    """New intermediate copy must not fall through to the default emoji."""
+    """Shared status mappings and the emoji sent in layered notifications."""
+
+    @pytest.mark.parametrize(
+        ("status", "error", "expected"),
+        [
+            pytest.param("processing", "timeout", "❌", id="explicit-error"),
+            pytest.param("任务失败", None, "❌", id="task-failed"),
+            pytest.param("处理异常", None, "❌", id="exception-before-processing"),
+            pytest.param("发生错误", None, "❌", id="status-error"),
+            pytest.param("正在下载", None, "⬇️", id="downloading"),
+            pytest.param("下载完成", None, "✅", id="download-complete"),
+            pytest.param("下载中", None, "📥", id="download-in-progress"),
+            pytest.param("正在转录", None, "🎤", id="transcribing"),
+            pytest.param("转录完成", None, "✅", id="transcription-complete"),
+            pytest.param("转录中", None, "📝", id="transcription-in-progress"),
+            pytest.param("任务完成", None, "✅", id="task-complete"),
+            pytest.param("成功", None, "✅", id="success"),
+            pytest.param("开始处理", None, "🔄", id="processing"),
+            pytest.param("等待队列", None, "⏳", id="queued"),
+            pytest.param("缓存命中", None, "💾", id="cache-hit"),
+            pytest.param("平台字幕", None, "📄", id="platform-subtitles"),
+            pytest.param("unknown state", None, "🔄", id="unknown"),
+        ],
+    )
+    def test_shared_status_emoji_mapping(self, status, error, expected):
+        from src.video_transcript_api.utils.notifications.channel import (
+            _get_status_emoji,
+        )
+
+        assert _get_status_emoji(status, error) == expected
 
     def test_in_progress_transcription_copy_is_not_default_emoji(self):
         from src.video_transcript_api.utils.notifications.channel import (
@@ -483,7 +512,12 @@ class TestStatusEmojiMatchesLayeredCopy:
         default = _get_status_emoji("unknown state")
         assert _get_status_emoji(intermediate) == "✅"
         assert _get_status_emoji(intermediate) != default
-        wechat_emoji = WechatNotifier._get_status_emoji(None, intermediate)
+
+        notifier = WechatNotifier.__new__(WechatNotifier)
+        notifier.send_text = MagicMock(return_value=True)
+        assert notifier.notify_task_status("https://example.test/video", intermediate)
+        message = notifier.send_text.call_args.args[0]
+        wechat_emoji = message.split(" ", 1)[0]
         assert wechat_emoji == "✅"
         assert wechat_emoji != default
 
