@@ -227,7 +227,7 @@ class TestWallclockReconcileSqlite:
             task_id = _calibrating(cm, "https://example.com/v1")
             dialogs = [{"speaker": "Speaker1", "text": "I'm Alice.", "start_time": 0.0}]
             task = _llm_task(task_id)
-            task.update(use_speaker_recognition=has_speaker, transcription_data=dialogs,
+            task.update(use_speaker_recognition=has_speaker, transcription_data=dialogs if has_speaker else None,
                         processing_options={"calibrate": not has_speaker, "summarize": False, "chapters": False})
             generation = cm.save_cache(
                 platform="youtube", media_id="vid1", url=task["url"],
