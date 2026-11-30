@@ -246,52 +246,10 @@ class WechatNotifier:
             return False
     
     def _clean_url(self, url):
-        """
-        清洗URL，移除问号后的追踪参数
-        
-        对于小红书链接，保留 xsec_token 参数，其他参数去除。
-        对于 YouTube 链接，保留 v 参数（video_id）。
-        
-        参数:
-            url: 原始URL
-            
-        返回:
-            str: 清洗后的URL
-        """
-        if "xiaohongshu.com" in url or "xhslink.com" in url or "xhslink.cn" in url:
-            # 只保留 xsec_token 参数
-            if "?" in url:
-                base, query = url.split("?", 1)
-                params = query.split("&")
-                kept = []
-                for p in params:
-                    if p.startswith("xsec_token="):
-                        kept.append(p)
-                if kept:
-                    return base + "?" + "&".join(kept)
-                else:
-                    return base
-            else:
-                return url
-        elif "youtube.com" in url or "youtu.be" in url:
-            # YouTube 链接保留 v 参数（video_id）
-            if "?" in url:
-                base, query = url.split("?", 1)
-                params = query.split("&")
-                kept = []
-                for p in params:
-                    if p.startswith("v="):
-                        kept.append(p)
-                if kept:
-                    return base + "?" + "&".join(kept)
-                else:
-                    return base
-            else:
-                return url
-        else:
-            if "?" in url:
-                return url.split("?")[0]
-            return url
+        """Use the shared URL cleaning rules for legacy WeChat sends."""
+        from .channel import _clean_url
+
+        return _clean_url(url)
 
     def _get_status_emoji(self, status, error=None):
         """

@@ -22,10 +22,20 @@ def _fix_indented_tables(text: str) -> str:
     fixed_lines = []
     in_table = False
     table_buffer = []
+    fence = None
 
-    for i, line in enumerate(lines):
-        # 检查是否是表格行
-        if '|' in line:
+    for line in lines:
+        if fence is not None:
+            fixed_lines.append(line)
+            if line.rstrip().expandtabs(4) == fence:
+                fence = None
+            continue
+
+        opening_fence = re.match(r"[ \t]*(?:`{3,}|~{3,})", line)
+        if opening_fence:
+            # Match the renderer's closing delimiter and indentation.
+            fence = opening_fence[0].expandtabs(4)
+        elif '|' in line:
             stripped = line.strip()
             # 检查是否是表格分隔符行或表格内容行
             if ('---' in line or '|-' in line or
