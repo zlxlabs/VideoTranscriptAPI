@@ -65,8 +65,8 @@ class TaskDedup:
                 )
                 return None
         except Exception as exc:
-            logger.error(f"查找现有任务失败: {exc}")
-            return None
+            logger.error("TASK-DEDUP-READ-FAILED lookup=url: {}", exc)
+            raise
 
     def get_existing_task_by_media(
         self,
@@ -121,5 +121,5 @@ class TaskDedup:
                 )
                 return None
         except Exception as exc:
-            logger.error(f"通过平台+媒体ID查找现有任务失败: {exc}")
-            return None
+            logger.error("TASK-DEDUP-READ-FAILED lookup=media: {}", exc)
+            raise
