@@ -87,7 +87,7 @@ def test_funasr_compat_sidecar_written_despite_invalid_times(tmp_path, compat_co
     client = _make_client(str(tmp_path))
     result, text = _build_result_payload()
 
-    generated = asyncio.run(client._save_results(Path("audio.mp3"), result))
+    generated = asyncio.run(client._save_results(Path("audio.mp3"), result, "audio"))
 
     funasr_file = tmp_path / "audio_funasr.json"
     assert funasr_file.exists(), (

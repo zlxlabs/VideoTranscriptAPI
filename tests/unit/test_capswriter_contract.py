@@ -99,7 +99,7 @@ def test_contract_missing_text_accu_raises_and_writes_nothing(tmp_path, all_outp
     del raw["text_accu"]
 
     with pytest.raises(CapsWriterContractError) as excinfo:
-        asyncio.run(client._save_results(Path("audio.mp3"), raw))
+        asyncio.run(client._save_results(Path("audio.mp3"), raw, "audio"))
 
     assert excinfo.value.condition == COND_TEXT_ACCU
     assert CONTRACT_ERROR_LITERAL + COND_TEXT_ACCU in str(excinfo.value)
@@ -111,7 +111,7 @@ def test_contract_empty_text_accu_raises_and_writes_nothing(tmp_path, all_output
     raw = _payload(["a", "b"], [0.0, 1.0], text_accu="")
 
     with pytest.raises(CapsWriterContractError) as excinfo:
-        asyncio.run(client._save_results(Path("audio.mp3"), raw))
+        asyncio.run(client._save_results(Path("audio.mp3"), raw, "audio"))
 
     assert excinfo.value.condition == COND_TEXT_ACCU
     _assert_nothing_on_disk(tmp_path)
@@ -124,7 +124,7 @@ def test_contract_length_mismatch_raises_and_writes_nothing(
     raw = _payload(["a", "b", "c"], [0.0, 1.0])
 
     with pytest.raises(CapsWriterContractError) as excinfo:
-        asyncio.run(client._save_results(Path("audio.mp3"), raw))
+        asyncio.run(client._save_results(Path("audio.mp3"), raw, "audio"))
 
     assert excinfo.value.condition == COND_LENGTH_MISMATCH
     _assert_nothing_on_disk(tmp_path)
@@ -137,7 +137,7 @@ def test_contract_join_mismatch_raises_and_writes_nothing(tmp_path, all_outputs_
     raw = _payload(["a", " ", "b"], [0.0, 0.5, 1.0], text_accu="ab")
 
     with pytest.raises(CapsWriterContractError) as excinfo:
-        asyncio.run(client._save_results(Path("audio.mp3"), raw))
+        asyncio.run(client._save_results(Path("audio.mp3"), raw, "audio"))
 
     assert excinfo.value.condition == COND_JOIN_MISMATCH
     _assert_nothing_on_disk(tmp_path)
@@ -169,7 +169,7 @@ def test_contract_error_propagates_through_transcribe_file(tmp_path, monkeypatch
         return_value=transcript,
     ):
         with pytest.raises(CapsWriterContractError) as excinfo:
-            client.transcribe_file(str(tmp_path / "audio.mp3"))
+            client.transcribe_file(str(tmp_path / "audio.mp3"), "audio")
 
     assert excinfo.value.condition == COND_LENGTH_MISMATCH
     _assert_nothing_on_disk(tmp_path)
@@ -208,7 +208,7 @@ def test_body_is_token_join_not_transcript_text(tmp_path, monkeypatch):
         "video_transcript_api.transcriber.capswriter_client.transcribe_file_sync",
         return_value=transcript,
     ):
-        success, _ = client.transcribe_file(str(media))
+        success, _ = client.transcribe_file(str(media), "audio")
 
     assert success is True
     assert (output_dir / "audio.txt").read_text(encoding="utf-8") == "你好。"
@@ -282,7 +282,7 @@ def test_funasr_build_failure_leaves_no_product_on_disk(tmp_path, all_outputs_on
         side_effect=RuntimeError("segment build boom"),
     ):
         with pytest.raises(RuntimeError, match="segment build boom"):
-            asyncio.run(client._save_results(Path("audio.mp3"), raw))
+            asyncio.run(client._save_results(Path("audio.mp3"), raw, "audio"))
 
     _assert_nothing_on_disk(tmp_path)
 
@@ -291,7 +291,7 @@ def test_successful_run_leaves_no_temp_file(tmp_path, all_outputs_on):
     client = _make_client(tmp_path)
     raw = _payload(["你", "好", "。"], [0.0, 0.5, 0.9])
 
-    generated = asyncio.run(client._save_results(Path("audio.mp3"), raw))
+    generated = asyncio.run(client._save_results(Path("audio.mp3"), raw, "audio"))
 
     assert {p.name for p in generated} == {
         "audio.json",
@@ -422,6 +422,7 @@ def test_merged_segments_keep_interword_whitespace(tmp_path):
                 "time_start": 1.0,
                 "time_complete": 2.0,
             },
+            output_base="audio",
         )
     )
 
@@ -457,6 +458,7 @@ def test_sentence_start_skips_blank_token_time(tmp_path):
                 "time_start": 1.0,
                 "time_complete": 2.0,
             },
+            output_base="audio",
         )
     )
 
@@ -500,6 +502,7 @@ def test_adjacent_segments_have_no_time_gap_with_blank_tokens(tmp_path):
                 "time_start": 1.0,
                 "time_complete": 2.0,
             },
+            output_base="audio",
         )
     )
 
@@ -556,6 +559,7 @@ def test_trailing_whitespace_segment_never_has_start_after_end(tmp_path):
                 "time_start": 1.0,
                 "time_complete": 2.0,
             },
+            output_base="audio",
         )
     )
 
@@ -600,6 +604,7 @@ def test_merging_whitespace_segment_keeps_valid_end_time(tmp_path):
                 "time_start": 1.0,
                 "time_complete": 2.0,
             },
+            output_base="audio",
         )
     )
 

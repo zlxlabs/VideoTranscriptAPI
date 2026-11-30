@@ -70,8 +70,6 @@ class Transcriber:
             # 设置输出格式 - 只生成txt文件
             ClientConfig.generate_txt = True  # 生成标准文本
             ClientConfig.generate_merge_txt = False
-            ClientConfig.generate_srt = False
-            ClientConfig.generate_lrc = False
             ClientConfig.generate_json = False
 
             # 创建CapsWriter客户端实例
@@ -94,7 +92,10 @@ class Transcriber:
 
         参数:
             audio_path: 音频文件路径
-            output_base: 输出文件基础名，如果为None则使用音频文件名
+            output_base: 产物文件基名（任务级身份，含 task_id，见
+                transcription.py 的 temp_output_base）。None 时不做音频 stem
+                兜底：由 capswriter_client.transcribe_file 以
+                CAPSWRITER-OUTPUT-BASE-REQUIRED fail fast（#341）
             media_duration: 媒体时长（秒），由下载阶段的探测给出，仅用于算
                 转录时限预算；为 None 时不传 deadline_total，保持 SDK
                 自动预算（见 capswriter_client._transcription_deadline）
@@ -107,14 +108,10 @@ class Transcriber:
         try:
             logger.info(f"开始转录音频文件: {audio_path}")
 
-            # 如果未指定输出基础名，则使用音频文件名（不含扩展名）
-            if output_base is None:
-                output_base = os.path.splitext(os.path.basename(audio_path))[0]
-
-            # 准备输出文件路径
-            output_base_path = os.path.join(self.output_dir, output_base)
-            merge_txt_path = f"{output_base_path}.merge.txt"
-            final_txt_path = f"{output_base_path}.txt"
+            # output_base 必须由调用方提供（#341：任务级身份，含 task_id），
+            # 这里不做音频 stem 兜底——产物基名的唯一来源是调用方的任务级
+            # base，缺失时由 capswriter_client.transcribe_file fail fast，
+            # 否则同 stem 任务共享 output_dir 时会互相串写产物。
 
             # 确保音频文件存在
             if not os.path.exists(audio_path):
@@ -127,7 +124,7 @@ class Transcriber:
             # ._transcription_deadline），而既有单参调用形状有外部 mock 锁着。
             extra = {} if media_duration is None else {"media_duration": media_duration}
             success, generated_files = self.capswriter_client.transcribe_file(
-                audio_path, **extra
+                audio_path, output_base, **extra
             )
 
             if success and generated_files:

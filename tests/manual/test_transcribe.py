@@ -48,8 +48,11 @@ def main():
         start_time = time.time()
         transcriber = Transcriber(config)
         
-        # 执行转录
-        result = transcriber.transcribe(file_path)
+        # 执行转录。手动脚本自己是调用方：显式取音频 stem 作为任务级 base，
+        # 写盘路径不再自行按 stem 命名（#341）。
+        result = transcriber.transcribe(
+            file_path, os.path.splitext(os.path.basename(file_path))[0]
+        )
         
         # 计算耗时
         elapsed_time = time.time() - start_time

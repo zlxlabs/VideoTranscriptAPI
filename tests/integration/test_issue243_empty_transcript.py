@@ -209,4 +209,5 @@ def test_capswriter_whitespace_token_is_rejected_after_real_file_read(tmp_path, 
     with pytest.raises(EmptyTranscriptError, match="Transcript is empty"):
         transcriber.transcribe(str(audio), "whitespace")
 
-    assert (output_dir / "fixture.txt").read_text(encoding="utf-8") == " "
+    # 产物基名只认调用方的 output_base（#341），不再按音频 stem 落盘。
+    assert (output_dir / "whitespace.txt").read_text(encoding="utf-8") == " "
