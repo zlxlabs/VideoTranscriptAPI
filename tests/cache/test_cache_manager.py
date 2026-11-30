@@ -104,10 +104,12 @@ def test_cache_manager():
     print("\n5. 测试保存 LLM 结果...")
     
     # 保存校对文本
+    plain_generation = cache_manager.get_cache("youtube", "test123", exact_variant=True)["files_loc"]
     success = cache_manager.save_llm_result(
         platform="youtube",
         media_id="test123",
         use_speaker_recognition=False,
+        expected_files_loc=plain_generation,
         llm_type="calibrated",
         content="这是经过 LLM 校对后的文本。\n\n测试内容已经被整理和校对。"
     )
@@ -118,6 +120,7 @@ def test_cache_manager():
         platform="youtube",
         media_id="test123",
         use_speaker_recognition=False,
+        expected_files_loc=plain_generation,
         llm_type="summary",
         content="- 这是一个测试视频\n- 包含测试内容\n- 用于验证缓存系统"
     )

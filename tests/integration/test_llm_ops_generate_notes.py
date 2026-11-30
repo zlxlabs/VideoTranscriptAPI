@@ -41,7 +41,7 @@ def _seed_layered_notes_cache(cache_manager):
         }
     ]
     source_fingerprint = compute_notes_anchor_fingerprint(source_segments)
-    cache_manager.save_cache(
+    generation = cache_manager.save_cache(
         platform="youtube",
         url="https://example.com/notes",
         media_id="notes-media",
@@ -50,11 +50,12 @@ def _seed_layered_notes_cache(cache_manager):
         transcript_type="capswriter",
         title="Notes demo",
         author="Owner",
-    )
+    )["files_loc"]
     cache_manager.save_llm_result(
         platform="youtube",
         media_id="notes-media",
         use_speaker_recognition=False,
+        expected_files_loc=generation,
         llm_type="structured",
         content={"dialogs": source_segments},
     )
@@ -62,6 +63,7 @@ def _seed_layered_notes_cache(cache_manager):
         platform="youtube",
         media_id="notes-media",
         use_speaker_recognition=False,
+        expected_files_loc=generation,
         llm_type="calibrated",
         content="calibrated artifact",
     )
@@ -69,6 +71,7 @@ def _seed_layered_notes_cache(cache_manager):
         platform="youtube",
         media_id="notes-media",
         use_speaker_recognition=False,
+        expected_files_loc=generation,
         llm_type="summary",
         content="summary artifact",
     )
@@ -76,6 +79,7 @@ def _seed_layered_notes_cache(cache_manager):
         platform="youtube",
         media_id="notes-media",
         use_speaker_recognition=False,
+        expected_files_loc=generation,
         llm_type="chapters",
         content={
             "format_version": "v1",
@@ -98,6 +102,7 @@ def _seed_layered_notes_cache(cache_manager):
         platform="youtube",
         media_id="notes-media",
         use_speaker_recognition=False,
+        expected_files_loc=generation,
         calibration_status=CalibrationStatus.FULL,
         summary_status=SummaryStatus.GENERATED,
         chapters_status=ChaptersStatus.GENERATED,
@@ -112,7 +117,7 @@ def _seed_layered_notes_cache(cache_manager):
     )
 
 
-def _notes_task(task_id, cache_dir):
+def _notes_task(task_id, snapshot):
     return {
         "task_id": task_id,
         "url": "https://example.com/notes",
@@ -125,7 +130,7 @@ def _notes_task(task_id, cache_dir):
         "transcript": "calibrated artifact",
         "use_speaker_recognition": False,
         "transcription_data": None,
-        "cache_dir": cache_dir,
+        "expected_files_loc": snapshot["files_loc"],
         "notification_webhooks": {},
         "processing_options": {
             "calibrate": False,
@@ -199,7 +204,7 @@ def test_notes_task_only_adds_notes_layer(notes_cache):
     for context in contexts:
         context.start()
     try:
-        llm_ops._handle_llm_task(_notes_task(task_id, snapshot["file_path"]))
+        llm_ops._handle_llm_task(_notes_task(task_id, snapshot))
     finally:
         for context in contexts:
             context.stop()
@@ -216,7 +221,7 @@ def test_notes_task_only_adds_notes_layer(notes_cache):
     assert updated["llm_status"]["chapters_status"] == ChaptersStatus.GENERATED
     assert notes_cache.get_task_by_id(task_id)["status"] == TaskStatus.SUCCESS
     processor.process.assert_called_once_with(
-        cache_dir=snapshot["file_path"],
+        cache_dir=Path(snapshot["file_path"]),
         selected_models={},
         progress_callback=ANY,
     )
@@ -254,7 +259,7 @@ def test_notes_task_failure_writes_failed_status_without_artifact(notes_cache):
     for context in contexts:
         context.start()
     try:
-        llm_ops._handle_llm_task(_notes_task(task_id, snapshot["file_path"]))
+        llm_ops._handle_llm_task(_notes_task(task_id, snapshot))
     finally:
         for context in contexts:
             context.stop()
@@ -311,6 +316,7 @@ def test_notes_task_discards_result_when_chapters_change_before_persist(
             platform="youtube",
             media_id="notes-media",
             use_speaker_recognition=False,
+            expected_files_loc=snapshot["files_loc"],
             llm_type="structured",
             content={"dialogs": changed_segments},
         )
@@ -318,6 +324,7 @@ def test_notes_task_discards_result_when_chapters_change_before_persist(
             platform="youtube",
             media_id="notes-media",
             use_speaker_recognition=False,
+            expected_files_loc=snapshot["files_loc"],
             llm_type="chapters",
             content={
                 "format_version": "v1",
@@ -342,7 +349,7 @@ def test_notes_task_discards_result_when_chapters_change_before_persist(
     for context in contexts:
         context.start()
     try:
-        llm_ops._handle_llm_task(_notes_task(task_id, snapshot["file_path"]))
+        llm_ops._handle_llm_task(_notes_task(task_id, snapshot))
     finally:
         for context in contexts:
             context.stop()

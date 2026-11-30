@@ -114,14 +114,14 @@ def test_concurrent_terminal_compare_and_set_has_one_winner(manager):
 
 
 def test_save_llm_status_returns_merged_snapshot(manager):
-    manager.save_cache(
+    generation = manager.save_cache(
         "youtube", "https://example.com/v", "v", False, "raw", "plain"
-    )
+    )["files_loc"]
     first = manager.save_llm_status(
-        "youtube", "v", False, calibration_status="full"
+        "youtube", "v", False, calibration_status="full", expected_files_loc=generation,
     )
     second = manager.save_llm_status(
-        "youtube", "v", False, summary_status="generated"
+        "youtube", "v", False, summary_status="generated", expected_files_loc=generation,
     )
     assert first["calibration_status"] == "full"
     assert second["calibration_status"] == "full"

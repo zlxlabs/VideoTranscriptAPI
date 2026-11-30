@@ -41,7 +41,7 @@ def _save_sample_capswriter(cm, media_id="vid1"):
 
 def _make_success_task(cm, media_id="vid1"):
     """Create a successful task linked to a saved cache entry."""
-    _save_sample_capswriter(cm, media_id)
+    generation = _save_sample_capswriter(cm, media_id)["files_loc"]
     task = cm.create_task(
         url=f"https://example.com/{media_id}",
         platform="youtube",
@@ -50,7 +50,7 @@ def _make_success_task(cm, media_id="vid1"):
     cm.update_task_status(
         task["task_id"], "success", platform="youtube", media_id=media_id
     )
-    return task
+    return {**task, "files_loc": generation}
 
 
 def _save_variant_cache(cm, media_id, use_speaker_recognition, transcript):
@@ -144,6 +144,7 @@ class TestViewTokenResolver:
             platform="youtube",
             media_id=f"vid-{summary_status}",
             use_speaker_recognition=False,
+            expected_files_loc=task["files_loc"],
             summary_status=summary_status,
         )
 
@@ -158,6 +159,7 @@ class TestViewTokenResolver:
             platform="youtube",
             media_id="vid-generated",
             use_speaker_recognition=False,
+            expected_files_loc=task["files_loc"],
             llm_type="summary",
             content="A real generated summary.",
         )
@@ -165,6 +167,7 @@ class TestViewTokenResolver:
             platform="youtube",
             media_id="vid-generated",
             use_speaker_recognition=False,
+            expected_files_loc=task["files_loc"],
             summary_status="generated",
         )
 
@@ -179,6 +182,7 @@ class TestViewTokenResolver:
             platform="youtube",
             media_id="vid-notes-generated",
             use_speaker_recognition=False,
+            expected_files_loc=task["files_loc"],
             llm_type="notes",
             content="## Chapter\n- Detailed note.",
         )
@@ -186,6 +190,7 @@ class TestViewTokenResolver:
             platform="youtube",
             media_id="vid-notes-generated",
             use_speaker_recognition=False,
+            expected_files_loc=task["files_loc"],
             notes_status="generated",
         )
 
@@ -205,6 +210,7 @@ class TestViewTokenResolver:
             platform="youtube",
             media_id="vid-zh-view",
             use_speaker_recognition=False,
+            expected_files_loc=task["files_loc"],
             llm_type="summary",
             content="cached-zh-summary",
         )
@@ -212,6 +218,7 @@ class TestViewTokenResolver:
             platform="youtube",
             media_id="vid-zh-view",
             use_speaker_recognition=False,
+            expected_files_loc=task["files_loc"],
             llm_type="notes",
             content="cached-zh-notes",
         )
@@ -219,6 +226,7 @@ class TestViewTokenResolver:
             platform="youtube",
             media_id="vid-zh-view",
             use_speaker_recognition=False,
+            expected_files_loc=task["files_loc"],
             summary_status="generated",
             notes_status="generated",
             artifact_provenance={
@@ -249,6 +257,7 @@ class TestViewTokenResolver:
             platform="youtube",
             media_id="vid-notes-failed",
             use_speaker_recognition=False,
+            expected_files_loc=task["files_loc"],
             notes_status="failed",
         )
 
@@ -263,6 +272,7 @@ class TestViewTokenResolver:
             platform="youtube",
             media_id="vid-notes-orphan",
             use_speaker_recognition=False,
+            expected_files_loc=task["files_loc"],
             llm_type="notes",
             content="orphan notes artifact",
         )
@@ -417,6 +427,7 @@ class TestViewTokenResolver:
             platform="youtube",
             media_id="vid-interrupted-calibrated",
             use_speaker_recognition=False,
+            expected_files_loc=cm.get_cache("youtube", "vid-interrupted-calibrated", exact_variant=True)["files_loc"],
             llm_type="calibrated",
             content="calibrated transcript body",
         )

@@ -46,7 +46,7 @@ def _seed_prior_full_result(cm):
     """Simulate a prior fully-completed run: real calibrated + summary text,
     both mirrored in llm_status.json (calibration_status=full,
     summary_status=generated)."""
-    cm.save_cache(
+    generation = cm.save_cache(
         platform="youtube",
         url="https://example.com/v1",
         media_id="vid1",
@@ -55,30 +55,35 @@ def _seed_prior_full_result(cm):
         transcript_type="capswriter",
         title="Demo",
         author="Alice",
-    )
+    )["files_loc"]
     cm.save_llm_result(
         platform="youtube", media_id="vid1", use_speaker_recognition=False,
+        expected_files_loc=generation,
         llm_type="calibrated", content="OLD calibrated text",
     )
     cm.save_llm_result(
         platform="youtube", media_id="vid1", use_speaker_recognition=False,
+        expected_files_loc=generation,
         llm_type="summary", content="OLD summary text",
     )
     cm.save_llm_status(
         platform="youtube", media_id="vid1", use_speaker_recognition=False,
+        expected_files_loc=generation,
         calibration_status=CalibrationStatus.FULL,
         calibration_stats={"total_segments": 3},
         summary_status=SummaryStatus.GENERATED,
     )
+    return generation
 
 
-def _full_reprocess_task(task_id):
+def _full_reprocess_task(task_id, generation):
     return {
         "task_id": task_id,
         "url": "https://example.com/v1",
         "display_url": "https://example.com/v1",
         "platform": "youtube",
         "media_id": "vid1",
+        "expected_files_loc": generation,
         "video_title": "Demo",
         "author": "Alice",
         "description": "",
@@ -120,7 +125,7 @@ class TestWriteAheadInvalidationOnMidRewriteFailure:
         "full/generated" even though the calibrated text on disk has already
         moved on to this round's content.
         """
-        _seed_prior_full_result(cm)
+        generation = _seed_prior_full_result(cm)
         task_id = cm.create_task(
             url="https://example.com/v1", platform="youtube", media_id="vid1",
         )["task_id"]
@@ -153,7 +158,7 @@ class TestWriteAheadInvalidationOnMidRewriteFailure:
         for c in ctxs:
             c.start()
         try:
-            llm_ops._handle_llm_task(_full_reprocess_task(task_id))
+            llm_ops._handle_llm_task(_full_reprocess_task(task_id, generation))
         finally:
             for c in ctxs:
                 c.stop()
@@ -191,7 +196,7 @@ class TestWriteAheadInvalidationHappyPath:
         """No injected failure: both files rewrite successfully, and the
         write-ahead delete + restore round trip must not corrupt the final
         merged llm_status.json."""
-        _seed_prior_full_result(cm)
+        generation = _seed_prior_full_result(cm)
         task_id = cm.create_task(
             url="https://example.com/v1", platform="youtube", media_id="vid1",
         )["task_id"]
@@ -212,7 +217,7 @@ class TestWriteAheadInvalidationHappyPath:
         for c in ctxs:
             c.start()
         try:
-            llm_ops._handle_llm_task(_full_reprocess_task(task_id))
+            llm_ops._handle_llm_task(_full_reprocess_task(task_id, generation))
         finally:
             for c in ctxs:
                 c.stop()
@@ -239,7 +244,7 @@ class TestRecalibrateOnlyPreservesSummaryAcrossInvalidation:
         merged llm_status.json still shows the old summary status after a
         full successful recalibrate-only round trip.
         """
-        _seed_prior_full_result(cm)
+        generation = _seed_prior_full_result(cm)
         task_id = cm.create_task(
             url="https://example.com/v1", platform="youtube", media_id="vid1",
         )["task_id"]
@@ -259,7 +264,7 @@ class TestRecalibrateOnlyPreservesSummaryAcrossInvalidation:
             "models_used": {},
         }
 
-        task = _full_reprocess_task(task_id)
+        task = _full_reprocess_task(task_id, generation)
         task["calibrate_only"] = True
         # Mirrors tasks.py's real /api/recalibrate call site: it always
         # normalizes to the explicit default {"calibrate": True, "summarize": True},

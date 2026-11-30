@@ -29,7 +29,7 @@ def _seed_task(
   cm = CacheManager(cache_dir=str(cache_root))
   audit = AuditLogger(str(audit_path))
 
-  cm.save_cache(
+  generation = cm.save_cache(
     platform="youtube",
     url=f"https://www.youtube.com/watch?v={media_id}",
     media_id=media_id,
@@ -39,11 +39,12 @@ def _seed_task(
     title="Title",
     author="Author",
     description="Desc",
-  )
+  )["files_loc"]
   cm.save_llm_result(
     platform="youtube",
     media_id=media_id,
     use_speaker_recognition=False,
+    expected_files_loc=generation,
     llm_type="summary",
     content=summary_text,
   )
@@ -51,6 +52,7 @@ def _seed_task(
     platform="youtube",
     media_id=media_id,
     use_speaker_recognition=False,
+    expected_files_loc=generation,
     artifact_provenance={
       "schema_version": "artifact-provenance-v1",
       "layers": {"summary": {"language": summary_language}},

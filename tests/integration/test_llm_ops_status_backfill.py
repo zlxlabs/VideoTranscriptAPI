@@ -37,7 +37,7 @@ def cm(tmp_path):
 def _seed_prior_full_calibration(cm):
     """Simulate a prior full-flow run: cache already has a REAL calibrated
     layer with calibration_status=full persisted, but no summary yet."""
-    cm.save_cache(
+    generation = cm.save_cache(
         platform="youtube",
         url="https://example.com/v1",
         media_id="vid1",
@@ -46,20 +46,23 @@ def _seed_prior_full_calibration(cm):
         transcript_type="capswriter",
         title="Demo",
         author="Alice",
-    )
+    )["files_loc"]
     cm.save_llm_result(
         platform="youtube", media_id="vid1", use_speaker_recognition=False,
+        expected_files_loc=generation,
         llm_type="calibrated", content="REAL calibrated text from a genuine LLM pass",
     )
     cm.save_llm_status(
         platform="youtube", media_id="vid1", use_speaker_recognition=False,
+        expected_files_loc=generation,
         calibration_status=CalibrationStatus.FULL,
         calibration_stats={"total_segments": 3},
         summary_status=None,
     )
+    return generation
 
 
-def _summary_only_backfill_task(task_id):
+def _summary_only_backfill_task(task_id, generation):
     """Mirrors the queued_processing_options built by transcription.py's
     partial-cache-hit branch when only the summary layer is missing:
     calibrate=False (reuse existing calibrated text), summarize=True."""
@@ -69,6 +72,7 @@ def _summary_only_backfill_task(task_id):
         "display_url": "https://example.com/v1",
         "platform": "youtube",
         "media_id": "vid1",
+        "expected_files_loc": generation,
         "video_title": "Demo",
         "author": "Alice",
         "description": "",
@@ -101,7 +105,7 @@ def _patches(cm, coordinator):
 
 class TestSummaryBackfillPreservesCalibrationStatus:
     def test_task_status_row_keeps_full_calibration_after_summary_only_backfill(self, cm):
-        _seed_prior_full_calibration(cm)
+        generation = _seed_prior_full_calibration(cm)
         task_id = cm.create_task(
             url="https://example.com/v1", platform="youtube", media_id="vid1",
         )["task_id"]
@@ -125,7 +129,7 @@ class TestSummaryBackfillPreservesCalibrationStatus:
         for c in ctxs:
             c.start()
         try:
-            llm_ops._handle_llm_task(_summary_only_backfill_task(task_id))
+            llm_ops._handle_llm_task(_summary_only_backfill_task(task_id, generation))
         finally:
             for c in ctxs:
                 c.stop()

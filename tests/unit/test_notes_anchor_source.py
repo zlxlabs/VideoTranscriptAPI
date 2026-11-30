@@ -311,6 +311,7 @@ class TestCachedDialogsSeedAnchorsNotesReader:
                 "url": "https://example.com/v/1",
                 "platform": "bilibili",
                 "media_id": "BV1fcHD6cEw3",
+                "expected_files_loc": "anchor-generation",
                 "video_title": "Anchor source video",
                 "author": "author",
                 "description": "desc",

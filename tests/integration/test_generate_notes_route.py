@@ -37,7 +37,7 @@ def _seed_notes_source(
         submitted_by="notes-owner",
         notify_targets={"wechat": "parent-notes-target"},
     )
-    cache_manager.save_cache(
+    generation = cache_manager.save_cache(
         platform="youtube",
         url="https://example.com/notes",
         media_id="notes-media",
@@ -47,11 +47,12 @@ def _seed_notes_source(
         title="Notes demo",
         author="Owner",
         description="Demo description",
-    )
+    )["files_loc"]
     cache_manager.save_llm_result(
         platform="youtube",
         media_id="notes-media",
         use_speaker_recognition=False,
+        expected_files_loc=generation,
         llm_type="chapters",
         content={
             "format_version": "v1",
@@ -74,6 +75,7 @@ def _seed_notes_source(
         platform="youtube",
         media_id="notes-media",
         use_speaker_recognition=False,
+        expected_files_loc=generation,
         chapters_status=chapters_status,
         notes_status=notes_status,
     )
@@ -82,6 +84,7 @@ def _seed_notes_source(
             platform="youtube",
             media_id="notes-media",
             use_speaker_recognition=False,
+            expected_files_loc=generation,
             llm_type="notes",
             content="existing notes",
         )
@@ -273,6 +276,7 @@ def test_generate_notes_rechecks_status_after_inflight_task_completes(
                 platform="youtube",
                 media_id="notes-media",
                 use_speaker_recognition=False,
+                expected_files_loc=notes_cache.get_cache("youtube", "notes-media", exact_variant=True)["files_loc"],
                 notes_status=NotesStatus.GENERATED,
             )
             notes_cache.update_task_status(

@@ -44,7 +44,7 @@ class _DummyCacheManager:
         yield
 
     def invalidate_llm_status(
-        self, platform, media_id, use_speaker_recognition, expected_files_loc=None
+        self, platform, media_id, use_speaker_recognition, *, expected_files_loc
     ):
         """No-op stand-in for the write-ahead status-file revocation
         (S1, PR3 review hardening): _save_llm_results calls this before
@@ -64,7 +64,7 @@ class _DummyCacheManager:
 
     def save_llm_result(
         self, *, platform, media_id, use_speaker_recognition, llm_type, content,
-        expected_files_loc=None,
+        expected_files_loc,
     ):
         self.saved.append(
             {
@@ -87,7 +87,7 @@ class _DummyCacheManager:
     def save_llm_status(self, *, platform, media_id, use_speaker_recognition,
                          calibration_status=None, calibration_stats=None,
                          summary_status=None, chapters_status=None,
-                         expected_files_loc=None, base_status=None,
+                         expected_files_loc, base_status=None,
                          clear_fields=None):
         """No-op stand-in for the honest-status-model llm_status.json writer.
 
@@ -220,6 +220,7 @@ def test_llm_tasks_run_concurrently(monkeypatch, patched_llm_environment):
             "url": f"https://example.com/video/{idx}",
             "platform": "youtube",
             "media_id": f"vid-{idx}",
+            "expected_files_loc": f"generation-{idx}",
             "video_title": f"Video {idx}",
             "author": f"Author {idx}",
             "description": "desc",
