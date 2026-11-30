@@ -113,6 +113,7 @@ def test_preparsed_bilibili_url_skips_parser_and_preserves_original_notification
         platform="bilibili",
         media_id="BV1AoEg6SEW4",
         use_speaker_recognition=False,
+        exact_variant=True,
     )
     assert factory_urls == [NORMALIZED_URL]
     assert downloader.metadata_urls == [NORMALIZED_URL]

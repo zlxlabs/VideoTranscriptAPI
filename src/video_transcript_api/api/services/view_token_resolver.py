@@ -381,6 +381,7 @@ class ViewTokenResolver:
                         platform=platform,
                         media_id=media_id,
                         use_speaker_recognition=task_info["use_speaker_recognition"],
+                        exact_variant=True,
                     )
                     if cache_data and self._cache_has_usable_payload(cache_data):
                         return self._assemble_content_view(
