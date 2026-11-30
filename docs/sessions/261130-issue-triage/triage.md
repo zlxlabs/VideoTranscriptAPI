@@ -167,12 +167,17 @@ Codex 主张透传 `finish_reason` 由各处理器判定，agy 主张传输层�
 | 2026-11-30T13:20+08:00 | A1 | `delegate resume ... --executor codex-pi-sol --wait` | `executor_inflight_limit(20/20,pool=codex)`；13:2x 预演再次 `would_dispatch:codex-pi-sol`，名额回落后仍按 codex-pi-sol 续派，未退回其他池 |
 | 2026-11-30T13:37+08:00 | A1 | `delegate resume ... --executor codex-pi-sol --wait`（第 3 次） | `executor_inflight_limit(20/20,pool=codex)`；按规则 ③ 改 `--class big` 续派（A1、D1 同） |
 | 2026-11-30T15:16+08:00 | C1、F1、G | `delegate --executor codex-pi-sol ... --wait`（三张各一条） | 三张均 `executor_inflight_limit(20/20,pool=codex)`；按规则 ③ 改 `--class big` |
+| 11-30 16:3x | A1 修复轮（终审 P2 补测试） | `delegate resume dlg-20261130-054742-318796 --executor codex-pi-sol` | `executor_inflight_limit(20/20,pool=codex)`；改 `--class big` 续派 |
+| 11-30 16:4x | A1 修复轮（--class big 重派） | `delegate resume dlg-20261130-054742-318796 --class big` | 路由依次被拒 `executor_inflight_limit(20/20,pool=codex)`、`executor_inflight_limit(4/4,pool=glm)`，落 cursor-pi（`dlg-20261130-083022-aa15b9`） |
+| 11-30 17:0x | D2（#347） | `delegate --class big --executor codex-pi-sol` | `executor_inflight_limit(20/20,pool=codex)`；改 `--class big` |
 
 ## 5. 打回明细
 
 | 卡号 | PR | 轮次 | 打回来源 | 问题类型 | 一句话原因 | 返修方式 |
 |---|---|---|---|---|---|---|
 | A1 | #354 | 1 | Codex 终审（codex-pi-sol 只读，dlg-20261130-070638-4ba369） | 语义：测试设计 | 回归只在入队后换代，未锁「读正文后、入队前换代」窗口，无法防将来改成二次查询 | resume（同执行器补测试） |
+| F1 | #358 | 1 | draft CI（gate / quality，run 46379923208） | 实现越过卡面 | 零声明目标时不再调用 notify_task_status，27 个既有用例红；执行器只跑了窄验证 | resume（同执行器 grok-pi） |
+| C1 | #356 | 1 | Codex 终审（codex-pi-sol 只读，dlg-20261130-081000-4de42d） | 语义：卡面不变式未全覆盖 | 结构化校对截断后原样重放；拒答判定先于截断守卫；中文默认路径未接章节语言闸；测试未锁这三处 | resume（同执行器 grok-pi） |
 
 ## 6. 流程摩擦记录
 
@@ -194,3 +199,8 @@ Codex 主张透传 `finish_reason` 由各处理器判定，agy 主张传输层�
 - F1 要给生产 SQLite 加列 `channel_sent`，属于数据迁移，已用提问工具征得用户同意（11-30）。
 - 预演 `delegate resume --dry-run` 卡 20 分钟无输出，后查明是全局归档协调锁排队：16:15 前后一个他会话的 resume（pid 2139660）持锁 23 分钟以上，以约 200 MB/s 反复读 3575 个派发目录；约 70 个 seal/resume/派发进程排队，本仓 A1 修复轮、G 续派、D1/C1 终审都被卡住，已交回的卡也封存不了。已在 agent-config#8627 补证据。盯守提的「交回后尽快封存」在这种情况下主脑做不到。
 - C1 执行器推送时 `ssh.github.com:443` 超时，`branch_publish_failed`；执行器自行重推成功，PR #356 正常。
+
+- 批复 G 范围申请 seq3 时文件名凭报错里的用例名猜成 `test_task_queue_webhooks.py`，实际在 `tests/unit/test_runtime_lifecycle.py`；scope-approve 同一 seq 只能批一次（`seq 已记录：3`），无法更正，只能等执行器再提新 seq。教训：批复前先 `git grep` 核实路径。- G 第二次被行数检查拦：`tests/unit/test_runtime_lifecycle.py` 2936 行（硬上限 2500、未登记例外），G 改动净减 2 行也不放行（`2936 -> 2934 (hard limit 2500)`）。主脑另开 PR #361 登记零增长上限并合入（`50214086`）。这类「已超限却未登记」的文件，任何改动都会撞闸，卡面应预查改动文件是否在例外清单。
+- C1 修复轮执行器已推送 `82343bcf`，但 delegate 封账时 fetch `origin/main` 失败（`frozen_main_tip_missing`），`SEAL_FAILED`；重跑 wait_command 重新封账。
+- 记分卡工具连续 4 次参数拒绝（证据须 `kind:value`、豁免维度仅限四项、`--rework-trigger` 必填、`--decisions-ref` 必填），每次只报第一个错。
+- 11-30 约 17:30，主管通知：全机集中修 agent-config#8627，暂停新派卡、续修、终审；在跑的卡、验收、CI、合并照常。暂停时在途：H（dlg-20261130-092625-778388）、C2（dlg-20261130-092624-27a61b）。待终审：C1（#356，head 82343bcf）、D2（#360，c07fa096）、F1（#358，bc8fe657，draft CI 绿）。待续修：G（例外 #361 已合入）。待派：A2（等 G）、F2（等 F1）、E（最后）、#353。
