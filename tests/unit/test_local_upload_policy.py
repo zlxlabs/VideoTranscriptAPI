@@ -47,7 +47,7 @@ def _accepted_upload(cm, *, retention="30d", owner="alice"):
     )
 
 
-def _finish_with_transcript(cm, upload, status="success"):
+def _finish_with_transcript(cm, upload, status="success", *, suppress_terminal_notification=False):
     media_id = upload["media_id"]
     cm.save_cache(
         platform="local_upload",
@@ -67,6 +67,7 @@ def _finish_with_transcript(cm, upload, status="success"):
         media_id=media_id,
         title="本地上传",
         error_message="transcription failed" if status == "failed" else None,
+        suppress_terminal_notification=suppress_terminal_notification,
     )
 
 
@@ -507,9 +508,12 @@ def test_task_cleanup_keeps_effective_share_root_for_audit_and_url_rows_still_ex
         _accepted_upload(cm, retention="30d"),
     ]
     for upload in uploads:
-        _finish_with_transcript(cm, upload)
+        _finish_with_transcript(cm, upload, suppress_terminal_notification=True)
     url_task = cm.create_task("https://example.com/old", platform="youtube", media_id="old-url")
-    cm.update_task_status(url_task["task_id"], "success", platform="youtube", media_id="old-url")
+    cm.update_task_status(
+        url_task["task_id"], "success", platform="youtube", media_id="old-url",
+        suppress_terminal_notification=True,
+    )
     with cm._get_cursor() as cursor:
         for upload in uploads:
             cursor.execute(
@@ -539,7 +543,7 @@ def test_task_cleanup_keeps_effective_share_root_for_audit_and_url_rows_still_ex
 
 def test_revoke_and_task_cleanup_are_ordered_at_the_sqlite_guard(cm, monkeypatch):
     upload = _accepted_upload(cm, retention="never")
-    _finish_with_transcript(cm, upload)
+    _finish_with_transcript(cm, upload, suppress_terminal_notification=True)
     with cm._get_cursor() as cursor:
         cursor.execute(
             "UPDATE task_status SET completed_at = ?, created_at = ? WHERE task_id = ?",
@@ -585,7 +589,7 @@ def test_revoke_and_task_cleanup_are_ordered_at_the_sqlite_guard(cm, monkeypatch
     # Opposite order: complete revocation before the cleaner takes its guarded
     # snapshot. The now-inactive root follows the pre-existing retention rule.
     second = _accepted_upload(cm, retention="never")
-    _finish_with_transcript(cm, second)
+    _finish_with_transcript(cm, second, suppress_terminal_notification=True)
     with cm._get_cursor() as cursor:
         cursor.execute(
             "UPDATE task_status SET completed_at = ?, created_at = ? WHERE task_id = ?",
@@ -600,7 +604,7 @@ def test_revoke_and_task_cleanup_are_ordered_at_the_sqlite_guard(cm, monkeypatch
 
 def test_expired_or_revoked_upload_task_rows_follow_existing_cleanup(cm):
     upload = _accepted_upload(cm, retention="never")
-    _finish_with_transcript(cm, upload)
+    _finish_with_transcript(cm, upload, suppress_terminal_notification=True)
     cm.revoke_local_upload(upload["upload_id"])
     with cm._get_cursor() as cursor:
         cursor.execute(
