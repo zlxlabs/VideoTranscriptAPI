@@ -64,8 +64,8 @@ class TextSanitizer:
         # 1. 提取所有URL及其位置
         url_ranges = self._extract_url_ranges(text)
 
-        # 2. 在非URL部分检测敏感词
-        found_words = self._detect_sensitive_words(text, url_ranges)
+        # 2. 在非URL部分查找敏感词的原文区间
+        found_words, remove_ranges = self._find_sensitive_matches(text, url_ranges)
 
         if not found_words:
             # 没有敏感词，直接返回原文
@@ -78,12 +78,10 @@ class TextSanitizer:
         # 3. 根据文本类型进行不同的消敏处理
         if text_type == "summary":
             sanitized_text = RISK_WARNING
-        elif text_type in ["title", "author"]:
-            # 移除敏感词后取前6字符
-            text_without_sensitive = self._remove_sensitive_words(text, found_words, url_ranges)
-            sanitized_text = text_without_sensitive[:6]
-        else:  # general
-            sanitized_text = self._remove_sensitive_words(text, found_words, url_ranges)
+        else:
+            sanitized_text = self._remove_ranges(text, remove_ranges)
+            if text_type in ["title", "author"]:
+                sanitized_text = sanitized_text[:6]
 
         logger.warning(f"Detected {len(found_words)} sensitive words in {text_type} text: {found_words[:5]}")
 
@@ -130,75 +128,39 @@ class TextSanitizer:
                 return True
         return False
 
-    def _detect_sensitive_words(self, text: str, url_ranges: List[Tuple[int, int]]) -> List[str]:
-        """
-        在非URL部分检测敏感词
-
-        Args:
-            text: 文本内容
-            url_ranges: URL范围列表
-
-        Returns:
-            检测到的敏感词列表（原始形式，去重）
-        """
+    def _find_sensitive_matches(
+        self, text: str, url_ranges: List[Tuple[int, int]]
+    ) -> Tuple[List[str], List[Tuple[int, int]]]:
+        """返回首个非 URL 命中的原始词形，以及所有待删的原文区间。"""
         found_words = set()
-        text_lower = text.lower()
-
-        for sensitive_word in self.sensitive_words:
-            # 在文本中查找所有匹配位置
-            start_pos = 0
-            while True:
-                pos = text_lower.find(sensitive_word, start_pos)
-                if pos == -1:
-                    break
-
-                # 检查该位置是否在URL范围内
-                word_end = pos + len(sensitive_word)
-                if not self._is_in_url_range(pos, word_end, url_ranges):
-                    # 找到一个不在URL中的敏感词
-                    # 记录原始文本中的形式（保持大小写）
-                    original_word = text[pos:word_end]
-                    found_words.add(original_word)
-                    break  # 同一个敏感词只记录一次
-
-                start_pos = pos + 1
-
-        return list(found_words)
-
-    def _remove_sensitive_words(self, text: str, sensitive_words: List[str], url_ranges: List[Tuple[int, int]]) -> str:
-        """
-        从文本中移除所有敏感词（不在URL中的）
-
-        Args:
-            text: 原始文本
-            sensitive_words: 需要移除的敏感词列表（原始形式）
-            url_ranges: URL范围列表
-
-        Returns:
-            移除敏感词后的文本
-        """
-        # 收集所有需要移除的位置
         remove_ranges = []
+        text_lower = text.lower()
+        # 保留整串 lower() 的上下文规则；逐字符只计算坐标归属。
+        source_indices = None
+        if len(text_lower) != len(text):
+            source_indices = [index for index, char in enumerate(text) for _ in char.lower()]
 
-        for sensitive_word in sensitive_words:
-            # 在文本中查找所有该敏感词的位置（不区分大小写）
-            start_pos = 0
-            text_lower = text.lower()
-            word_lower = sensitive_word.lower()
+        for word in self.sensitive_words:
+            if not word:
+                continue
+            first_match = True
+            offset = 0
+            while (pos := text_lower.find(word, offset)) != -1:
+                offset = pos + 1
+                start, end = pos, pos + len(word)
+                if source_indices is not None:
+                    start, end = source_indices[start], source_indices[end - 1] + 1
+                if self._is_in_url_range(start, end, url_ranges):
+                    continue
 
-            while True:
-                pos = text_lower.find(word_lower, start_pos)
-                if pos == -1:
-                    break
+                remove_ranges.append((start, end))
+                if first_match:
+                    found_words.add(text[start:end])
+                    first_match = False
 
-                word_end = pos + len(sensitive_word)
+        return list(found_words), remove_ranges
 
-                # 检查是否在URL范围内
-                if not self._is_in_url_range(pos, word_end, url_ranges):
-                    remove_ranges.append((pos, word_end))
-
-                start_pos = pos + 1
-
+    def _remove_ranges(self, text: str, remove_ranges: List[Tuple[int, int]]) -> str:
         # 在原文坐标上合并重叠或相邻的区间
         merged_ranges: List[Tuple[int, int]] = []
         for start, end in sorted(remove_ranges):

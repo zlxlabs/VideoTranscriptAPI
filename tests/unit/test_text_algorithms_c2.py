@@ -45,3 +45,35 @@ def test_sanitizer_removes_only_the_union_outside_urls(words, matched_words):
     assert result["has_sensitive"] is True
     assert set(result["sensitive_words"]) == matched_words
     assert result["sanitized_text"] == "left ! https://example.com/XYZ  right."
+
+
+@pytest.mark.parametrize(
+    ("word", "text", "matched", "remaining"),
+    [
+        pytest.param("xy", "\u0130XY!", "XY", "\u0130!", id="after-expansion"),
+        pytest.param("\u0307x", "\u0130XY!", "\u0130X", "Y!", id="inside-expansion"),
+        pytest.param("xi", "\u0130 X\u0130!", "X\u0130", "\u0130 !", id="ends-inside-expansion"),
+        pytest.param("a\u03c2", "\u0130 A\u03a3!", "A\u03a3", "\u0130 !", id="contextual-lowercase"),
+        pytest.param(
+            "xy", "\u0130 https://e.invalid/XY XY! xy?", "XY",
+            "\u0130 https://e.invalid/XY ! ?", id="remove-all-outside-url",
+        ),
+    ],
+)
+def test_sanitizer_reports_and_removes_original_unicode_spans(word, text, matched, remaining):
+    assert TextSanitizer({word}).sanitize(text) == {
+        "has_sensitive": True,
+        "sensitive_words": [matched],
+        "sanitized_text": remaining,
+    }
+
+
+@pytest.mark.parametrize("text_type", ["general", "summary"])
+def test_sanitizer_ignores_url_only_match_after_unicode_expansion(text_type):
+    text = "\u0130 https://e.invalid/X"
+
+    assert TextSanitizer({"x"}).sanitize(text, text_type=text_type) == {
+        "has_sensitive": False,
+        "sensitive_words": [],
+        "sanitized_text": text,
+    }
