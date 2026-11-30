@@ -415,7 +415,11 @@ def _handle_notes_generation(
     use_speaker_recognition = bool(llm_task.get("use_speaker_recognition", False))
     if not platform or not media_id:
         raise ValueError("Detailed notes task requires platform and media_id")
-    cache_dir = cache_manager.cache_dir / expected_files_loc
+    cache_dir = (cache_manager.cache_dir / expected_files_loc).resolve()
+    if not cache_dir.is_relative_to(cache_manager.cache_dir.resolve()):
+        raise CacheGenerationMismatch(
+            f"CACHE-GENERATION-MISMATCH: cache_dir outside cache root: {cache_dir!r}"
+        )
 
     notes_status_snapshot = cache_manager.get_cache(
         platform,

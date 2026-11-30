@@ -1524,6 +1524,7 @@ class TestNameRestorationNoOpOnPlainStructuredArtifact:
 
         result = llm_ops._refresh_speaker_names_in_existing_structured_artifact(
             task_id="plain-refresh",
+            expected_files_loc="plain-generation",
             platform="youtube",
             media_id="abc",
             use_speaker_recognition=False,
