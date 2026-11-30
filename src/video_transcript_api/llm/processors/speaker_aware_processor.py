@@ -31,6 +31,12 @@ from ..utils.language_detector import detect_language
 
 logger = setup_logger(__name__)
 
+# Long-turn body retention: calibration must keep most of the original wording.
+# Turns shorter than this (after whitespace normalization) are excluded so a
+# filler like "嗯那个对对" → "对" is not treated as a content drop.
+_MIN_RETENTION_SEGMENT_CHARS = 12
+_MIN_BODY_RETENTION_RATIO = 0.5
+
 
 class SpeakerAwareProcessor:
     """有说话人文本处理器"""
@@ -882,6 +888,9 @@ class SpeakerAwareProcessor:
                         corrections, chunk, has_speaker
                     )
                     coverage = (n - counts["kept_original"]) / n if n else 1.0
+                    retention_ok = self._long_segment_body_retention_ok(
+                        chunk, merged_dialogs
+                    )
 
                     # 追踪最佳候选（覆盖率优先）
                     if coverage > best_coverage:
@@ -945,10 +954,20 @@ class SpeakerAwareProcessor:
                             f"(score: {validation_result.get('overall_score', 'N/A')})"
                         )
 
-                    # 接受：覆盖率达标为 success，否则 partial（仍保留已应用的修正，不退原文）
+                    # 接受：覆盖率达标且长段正文保留率为 success，否则 partial
+                    # （仍保留已应用的修正，不退原文）
                     calibrated_chunks[index] = merged_dialogs
                     chunk_counts[index] = counts
-                    chunk_statuses[index] = "success" if coverage >= min_coverage else "partial"
+                    chunk_statuses[index] = (
+                        "success"
+                        if coverage >= min_coverage and retention_ok
+                        else "partial"
+                    )
+                    if not retention_ok:
+                        logger.warning(
+                            f"Chunk {index + 1} low body retention "
+                            f"(applied={counts['applied']}/{n}, coverage={coverage:.0%})"
+                        )
                     logger.debug(
                         f"Chunk {index + 1} calibration completed "
                         f"(applied={counts['applied']}/{n}, coverage={coverage:.0%})"
@@ -1144,6 +1163,29 @@ class SpeakerAwareProcessor:
         # 拒绝模型把输入行格式原样抄回：`[0][S0]: ...`（有说话人）与 `[0]: ...`（无说话人变体）
         if re.match(r"^\[\d+\](\[|:)", stripped):
             return False
+        return True
+
+    @staticmethod
+    def _normalized_dialog_text(text: Any) -> str:
+        """Collapse whitespace so length compares wording, not layout."""
+        if not isinstance(text, str):
+            return ""
+        return "".join(text.split())
+
+    @classmethod
+    def _long_segment_body_retention_ok(
+        cls,
+        original_chunk: List[Dict],
+        merged_dialogs: List[Dict],
+    ) -> bool:
+        """Return False when any long turn kept too little of the original body."""
+        for original, merged in zip(original_chunk, merged_dialogs):
+            original_text = cls._normalized_dialog_text(original.get("text", ""))
+            if len(original_text) < _MIN_RETENTION_SEGMENT_CHARS:
+                continue
+            merged_text = cls._normalized_dialog_text(merged.get("text", ""))
+            if len(merged_text) / len(original_text) < _MIN_BODY_RETENTION_RATIO:
+                return False
         return True
 
     def _apply_corrections_by_id(

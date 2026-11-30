@@ -2,7 +2,6 @@
 
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Union
-import json
 
 from ...utils.logging import setup_logger
 from ..core.llm_client import LLMClient
@@ -250,8 +249,3 @@ class UnifiedQualityValidator:
             "count_match": count_match,
             "speaker_mismatches": speaker_mismatches,
         }
-
-
-def _format_dialogs_for_prompt(dialogs: List[Dict[str, Any]]) -> str:
-    """将对话列表格式化为 JSON 字符串（用于日志或调试）"""
-    return json.dumps(dialogs, ensure_ascii=False, indent=2)
