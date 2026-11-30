@@ -271,7 +271,7 @@ class TestWallclockReconcileSqlite:
             row = cm.get_task_by_id(task_id)
             assert row["status"] == "failed"
             assert row["error_message"].startswith(app_module.TASK_WALLCLOCK_EXCEEDED + ":")
-            assert [n["status"] for n in cm.list_unattempted_terminal_notifications(limit=20)] == ["failed"]
+            assert [n[0] for n in cm._get_connection().execute("SELECT status FROM task_terminal_notifications")] == ["failed"]
         finally:
             runtime.close()
 
