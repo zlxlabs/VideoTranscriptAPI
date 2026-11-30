@@ -23,6 +23,7 @@ from pathlib import Path
 
 import pytest
 
+from video_transcript_api.api.context import ConfigError, load_and_validate_config
 from video_transcript_api.llm.core.config import LLMConfig
 
 
@@ -80,6 +81,30 @@ def _base_config(tmp_path: Path) -> dict:
         "tikhub": {"enabled": False, "api_key": SENTINEL_TIKHUB_KEY},
         "log": {"file": str(tmp_path / "app.log")},
     }
+
+
+def test_startup_config_rejects_legacy_funasr_section(tmp_path):
+    config = _base_config(tmp_path)
+    config["funasr"] = {"server_url": "ws://localhost:8767"}
+    path = tmp_path / "config.jsonc"
+    path.write_text(json.dumps(config), encoding="utf-8")
+
+    with pytest.raises(ConfigError, match=r"funasr\.server_url.*funasr_spk_server"):
+        load_and_validate_config(path)
+
+
+@pytest.mark.parametrize("send_terms", [True, False, "true", 1, None])
+def test_startup_config_requires_boolean_funasr_send_terms(tmp_path, send_terms):
+    config = _base_config(tmp_path)
+    config["funasr_spk_server"] = {"send_terms": send_terms}
+    path = tmp_path / "config.jsonc"
+    path.write_text(json.dumps(config), encoding="utf-8")
+
+    if isinstance(send_terms, bool):
+        assert load_and_validate_config(path)["funasr_spk_server"]["send_terms"] is send_terms
+    else:
+        with pytest.raises(ConfigError, match=r"funasr_spk_server\.send_terms must be a boolean"):
+            load_and_validate_config(path)
 
 
 def _clean_env() -> dict:

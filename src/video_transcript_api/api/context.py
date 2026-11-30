@@ -327,6 +327,9 @@ def validate_config(config: Any) -> dict:
         if nested_section is not None and not isinstance(nested_section, dict):
             raise ConfigError(f"llm.{nested_key} must be an object")
 
+    if "funasr" in config:
+        raise ConfigError("funasr.server_url is not supported; use funasr_spk_server.server_url")
+
     # Credentials are strict only when the corresponding backend is explicitly
     # enabled. Disabled or absent optional backends do not block startup.
     backend_sections = {
@@ -342,13 +345,12 @@ def validate_config(config: Any) -> dict:
                 "enable_hot_words",
             },
         ),
-        "funasr": ("server_url", {"enabled", "server_url"}),
         "funasr_spk_server": (
             "server_url",
             {
                 "enabled", "server_url", "max_retries", "retry_delay",
                 "connection_timeout", "poll_interval", "poll_recv_timeout",
-                "total_timeout", "first_delay_fallback",
+                "total_timeout", "first_delay_fallback", "send_terms",
             },
         ),
     }
@@ -362,7 +364,6 @@ def validate_config(config: Any) -> dict:
             raise ConfigError(f"{section_name}.enabled must be a boolean")
         if section and section.get("enabled") is True:
             _require_non_empty(section, credential, f"{section_name}.{credential}")
-
         if not section:
             continue
         for string_field in (credential, "alternate_api_key"):
@@ -396,10 +397,9 @@ def validate_config(config: Any) -> dict:
                     raise ConfigError(
                         f"{section_name}.{field} must be a non-negative number"
                     )
-        if "enable_hot_words" in section and not isinstance(
-            section["enable_hot_words"], bool
-        ):
-            raise ConfigError(f"{section_name}.enable_hot_words must be a boolean")
+        for field in ("enable_hot_words", "send_terms"):
+            if field in section and not isinstance(section[field], bool):
+                raise ConfigError(f"{section_name}.{field} must be a boolean")
 
     risk_control = config.get("risk_control")
     if risk_control is not None and not isinstance(risk_control, dict):

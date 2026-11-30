@@ -10,9 +10,14 @@ import subprocess
 import sys
 import threading
 import uuid
+from unittest.mock import MagicMock
 
 import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 
+from src.video_transcript_api.api.context import install_api_error_handlers
+from src.video_transcript_api.api.routes import tasks, uploads
 from src.video_transcript_api.api.routes.audit import check_view_token_ownership
 from src.video_transcript_api.api.services import view_token_resolver as resolver_module
 from src.video_transcript_api.api.services.view_token_resolver import ViewTokenResolver
@@ -418,6 +423,46 @@ def test_resolver_uses_real_subprocess_environment_and_sqlite(tmp_path):
     assert enabled.returncode == 0, enabled.stderr
     assert "RESULT=success" in enabled.stdout
     assert "BODY=A real local transcript." in enabled.stdout
+
+
+@pytest.mark.parametrize("value", [None, "True", " true ", "1", "true"])
+def test_upload_entrypoints_require_literal_true(cm, monkeypatch, value):
+    upload = _accepted_upload(cm, retention="never")
+    _finish_with_transcript(cm, upload)
+    token = upload["view_token"]
+    resolver = ViewTokenResolver(cm)
+    monkeypatch.setenv("VTA_UPLOADS_ENABLED", "true")
+    snapshot = resolver.get_cache_by_view_token(token)
+
+    # Bypass the earlier read gate only inside the task route to exercise its own admission gate.
+    monkeypatch.setattr(tasks, "ViewTokenResolver", MagicMock(return_value=MagicMock(
+        get_cache_by_view_token=lambda _: snapshot,
+    )))
+    monkeypatch.setattr(tasks, "cache_manager", cm)
+    monkeypatch.setattr(tasks, "user_manager", MagicMock(check_permission=lambda *_: True))
+    monkeypatch.setattr(tasks, "audit_logger", MagicMock())
+    limits = {"max_file_mib": 1, "max_media_hours": 1, "receive_concurrency": 1, "upload_temp_budget_mib": 1}
+    monkeypatch.setattr(uploads, "get_config", lambda: {"storage": {"upload_limits": limits}})
+    monkeypatch.setattr(uploads, "_worker_ready", lambda _: True)
+    app = FastAPI()
+    install_api_error_handlers(app)
+    app.include_router(tasks.router)
+    app.include_router(uploads.router)
+    app.dependency_overrides[tasks.verify_token] = lambda: {"user_id": "alice"}
+
+    if value is None:
+        monkeypatch.delenv("VTA_UPLOADS_ENABLED")
+    else:
+        monkeypatch.setenv("VTA_UPLOADS_ENABLED", value)
+    enabled = value == "true"
+    with TestClient(app) as client:
+        assert client.get("/api/uploads/capabilities").json()["enabled"] is enabled
+        response = client.post("/api/generate_notes", json={"view_token": token})
+    assert response.status_code == (409 if enabled else 404)
+    assert response.json()["error_code"] == (
+        "notes_chapters_required" if enabled else "upload_share_unavailable"
+    )
+    assert (resolver.get_view_data_by_token(token) is not None) is enabled, value
 
 
 def test_upload_progress_token_resolves_before_30_day_terminal_clock(cm, monkeypatch):

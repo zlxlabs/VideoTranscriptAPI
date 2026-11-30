@@ -321,7 +321,7 @@ class ViewTokenResolver:
         upload = self._cache_manager.get_local_upload_by_view_token(view_token)
         if upload is None:
             return None
-        if os.environ.get("VTA_UPLOADS_ENABLED", "").strip().lower() != "true":
+        if os.environ.get("VTA_UPLOADS_ENABLED") != "true":
             logger.warning("{}: local upload content read denied while disabled", UPLOAD_DISABLED)
             return None
         if not self._cache_manager.local_upload_share_is_active(upload):

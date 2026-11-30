@@ -6,7 +6,7 @@ import time
 from pathlib import Path
 from ..errors import EmptyTranscriptError
 from ..utils.logging import setup_logger, load_config, ensure_dir
-from .capswriter_client import CapsWriterClient, Config as ClientConfig
+from .capswriter_client import DEFAULT_SERVER_PORT, CapsWriterClient, Config as ClientConfig
 
 logger = setup_logger("transcriber")
 
@@ -49,7 +49,7 @@ class Transcriber:
         try:
             # 从项目配置中获取CapsWriter服务器信息
             server_url = self.config.get("capswriter", {}).get(
-                "server_url", "ws://localhost:6006"
+                "server_url", "ws://localhost"
             )
 
             # 解析服务器地址和端口
@@ -61,7 +61,7 @@ class Transcriber:
                 server_port = int(server_port)
             else:
                 server_addr = server_url
-                server_port = 6006
+                server_port = DEFAULT_SERVER_PORT
 
             # 更新客户端配置
             ClientConfig.server_addr = server_addr

@@ -251,52 +251,6 @@ class WechatNotifier:
 
         return _clean_url(url)
 
-    def _get_status_emoji(self, status, error=None):
-        """
-        根据任务状态获取对应的emoji
-
-        参数:
-            status: 任务状态
-            error: 错误信息
-
-        返回:
-            str: 对应的emoji
-        """
-        # 错误状态优先
-        if error or "失败" in status or "异常" in status or "错误" in status:
-            return "❌"
-
-        # 根据状态关键词匹配emoji
-        status_lower = status.lower()
-
-        if "开始" in status or "处理" in status:
-            return "🔄"
-        elif "下载" in status:
-            if "正在下载" in status:
-                return "⬇️"
-            elif "下载完成" in status or "下载成功" in status:
-                return "✅"
-            else:
-                return "📥"
-        elif "转录" in status:
-            if "正在转录" in status:
-                return "🎤"
-            elif "转录完成" in status or "转录成功" in status:
-                return "✅"
-            else:
-                return "📝"
-        elif "完成" in status or "成功" in status:
-            return "✅"
-        elif "等待" in status or "队列" in status:
-            return "⏳"
-        elif "缓存" in status:
-            return "💾"
-        elif "平台字幕" in status:
-            return "📄"
-        else:
-            # 默认处理中状态
-            return "🔄"
-
     def notify_task_status(
         self, url, status, error=None, title=None, author=None, transcript=None,
         view_url=None, task_id=None, completion_body=None, completion_receipt=None,

@@ -5,7 +5,6 @@ Covers:
 - URL cleaning (_clean_url) for various platforms
 - URL protection/restoration (_protect_urls, _restore_urls)
 - Risk control integration (_apply_risk_control_safe)
-- Status emoji selection (_get_status_emoji)
 - format_llm_config_markdown helper
 - send_markdown_v2 edge cases
 """
@@ -213,60 +212,6 @@ class TestApplyRiskControlSafe:
         result = notifier._apply_risk_control_safe("some content without urls")
         # Should fall back to protected content (same as original when no URLs)
         assert result == "some content without urls"
-
-
-# ============================================================
-# Status Emoji Tests
-# ============================================================
-
-class TestGetStatusEmoji:
-    """Tests for _get_status_emoji."""
-
-    def test_error_status(self, notifier):
-        """Error-related statuses should return error emoji."""
-        assert notifier._get_status_emoji("processing", error="timeout") == "❌"
-        assert notifier._get_status_emoji("任务失败") == "❌"
-        assert notifier._get_status_emoji("处理异常") == "❌"
-        assert notifier._get_status_emoji("发生错误") == "❌"
-
-    def test_download_statuses(self, notifier):
-        """Download-related statuses should return appropriate emojis."""
-        assert notifier._get_status_emoji("正在下载") == "⬇️"
-        assert notifier._get_status_emoji("下载完成") == "✅"
-        assert notifier._get_status_emoji("下载中") == "📥"
-
-    def test_transcription_statuses(self, notifier):
-        """Transcription statuses should return appropriate emojis."""
-        assert notifier._get_status_emoji("正在转录") == "🎤"
-        assert notifier._get_status_emoji("转录完成") == "✅"
-        assert notifier._get_status_emoji("转录中") == "📝"
-
-    def test_completion_status(self, notifier):
-        """Completion statuses should return success emoji."""
-        # Note: "处理完成" matches "处理" first (returns "🔄"), not "完成"
-        # because the if-elif chain checks "处理" before "完成"
-        assert notifier._get_status_emoji("任务完成") == "✅"
-        assert notifier._get_status_emoji("成功") == "✅"
-
-    def test_processing_status(self, notifier):
-        """Processing statuses should return processing emoji."""
-        assert notifier._get_status_emoji("开始处理") == "🔄"
-
-    def test_waiting_status(self, notifier):
-        """Waiting statuses should return hourglass emoji."""
-        assert notifier._get_status_emoji("等待队列") == "⏳"
-
-    def test_cache_status(self, notifier):
-        """Cache-related status returns floppy emoji."""
-        assert notifier._get_status_emoji("缓存命中") == "💾"
-
-    def test_platform_subtitle_status(self, notifier):
-        """Platform subtitle status returns document emoji."""
-        assert notifier._get_status_emoji("平台字幕") == "📄"
-
-    def test_default_status(self, notifier):
-        """Unknown status returns processing emoji."""
-        assert notifier._get_status_emoji("unknown state") == "🔄"
 
 
 # ============================================================

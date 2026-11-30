@@ -116,7 +116,7 @@ def _admit_upload_reprocess(cursor, view_token, user_id, cache_data):
     """Lock current upload owner/eligibility with its child task INSERT."""
     if cache_data.get("platform") != "local_upload":
         return view_token
-    if os.environ.get("VTA_UPLOADS_ENABLED", "").strip().lower() != "true":
+    if os.environ.get("VTA_UPLOADS_ENABLED") != "true":
         raise ApiError(404, "upload_share_unavailable")
     task_info = cache_data.get("task_info") or {}
     upload = cache_manager.get_active_local_upload_for_reprocess(
