@@ -18,5 +18,10 @@
     "path": "src/video_transcript_api/api/services/transcription.py",
     "ceiling": 2764,
     "reason": "#327: zero-growth ceiling for the existing transcription.py file; remove this entry when it is independently split"
+  },
+  {
+    "path": "src/video_transcript_api/api/context.py",
+    "ceiling": 2186,
+    "reason": "#350: inflight task wall-clock (started_at in _InflightTaskRegistry) needs <=60 lines on top of the existing 2126; remove this entry when context.py is independently split"
   }
 ]
