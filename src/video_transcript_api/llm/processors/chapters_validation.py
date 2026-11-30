@@ -15,6 +15,29 @@ _RETRY_HINT_TRUNCATE_TO = 999
 CHAPTERS_LANGUAGE_MISMATCH = "CHAPTERS-LANGUAGE-MISMATCH"
 
 
+def _contains_cjk(text: str) -> bool:
+    """True when text contains a CJK Unified Ideograph (BMP block)."""
+    return any("\u4e00" <= char <= "\u9fff" for char in text)
+
+
+def _field_matches_expected_language(
+    text: str, expected_language: str, *, field: str
+) -> bool:
+    """Match one title/gist; only short zh titles may embed Latin proper nouns."""
+    detected = detect_language(text)
+    if detected == expected_language:
+        return True
+    # "FastAPI 缓存" falls below the detector CJK-ratio threshold.
+    if (
+        expected_language == "zh"
+        and field == "title"
+        and len(text) <= 16
+        and _contains_cjk(text)
+    ):
+        return True
+    return False
+
+
 def _truncate_repr_for_hint(
     value: Any,
     max_chars: int = _RETRY_HINT_VALUE_MAX_CHARS,
@@ -148,16 +171,20 @@ def _validate_and_normalize_start_segs(
         deduped[0] = {**deduped[0], "start_seg": min_survived}
 
     if expected_language is not None:
-        output_text = " ".join(
-            f"{chapter['title']} {chapter['gist']}" for chapter in deduped
-        )
-        detected_language = detect_language(output_text)
-        if detected_language != expected_language:
-            error = (
-                f"{CHAPTERS_LANGUAGE_MISMATCH}: "
-                f"expected={expected_language} detected={detected_language}"
-            )
-            logger.error(f"[CHAPTERS] {error}")
-            return None, error
+        for idx, chapter in enumerate(deduped):
+            for field in ("title", "gist"):
+                text = chapter[field]
+                if _field_matches_expected_language(
+                    text, expected_language, field=field
+                ):
+                    continue
+                detected_language = detect_language(text)
+                error = (
+                    f"{CHAPTERS_LANGUAGE_MISMATCH}: "
+                    f"expected={expected_language} detected={detected_language} "
+                    f"chapter={idx} field={field}"
+                )
+                logger.error(f"[CHAPTERS] {error}")
+                return None, error
 
     return deduped, None

@@ -8,6 +8,7 @@ from ...utils.logging import setup_logger
 from ...utils.llm_status import SummaryStatus
 from ..core.config import LLMConfig
 from ..core.llm_client import LLMClient, LLMResponse, LLMUsage
+from ..llm import LLMTruncatedError
 from ..core.summary_budget import (
     SummaryBudget,
     compute_summary_budget,
@@ -155,17 +156,29 @@ class SummaryProcessor:
             )
 
             min_len = max(50, budget.floor)
-            first_response = self._call_summary_llm(
-                model=model,
-                system_prompt=system_prompt,
-                user_prompt=user_prompt,
-                reasoning_effort=reasoning_effort,
-                max_tokens=sent_max_tokens,
-            )
-            first_truncated = self._is_truncated(sent_max_tokens, first_response.usage)
-            working_text = self._candidate_text(
-                first_response, sent_max_tokens=sent_max_tokens, min_len=min_len
-            )
+            first_truncated = False
+            first_response: Optional[LLMResponse] = None
+            try:
+                first_response = self._call_summary_llm(
+                    model=model,
+                    system_prompt=system_prompt,
+                    user_prompt=user_prompt,
+                    reasoning_effort=reasoning_effort,
+                    max_tokens=sent_max_tokens,
+                )
+            except LLMTruncatedError as trunc_exc:
+                logger.warning(f"LLM-TRUNCATED: first summary call: {trunc_exc}")
+                first_truncated = True
+
+            if first_response is not None:
+                first_truncated = first_truncated or self._is_truncated(
+                    sent_max_tokens, first_response.usage
+                )
+                working_text = self._candidate_text(
+                    first_response, sent_max_tokens=sent_max_tokens, min_len=min_len
+                )
+            else:
+                working_text = None
 
             if first_truncated:
                 retry_text = self._retry_after_truncation(
@@ -344,6 +357,9 @@ class SummaryProcessor:
                 reasoning_effort=reasoning_effort,
                 max_tokens=sent_max_tokens,
             )
+        except LLMTruncatedError as retry_exc:
+            logger.warning(f"LLM-TRUNCATED: summary retry still truncated: {retry_exc}")
+            return None
         except Exception as retry_exc:
             logger.warning(f"Summary truncation retry failed: {retry_exc}")
             return None

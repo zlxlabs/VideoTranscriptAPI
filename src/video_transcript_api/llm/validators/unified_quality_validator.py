@@ -2,10 +2,10 @@
 
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Union
-import json
 
 from ...utils.logging import setup_logger
 from ..core.llm_client import LLMClient
+from ..llm import LLMTruncatedError
 from ..prompts.unified_validation_prompts import (
     UNIFIED_VALIDATION_SYSTEM_PROMPT,
     build_unified_validation_user_prompt,
@@ -186,6 +186,8 @@ class UnifiedQualityValidator:
                 "structure_check": structure_check,
             }
 
+        except LLMTruncatedError:
+            raise
         except Exception as e:
             logger.error(f"Unified quality validation failed: {e}")
             return {
@@ -250,8 +252,3 @@ class UnifiedQualityValidator:
             "count_match": count_match,
             "speaker_mismatches": speaker_mismatches,
         }
-
-
-def _format_dialogs_for_prompt(dialogs: List[Dict[str, Any]]) -> str:
-    """将对话列表格式化为 JSON 字符串（用于日志或调试）"""
-    return json.dumps(dialogs, ensure_ascii=False, indent=2)

@@ -59,12 +59,42 @@ _sync_client: Optional[SyncLLMClient] = None
 # 默认 API 请求超时（秒）
 DEFAULT_LLM_TIMEOUT = 180
 
+# Guard helpers sit above LLMTruncatedError; the class exists before any call.
+_LLM_TRUNCATED_MESSAGE = "LLM-TRUNCATED: finish_reason=length"
 
-def _get_llm_timeout() -> int:
-    """从默认配置中获取 LLM API 请求超时时间（秒）"""
-    if _default_config is not None:
-        return _default_config.get('llm', {}).get('timeout', DEFAULT_LLM_TIMEOUT)
-    return DEFAULT_LLM_TIMEOUT
+
+def _finish_reason_from_response(data: Any) -> Optional[str]:
+    """Read choices[0].finish_reason from an OpenAI-shaped HTTP JSON body."""
+    if not isinstance(data, dict):
+        return None
+    choices = data.get("choices")
+    if not isinstance(choices, list) or not choices:
+        return None
+    choice = choices[0]
+    if not isinstance(choice, dict):
+        return None
+    reason = choice.get("finish_reason")
+    return reason if isinstance(reason, str) else None
+
+
+def _raise_if_finish_reason_length(data: Any) -> None:
+    """Fail fast when the provider stopped because the token budget ran out."""
+    if _finish_reason_from_response(data) != "length":
+        return
+    logger.error(_LLM_TRUNCATED_MESSAGE)
+    raise LLMTruncatedError(_LLM_TRUNCATED_MESSAGE)
+
+
+def _install_length_truncation_guard(client: SyncLLMClient) -> None:
+    """Reject finish_reason=length after HTTP retries, before refusal routing."""
+    original = client._single_chat
+
+    def _guarded_single_chat(*args: Any, **kwargs: Any):
+        data, latency_ms = original(*args, **kwargs)
+        _raise_if_finish_reason_length(data)
+        return data, latency_ms
+
+    client._single_chat = _guarded_single_chat  # type: ignore[method-assign]
 
 
 def _build_sensitive_detector(config: Dict[str, Any]):
@@ -168,6 +198,7 @@ def set_default_config(config: Optional[Dict[str, Any]]) -> None:
         logger.info(f"[LLM] SyncLLMClient initialized with SensitiveDetector ({len(sensitive_detector._words)} words)")
     else:
         logger.info("[LLM] SyncLLMClient initialized (no sensitive detector)")
+    _install_length_truncation_guard(_sync_client)
 
 
 def get_default_config() -> Optional[Dict[str, Any]]:
@@ -205,6 +236,17 @@ class LLMCallError(Exception):
 
     def __str__(self) -> str:
         return self.message
+
+
+class LLMTruncatedError(LLMCallError):
+    """Provider reported finish_reason=length. Grep token: LLM-TRUNCATED."""
+
+    def __init__(
+        self,
+        message: str = "LLM-TRUNCATED: finish_reason=length",
+        last_error: Optional[Exception] = None,
+    ):
+        super().__init__(message, last_error=last_error)
 
 
 # ============================================================
@@ -530,6 +572,8 @@ def _call_with_json_schema_mode(
         logger.info(f"[{task_type.upper()}] json_schema succeeded")
         return StructuredResult(success=True, data=parsed)
 
+    except LLMTruncatedError:
+        raise
     except Exception as e:
         logger.error(f"[{task_type.upper()}] json_schema failed: {e}")
         return StructuredResult(success=False, error=f"json_schema call failed: {e}")

@@ -1225,7 +1225,7 @@ class ChaptersProcessor:
             normalized, validation_error = _validate_and_normalize_start_segs(
                 raw_chapters,
                 survived_indices,
-                expected_language="en" if is_english() else None,
+                expected_language="en" if is_english() else "zh",
             )
 
             if normalized is not None:
