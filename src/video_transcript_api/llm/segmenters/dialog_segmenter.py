@@ -93,8 +93,13 @@ class DialogSegmenter:
 
         # 处理剩余对话
         if current_chunk:
-            # 如果最后一个 chunk 太短，合并到前一个
-            if chunks and current_length < self.min_chunk_length:
+            # 末块太短时只在不超过上限的情况下合并
+            if (
+                chunks
+                and current_length < self.min_chunk_length
+                and sum(len(d.get("text", "")) for d in chunks[-1]) + current_length
+                <= self.max_chunk_length
+            ):
                 chunks[-1].extend(current_chunk)
             else:
                 chunks.append(current_chunk)

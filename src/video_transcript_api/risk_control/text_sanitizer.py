@@ -199,12 +199,19 @@ class TextSanitizer:
 
                 start_pos = pos + 1
 
-        # 按位置倒序排列，从后往前移除，避免位置偏移
-        remove_ranges.sort(key=lambda x: x[0], reverse=True)
+        # 在原文坐标上合并重叠或相邻的区间
+        merged_ranges: List[Tuple[int, int]] = []
+        for start, end in sorted(remove_ranges):
+            if merged_ranges and start <= merged_ranges[-1][1]:
+                previous_start, previous_end = merged_ranges[-1]
+                merged_ranges[-1] = (previous_start, max(previous_end, end))
+            else:
+                merged_ranges.append((start, end))
 
-        # 执行移除
-        result = text
-        for start, end in remove_ranges:
-            result = result[:start] + result[end:]
-
-        return result
+        parts = []
+        cursor = 0
+        for start, end in merged_ranges:
+            parts.append(text[cursor:start])
+            cursor = end
+        parts.append(text[cursor:])
+        return "".join(parts)
