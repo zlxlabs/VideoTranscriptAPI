@@ -314,7 +314,7 @@ def test_process_transcription_notify_via_reaches_both_real_channels(
         notify_targets={"wechat": TENANT_WECHAT, "feishu": TENANT_FEISHU},
     )["task_id"]
     cm.update_task_status(task_id, TaskStatus.PROCESSING)
-    cm.save_cache(
+    published = cm.save_cache(
         platform="youtube", url=original_url, media_id="budget",
         use_speaker_recognition=False, transcript_data="cached transcript",
         transcript_type="capswriter", title=TITLE, author="E2E author", description="",
@@ -322,10 +322,12 @@ def test_process_transcription_notify_via_reaches_both_real_channels(
     for layer, text in (("calibrated", "calibrated fixture"), ("summary", PERSISTED_SUMMARY)):
         cm.save_llm_result(
             platform="youtube", media_id="budget", use_speaker_recognition=False,
+            expected_files_loc=published["files_loc"],
             llm_type=layer, content=text,
         )
     cm.save_llm_status(
         platform="youtube", media_id="budget", use_speaker_recognition=False,
+        expected_files_loc=published["files_loc"],
         calibration_status=CalibrationStatus.FULL, summary_status="generated",
         chapters_status=ChaptersStatus.SKIPPED_SHORT,
     )
