@@ -3,9 +3,10 @@
 import asyncio
 import hashlib
 import json
+from types import SimpleNamespace
 
+import httpx
 import pytest
-import requests
 from loguru import logger
 
 from video_transcript_api.transcriber import funasr_client as fc
@@ -153,17 +154,17 @@ def make_client(
 
     monkeypatch.setattr(fc.websockets, "connect", fake_connect)
     monkeypatch.setattr(fc.asyncio, "sleep", clock.sleep)
-    monkeypatch.setattr(fc.time, "time", clock.now)
+    monkeypatch.setattr(fc, "time", SimpleNamespace(monotonic=clock.now))
 
-    def fake_get(url, timeout):
-        http_calls.append((url, timeout))
+    async def fake_get(client, url):
+        http_calls.append((url, client.timeout.read))
         events.append("get:capabilities")
         response = responses.pop(0) if responses else FakeHTTPResponse(CAPS)
         if isinstance(response, BaseException):
             raise response
         return response
 
-    monkeypatch.setattr(fc.requests, "get", fake_get)
+    monkeypatch.setattr(httpx.AsyncClient, "get", fake_get)
     client = FunASRSpeakerClient()
     client._test_http_calls = http_calls
     client._test_export_calls = export_calls
@@ -312,9 +313,9 @@ def test_capability_failures_omit_terms_and_complete(
         else:
             include_ws = False
     elif defect == "404":
-        response = FakeHTTPResponse(status_error=requests.HTTPError("404"))
+        response = FakeHTTPResponse(status_error=httpx.HTTPError("404"))
     elif defect == "timeout":
-        response = requests.Timeout("timeout")
+        response = httpx.ReadTimeout("timeout")
     elif defect == "non_json":
         if side == "http":
             response = FakeHTTPResponse(json_error=True)

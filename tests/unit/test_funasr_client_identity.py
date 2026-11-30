@@ -95,16 +95,16 @@ def test_task_complete_push_for_other_task_is_ignored_until_our_result():
     ]
     requests = []
 
-    async def send_message(message):
+    async def send_message(message, deadline):
         requests.append(message)
 
-    async def receive_message(timeout):
+    async def receive_message(deadline, timeout, phase):
         return responses.pop(0)
 
     instance.send_message = send_message
     instance.receive_message = receive_message
 
-    actual = asyncio.run(instance._poll("ours", 0, time.time() + 5))
+    actual = asyncio.run(instance._poll("ours", 0, time.monotonic() + 5))
 
     assert actual == result
     assert len(requests) == 2
@@ -159,13 +159,13 @@ def test_initial_upload_cache_hit_still_needs_no_task_id(tmp_path):
     path.write_bytes(b"audio")
 
     outcome = asyncio.run(
-        instance._upload_single(path, 5, "hash", "json", False, time.time() + 3600)
+        instance._upload_single(path, 5, "hash", "json", False, time.monotonic() + 3600)
     )
 
     assert outcome == {"kind": "result", "result": result}
 
 
-async def _async_noop(_message):
+async def _async_noop(_message, _deadline):
     return None
 
 

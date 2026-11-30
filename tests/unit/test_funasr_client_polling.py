@@ -48,6 +48,7 @@ class FakeWS:
         self.incoming = list(incoming)
         self.sent = []
         self.closed = False
+        self.transport = SimpleNamespace(abort=lambda: setattr(self, "closed", True))
 
     async def send(self, message):
         self.sent.append(json.loads(message))
@@ -115,11 +116,10 @@ def make_client(monkeypatch, sessions, clock, cfg=None):
         lambda: SimpleNamespace(export_correct_terms=lambda: []),
     )
     http_calls = []
-    monkeypatch.setattr(
-        fc.requests,
-        "get",
-        lambda *args, **kwargs: http_calls.append((args, kwargs)),
-    )
+    async def fake_get(*args, **kwargs):
+        http_calls.append((args, kwargs))
+
+    monkeypatch.setattr(fc.httpx.AsyncClient, "get", fake_get)
 
     if callable(sessions):
         factory = sessions
@@ -138,7 +138,7 @@ def make_client(monkeypatch, sessions, clock, cfg=None):
 
     monkeypatch.setattr(fc.websockets, "connect", fake_connect)
     monkeypatch.setattr(fc.asyncio, "sleep", clock.sleep)
-    monkeypatch.setattr(fc.time, "time", clock.now)
+    monkeypatch.setattr(fc, "time", SimpleNamespace(monotonic=clock.now))
 
     client = FunASRSpeakerClient()
     client._test_http_calls = http_calls
@@ -343,11 +343,20 @@ def test_drop_mid_poll_resumes_without_reupload(monkeypatch, tmp_path):
         WELCOME,
         batch([{"task_id": "t1", "status": "completed", "result": result_payload("resumed")}]),
     ])
+    send_times = []
+    send = s2.send
+
+    async def timed_send(message):
+        send_times.append(clock.now())
+        await send(message)
+
+    monkeypatch.setattr(s2, "send", timed_send)
     client, _ = make_client(monkeypatch, [s1, s2], clock)
 
     out = run(client, small_file(tmp_path))
 
     assert out == result_payload("resumed")
+    assert send_times == [1000 + client.first_delay_fallback + 1]
     # crucial: second session only polled, never re-uploaded
     assert "upload_request" not in s2.sent_types
     assert "upload_data" not in s2.sent_types

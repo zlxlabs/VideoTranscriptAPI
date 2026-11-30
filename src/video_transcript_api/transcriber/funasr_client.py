@@ -17,8 +17,6 @@ FunASR Speaker Recognition Server Client
 设计文档：docs/development/funasr_long_queue_client.md
 """
 
-import os
-import sys
 import json
 import time
 import asyncio
@@ -26,9 +24,8 @@ import websockets
 import hashlib
 import base64
 import unicodedata
-import requests
+import httpx
 from pathlib import Path
-from datetime import datetime
 from urllib.parse import urlsplit, urlunsplit
 from loguru import logger
 
@@ -93,7 +90,6 @@ class FunASRSpeakerClient:
         self.server_url = self.server_config.get("server_url", "ws://localhost:8767")
         self.max_retries = self.server_config.get("max_retries", 3)
         self.retry_delay = self.server_config.get("retry_delay", 5)
-        self.connection_timeout = self.server_config.get("connection_timeout", 30)
         # 异步轮询相关配置（带默认值，向后兼容旧 config）
         self.poll_interval = self.server_config.get("poll_interval", 8)
         self.poll_recv_timeout = self.server_config.get("poll_recv_timeout", 60)
@@ -107,28 +103,22 @@ class FunASRSpeakerClient:
     # ----------------------------------------------------------------- #
     # 连接管理
     # ----------------------------------------------------------------- #
-    async def connect_to_server(self, probe_terms=True, deadline=None):
+    async def connect_to_server(self, deadline, probe_terms=True):
         """连接到服务器"""
+        remaining = self._remaining(deadline, "handshake")
         if probe_terms:
             self._connection_terms = []
             self._terms_count_sent = 0
         try:
-            logger.info(f"连接到 FunASR 服务器: {self.server_url}")
-            # 使用推荐的连接配置（适配服务器端设置）
-            # 注意：read_limit 和 write_limit 参数在 websockets 12.0+ 中已被移除
             self.websocket = await websockets.connect(
                 self.server_url,
-                ping_interval=60,  # 60秒发送一次心跳（与服务器一致）
-                ping_timeout=120,  # 心跳响应超时120秒
-                close_timeout=60,  # 关闭连接超时60秒
-                max_size=10 * 1024 * 1024,  # 单消息最大10MB
+                open_timeout=min(10, remaining),
+                ping_interval=60,
+                ping_timeout=120,
+                close_timeout=60,
+                max_size=10 * 1024 * 1024,
             )
-
-            # 接收服务器的连接确认消息
-            if deadline is not None:
-                welcome_message = await self._receive_within(deadline, timeout=10)
-            else:
-                welcome_message = await self.receive_message(timeout=10)
+            welcome_message = await self.receive_message(deadline, timeout=10, phase="welcome")
             if welcome_message.get("type") != "connected":
                 logger.warning(f"意外的欢迎消息类型: {welcome_message.get('type')}")
             else:
@@ -144,43 +134,28 @@ class FunASRSpeakerClient:
                     and isinstance(welcome_data, dict)
                     else None
                 )
-                if await self._supports_terms(ws_capabilities):
+                if await self._supports_terms(ws_capabilities, deadline):
                     self._connection_terms = list(self._requested_terms)
 
             logger.info("FunASR 服务器连接成功")
             return True
+        except FunASRTimeout:
+            raise
         except Exception as e:
+            if self.websocket is None and remaining <= 10 and isinstance(e, TimeoutError):
+                raise FunASRTimeout("FUNASR-DEADLINE-EXCEEDED: handshake") from e
+            self._remaining(deadline, "connect")
             logger.error(f"连接 FunASR 服务器失败: {e}")
             return False
 
-    async def connect_with_retry(self, max_retry=None, probe_terms=True, deadline=None):
+    async def connect_with_retry(self, deadline, probe_terms=True):
         """带重试的连接"""
-        if max_retry is None:
-            max_retry = self.max_retries
-        for attempt in range(max_retry):
-            try:
-                if await self.connect_to_server(probe_terms=probe_terms, deadline=deadline):
-                    return True
-
-                if attempt < max_retry - 1:
-                    wait_time = 2**attempt
-                    logger.info(f"连接失败，{wait_time}秒后重试...")
-                    if deadline is not None:
-                        await self._sleep_within(wait_time, deadline)
-                    else:
-                        await asyncio.sleep(wait_time)
-            except FunASRTimeout:
-                raise
-            except Exception as e:
-                if attempt < max_retry - 1:
-                    wait_time = 2**attempt
-                    logger.warning(f"连接异常: {e}，{wait_time}秒后重试...")
-                    if deadline is not None:
-                        await self._sleep_within(wait_time, deadline)
-                    else:
-                        await asyncio.sleep(wait_time)
-                else:
-                    raise e
+        for attempt in range(self.max_retries):
+            if await self.connect_to_server(deadline, probe_terms=probe_terms):
+                return True
+            await self.disconnect_from_server(deadline)
+            if attempt < self.max_retries - 1:
+                await self._sleep_within(2**attempt, deadline)
         return False
 
     @staticmethod
@@ -194,9 +169,7 @@ class FunASRSpeakerClient:
 
     @staticmethod
     def _capability_error(capabilities):
-        if not isinstance(capabilities, dict):
-            return "capabilities_missing"
-        if "schema_version" not in capabilities:
+        if not isinstance(capabilities, dict) or "schema_version" not in capabilities:
             return "capabilities_missing"
         if type(capabilities["schema_version"]) is not int or capabilities["schema_version"] != 1:
             return "schema_version_unsupported"
@@ -210,15 +183,15 @@ class FunASRSpeakerClient:
             return "capability_id_missing"
         return None
 
-    async def _supports_terms(self, ws_capabilities):
+    async def _supports_terms(self, ws_capabilities, deadline):
         """Fail closed unless HTTP and this WebSocket connection agree."""
         try:
-            response = await asyncio.to_thread(
-                requests.get,
-                self._capabilities_url(self.server_url),
-                timeout=5,
-            )
+            async with httpx.AsyncClient(follow_redirects=True) as client:
+                url = self._capabilities_url(self.server_url)
+                response = await self._wait_within(lambda: client.get(url), deadline, "terms", 5)
             response.raise_for_status()
+        except FunASRTimeout:
+            raise
         except Exception:
             logger.warning("terms_not_supported reason=capabilities_http_error")
             return False
@@ -271,16 +244,25 @@ class FunASRSpeakerClient:
             request["data"]["terms"] = list(self._connection_terms)
             self._terms_count_sent = len(self._connection_terms)
 
-    async def disconnect_from_server(self):
-        """断开服务器连接"""
-        if self.websocket:
-            try:
-                await self.websocket.close()
-                logger.info("已断开 FunASR 服务器连接")
-            except Exception as e:
-                logger.debug(f"断开连接时忽略异常: {e}")
-            finally:
-                self.websocket = None
+    async def disconnect_from_server(self, deadline):
+        """Close within budget, aborting the transport if necessary."""
+        ws, self.websocket = self.websocket, None
+        if ws is None:
+            return
+        if time.monotonic() >= deadline:
+            ws.transport.abort()
+            return
+        closed = False
+        try:
+            await self._wait_within(ws.close, deadline, "close")
+            closed = True
+        except FunASRTimeout:
+            raise
+        except Exception as e:
+            logger.debug(f"断开连接时忽略异常: {e}")
+        finally:
+            if not closed:
+                ws.transport.abort()
 
     def calculate_file_hash(self, file_path):
         """计算文件哈希"""
@@ -293,29 +275,18 @@ class FunASRSpeakerClient:
     # ----------------------------------------------------------------- #
     # 收发
     # ----------------------------------------------------------------- #
-    async def send_message(self, message):
+    async def send_message(self, message, deadline):
         """发送消息到服务器"""
-        if not self.websocket:
-            raise Exception("未连接到服务器")
-
         message_json = json.dumps(message, ensure_ascii=False)
-        await self.websocket.send(message_json)
-        logger.debug(f"发送消息: {message['type']}")
+        await self._wait_within(lambda: self.websocket.send(message_json), deadline, "send")
 
-    async def receive_message(self, timeout=30):
-        """接收服务器消息。超时抛 _RecvTimeout，连接异常向上传播。"""
-        if not self.websocket:
-            raise Exception("未连接到服务器")
-
+    async def receive_message(self, deadline, timeout=30, phase="receive"):
+        """Use the shorter of the receive timeout and the remaining budget."""
         try:
-            message_json = await asyncio.wait_for(
-                self.websocket.recv(), timeout=timeout
-            )
-            message = json.loads(message_json)
-            logger.debug(f"接收消息: {message.get('type', 'unknown')}")
-            return message
-        except asyncio.TimeoutError:
-            raise _RecvTimeout(f"接收消息超时 ({timeout}秒)")
+            raw = await self._wait_within(self.websocket.recv, deadline, phase, timeout)
+        except TimeoutError as e:
+            raise _RecvTimeout(f"接收消息超时 ({timeout}秒)") from e
+        return json.loads(raw)
 
     # ----------------------------------------------------------------- #
     # 报文解析辅助
@@ -412,12 +383,11 @@ class FunASRSpeakerClient:
             },
         }
         self._add_terms(request)
-        await self.send_message(request)
-        response = await self._receive_within(deadline)
+        await self.send_message(request, deadline)
+        response = await self.receive_message(deadline)
 
         if response.get("type") == "task_complete":
             logger.info("使用缓存结果")
-            self._assert_within_deadline(deadline, "upload task_complete")
             return {"kind": "result", "result": response["data"]["result"]}
         if self._is_queue_full(response):
             raise self._queue_full(response)
@@ -438,10 +408,8 @@ class FunASRSpeakerClient:
                 "task_id": task_id,
                 "file_data": base64.b64encode(file_data).decode(),
             },
-        })
-        outcome = self._post_upload_outcome(
-            await self._receive_within(deadline), task_id
-        )
+        }, deadline)
+        outcome = self._post_upload_outcome(await self.receive_message(deadline), task_id)
         if outcome["kind"] == "task" and outcome["task_id"] is None:
             outcome["task_id"] = task_id
         return outcome
@@ -468,12 +436,11 @@ class FunASRSpeakerClient:
             },
         }
         self._add_terms(request)
-        await self.send_message(request)
-        response = await self._receive_within(deadline)
+        await self.send_message(request, deadline)
+        response = await self.receive_message(deadline)
 
         if response.get("type") == "task_complete":
             logger.info("使用缓存结果")
-            self._assert_within_deadline(deadline, "chunked upload task_complete")
             return {"kind": "result", "result": response["data"]["result"]}
         if self._is_queue_full(response):
             raise self._queue_full(response)
@@ -498,15 +465,15 @@ class FunASRSpeakerClient:
                         "chunk_data": base64.b64encode(chunk_data).decode(),
                         "is_last": chunk_index == total_chunks - 1,
                     },
-                })
-                chunk_response = await self._receive_within(deadline, timeout=60)
+                }, deadline)
+                chunk_response = await self.receive_message(deadline, timeout=60)
                 if chunk_response.get("type") != "chunk_received":
                     raise Exception(f"分片 {chunk_index} 上传失败: {chunk_response}")
                 progress = chunk_response.get("data", {}).get("progress", 0)
                 logger.info(f"上传进度: {progress:.1f}% ({chunk_index + 1}/{total_chunks})")
 
         logger.info("所有分片上传完成，等待处理...")
-        first_response = await self._receive_within(deadline)
+        first_response = await self.receive_message(deadline)
         return await self._finalize_with_retry(task_id, first_response, deadline)
 
     async def _finalize_with_retry(self, task_id, response, deadline):
@@ -521,10 +488,8 @@ class FunASRSpeakerClient:
         while True:
             if self._is_queue_full(response):
                 qf = self._queue_full(response)
-                if time.time() + qf.retry_after > deadline:
-                    raise FunASRTimeout(
-                        "FUNASR-DEADLINE-EXCEEDED: finalize retry would exceed deadline"
-                    )
+                if time.monotonic() + qf.retry_after >= deadline:
+                    raise FunASRTimeout("FUNASR-DEADLINE-EXCEEDED: finalize retry")
                 logger.info(
                     f"分片队列满，{qf.retry_after}秒后发 finalize_upload 重试（不重传）"
                 )
@@ -532,8 +497,8 @@ class FunASRSpeakerClient:
                 await self.send_message({
                     "type": "finalize_upload",
                     "data": {"task_id": task_id},
-                })
-                response = await self._receive_within(deadline, phase="finalize_upload")
+                }, deadline)
+                response = await self.receive_message(deadline, phase="finalize_upload")
                 continue
 
             if response.get("type") == "error":
@@ -552,22 +517,16 @@ class FunASRSpeakerClient:
         返回 result（dict 或 srt 字符串）。
         异常: FunASRFatal / FunASRPollMiss / FunASRConnDropped / FunASRTimeout
         """
-        await self._sleep_within(
-            _clamp(int(first_delay), _FIRST_DELAY_MIN, _FIRST_DELAY_MAX),
-            deadline,
-        )
+        if first_delay:
+            await self._sleep_within(_clamp(int(first_delay), 0, _FIRST_DELAY_MAX), deadline)
 
-        while time.time() < deadline:
+        while True:
             try:
                 await self.send_message({
                     "type": "task_status_batch",
                     "data": {"task_ids": [task_id]},
-                })
-                message = await self._receive_within(
-                    deadline,
-                    timeout=self.poll_recv_timeout,
-                    phase="poll",
-                )
+                }, deadline)
+                message = await self.receive_message(deadline, timeout=self.poll_recv_timeout, phase="poll")
             except _RecvTimeout as e:
                 logger.warning(f"轮询响应超时，触发重连: {e}")
                 raise FunASRConnDropped(str(e))
@@ -577,15 +536,10 @@ class FunASRSpeakerClient:
 
             done = self._handle_poll_message(message, task_id)
             if done is not None:
-                self._assert_within_deadline(deadline, "poll completed")
+                self._remaining(deadline, "poll completed")
                 return done
             if message.get("type") == "task_status_batch":
                 await self._sleep_within(self.poll_interval, deadline)
-
-        raise FunASRTimeout(
-            f"FUNASR-DEADLINE-EXCEEDED: task {task_id} poll exceeded "
-            f"total_timeout {self.total_timeout}s"
-        )
 
     def _handle_poll_message(self, message, task_id):
         """解析轮询期间收到的一条消息。
@@ -652,17 +606,12 @@ class FunASRSpeakerClient:
         返回:
             dict: 转录结果，包含说话人信息
         """
+        start_time = time.monotonic()
+        deadline = start_time + self.total_timeout
+        self._remaining(deadline, "transcribe")
         audio_path = Path(audio_path)
-        file_name = audio_path.name
         file_size = audio_path.stat().st_size
         file_hash = self.calculate_file_hash(audio_path)
-        logger.info(
-            f"开始转录（带说话人识别）: {file_name}, "
-            f"大小: {file_size / 1024 / 1024:.2f}MB, 哈希: {file_hash[:8]}..."
-        )
-
-        start_time = time.time()
-        deadline = start_time + self.total_timeout
 
         self._requested_terms = (
             self._prepare_terms(get_terminology_db().export_correct_terms())
@@ -675,24 +624,24 @@ class FunASRSpeakerClient:
         first_delay = 0
         unexpected_errors = 0
 
-        while time.time() < deadline:
+        while True:
             try:
-                if not await self.connect_with_retry(
-                    probe_terms=task_id is None, deadline=deadline
-                ):
+                if not await self.connect_with_retry(deadline, probe_terms=task_id is None):
                     raise Exception("无法连接到 FunASR 服务器")
 
-                # 已有 task_id（断线续轮）→ 跳过上传，直接轮询
+                outcome = None
                 if task_id is None:
                     outcome = await self._submit(
                         audio_path, file_size, file_hash, output_format, force_refresh, deadline
                     )
-                    if outcome["kind"] == "result":
-                        return self._finalize(outcome["result"], start_time, deadline)
-                    task_id = outcome["task_id"]
-                    first_delay = outcome["first_delay"]
-
-                result = await self._poll(task_id, first_delay, deadline)
+                if outcome is not None and outcome["kind"] == "result":
+                    result = outcome["result"]
+                else:
+                    if outcome is not None:
+                        task_id = outcome["task_id"]
+                        first_delay = outcome["first_delay"]
+                    result = await self._poll(task_id, first_delay, deadline)
+                await self.disconnect_from_server(deadline)
                 return self._finalize(result, start_time, deadline)
 
             except FunASRFatal:
@@ -724,40 +673,35 @@ class FunASRSpeakerClient:
                 first_delay = 0  # 若已有 task_id 则续轮，否则重投
                 await self._sleep_within(self.retry_delay, deadline)
             finally:
-                await self.disconnect_from_server()
+                await self.disconnect_from_server(deadline)
 
-        raise FunASRTimeout(
-            f"FUNASR-DEADLINE-EXCEEDED: transcribe exceeded "
-            f"total_timeout {self.total_timeout}s"
-        )
-
-    def _assert_within_deadline(self, deadline, phase):
-        if time.time() > deadline:
-            raise FunASRTimeout(f"FUNASR-DEADLINE-EXCEEDED: {phase}")
-
-    async def _receive_within(self, deadline, timeout=30, phase="transcribe"):
-        remaining = deadline - time.time()
+    @staticmethod
+    def _remaining(deadline, phase):
+        remaining = deadline - time.monotonic()
         if remaining <= 0:
-            raise FunASRTimeout(
-                f"FUNASR-DEADLINE-EXCEEDED: no budget for receive ({phase})"
-            )
-        message = await self.receive_message(timeout=min(float(timeout), remaining))
-        self._assert_within_deadline(deadline, phase)
-        return message
+            raise FunASRTimeout(f"FUNASR-DEADLINE-EXCEEDED: {phase}")
+        return remaining
+
+    async def _wait_within(self, operation, deadline, phase, timeout=None):
+        remaining = self._remaining(deadline, phase)
+        capped = timeout is None or remaining <= timeout
+        try:
+            result = await asyncio.wait_for(operation(), remaining if capped else timeout)
+        except TimeoutError as e:
+            if capped:
+                raise FunASRTimeout(f"FUNASR-DEADLINE-EXCEEDED: {phase}") from e
+            self._remaining(deadline, phase)
+            raise
+        self._remaining(deadline, phase)
+        return result
 
     async def _sleep_within(self, seconds, deadline):
-        """退避睡眠，但不超过总 deadline。"""
-        remaining = deadline - time.time()
-        if remaining <= 0:
-            raise FunASRTimeout("FUNASR-DEADLINE-EXCEEDED: sleep budget exhausted")
+        remaining = self._remaining(deadline, "sleep")
         await asyncio.sleep(min(seconds, remaining))
-        if time.time() > deadline:
-            raise FunASRTimeout("FUNASR-DEADLINE-EXCEEDED: sleep exceeded deadline")
+        self._remaining(deadline, "sleep")
 
-    def _finalize(self, result, start_time, deadline=None):
+    def _finalize(self, result, start_time, deadline):
         """校验并记录转录结果。"""
-        if deadline is not None:
-            self._assert_within_deadline(deadline, "finalize result")
         if not result:
             raise Exception("未收到转录结果")
         if isinstance(result, dict):
@@ -776,12 +720,13 @@ class FunASRSpeakerClient:
                         f"terms_count={terms_count!r} "
                         f"expected_terms_count={self._terms_count_sent}"
                     )
-            processing_time = time.time() - start_time
+            processing_time = time.monotonic() - start_time
             logger.info(
                 f"转录完成: {len(result.get('segments', []))} 个片段, "
                 f"{len(result.get('speakers', []))} 个说话人, "
                 f"总耗时 {processing_time:.2f}秒"
             )
+        self._remaining(deadline, "finalize result")
         return result
 
     # ----------------------------------------------------------------- #
