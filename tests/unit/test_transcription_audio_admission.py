@@ -137,6 +137,7 @@ class FakeCacheManager:
 
     def update_task_status(self, task_id, status, **kwargs):
         self.status_updates.append((task_id, status, kwargs))
+        self.tasks[task_id].update(kwargs, status=status)
         if status in ("success", "failed"):
             self._outbox.setdefault(task_id, {
                 "task_id": task_id,
@@ -145,6 +146,7 @@ class FakeCacheManager:
                 "completed_at": "done",
                 "notified_at": None,
                 "attempts": 0,
+                "channel_sent": {},
             })
         return True
 
@@ -164,6 +166,12 @@ class FakeCacheManager:
         row = self._outbox.get(task_id)
         if row is not None:
             row["notified_at"] = "sent"
+
+    def get_terminal_channel_sent(self, task_id):
+        return self._outbox[task_id]["channel_sent"].copy()
+
+    def record_terminal_channel_sent(self, task_id, channel_sent):
+        self._outbox[task_id]["channel_sent"] = channel_sent.copy()
 
     def get_task_by_id(self, task_id):
         return self.tasks.get(task_id)
@@ -494,12 +502,25 @@ def wired(tmp_path, monkeypatch):
     RecordingFunASR.digests = []
     EVENTS.clear()
 
+    def run_task(*, task_id, url, **kwargs):
+        # Admission runs in the worker, after the submitter persisted the task.
+        cache.tasks[task_id] = {
+            "task_id": task_id,
+            "url": url,
+            "status": "queued",
+            "notify_targets": {
+                "wechat": "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=admission-fixture",
+            },
+        }
+        return transcription.process_transcription(task_id=task_id, url=url, **kwargs)
+
     return {
         "tm": tm,
         "cache": cache,
         "router": router,
         "spy": spy,
         "downloaders": [],
+        "run_task": run_task,
     }
 
 
@@ -564,7 +585,7 @@ def test_no_audio_track_is_rejected_at_regular_entry(
     cache_artifact.write_bytes(b"existing cache bytes")
 
     task_id = f"t-noaudio-{route}-{int(use_speaker_recognition)}"
-    result = transcription.process_transcription(
+    result = wired["run_task"](
         task_id=task_id,
         url=url,
         use_speaker_recognition=use_speaker_recognition,
@@ -602,7 +623,7 @@ def test_no_audio_track_is_rejected_at_youtube_api_entry(tmp_path, monkeypatch, 
     monkeypatch.setattr(transcription, "create_downloader", lambda u: downloader)
 
     task_id = "t-noaudio-youtube-api"
-    result = transcription.process_transcription(
+    result = wired["run_task"](
         task_id=task_id,
         url=url,
         use_speaker_recognition=True,
@@ -636,7 +657,7 @@ def test_youtube_api_audio_bearing_reaches_engine(tmp_path, monkeypatch, wired):
     downloader, rec = make_youtube_api_downloader(wired["tm"], sample)
     monkeypatch.setattr(transcription, "create_downloader", lambda u: downloader)
 
-    result = transcription.process_transcription(
+    result = wired["run_task"](
         task_id="t-api-ok",
         url=url,
         use_speaker_recognition=True,
@@ -668,7 +689,7 @@ def test_audio_bearing_media_reaches_selected_engine(
     downloader = RouteDownloader(wired["tm"], sample, "generic", "https://example.invalid/clip")
     monkeypatch.setattr(transcription, "create_downloader", lambda u: downloader)
 
-    result = transcription.process_transcription(
+    result = wired["run_task"](
         task_id="t-ok-capswriter",
         url="https://example.invalid/clip",
         use_speaker_recognition=False,
@@ -685,7 +706,7 @@ def test_mixed_media_reaches_funasr_without_transcoding(tmp_path, monkeypatch, w
     downloader = RouteDownloader(wired["tm"], sample, "generic", "https://example.invalid/clip")
     monkeypatch.setattr(transcription, "create_downloader", lambda u: downloader)
 
-    result = transcription.process_transcription(
+    result = wired["run_task"](
         task_id="t-ok-funasr",
         url="https://example.invalid/clip",
         use_speaker_recognition=True,
@@ -748,7 +769,7 @@ def test_mixed_media_bytes_are_unchanged_across_admission(tmp_path, monkeypatch,
     downloader, rec = make_youtube_api_downloader(wired["tm"], sample)
     monkeypatch.setattr(transcription, "create_downloader", lambda u: downloader)
 
-    result = transcription.process_transcription(
+    result = wired["run_task"](
         task_id="t-mixed-hash",
         url=url,
         use_speaker_recognition=True,
@@ -768,7 +789,7 @@ def test_youtube_api_audio_only_reaches_engine(tmp_path, monkeypatch, wired):
     downloader, rec = make_youtube_api_downloader(wired["tm"], sample)
     monkeypatch.setattr(transcription, "create_downloader", lambda u: downloader)
 
-    result = transcription.process_transcription(
+    result = wired["run_task"](
         task_id="t-api-ok",
         url="https://www.youtube.com/watch?v=vid159",
         use_speaker_recognition=True,
@@ -795,7 +816,7 @@ def test_youtube_priority_no_audio_track_is_rejected(tmp_path, monkeypatch, wire
     monkeypatch.setattr(transcription, "create_downloader", lambda u: downloader)
 
     task_id = "t-priority-noaudio"
-    result = transcription.process_transcription(
+    result = wired["run_task"](
         task_id=task_id,
         url=YT_PRIORITY_URL,
         use_speaker_recognition=True,
@@ -825,7 +846,7 @@ def test_youtube_priority_probe_failure_is_check_failure(tmp_path, monkeypatch, 
         2, "No such file or directory", "ffprobe")))
 
     task_id = "t-priority-probe-fail"
-    result = transcription.process_transcription(
+    result = wired["run_task"](
         task_id=task_id,
         url=YT_PRIORITY_URL,
         use_speaker_recognition=True,
@@ -848,7 +869,7 @@ def test_youtube_priority_mixed_media_is_admitted_with_intact_bytes(
     downloader, rec = make_youtube_priority_downloader(wired["tm"], sample, YT_PRIORITY_URL)
     monkeypatch.setattr(transcription, "create_downloader", lambda u: downloader)
 
-    result = transcription.process_transcription(
+    result = wired["run_task"](
         task_id="t-priority-ok",
         url=YT_PRIORITY_URL,
         use_speaker_recognition=True,
@@ -878,7 +899,7 @@ def test_youtube_api_subtitle_hit_skips_asr_and_probe(tmp_path, monkeypatch, wir
     downloader, rec = make_youtube_api_downloader(wired["tm"], sample, subtitle="api subtitle text")
     monkeypatch.setattr(transcription, "create_downloader", lambda u: downloader)
 
-    result = transcription.process_transcription(
+    result = wired["run_task"](
         task_id="t-api-subtitle",
         url=url,
         use_speaker_recognition=False,
@@ -923,7 +944,7 @@ def test_real_ffprobe_argv_and_json_are_the_producer_evidence(
 
     ARTIFACT_DIR.mkdir(parents=True, exist_ok=True)
 
-    result = transcription.process_transcription(
+    result = wired["run_task"](
         task_id="t-real-probe",
         url="https://example.invalid/clip",
         use_speaker_recognition=False,
@@ -1034,7 +1055,7 @@ def test_probe_failures_are_attributed_to_check_not_to_input(
     monkeypatch.setattr(transcription, "create_downloader", lambda u: downloader)
 
     task_id = f"t-probe-{failure}"
-    result = transcription.process_transcription(
+    result = wired["run_task"](
         task_id=task_id,
         url="https://example.invalid/clip",
         use_speaker_recognition=False,
@@ -1067,7 +1088,7 @@ def test_missing_media_file_is_check_failure_not_no_audio(tmp_path, monkeypatch,
 
     monkeypatch.setattr(downloader, "download_file", ghost_download)
 
-    result = transcription.process_transcription(
+    result = wired["run_task"](
         task_id="t-ghost-media",
         url="https://example.invalid/clip",
         use_speaker_recognition=False,
@@ -1087,7 +1108,7 @@ def test_probe_failure_at_youtube_api_entry_is_check_failure(tmp_path, monkeypat
         _probe_raises(FileNotFoundError(2, "No such file or directory", "ffprobe")),
     )
 
-    result = transcription.process_transcription(
+    result = wired["run_task"](
         task_id="t-api-probe-fail",
         url="https://www.youtube.com/watch?v=vid159",
         use_speaker_recognition=True,
@@ -1132,7 +1153,7 @@ def test_diagnostics_log_grepable_literals(tmp_path, monkeypatch, wired):
 
     records, sink_id = _collect_log_lines()
     try:
-        result = transcription.process_transcription(
+        result = wired["run_task"](
             task_id="t-diagnostic",
             url="https://example.invalid/clip",
             use_speaker_recognition=False,
@@ -1162,7 +1183,7 @@ def test_no_audio_track_log_line_is_ascii(tmp_path, monkeypatch, wired):
 
     records, sink_id = _collect_log_lines()
     try:
-        transcription.process_transcription(
+        wired["run_task"](
             task_id="t-ascii-log",
             url="https://example.invalid/clip",
             use_speaker_recognition=False,

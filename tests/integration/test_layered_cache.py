@@ -88,7 +88,7 @@ class DummyCacheManager:
 
     def update_task_status(self, task_id, status, **kwargs):
         self.status_updates.append((task_id, status, kwargs))
-        self.tasks.setdefault(task_id, {"task_id": task_id}).update(kwargs)
+        self.tasks.setdefault(task_id, {"task_id": task_id, "notify_targets": {}}).update(kwargs)
         # Real CacheManager.update_task_status is a compare-and-set that
         # returns True on a genuine win (see H2 fix, local codex review
         # round 7: process_transcription's cache-hit branch now gates its

@@ -83,7 +83,8 @@ class FakeRouter:
 
 
 class FakeCache:
-    def __init__(self):
+    def __init__(self, task_ids):
+        self.tasks = {task_id: {"task_id": task_id, "notify_targets": {}} for task_id in task_ids}
         self._outbox = {}
 
     def get_cache(self, *a, **k):
@@ -129,8 +130,8 @@ class FakeCache:
         if row is not None:
             row["notified_at"] = "sent"
 
-    def get_task_by_id(self, *a, **k):
-        return {}
+    def get_task_by_id(self, task_id):
+        return self.tasks.get(task_id)
 
 
 class FakeQueue:
@@ -156,7 +157,7 @@ def wired(tmp_path, monkeypatch):
     monkeypatch.setattr(tx, "get_temp_manager", lambda: tm)
     monkeypatch.setattr(tx, "create_downloader", lambda url: downloader)
     monkeypatch.setattr(tx, "Transcriber", FakeTranscriber)
-    monkeypatch.setattr(tx, "cache_manager", FakeCache())
+    monkeypatch.setattr(tx, "cache_manager", FakeCache(("t-success", "t-fail")))
     monkeypatch.setattr(tx, "llm_task_queue", FakeQueue())
     monkeypatch.setattr(tx, "get_notification_router", lambda: FakeRouter())
 
