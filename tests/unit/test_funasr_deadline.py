@@ -2,11 +2,15 @@
 
 import asyncio
 import json
+import os
+import socket as socket_module
+import time
 from types import SimpleNamespace
 
 import httpx
 import pytest
 import requests
+import websockets
 
 from video_transcript_api.transcriber import funasr_client as fc
 
@@ -202,3 +206,130 @@ def test_slow_terms_probe_does_not_send_upload(monkeypatch, audio):
     assert clock.now == 10
     assert not ws.sent
     assert ws.aborted
+
+
+def test_large_upload_write_starts_before_deadline(monkeypatch, tmp_path):
+    async def scenario():
+        audio_path = tmp_path / "large.mp3"
+        audio_path.write_bytes(os.urandom(5 * 1024 * 1024))
+        budget = 0.2
+        frames = []
+        extension_offers = []
+        write_started = None
+
+        async def process_request(connection, request):
+            extension_offers.append(request.headers.get("Sec-WebSocket-Extensions"))
+
+        async def session(websocket):
+            await websocket.send(json.dumps(WELCOME))
+            request = json.loads(await websocket.recv())
+            frames.append(request["type"])
+            websocket.transport.pause_reading()
+            await websocket.send(json.dumps(READY))
+            await websocket.wait_closed()
+
+        async with websockets.serve(
+            session,
+            "127.0.0.1",
+            0,
+            max_size=10 * 1024 * 1024,
+            process_request=process_request,
+        ) as server:
+            port = server.sockets[0].getsockname()[1]
+            original_connect = fc.websockets.connect
+
+            async def traced_connect(url, **kwargs):
+                assert "compression" in kwargs and kwargs["compression"] is None
+                connection = await original_connect(url, **kwargs)
+                raw_socket = connection.transport.get_extra_info("socket")
+                raw_socket.setsockopt(socket_module.SOL_SOCKET, socket_module.SO_SNDBUF, 32768)
+                original_write = connection.transport.write
+
+                def record_write(data):
+                    nonlocal write_started
+                    if len(data) > 1024 * 1024:
+                        write_started = time.monotonic()
+                    return original_write(data)
+
+                connection.transport.write = record_write
+                return connection
+
+            monkeypatch.setattr(fc.websockets, "connect", traced_connect)
+            monkeypatch.setattr(
+                fc,
+                "load_config",
+                lambda: {
+                    "funasr_spk_server": {
+                        "server_url": f"ws://127.0.0.1:{port}",
+                        "max_retries": 1,
+                        "total_timeout": budget,
+                    }
+                },
+            )
+            client = fc.FunASRSpeakerClient()
+            started = time.monotonic()
+            with pytest.raises(fc.FunASRTimeout) as error:
+                await client.transcribe_with_speaker_recognition(audio_path)
+            elapsed = time.monotonic() - started
+
+        assert str(error.value) == "FUNASR-DEADLINE-EXCEEDED: send"
+        assert write_started is not None and write_started - started <= budget
+        assert elapsed < budget + 0.2
+        assert extension_offers == [None]
+        assert frames == ["upload_request"]
+        assert client.websocket is None
+
+    asyncio.run(scenario())
+
+
+def test_terms_redirect_hops_keep_five_second_io_limits(monkeypatch, audio):
+    clock = Clock()
+    ws_welcome = {
+        "type": "connected",
+        "data": {
+            "capabilities": {
+                "schema_version": 1,
+                "features": {"terms": True},
+                "capability_id": "runtime-a",
+            }
+        },
+    }
+    ws = Socket(clock, ws_welcome, READY, PUSH)
+    urls = []
+    io_limits = []
+
+    async def redirected_get(client, url):
+        started = clock.now
+        targets = [url, url.replace("/capabilities", "/capability-result")]
+        for target in targets:
+            urls.append(target)
+            io_limit = min(client.timeout.read, clock.limit - (clock.now - started))
+            io_limits.append(io_limit)
+            clock.delay(2.7, limit=io_limit)
+        return SimpleNamespace(
+            raise_for_status=lambda: None,
+            json=lambda: ws_welcome["data"]["capabilities"],
+        )
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", redirected_get)
+    monkeypatch.setattr(
+        requests,
+        "get",
+        lambda *args, **kwargs: pytest.fail("legacy requests path used"),
+    )
+    monkeypatch.setattr(
+        fc,
+        "get_terminology_db",
+        lambda: SimpleNamespace(export_correct_terms=lambda: ["term"]),
+    )
+
+    assert run(monkeypatch, audio, clock, [ws], send_terms=True) == RESULT
+
+    request = next(frame for frame in ws.sent if frame["type"] == "upload_request")
+    assert urls == [
+        "http://localhost:8767/capabilities",
+        "http://localhost:8767/capability-result",
+    ]
+    assert io_limits == [5, 5]
+    assert request["data"]["terms"] == ["term"]
+    assert clock.now == pytest.approx(5.4)

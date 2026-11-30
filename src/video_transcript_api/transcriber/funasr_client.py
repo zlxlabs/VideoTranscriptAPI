@@ -116,7 +116,7 @@ class FunASRSpeakerClient:
                 ping_interval=60,
                 ping_timeout=120,
                 close_timeout=60,
-                max_size=10 * 1024 * 1024,
+                max_size=10 * 1024 * 1024, compression=None,
             )
             welcome_message = await self.receive_message(deadline, timeout=10, phase="welcome")
             if welcome_message.get("type") != "connected":
@@ -191,7 +191,7 @@ class FunASRSpeakerClient:
                 return await client.get(self._capabilities_url(self.server_url))
 
         try:
-            response = await self._wait_within(fetch, deadline, "terms", 5)
+            response = await self._wait_within(fetch, deadline, "terms")
             response.raise_for_status()
         except FunASRTimeout:
             raise
