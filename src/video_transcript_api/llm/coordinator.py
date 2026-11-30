@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+from contextlib import nullcontext
 from typing import Dict, List, Optional, Any, Union
 from dataclasses import asdict
 
@@ -154,6 +155,7 @@ class LLMCoordinator:
         skip_chapters: bool = False,
         timeline_segments: Optional[List[Dict]] = None,
         timeline_segments_kind: Optional[str] = None,
+        publication_guard=nullcontext,
     ) -> Dict:
         """处理文本（统一入口）
 
@@ -258,6 +260,7 @@ class LLMCoordinator:
                 skip_calibration=skip_calibration,
                 infer_speaker_names=infer_speaker_names,
                 contradiction_scan=contradiction_scan,
+                publication_guard=publication_guard,
             )
 
         # 提取校对文本和说话人信息
@@ -465,6 +468,7 @@ class LLMCoordinator:
         skip_calibration: bool = False,
         infer_speaker_names: bool = True,
         contradiction_scan: Optional[bool] = None,
+        publication_guard=nullcontext,
     ) -> Dict:
         """路由到对应的校对处理器
 
@@ -493,6 +497,7 @@ class LLMCoordinator:
                 media_id=media_id,
                 selected_models=selected_models,
                 skip_calibration=skip_calibration,
+                publication_guard=publication_guard,
             )
         elif isinstance(content, list):
             # 对话列表 - 使用 SpeakerAwareProcessor
@@ -508,6 +513,7 @@ class LLMCoordinator:
                 skip_calibration=skip_calibration,
                 infer_speaker_names=infer_speaker_names,
                 contradiction_scan=contradiction_scan,
+                publication_guard=publication_guard,
             )
         elif isinstance(content, dict):
             # 如果传入字典，尝试提取 segments 字段
@@ -528,6 +534,7 @@ class LLMCoordinator:
                     skip_calibration=skip_calibration,
                     infer_speaker_names=infer_speaker_names,
                     contradiction_scan=contradiction_scan,
+                    publication_guard=publication_guard,
                 )
             else:
                 raise ValueError(

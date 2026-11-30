@@ -211,6 +211,69 @@ class TestWallclockReconcileSqlite:
         ]
         assert [n["status"] for n in notifs] == ["failed"]
 
+    @pytest.mark.parametrize("stage, has_speaker", [
+        ("speaker_inference", True), ("key_info", True), ("key_info", False),
+    ])
+    def test_late_coordinator_cache_writes_are_rejected(self, tmp_path, monkeypatch, stage, has_speaker):
+        from types import SimpleNamespace
+
+        from tests.integration.test_llm_stage_terminal_state import _llm_task
+
+        runtime = RuntimeContext(_minimal_config(tmp_path))
+        runtime.start()
+        try:
+            cm = runtime.cache_manager
+            task_id = _calibrating(cm, "https://example.com/v1")
+            dialogs = [{"speaker": "Speaker1", "text": "I'm Alice.", "start_time": 0.0}]
+            task = _llm_task(task_id)
+            task.update(use_speaker_recognition=has_speaker, transcription_data=dialogs,
+                        processing_options={"calibrate": not has_speaker, "summarize": False, "chapters": False})
+            generation = cm.save_cache(
+                platform="youtube", media_id="vid1", url=task["url"],
+                transcript_data={"segments": dialogs}, transcript_type="funasr",
+                use_speaker_recognition=True,
+            )["files_loc"]
+            task["expected_files_loc"] = generation
+            cm.save_speaker_mapping("youtube", "vid1", {
+                "mapping": {"Speaker1": "Previous"}, "low_confidence": [],
+                "meta": {"Speaker1": {"name": "Previous", "confidence": 0.9, "applied": True}},
+            }, input_fingerprint="previous-input", speakers=["Speaker1"])
+            mapping = cm.cache_dir / generation / "speaker_mapping.json"
+            previous = mapping.read_bytes()
+            arrived, release = threading.Event(), threading.Event()
+
+            def call(*, task_type, **_kwargs):
+                if task_type == stage:
+                    arrived.set()
+                    assert release.wait(5)
+                    return SimpleNamespace(structured_output={
+                        "names": ["Alice"], "speaker_mapping": {"Speaker1": "Alice"},
+                    })
+                # No earlier key-info result to publish in the speaker-inference case.
+                raise TimeoutError(f"No response for {task_type}")
+
+            monkeypatch.setattr(runtime.llm_coordinator.llm_client, "call", call)
+            runtime.inflight_registry.register_internal("llm", task_id)
+            runtime.llm_queue.put(task)
+            late = runtime.llm_executor.submit(
+                run_inflight_with_runtime, runtime, "llm", task_id,
+                llm_ops._handle_llm_task, runtime.llm_queue.get(),
+            )
+            try:
+                assert arrived.wait(5)
+                assert _fail_wallclock(cm, runtime.inflight_registry, now=10**9, max_wallclock=60) == 1
+            finally:
+                release.set()
+            late.result(timeout=5)
+            assert mapping.read_bytes() == previous
+            assert not list(cm.cache_dir.rglob("key_info.json"))
+            row = cm.get_task_by_id(task_id)
+            assert row["status"] == "failed"
+            assert row["error_message"].startswith(app_module.TASK_WALLCLOCK_EXCEEDED + ":")
+            assert [n["status"] for n in cm.list_unattempted_terminal_notifications(limit=20)] == ["failed"]
+        finally:
+            runtime.close()
+
     def test_under_wallclock_registered_task_is_not_killed(self, tmp_path):
         cm = _cache(tmp_path)
         registry = _registry()

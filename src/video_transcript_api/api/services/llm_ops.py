@@ -17,6 +17,7 @@ import re
 import time
 import uuid
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 from ..context import (
@@ -827,6 +828,7 @@ def _handle_llm_task(llm_task: dict):
                         skip_chapters=skip_chapters_for_coordinator,
                         timeline_segments=timeline_segments_seed,
                         timeline_segments_kind=chapters_seed_kind,
+                        publication_guard=partial(inflight_result_guard, cache_manager, task_id),
                     )
 
                 # 适配返回格式

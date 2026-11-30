@@ -1,6 +1,10 @@
 """有说话人文本处理器"""
 
 import contextvars
+from contextlib import nullcontext
+from copy import copy
+from functools import partial
+from types import SimpleNamespace
 import re
 import time
 from typing import Dict, List, Optional, Any
@@ -79,6 +83,7 @@ class SpeakerAwareProcessor:
         infer_speaker_names: bool = True,
         contradiction_scan: Optional[bool] = None,
         has_speaker: Optional[bool] = None,
+        publication_guard=nullcontext,
     ) -> Dict:
         """处理有说话人文本
 
@@ -142,6 +147,7 @@ class SpeakerAwareProcessor:
                 description=description,
                 platform=platform,
                 media_id=media_id,
+                publication_guard=publication_guard,
             )
 
         # 步骤1.5: 说话人推断
@@ -153,10 +159,23 @@ class SpeakerAwareProcessor:
         # 经典读/写指纹不一致 bug。
         if has_speaker:
             speakers = SpeakerInferencer.extract_speaker_labels(base_dialogs)
+            inferencer = self.speaker_inferencer
+            pending_mapping = []
+            if publication_guard is not nullcontext and inferencer.cache_manager:
+                # Defer the write past infer()'s model-error handler, without
+                # changing the shared inferencer or holding a lock over the model call.
+                inferencer = copy(inferencer)
+                cache = inferencer.cache_manager
+                inferencer.cache_manager = SimpleNamespace(
+                    get_speaker_mapping=cache.get_speaker_mapping,
+                    save_speaker_mapping=lambda *args, **kwargs: pending_mapping.append(
+                        partial(cache.save_speaker_mapping, *args, **kwargs)
+                    ),
+                )
             # 细化 stage=speaker_inference，仅覆盖本次说话人推断调用的审计标签，
             # 退出 with 块后自动恢复为外层的 calibration
             with set_context(stage="speaker_inference"):
-                speaker_inference_result = self.speaker_inferencer.infer(
+                speaker_inference_result = inferencer.infer(
                     speakers=speakers,
                     dialogs=base_dialogs,
                     title=title,
@@ -167,6 +186,10 @@ class SpeakerAwareProcessor:
                     media_id=media_id,
                     allow_llm=infer_speaker_names,
                 )
+            if pending_mapping:
+                with publication_guard():
+                    for publish in pending_mapping:
+                        publish()
         else:
             # 无说话人模式：说话人推断整步跳过（零 LLM 调用）。
             # identity_fallback source 让下游 llm_ops 的刷新判断按既有语义
