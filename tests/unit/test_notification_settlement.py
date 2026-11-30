@@ -19,6 +19,7 @@ from src.video_transcript_api.api.services.terminal_status import (
     deliver_terminal_notification,
     finalize_terminal_status_and_notify,
 )
+from src.video_transcript_api.api.services.view_token_resolver import ViewTokenResolver
 from src.video_transcript_api.cache.cache_manager import CacheManager
 from src.video_transcript_api.utils.logging.audit_logger import AuditLogger
 from src.video_transcript_api.utils.notifications.router import NotificationRouter
@@ -154,33 +155,81 @@ def test_single_declared_unassembled_stays_pending_for_replay(cm):
     wechat.notify_task_status.assert_called_once()
 
 
-def test_retention_keeps_pending_task_until_notification_settles(cm, tmp_path):
+def test_retention_discards_pending_notification_and_expires_old_view_token(cm, tmp_path):
     cm.audit_logger = AuditLogger(str(tmp_path / "audit.db"))
     wechat = _make_channel("wechat", send_ok=False)
     router = _router_with([wechat])
+    url = "https://example.test/expired-pending"
     task_id = cm.create_task(
-        url="https://example.test/expired-pending",
+        url=url,
+        platform="youtube",
+        media_id="expired-pending-media",
         notify_targets={"wechat": WECHAT_HOOK},
     )["task_id"]
+    old_view_token = cm.get_task_by_id(task_id)["view_token"]
     cm.update_task_status(task_id, TaskStatus.PROCESSING)
     assert finalize_terminal_status_and_notify(
         task_id, TaskStatus.FAILED, cache_manager=cm, router=router,
     ) is True
     wechat.notify_task_status.assert_called_once()
+    resolver = ViewTokenResolver(cm)
+    assert resolver.get_view_data_by_token(old_view_token)["status"] == "failed"
     expiry = datetime.now(timezone.utc) + timedelta(days=181)
 
-    assert cm.cleanup_task_status(retention_days=180, now=expiry) == 0
-    assert cm.get_task_by_id(task_id)["notify_targets"] == {"wechat": WECHAT_HOOK}
-    assert _outbox_notified_at(cm, task_id) is None
+    records = []
+    sink_id = loguru_logger.add(lambda message: records.append(message.record), level="INFO")
+    try:
+        assert cm.cleanup_task_status(retention_days=180, now=expiry) == 1
+    finally:
+        loguru_logger.remove(sink_id)
+
+    assert cm.get_task_by_id(task_id) is None
+    assert resolver.get_view_data_by_token(old_view_token) is None
+    with sqlite3.connect(cm.db_path) as connection:
+        row = connection.execute(
+            "SELECT notified_at FROM task_terminal_notifications WHERE task_id = ?",
+            (task_id,),
+        ).fetchone()
+    assert row is None
+    abandoned = [
+        record["message"] for record in records
+        if "NOTIFY-ABANDONED-RETENTION" in record["message"]
+    ]
+    assert len(abandoned) == 1
+    assert f"task_id={task_id}" in abandoned[0]
+    assert "attempts=1" in abandoned[0]
+    assert "channel_sent=" in abandoned[0]
+    assert any("作废 1 条待投递终态通知记录" in record["message"] for record in records)
 
     wechat.notify_task_status.reset_mock()
     wechat.notify_task_status.return_value = True
-    assert deliver_pending_terminal_notifications(cm, router=router) == 1
-    wechat.notify_task_status.assert_called_once()
-    assert _outbox_notified_at(cm, task_id) is not None
-    assert _outbox_channel_sent(cm, task_id) == {"wechat": True}
-    assert cm.cleanup_task_status(retention_days=180, now=expiry) == 1
-    assert cm.get_task_by_id(task_id) is None
+    assert deliver_pending_terminal_notifications(cm, router=router) == 0
+    wechat.notify_task_status.assert_not_called()
+
+    new_task = cm.create_task(
+        url=url,
+        platform="youtube",
+        media_id="expired-pending-media",
+        notify_targets={"wechat": WECHAT_HOOK},
+    )
+    assert new_task["view_token"] != old_view_token
+    cm.save_cache(
+        platform="youtube",
+        url=url,
+        media_id="expired-pending-media",
+        use_speaker_recognition=False,
+        transcript_data="Fresh transcript after retention cleanup.",
+        transcript_type="capswriter",
+        title="Fresh transcript",
+        author="",
+        description="",
+    )
+    cm.update_task_status(new_task["task_id"], TaskStatus.PROCESSING)
+    assert finalize_terminal_status_and_notify(
+        new_task["task_id"], TaskStatus.SUCCESS, cache_manager=cm, router=router,
+    ) is True
+    assert resolver.get_view_data_by_token(old_view_token) is None
+    assert resolver.get_view_data_by_token(new_task["view_token"])["status"] == "success"
 
 
 @pytest.mark.parametrize("entry_point", ["inline", "replay"])

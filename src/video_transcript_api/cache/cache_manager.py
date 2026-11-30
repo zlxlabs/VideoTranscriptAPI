@@ -2460,7 +2460,6 @@ class CacheManager:
         仅删除已进入终态（success/failed）且完成时间早于保留期的记录；
         非终态任务（queued/processing/calibrating）一律保留，避免误删仍在
         处理中、或崩溃后等待启动恢复扫描（recover_orphaned_tasks）的任务。
-        仍待投递终态通知的任务也必须保留，补发依赖其持久化目标和快照。
 
         下游消费方保护：task_status 行被 /view/{view_token} 的解析链路依赖；
         审计历史已由 audit.db 自有快照承载。删除前严格完成快照归档与 capability
@@ -2526,6 +2525,7 @@ class CacheManager:
             ).strftime('%Y-%m-%d %H:%M:%S')
 
             deleted_count = 0
+            abandoned_notification_count = 0
             # Keyset pagination advances past protected rows too; otherwise a
             # full batch of valid never-expiring uploads would be selected forever.
             last_task_id = ""
@@ -2536,11 +2536,6 @@ class CacheManager:
                         WHERE status IN (?, ?)
                           AND COALESCE(completed_at, created_at) < ?
                           AND task_id > ?
-                          AND NOT EXISTS (
-                              SELECT 1 FROM task_terminal_notifications AS notice
-                              WHERE notice.task_id = task_status.task_id
-                                AND notice.notified_at IS NULL
-                          )
                         ORDER BY task_id
                         LIMIT 500
                     ''', (TaskStatus.SUCCESS, TaskStatus.FAILED, cutoff, last_task_id))
@@ -2558,6 +2553,7 @@ class CacheManager:
                         cursor = connection.cursor()
                         task = None
                         expired_this_attempt = False
+                        pending_notifications = []
                         try:
                             # Lock cache.db before reading or archiving. A
                             # second process must not retain a stale task dict
@@ -2567,11 +2563,7 @@ class CacheManager:
                             cursor.execute(
                                 "SELECT * FROM task_status WHERE task_id=? "
                                 "AND status IN (?, ?) "
-                                "AND COALESCE(completed_at, created_at) < ? "
-                                "AND NOT EXISTS ("
-                                "SELECT 1 FROM task_terminal_notifications AS notice "
-                                "WHERE notice.task_id = task_status.task_id "
-                                "AND notice.notified_at IS NULL)",
+                                "AND COALESCE(completed_at, created_at) < ?",
                                 (
                                     task_id,
                                     TaskStatus.SUCCESS,
@@ -2588,6 +2580,15 @@ class CacheManager:
                             ):
                                 connection.rollback()
                                 continue
+                            cursor.execute(
+                                "SELECT attempts, channel_sent "
+                                "FROM task_terminal_notifications "
+                                "WHERE task_id=? AND notified_at IS NULL",
+                                (task_id,),
+                            )
+                            pending_notifications = [
+                                dict(notification) for notification in cursor.fetchall()
+                            ]
                             task = dict(row)
                             for field in ("processing_options", "terminal_snapshot"):
                                 if task.get(field):
@@ -2619,7 +2620,20 @@ class CacheManager:
                                 (task_id, TaskStatus.SUCCESS, TaskStatus.FAILED, cutoff),
                             )
                             deleted_count += cursor.rowcount
+                            cursor.execute(
+                                "DELETE FROM task_terminal_notifications "
+                                "WHERE task_id=? AND notified_at IS NULL",
+                                (task_id,),
+                            )
+                            abandoned_notification_count += cursor.rowcount
                             connection.commit()
+                            for notification in pending_notifications:
+                                logger.error(
+                                    "NOTIFY-ABANDONED-RETENTION task_id={} attempts={} channel_sent={}",
+                                    task_id,
+                                    notification["attempts"],
+                                    notification["channel_sent"],
+                                )
                         except Exception:
                             connection.rollback()
                             # audit.db commits independently. If capability
@@ -2658,7 +2672,10 @@ class CacheManager:
                 if len(task_ids) < 500:
                     break
 
-            logger.info(f"清理了 {deleted_count} 条超过 {retention_days} 天的终态任务状态记录")
+            logger.info(
+                f"清理了 {deleted_count} 条超过 {retention_days} 天的终态任务状态记录；"
+                f"作废 {abandoned_notification_count} 条待投递终态通知记录"
+            )
             return deleted_count
 
         except Exception as e:
