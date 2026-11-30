@@ -164,11 +164,15 @@ Codex 主张透传 `finish_reason` 由各处理器判定，agy 主张传输层�
 |---|---|---|---|
 | 2026-11-30T12:44+08:00 | D1 | `delegate --executor codex-pi-sol ... --dry-run` | `would_refuse:executor_inflight_limit(20/20,pool=codex)` |
 | 2026-11-30T12:44+08:00 | D1 | `delegate --executor codex ... --dry-run` | `would_refuse:executor_inflight_limit(20/20,pool=codex)` |
+| 2026-11-30T13:20+08:00 | A1 | `delegate resume ... --executor codex-pi-sol --wait` | `executor_inflight_limit(20/20,pool=codex)`；13:2x 预演再次 `would_dispatch:codex-pi-sol`，名额回落后仍按 codex-pi-sol 续派，未退回其他池 |
+| 2026-11-30T13:37+08:00 | A1 | `delegate resume ... --executor codex-pi-sol --wait`（第 3 次） | `executor_inflight_limit(20/20,pool=codex)`；按规则 ③ 改 `--class big` 续派（A1、D1 同） |
+| 2026-11-30T15:16+08:00 | C1、F1、G | `delegate --executor codex-pi-sol ... --wait`（三张各一条） | 三张均 `executor_inflight_limit(20/20,pool=codex)`；按规则 ③ 改 `--class big` |
 
 ## 5. 打回明细
 
 | 卡号 | PR | 轮次 | 打回来源 | 问题类型 | 一句话原因 | 返修方式 |
 |---|---|---|---|---|---|---|
+| A1 | #354 | 1 | Codex 终审（codex-pi-sol 只读，dlg-20261130-070638-4ba369） | 语义：测试设计 | 回归只在入队后换代，未锁「读正文后、入队前换代」窗口，无法防将来改成二次查询 | resume（同执行器补测试） |
 
 ## 6. 流程摩擦记录
 
@@ -178,4 +182,15 @@ Codex 主张透传 `finish_reason` 由各处理器判定，agy 主张传输层�
 - agy neon 首轮：载荷首行已写「只基于载荷作答、不要执行命令」，无头 agy 仍尝试调用 command 工具被自动拒绝、exit 1；原样重试成功。简报的首行约束不足以保证一次成功。
 - R1 只读卡用 `--class big` 被路由到 grok-pi，与盯守「优先烧 Codex」意图冲突，盯守中途纠偏（之后全部显式 `--executor codex-pi-sol`）。
 - A1 首发卡写了 `Scope-Globs: tests/**`，导致并行 D1 被 `scope_conflict_active_dispatch` 拒派；停掉 A1 重派时又被 `issue_conflict_active_dispatch` 拒（died 派发仍持有 issue 认领），需先 `delegate seal --decision died`，封存本身耗时 >2 分钟。教训：并行卡的测试范围必须逐文件列出，不能用 `tests/**`。
-- Codex 池 20/20 满额，本仓第一波两张 P1 卡均无法上 Codex 两腿。
+- Codex 池 20/20 满额，12:44–13:37 三次拒派；派发准备阶段本身 10–15 分钟，预演显示有名额、正式派时名额已被抢走。A1 最终以 `--class big` 续派、路由当时挑到 codex-pi-sol（`dlg-20261130-054742-318796`）；D1 以 `--class big` 落到 glm-pi（`dlg-20261130-055819-43e931`）。
+- D1 另踩两坑：Memory-Refs 引用的记忆 `prod-config-and-asr-facts` 正文含 `/tmp/...` 路径，触发 `CARD-TMP-UNDER-PRIVATETMP` 拒派（卡面本身无 /tmp）；失败派发残留同名工作树，重派报 `worktree_exists`，需换名。
+- `delegate resume --wait` 只返回派发信封不阻塞，需另跑信封里的 `wait_command` 才能等到终态。
+- 简报要求终审用 `delegate --executor codex`，但 review 卡为只读执行档，delegate 拒绝：`readonly exec profile requires a PI-harness executor, got: codex`。改用同额度池的 `--executor codex-pi-sol`。简报与工具约束冲突。
+- review 卡须写 review-discipline 绝对路径指针（`CARD-LINT-DOWNGRADED`），card check 不报、派发时才报。
+- A1 执行中 4 次范围申请：seq1 测试跟随（批）、seq2 说话人映射扩面（拒，另建 #353）、seq3 硬预算 700→950（批，测试跟随机械改动）、seq4 通知 outbox 测试夹具（批）。卡面低估了「必填参数」对既有测试替身的连带面（`test_cache_manager.py` 50+ 处）。
+- accept_precheck 两维 unknown：`red_on_base` 因 `.venv` 为 Python 3.11、分片脚本用 3.12；`verify_on_merged_main` 因 gate 日志无已测证据行。均为工具/仓配置问题，红验改由终审核对。
+- F1、G 两张卡的 `Scope-Globs`/「允许」行点名了 `cache_manager.py`，`card_scope_named_path_unauthorized` 拒派；G 与 F1 共用同一份共享资源清单也触发范围冲突。改成 G 自带新清单 `inventory-inflight.md`。
+- G 执行中被行数棘轮挡住（`context.py` 2126 行已超 1500 行硬上限）。卡内申请改 `.file-size-exceptions.json` 被工具拒：`scope_approve_file_size_exception_refused`（#6939，例外须先单独合入主干）。主脑另开一行配置 PR #357 合入（`4dadfcf1`），再续派 G。教训：卡面若预知要改超限文件，先合例外再派卡。
+- F1 要给生产 SQLite 加列 `channel_sent`，属于数据迁移，已用提问工具征得用户同意（11-30）。
+- 预演 `delegate resume --dry-run` 卡 20 分钟无输出，后查明是全局归档协调锁排队：16:15 前后一个他会话的 resume（pid 2139660）持锁 23 分钟以上，以约 200 MB/s 反复读 3575 个派发目录；约 70 个 seal/resume/派发进程排队，本仓 A1 修复轮、G 续派、D1/C1 终审都被卡住，已交回的卡也封存不了。已在 agent-config#8627 补证据。盯守提的「交回后尽快封存」在这种情况下主脑做不到。
+- C1 执行器推送时 `ssh.github.com:443` 超时，`branch_publish_failed`；执行器自行重推成功，PR #356 正常。
