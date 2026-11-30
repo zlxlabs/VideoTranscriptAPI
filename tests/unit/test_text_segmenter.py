@@ -459,7 +459,7 @@ class TestDialogSegmenter:
         # Each chunk total text should not exceed max
         for chunk in result:
             total = sum(len(d["text"]) for d in chunk)
-            assert total <= dialog_segmenter.max_chunk_length + 100  # some tolerance for last merge
+            assert total <= dialog_segmenter.max_chunk_length
 
     def test_long_dialog_split(self, dialog_segmenter):
         """Single dialog exceeding max_chunk_length should be split."""
@@ -584,13 +584,11 @@ class TestDialogSegmenter:
             assert fragments[index - 1]["end_time"] == fragments[index]["start_time"]
 
     def test_short_tail_merged(self, dialog_segmenter):
-        """Very short last chunk should be merged into previous."""
+        """Merge a short tail when the combined length is exactly the cap."""
         dialogs = [
             {"speaker": "A", "text": "x" * 80, "start_time": 0},
             {"speaker": "B", "text": "y" * 80, "start_time": 1},
-            {"speaker": "A", "text": "z" * 10, "start_time": 2},  # Short tail
+            {"speaker": "A", "text": "z" * 40, "start_time": 2},
         ]
         result = dialog_segmenter.segment(dialogs)
-        # Short tail should be merged
-        total_dialogs = sum(len(chunk) for chunk in result)
-        assert total_dialogs == 3
+        assert result == [dialogs]
