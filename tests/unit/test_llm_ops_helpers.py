@@ -6,7 +6,6 @@ Covers:
 - _prepare_llm_content
 - _build_result_dict
 - _build_calibration_warning
-- _sanitize_title
 
 All console output must be in English only (no emoji, no Chinese).
 """

@@ -55,7 +55,7 @@ from ...utils.llm_status import (
 )
 from ...i18n import get_language, t
 from ...cache.cache_manager import language_mismatched_generation_layers
-from ...cache.variant_isolation import files_loc_from_cache_dir
+from ...cache.variant_isolation import CacheGenerationMismatch, require_cache_generation
 
 logger = lazy_resource(get_logger)
 config = lazy_resource(get_config)
@@ -405,6 +405,7 @@ def _handle_notes_generation(
     llm_task: dict,
     tracker: PerfTracker,
     processing_options: dict,
+    expected_files_loc: str,
     notes_outcome: dict,
 ) -> Optional[dict]:
     """Run and persist a notes-only task without touching existing LLM layers."""
@@ -412,27 +413,15 @@ def _handle_notes_generation(
     platform = llm_task.get("platform")
     media_id = llm_task.get("media_id")
     use_speaker_recognition = bool(llm_task.get("use_speaker_recognition", False))
-    expected_files_loc = llm_task.get("expected_files_loc")
     if not platform or not media_id:
         raise ValueError("Detailed notes task requires platform and media_id")
-    cache_dir = llm_task.get("cache_dir")
-    if not cache_dir:
-        cache_snapshot = cache_manager.get_cache(
-            platform, media_id, use_speaker_recognition=use_speaker_recognition, exact_variant=True,
-        )
-        expected_files_loc = expected_files_loc or (cache_snapshot or {}).get("files_loc")
-        cache_dir = (cache_snapshot or {}).get("file_path")
-    if not cache_dir:
-        raise ValueError("Detailed notes task requires a valid cache directory")
+    cache_dir = cache_manager.cache_dir / expected_files_loc
 
     notes_status_snapshot = cache_manager.get_cache(
         platform,
         media_id,
         use_speaker_recognition=use_speaker_recognition, exact_variant=True,
     )
-    expected_files_loc = expected_files_loc or (
-        files_loc_from_cache_dir(cache_manager, cache_dir)
-        if llm_task.get("cache_dir") else (notes_status_snapshot or {}).get("files_loc"))
     for layer_name, old_language, new_language in language_mismatched_generation_layers(
         notes_status_snapshot,
     ):
@@ -584,6 +573,8 @@ def _handle_notes_generation(
                 f"详细笔记任务 success CAS 被已有终态拒绝({current_status}): {task_id}"
             )
             return None
+    except CacheGenerationMismatch:
+        raise
     except Exception:
         if notes_outcome.get("notes_status") != NotesStatus.GENERATED:
             try:
@@ -592,7 +583,10 @@ def _handle_notes_generation(
                     media_id=media_id,
                     use_speaker_recognition=use_speaker_recognition,
                     notes_status=NotesStatus.FAILED,
+                    expected_files_loc=expected_files_loc,
                 )
+            except CacheGenerationMismatch:
+                raise
             except Exception:
                 logger.exception(f"详细笔记 failed 状态落盘失败: {task_id}")
         raise
@@ -633,12 +627,18 @@ def _handle_llm_task(llm_task: dict):
             notes_outcome = {}
             try:
                 raw_processing_options = llm_task.get("processing_options") or {}
+                expected_files_loc = llm_task.get("expected_files_loc")
+                if platform and media_id:
+                    expected_files_loc = require_cache_generation(
+                        expected_files_loc, platform, media_id, caller="_handle_llm_task",
+                    )
                 if raw_processing_options.get("notes") is True:
                     notes_attempted = True
                     _handle_notes_generation(
                         llm_task=llm_task,
                         tracker=tracker,
                         processing_options=raw_processing_options,
+                        expected_files_loc=expected_files_loc,
                         notes_outcome=notes_outcome,
                     )
                     tracker.log_summary()
@@ -822,7 +822,7 @@ def _handle_llm_task(llm_task: dict):
                     )
 
                 # 适配返回格式
-                result_dict = {**_build_result_dict(coordinator_result), "expected_files_loc": llm_task.get("expected_files_loc")}
+                result_dict = {**_build_result_dict(coordinator_result), "expected_files_loc": expected_files_loc}
 
                 logger.info(f"LLM处理完成，开始保存结果和发送微信通知: {task_id}")
 
@@ -1491,6 +1491,7 @@ def _refresh_speaker_names_in_existing_structured_artifact(
     platform: str,
     media_id: str,
     use_speaker_recognition: bool,
+    expected_files_loc: str,
     existing_snapshot: Optional[dict],
     new_speaker_mapping: Any,
     speaker_inference_source: Optional[str] = None,
@@ -1669,7 +1670,7 @@ def _refresh_speaker_names_in_existing_structured_artifact(
         save_ok = cache_manager.save_llm_result(
             platform=platform,
             media_id=media_id,
-            use_speaker_recognition=use_speaker_recognition, expected_files_loc=(existing_snapshot or {}).get("files_loc"),
+            use_speaker_recognition=use_speaker_recognition, expected_files_loc=expected_files_loc,
             llm_type="structured",
             content=content,
         )
@@ -2487,6 +2488,7 @@ def _save_llm_results(
                 platform=platform,
                 media_id=media_id,
                 use_speaker_recognition=use_speaker_recognition,
+                expected_files_loc=expected_files_loc,
                 existing_snapshot=existing_snapshot,
                 new_speaker_mapping=result_dict["structured_data"].get("speaker_mapping"),
                 speaker_inference_source=stats.get("speaker_inference_source"),
@@ -2829,28 +2831,3 @@ def _build_calibration_warning(stats: dict) -> str:
                 detail += f"，其中 {low_quality} 段质量存疑"
         return f"\n⚠️ **校准部分异常**：{detail}。部分内容为未校准文本。"
     return ""
-
-
-def _sanitize_title(video_title: str) -> str:
-    """对标题进行风控处理
-
-    Args:
-        video_title: 原始标题
-
-    Returns:
-        str: 处理后的标题
-    """
-    try:
-        from ...risk_control import is_enabled, sanitize_text
-
-        if is_enabled():
-            title_result = sanitize_text(video_title, text_type="title")
-            if title_result["has_sensitive"]:
-                logger.info(
-                    f"[风控] 完成通知标题包含 {len(title_result['sensitive_words'])} 个敏感词，已处理"
-                )
-                return title_result["sanitized_text"]
-    except Exception as risk_exc:
-        logger.exception(f"完成通知标题风控处理失败: {risk_exc}")
-
-    return video_title

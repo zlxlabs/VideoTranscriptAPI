@@ -45,7 +45,7 @@ def _seed_prior_run_with_failed_summary(cm):
     """Simulate a prior full-flow run: real calibrated layer + chapters both
     persisted with honest statuses, but the summary layer FAILED (the exact
     production incident /api/resummarize exists to repair)."""
-    cm.save_cache(
+    generation = cm.save_cache(
         platform="youtube",
         url="https://example.com/v1",
         media_id="vid1",
@@ -54,21 +54,25 @@ def _seed_prior_run_with_failed_summary(cm):
         transcript_type="capswriter",
         title="Demo",
         author="Alice",
-    )
+    )["files_loc"]
     cm.save_llm_result(
         platform="youtube", media_id="vid1", use_speaker_recognition=False,
+        expected_files_loc=generation,
         llm_type="calibrated", content="REAL calibrated text from a genuine LLM pass",
     )
     cm.save_llm_result(
         platform="youtube", media_id="vid1", use_speaker_recognition=False,
+        expected_files_loc=generation,
         llm_type="chapters", content={"chapters": [{"title": "Chapter"}]},
     )
     cm.save_llm_result(
         platform="youtube", media_id="vid1", use_speaker_recognition=False,
+        expected_files_loc=generation,
         llm_type="notes", content="## Chapter\n- Existing notes.",
     )
     cm.save_llm_status(
         platform="youtube", media_id="vid1", use_speaker_recognition=False,
+        expected_files_loc=generation,
         calibration_status=CalibrationStatus.FULL,
         calibration_stats={"total_segments": 3},
         summary_status=SummaryStatus.FAILED,
@@ -86,9 +90,10 @@ def _seed_prior_run_with_failed_summary(cm):
     status["future_layer_status"] = "generated"
     with open(status_path, "w", encoding="utf-8") as file:
         json.dump(status, file, ensure_ascii=False)
+    return generation
 
 
-def _resummarize_task(task_id):
+def _resummarize_task(task_id, generation):
     """Mirrors the llm_task built by routes/tasks.py::resummarize:
     summary-only processing_options, transcript from the cached
     llm_calibrated text, transcription_data=None, no calibrate_only."""
@@ -98,6 +103,7 @@ def _resummarize_task(task_id):
         "display_url": "https://example.com/v1",
         "platform": "youtube",
         "media_id": "vid1",
+        "expected_files_loc": generation,
         "video_title": "Demo",
         "author": "Alice",
         "description": "",
@@ -136,7 +142,7 @@ def _patches(cm, coordinator):
 
 class TestResummarizeOnlyTouchesSummaryLayer:
     def test_summary_regenerated_calibrated_layer_untouched(self, cm, monkeypatch):
-        _seed_prior_run_with_failed_summary(cm)
+        generation = _seed_prior_run_with_failed_summary(cm)
         task_id = cm.create_task(
             url="https://example.com/v1", platform="youtube", media_id="vid1",
         )["task_id"]
@@ -169,7 +175,7 @@ class TestResummarizeOnlyTouchesSummaryLayer:
         for c in ctxs:
             c.start()
         try:
-            llm_ops._handle_llm_task(_resummarize_task(task_id))
+            llm_ops._handle_llm_task(_resummarize_task(task_id, generation))
         finally:
             for c in ctxs:
                 c.stop()
@@ -223,8 +229,9 @@ class TestResummarizeOnlyTouchesSummaryLayer:
         assert response.status_code == 200
 
     def test_rewriting_chapters_clears_stale_notes_status_and_provenance(self, cm):
-        _seed_prior_run_with_failed_summary(cm)
+        generation = _seed_prior_run_with_failed_summary(cm)
         result = {
+            "expected_files_loc": generation,
             "校对文本": "unused because calibration is suppressed",
             "stats": {"calibration_status": CalibrationStatus.DISABLED},
             "chapters_status": ChaptersStatus.GENERATED,

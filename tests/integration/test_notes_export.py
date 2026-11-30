@@ -21,7 +21,7 @@ def test_view_raw_notes_exports_generated_artifact(tmp_path, monkeypatch):
             platform="youtube",
             media_id="notes-export",
         )
-        manager.save_cache(
+        generation = manager.save_cache(
             platform="youtube",
             url="https://example.com/notes-export",
             media_id="notes-export",
@@ -30,11 +30,12 @@ def test_view_raw_notes_exports_generated_artifact(tmp_path, monkeypatch):
             transcript_type="capswriter",
             title="Notes export",
             author="Owner",
-        )
+        )["files_loc"]
         manager.save_llm_result(
             platform="youtube",
             media_id="notes-export",
             use_speaker_recognition=False,
+            expected_files_loc=generation,
             llm_type="notes",
             content="## Chapter\n- Detailed note.",
         )
@@ -42,6 +43,7 @@ def test_view_raw_notes_exports_generated_artifact(tmp_path, monkeypatch):
             platform="youtube",
             media_id="notes-export",
             use_speaker_recognition=False,
+            expected_files_loc=generation,
             notes_status=NotesStatus.GENERATED,
         )
         manager.update_task_status(
