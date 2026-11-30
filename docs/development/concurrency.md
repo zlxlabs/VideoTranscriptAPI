@@ -208,6 +208,8 @@ async def startup_event():
 
 ### 7.1 并发配置
 
+`concurrent.task_wallclock_seconds` 默认 86400 秒；首次开工前不计时，转录交接给大模型后沿用整条流水线的墙钟起点。超时释放登记槽不等于回收仍阻塞的工作线程。
+
 ```json
 {
   "concurrent": {

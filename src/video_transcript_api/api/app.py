@@ -187,13 +187,16 @@ async def _periodic_maintenance(config: dict) -> None:
     next_daily_sweep = time.monotonic()
     while True:
         runtime = get_runtime()
-        await runtime.run_maintenance(
-            fail_inflight_wallclock_exceeded,
-            get_cache_manager(),
-            runtime.inflight_registry,
-            logger,
-            max_wallclock_seconds=max_wallclock_seconds,
-        )
+        try:
+            await runtime.run_maintenance(
+                fail_inflight_wallclock_exceeded,
+                get_cache_manager(),
+                runtime.inflight_registry,
+                logger,
+                max_wallclock_seconds=max_wallclock_seconds,
+            )
+        except Exception as exc:
+            logger.exception("在途任务墙钟扫描失败（下个周期重试）: {}", exc)
         if time.monotonic() < next_daily_sweep:
             await asyncio.sleep(_WALLCLOCK_SWEEP_SECONDS)
             continue

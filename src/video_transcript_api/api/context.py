@@ -717,7 +717,7 @@ TASK_WALLCLOCK_EXCEEDED = "TASK-WALLCLOCK-EXCEEDED"
 
 
 class _InflightTaskRegistry:
-    """进程内在途任务登记表：按 kind 分桶记录 task_id -> 受理时间戳
+    """进程内在途任务登记表：按 kind 分桶记录 task_id -> 实际开工时间
     (time.monotonic())，是背压闭环的核心（本地 codex review 第 12 轮 P1，
     统一修复发现 a/b/c）。
 

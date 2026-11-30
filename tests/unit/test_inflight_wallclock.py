@@ -9,6 +9,7 @@ Console output: English only.
 import concurrent.futures
 import datetime
 import importlib
+import sqlite3
 import threading
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -254,6 +255,51 @@ class TestWallclockReconcileSqlite:
 
 
 class TestMaintenanceWiresWallclock:
+    def test_wallclock_write_error_logs_and_retries_next_cycle(self, monkeypatch, tmp_path):
+        from tests.cache.test_periodic_maintenance import _StopLoop
+
+        cm = _cache(tmp_path)
+        task_id = _calibrating(cm, "https://example.com/locked")
+        runtime = RuntimeContext(_minimal_config(tmp_path))
+        registry = runtime.inflight_registry
+        registry.register_internal("llm", task_id)
+        registry.mark_started("llm", task_id, now=0.0)
+        cm._get_connection().execute("PRAGMA busy_timeout = 0")
+        lock = sqlite3.connect(str(cm.db_path), timeout=0)
+        lock.execute("BEGIN IMMEDIATE")
+        audit = MagicMock()
+        logger = MagicMock()
+        monkeypatch.setattr(app_module, "get_cache_manager", lambda: cm)
+        monkeypatch.setattr(app_module, "get_audit_logger", lambda: audit)
+        monkeypatch.setattr(app_module, "get_logger", lambda: logger)
+        monkeypatch.setattr(app_module, "get_runtime", lambda: runtime)
+        monkeypatch.setattr(cm, "cleanup_expired_local_upload_receiving", lambda *_a, **_kw: 0)
+        first_cycle = []
+
+        async def sleep(_seconds):
+            if not first_cycle:
+                first_cycle.append((cm.get_task_by_id(task_id)["status"], registry.size("llm")))
+                lock.rollback()
+                return
+            raise _StopLoop()
+
+        monkeypatch.setattr(app_module.asyncio, "sleep", sleep)
+        try:
+            with pytest.raises(_StopLoop):
+                app_module.asyncio.run(app_module._periodic_maintenance({
+                    "concurrent": {"task_wallclock_seconds": 1},
+                    "storage": {"task_status_retention_days": 0, "audit_log_retention_days": 0},
+                }))
+        finally:
+            lock.close()
+
+        assert first_cycle == [("calibrating", 1)]
+        assert cm.get_task_by_id(task_id)["status"] == "failed"
+        assert registry.size("llm") == 0
+        logger.exception.assert_called_once()
+        audit.repair_task_snapshots.assert_called_once()
+        cm.close()
+
     def test_maintenance_runs_wallclock_before_orphan_reconcile(self, monkeypatch, tmp_path):
         from tests.cache.test_periodic_maintenance import (
             _FakeRuntimeForMaintenance,
