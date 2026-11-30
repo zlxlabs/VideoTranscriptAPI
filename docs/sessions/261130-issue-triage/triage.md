@@ -178,6 +178,12 @@ Codex 主张透传 `finish_reason` 由各处理器判定，agy 主张传输层�
 | A1 | #354 | 1 | Codex 终审（codex-pi-sol 只读，dlg-20261130-070638-4ba369） | 语义：测试设计 | 回归只在入队后换代，未锁「读正文后、入队前换代」窗口，无法防将来改成二次查询 | resume（同执行器补测试） |
 | F1 | #358 | 1 | draft CI（gate / quality，run 46379923208） | 实现越过卡面 | 零声明目标时不再调用 notify_task_status，27 个既有用例红；执行器只跑了窄验证 | resume（同执行器 grok-pi） |
 | C1 | #356 | 1 | Codex 终审（codex-pi-sol 只读，dlg-20261130-081000-4de42d） | 语义：卡面不变式未全覆盖 | 结构化校对截断后原样重放；拒答判定先于截断守卫；中文默认路径未接章节语言闸；测试未锁这三处 | resume（同执行器 grok-pi） |
+| C1 | #356 | 2 | draft CI（gate / quality，run 46387187352） | 实现连带面未覆盖 | 中文章节语言闸接上后，3 个既有用例的假模型返回英文标题而判语言不符；执行器只跑了窄验证 | 待暂停解除后 resume（grok-pi，第 2 轮） |
+| D2 | #360 | 1 | Codex 终审（codex-pi-sol 只读，dlg-20261130-103241-bbe82d） | 语义：不变式未全覆盖 + P1 | 关闭连接阶段独立 60s 超时，预算耗尽后仍报成功（P1）；握手/发送/术语探测未受截止线约束；等号边界口径相反；welcome 超时被内层吞；重连首等多 1 秒；测试未锁 | resume（改派 codex-pi-sol） |
+| F1 | #358 | 2 | Codex 终审（codex-pi-sol 只读，dlg-20261130-103447-403d33） | 语义：边界状态未区分 | 任务被保留期清理后补发读到 None，被当零目标结清，通知永久丢失；绑定发送器忽略剩余地址致补发后重复推送 | resume（改派 codex-pi-sol） |
+| C2 | #364 | 1 | Codex 终审（codex-pi-sol 只读，dlg-20261130-104048-cfb4bb） | 语义：坐标前提不成立 | lower() 扩长字符使敏感词下标与原文错位，误删/误报、URL-only 误替换；长对话丢空白为存量另开 issue | resume（codex-pi-sol） |
+| G | #367 | 4 | 远程 gate / quality（run 46406649115） | 漏跑测试目录 + 语义混淆 | 查不到任务行被当墙钟超时，features 两例判 failed；执行器本地只跑 unit/integration | resume（codex-pi-sol） |
+| D2 | #360 | 2 | 远程 gate / quality（run 46406548174） | 漏跑测试目录 | integration 7 例替身未跟随 _finalize 新增 deadline 参数；执行器只跑 unit -k funasr | resume（codex-pi-sol） |
 
 ## 6. 流程摩擦记录
 
@@ -204,3 +210,8 @@ Codex 主张透传 `finish_reason` 由各处理器判定，agy 主张传输层�
 - C1 修复轮执行器已推送 `82343bcf`，但 delegate 封账时 fetch `origin/main` 失败（`frozen_main_tip_missing`），`SEAL_FAILED`；重跑 wait_command 重新封账。
 - 记分卡工具连续 4 次参数拒绝（证据须 `kind:value`、豁免维度仅限四项、`--rework-trigger` 必填、`--decisions-ref` 必填），每次只报第一个错。
 - 11-30 约 17:30，主管通知：全机集中修 agent-config#8627，暂停新派卡、续修、终审；在跑的卡、验收、CI、合并照常。暂停时在途：H（dlg-20261130-092625-778388）、C2（dlg-20261130-092624-27a61b）。待终审：C1（#356，head 82343bcf）、D2（#360，c07fa096）、F1（#358，bc8fe657，draft CI 绿）。待续修：G（例外 #361 已合入）。待派：A2（等 G）、F2（等 F1）、E（最后）、#353。
+
+- F1 终审 P3：升级后不会回放历史上被 D3 错误结清的通知（旧行保留 notified_at）。personal 档接受不追溯：旧记录无法证明哪些目标已成功，批量清空会引入重复或过期通知。
+
+- 摩擦：执行器多次只跑窄验证（unit 子集），漏掉 tests/features 与 tests/integration 中的替身，导致远程 gate 红后多一轮续修（G、D2、F1 各一次）。后续卡的验证命令应显式写 `tests/unit tests/integration tests/features` 全量。
+- 摩擦：封账行数闸以原卡基线比较，不认主干已合入的 .file-size-exceptions.json ceiling，G 被误判 file_size_gate=failed。
