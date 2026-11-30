@@ -175,7 +175,7 @@ class TestWallclockReconcileSqlite:
         task = _llm_task(task_id)
         generation = cm.save_cache(
             platform="youtube", media_id="vid1", url=task["url"],
-            transcript_data="Original", transcript_type="capswriter",
+            transcript_data="Original", transcript_type="capswriter", use_speaker_recognition=False,
         )["files_loc"]
         task["expected_files_loc"] = generation
         artifact = cm.cache_dir / generation / "llm_calibrated.txt"
