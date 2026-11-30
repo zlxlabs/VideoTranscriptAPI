@@ -13,8 +13,11 @@ import threading
 from pathlib import Path
 from unittest.mock import MagicMock
 
+import pytest
+
 from video_transcript_api.api.context import (
-    RuntimeContext, _InflightTaskRegistry, run_inflight_with_runtime, validate_config,
+    RuntimeContext, _InflightTaskRegistry, publish_inflight_result,
+    run_inflight_with_runtime, validate_config,
 )
 from video_transcript_api.api.services import llm_ops
 from video_transcript_api.cache.cache_manager import (
@@ -118,6 +121,17 @@ class TestInflightRegistryWallclock:
 
 
 class TestWallclockReconcileSqlite:
+    def test_missing_task_row_is_not_a_wallclock_failure_and_does_not_publish(self, tmp_path):
+        cm = _cache(tmp_path)
+        runtime = RuntimeContext(_minimal_config(tmp_path))
+        artifact = tmp_path / "result.txt"
+        with pytest.raises(RuntimeError, match=r"^TASK-ROW-MISSING:"):
+            run_inflight_with_runtime(
+                runtime, "llm", "missing", publish_inflight_result,
+                cm, "missing", lambda: artifact.write_bytes(b"unpublished result"),
+            )
+        assert not artifact.exists()
+
     def test_overdue_cas_failed_releases_slot_and_admits_new(self, tmp_path):
         cm = _cache(tmp_path)
         registry = _registry(llm=1)

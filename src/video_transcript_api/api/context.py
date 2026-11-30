@@ -2135,7 +2135,9 @@ def inflight_result_guard(cache_manager, task_id: str):
     with inflight_publication_lock(task_id):
         if _runtime_var.get() is not None:
             row = cache_manager.get_task_by_id(task_id)
-            if row is None or (
+            if row is None:
+                raise RuntimeError(f"TASK-ROW-MISSING: publication rejected for {task_id}")
+            if (
                 row.get("status") == TaskStatus.FAILED
                 and (row.get("error_message") or "").startswith(TASK_WALLCLOCK_EXCEEDED + ":")
             ):
