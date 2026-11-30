@@ -238,3 +238,13 @@ F2 dry-run 两次报 `scope_conflict_active_dispatch`：在途 A2（dlg-20261130
 - G #367 已合并（2f0035eb18d88b09ff45d3fb57933f4fa80677ff），主干 quality-main 46438515586、deploy 46438516489 均 success；#369 已关闭。
 - F1 #358 经 F1b（dlg-20261130-140528-035b76，提交 4a1f25c199c596d6de3fbeeac8f9875841b2482d，主脑代推）后门禁全绿，已合并（89189c1f2a96a5145e314f489398375db97de21a），quality-main 46441049796、deploy 46441050531 均 success。
 - A2 已派（dlg-20261130-143254-60c4af），scope seq1 已批。F2 已派。
+
+### 进度（15:30）
+
+- A2 #371 已合并（83552dee2c16b58843527ffc15e4274c705b7c67）。主干 quality-main 46444978893 第 1 次尝试失败：`tests/unit/test_funasr_deadline.py::test_large_upload_write_starts_before_deadline` 实测 0.212s 超出 0.2s 预算；A2 对 transcriber 零改动。`--failed` 重跑 attempt 2 通过，deploy 46444979410 success。偶发计时测试另开 #373 跟进，本轮不修。
+- F2 #372 已合并（23e2467f03742bfb330983c066d2adcf11838c74），quality-main 46449477243、deploy 46449478276 均 success。草稿阶段的 `gate / gate (draft)` 失败原因为门禁系统源码拉取失败（SOURCE-CLIENT-FAILED），ready 后的完整门禁（含 quality、primary）全绿。
+- E 已派（基线 23e2467f），含自 #349 移入的 WeChat `_get_status_emoji` 死代码项。
+
+### 摩擦：在途卡宽 Scope-Globs 迫使后续卡改放测试位置
+
+A2 卡写了 `tests/unit/** tests/integration/**`，在途期间任何并行卡只要动这两个目录都会被 `scope_conflict_active_dispatch` 拒派。F2 只能把回归测试放到 `tests/features/`，并把需要改 `tests/unit/` 的死代码项移到 E。教训：实现卡的测试 glob 写到具体文件或子目录，不要整目录占用。
