@@ -341,15 +341,27 @@ def _attempt_declared_delivery(cache_manager, task_id: str, declared_targets, em
     Inline delivery and dispatcher replay both call this so a declared-but-
     unassembled miss cannot be treated as a legal zero-target, and a later
     replay does not re-push targets already recorded as True.
+
+    Zero declared targets keep the historical call: invoke notify once with
+    empty webhooks, then settle. Per-target channel_sent I/O is only for
+    tasks that actually declared an address.
     """
+    declared_names = set(_declared_target_names(declared_targets))
+    if not declared_names:
+        emit({})
+        logger.info(
+            f"NOTIFY_TARGET_SKIPPED task_id={task_id}: "
+            "no declared notify target, outbox row processed"
+        )
+        return True
+
     already = cache_manager.get_terminal_channel_sent(task_id)
     remaining = {
         name: address
         for name, address in (declared_targets or {}).items()
         if address and already.get(name) is not True
     }
-    declared_names = set(_declared_target_names(declared_targets))
-    if remaining or not declared_names:
+    if remaining:
         result = emit(remaining)
         if isinstance(result, dict):
             for name, ok in result.items():
@@ -361,12 +373,6 @@ def _attempt_declared_delivery(cache_manager, task_id: str, declared_targets, em
                 f"type={type(result).__name__} value={result!r}"
             )
         cache_manager.record_terminal_channel_sent(task_id, already)
-    zero_target = not _declared_target_names(declared_targets)
-    if zero_target:
-        logger.info(
-            f"NOTIFY_TARGET_SKIPPED task_id={task_id}: "
-            "no declared notify target, outbox row processed"
-        )
     return _notification_accepted(already, declared_targets=declared_targets)
 
 

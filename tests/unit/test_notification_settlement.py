@@ -155,6 +155,8 @@ def test_zero_declared_targets_settle_and_leave_replay(cm):
     wechat = _make_channel("wechat")
     feishu = _make_channel("feishu")
     router = _router_with([wechat, feishu])
+    spy = MagicMock(side_effect=router.notify_task_status)
+    router.notify_task_status = spy
     task_id = cm.create_task(
         url="https://example.test/silent",
         notify_targets={},
@@ -165,9 +167,13 @@ def test_zero_declared_targets_settle_and_leave_replay(cm):
         task_id, TaskStatus.SUCCESS, cache_manager=cm, router=router,
     ) is True
     assert _outbox_notified_at(cm, task_id) is not None
+    spy.assert_called_once()
+    assert spy.call_args.kwargs.get("webhooks") == {}
     wechat.notify_task_status.assert_not_called()
     feishu.notify_task_status.assert_not_called()
+    spy.reset_mock()
     assert deliver_pending_terminal_notifications(cm, router=router) == 0
+    spy.assert_not_called()
     wechat.notify_task_status.assert_not_called()
     feishu.notify_task_status.assert_not_called()
 
