@@ -1018,18 +1018,18 @@ def process_transcription(
         _router = get_notification_router()
 
         class _TaskNotifier:
-            """Bound notifier for this task — wraps router with channel/webhook context."""
+            """Bind the task's router; use the delivery attempt's remaining targets."""
             def notify_task_status(
                 self, url, status, error=None, title=None, author=None,
                 transcript=None, view_url=None, task_id=None, completion_body=None,
-                completion_receipt=None,
+                completion_receipt=None, *, webhooks,
             ):
                 return _router.notify_task_status(
                     url=url, status=status, error=error, title=title,
                     author=author, transcript=transcript, view_url=view_url,
                     task_id=task_id, completion_body=completion_body,
                     completion_receipt=completion_receipt,
-                    channel_name=notification_channel, webhooks=notification_webhooks,
+                    channel_name=notification_channel, webhooks=webhooks,
                 )
 
         task_notifier = _TaskNotifier()

@@ -509,7 +509,9 @@ def test_task_cleanup_keeps_effective_share_root_for_audit_and_url_rows_still_ex
     for upload in uploads:
         _finish_with_transcript(cm, upload)
     url_task = cm.create_task("https://example.com/old", platform="youtube", media_id="old-url")
-    cm.update_task_status(url_task["task_id"], "success", platform="youtube", media_id="old-url")
+    cm.update_task_status(
+        url_task["task_id"], "success", platform="youtube", media_id="old-url",
+    )
     with cm._get_cursor() as cursor:
         for upload in uploads:
             cursor.execute(

@@ -78,7 +78,8 @@ class _DummyCacheManager:
 
     def get_task_by_id(self, task_id):
         return self.tasks.setdefault(
-            task_id, {"task_id": task_id, "view_token": f"token-{task_id}"},
+            task_id,
+            {"task_id": task_id, "view_token": f"token-{task_id}", "notify_targets": {}},
         )
 
     def update_task_llm_config(self, task_id, models_used):

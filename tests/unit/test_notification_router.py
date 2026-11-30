@@ -222,13 +222,15 @@ class TestPerRequestChannel:
         wechat.send_text.assert_not_called()
         assert "feishu" in result
 
-    def test_select_nonexistent_channel_returns_empty(self, router_dual):
-        """Selecting a channel that doesn't exist returns empty results."""
+    def test_select_nonexistent_channel_returns_unassembled_false(self, router_dual):
+        """A declared channel with no assembled object is an explicit failure."""
         router, wechat, feishu = router_dual
         result = router.send_text(
             "hello", channel_name="slack", webhooks={"slack": "https://slack"},
         )
-        assert result == {}
+        assert result == {"slack": False}
+        wechat.send_text.assert_not_called()
+        feishu.send_text.assert_not_called()
 
     def test_select_channel_with_declared_webhook(self, router_dual):
         router, wechat, feishu = router_dual
@@ -330,6 +332,16 @@ class TestNoChannels:
         )
         assert result == {}
 
+    def test_declared_target_without_assembled_channel_is_false(self, router_no_config):
+        router_no_config.channels = []
+        result = router_no_config.notify_task_status(
+            url="https://example.com",
+            status="test",
+            webhooks={"wechat": WECHAT_HOOK},
+            task_id="task_nochannel001",
+        )
+        assert result == {"wechat": False}
+
 
 # ============================================================
 # Init From Config
@@ -371,6 +383,13 @@ class TestInitFromConfig:
             r = NotificationRouter()
 
         assert [channel.name for channel in r.channels] == ["feishu"]
+        result = r.notify_task_status(
+            url="https://example.com",
+            status="completed",
+            webhooks={"wechat": WECHAT_HOOK, "feishu": FEISHU_HOOK},
+        )
+        assert result["wechat"] is False
+        assert result["feishu"] is True
 
 
 # ============================================================
@@ -500,7 +519,9 @@ class TestCompletionReceiptGroupResults:
         )
 
         assert results == {"feishu": False}
-        assert _notification_accepted(results) is False
+        assert _notification_accepted(
+            results, declared_targets={"feishu": FEISHU_HOOK},
+        ) is False
         calls = feishu.send_rich.call_args_list
         assert len(calls) == 2
         assert "full summary body" in calls[0].args[0]

@@ -594,7 +594,10 @@ def test_task_status_error_matches_inline_and_outbox_notification(
 
     cache_manager = CacheManager(cache_dir=str(tmp_path / "cache"))
     request.addfinalizer(cache_manager.close)
-    task_id = cache_manager.create_task(url="https://example.com/probe")["task_id"]
+    task_id = cache_manager.create_task(
+        url="https://example.com/probe",
+        notify_targets={"wechat": "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=i18n"},
+    )["task_id"]
     assert cache_manager.update_task_status(task_id, TaskStatus.PROCESSING)
     error_message = t(
         "error.task_failure.llm_executor_submit_failed",
