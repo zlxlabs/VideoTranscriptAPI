@@ -938,8 +938,8 @@ def test_validate_config_requires_boolean_backend_enabled(tmp_path, enabled):
     from video_transcript_api.api.context import ConfigError, validate_config
 
     config = _minimal_config(tmp_path)
-    config["funasr"] = {"enabled": enabled, "server_url": "http://asr"}
-    with pytest.raises(ConfigError, match=r"funasr\.enabled"):
+    config["funasr_spk_server"] = {"enabled": enabled, "server_url": "http://asr"}
+    with pytest.raises(ConfigError, match=r"funasr_spk_server\.enabled must be a boolean"):
         validate_config(config)
 
 
