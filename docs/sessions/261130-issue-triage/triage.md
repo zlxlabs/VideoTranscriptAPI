@@ -184,6 +184,11 @@ Codex 主张透传 `finish_reason` 由各处理器判定，agy 主张传输层�
 | C2 | #364 | 1 | Codex 终审（codex-pi-sol 只读，dlg-20261130-104048-cfb4bb） | 语义：坐标前提不成立 | lower() 扩长字符使敏感词下标与原文错位，误删/误报、URL-only 误替换；长对话丢空白为存量另开 issue | resume（codex-pi-sol） |
 | G | #367 | 4 | 远程 gate / quality（run 46406649115） | 漏跑测试目录 + 语义混淆 | 查不到任务行被当墙钟超时，features 两例判 failed；执行器本地只跑 unit/integration | resume（codex-pi-sol） |
 | D2 | #360 | 2 | 远程 gate / quality（run 46406548174） | 漏跑测试目录 | integration 7 例替身未跟随 _finalize 新增 deadline 参数；执行器只跑 unit -k funasr | resume（codex-pi-sol） |
+| D2 | #360 | 3 | Codex 复审（codex-pi-sol 只读，dlg-20261130-121506-a13d5f） | 语义：库默认行为越线 | websockets 默认压缩致 5 MiB 大帧截止后才写入；术语探测新设 5 秒总上限，重定向场景提前放弃术语；NETRC 与 3.11 取消竞态另开 #368 | resume（升档 codex） |
+| G | #367 | 5 | Codex 终审（codex-pi-sol 只读，dlg-20261130-121814-f9844f） | 语义：异常边界 + 围栏覆盖不全 | P1：墙钟扫描写锁异常杀死整个维护协程（本 PR 回归，本卡修）；P1：协调器内部提前写说话人映射/关键信息（存量覆盖不全，拆 #369 后续卡）；P2 读失败与缺行混淆拆 #370 | resume（升档 codex） |
+| F1 | #358 | 4 | Codex 复审（codex-pi-sol 只读，dlg-20261130-130711-cd03f6） | 设计：保留策略副作用 | 永久保留有待发通知的任务，跳过快照链接到期，同 URL 重新提交后复用旧 view_token，过期链接复活 | resume（升档 codex），主脑改裁：到期即作废待发通知，记 ERROR 日志 |
+| G | #367 | 6 | 完整门禁主审（run 46428240272） | 语义：围栏覆盖不全 | 主审 major 与终审 P1-1 是同一问题：协调器内说话人映射和关键信息两处写入未受墙钟围栏。拆到 #369 的做法挡不住门禁，撤回，并回本 PR 修 | resume（codex） |
+| F1 | #358 | 5 | 完整门禁主审（run 46433194730） | 可靠性：异常边界 | inline 通知读任务的异常逃出 deliver_terminal_notification，没有落在既有记录日志并留待发的边界里 | resume（codex-pi-sol） |
 
 ## 6. 流程摩擦记录
 
@@ -215,3 +220,21 @@ Codex 主张透传 `finish_reason` 由各处理器判定，agy 主张传输层�
 
 - 摩擦：执行器多次只跑窄验证（unit 子集），漏掉 tests/features 与 tests/integration 中的替身，导致远程 gate 红后多一轮续修（G、D2、F1 各一次）。后续卡的验证命令应显式写 `tests/unit tests/integration tests/features` 全量。
 - 摩擦：封账行数闸以原卡基线比较，不认主干已合入的 .file-size-exceptions.json ceiling，G 被误判 file_size_gate=failed。
+
+- 决策：G 终审 P1-1（协调器内部写点绕过墙钟围栏）拆到 #369，等 #367 合并后另派一张卡。理由：这是 #367 之前就存在的覆盖缺口，不是本 PR 引入的回归；修它要动协调器内部的写入点，超出原卡范围；#367 的改动量也已超出预算。
+
+- 决策：F1 保留期策略改为「到期清理时作废未结清通知，并记 NOTIFY-ABANDONED-RETENTION ERROR 日志」，不再永久保留任务。理由：通知超过保留期（默认 180 天）就失去时效；不伪造已送达记录；公开链接到期语义保持不变。
+
+- 决策更正：撤回「G 终审 P1-1 拆到 #369」的决定。完整门禁主审就这一条拒绝合并，拆出去 #367 合不进主干，所以并回本 PR 修。教训：拆后续卡前要先估计 primary 门禁会不会照样拒，终审 P1 级的问题基本拆不出去。
+
+- 摩擦：只读终审（codex-pi-sol）和完整门禁主审的关注点不一致。G、F1 都是终审通过或主脑读 diff 验收之后，又被 primary 门禁拦下。primary 只在 ready 后才跑，每被拒一次就多一轮「续修→草稿 CI→ready→门禁」，大约 40–60 分钟。可考虑在终审卡里加一条「按 primary 主审视角自查」，或终审前先对草稿触发一次 primary。
+
+### 决策：#349 死代码项移入 E 卡（2026-11-30 14:48）
+
+F2 dry-run 两次报 `scope_conflict_active_dispatch`：在途 A2（dlg-20261130-143254-60c4af）的 Scope-Globs 覆盖 `tests/unit/**` 和 `tests/integration/**`。F2 的回归测试改放 `tests/features/test_notify_url_markdown_f2.py`；删除 WeChat `_get_status_emoji` 必须同时改 `tests/unit/test_notification_router.py`，所以这一项移到 E 卡（第 5 项）。E 也改 `wechat.py`，等 A2、F2 都合并后再派。
+
+### 进度（14:48）
+
+- G #367 已合并（2f0035eb18d88b09ff45d3fb57933f4fa80677ff），主干 quality-main 46438515586、deploy 46438516489 均 success；#369 已关闭。
+- F1 #358 经 F1b（dlg-20261130-140528-035b76，提交 4a1f25c199c596d6de3fbeeac8f9875841b2482d，主脑代推）后门禁全绿，已合并（89189c1f2a96a5145e314f489398375db97de21a），quality-main 46441049796、deploy 46441050531 均 success。
+- A2 已派（dlg-20261130-143254-60c4af），scope seq1 已批。F2 已派。
