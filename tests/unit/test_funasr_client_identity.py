@@ -158,7 +158,9 @@ def test_initial_upload_cache_hit_still_needs_no_task_id(tmp_path):
     path = tmp_path / "cached.wav"
     path.write_bytes(b"audio")
 
-    outcome = asyncio.run(instance._upload_single(path, 5, "hash", "json", False))
+    outcome = asyncio.run(
+        instance._upload_single(path, 5, "hash", "json", False, time.time() + 3600)
+    )
 
     assert outcome == {"kind": "result", "result": result}
 
