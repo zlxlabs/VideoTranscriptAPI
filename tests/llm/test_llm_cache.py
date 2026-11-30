@@ -60,6 +60,7 @@ def test_llm_cache_logic():
         media_id="BV1test123",
         use_speaker_recognition=True,
         llm_type="calibrated",
+        expected_files_loc=cache_result["files_loc"],
         content="这是经过 LLM 校对后的测试对话内容。"
     )
     
@@ -68,6 +69,7 @@ def test_llm_cache_logic():
         media_id="BV1test123",
         use_speaker_recognition=True,
         llm_type="summary",
+        expected_files_loc=cache_result["files_loc"],
         content="- 这是一个测试视频\n- 包含测试对话内容"
     )
     

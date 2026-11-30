@@ -57,8 +57,9 @@ class TestResummarizeRoute:
             url="https://www.youtube.com/watch?v=abc123",
             platform="youtube",
             media_id="abc123",
+            use_speaker_recognition=use_speaker_recognition,
         )
-        cache_manager.save_cache(
+        generation = cache_manager.save_cache(
             platform="youtube",
             url="https://www.youtube.com/watch?v=abc123",
             media_id="abc123",
@@ -68,17 +69,19 @@ class TestResummarizeRoute:
             title="Demo title",
             author="Demo author",
             description="demo description",
-        )
+        )["files_loc"]
         if with_calibrated:
             cache_manager.save_llm_result(
                 platform="youtube", media_id="abc123",
                 use_speaker_recognition=use_speaker_recognition,
+                expected_files_loc=generation,
                 llm_type="calibrated", content="REAL calibrated text",
             )
         if with_speaker_mapping:
             cache_manager.save_llm_result(
                 platform="youtube", media_id="abc123",
                 use_speaker_recognition=use_speaker_recognition,
+                expected_files_loc=generation,
                 llm_type="structured",
                 content={
                     "speaker_mapping": {"S1": "Alice", "S2": "Bob"},
@@ -207,15 +210,18 @@ class TestResummarizeRoute:
         cache_manager = CacheManager(str(tmp_path / "cache"))
         try:
             view_token = self._seed_original_task(cache_manager, with_calibrated=True)
+            generation = cache_manager.get_cache("youtube", "abc123", exact_variant=True)["files_loc"]
             cache_manager.save_llm_result(
                 platform="youtube", media_id="abc123",
                 use_speaker_recognition=False,
+                expected_files_loc=generation,
                 llm_type="summary", content="an existing summary",
             )
             cache_manager.save_llm_status(
                 platform="youtube", media_id="abc123",
                 use_speaker_recognition=False,
                 summary_status=SummaryStatus.GENERATED,
+                expected_files_loc=generation,
             )
             client, llm_queue = self._build_client(cache_manager, monkeypatch)
 
@@ -240,6 +246,7 @@ class TestResummarizeRoute:
                 platform="youtube", media_id="abc123",
                 use_speaker_recognition=False,
                 summary_status=SummaryStatus.FAILED,
+                expected_files_loc=cache_manager.get_cache("youtube", "abc123", exact_variant=True)["files_loc"],
             )
             client, llm_queue = self._build_client(cache_manager, monkeypatch)
 

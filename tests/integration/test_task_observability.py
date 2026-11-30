@@ -36,7 +36,7 @@ def _seed_notes_cache(cache_manager, media_id):
         {"start_time": 0, "end_time": 60, "speaker": "Host", "text": "transcript"}
     ]
     fingerprint = compute_notes_anchor_fingerprint(segments)
-    cache_manager.save_cache(
+    generation = cache_manager.save_cache(
         platform="youtube",
         url=f"https://example.com/{media_id}",
         media_id=media_id,
@@ -45,7 +45,7 @@ def _seed_notes_cache(cache_manager, media_id):
         transcript_type="capswriter",
         title="Observability demo",
         author="Fixture author",
-    )
+    )["files_loc"]
     for layer, content in (
         ("structured", {"dialogs": segments}),
         ("calibrated", "calibrated transcript"),
@@ -59,6 +59,7 @@ def _seed_notes_cache(cache_manager, media_id):
             platform="youtube",
             media_id=media_id,
             use_speaker_recognition=False,
+            expected_files_loc=generation,
             llm_type=layer,
             content=content,
         )
@@ -66,17 +67,15 @@ def _seed_notes_cache(cache_manager, media_id):
         platform="youtube",
         media_id=media_id,
         use_speaker_recognition=False,
+        expected_files_loc=generation,
         calibration_status=CalibrationStatus.FULL,
         summary_status=SummaryStatus.GENERATED,
         chapters_status=ChaptersStatus.GENERATED,
     )
-    cached = cache_manager.get_cache(
-        "youtube", media_id, use_speaker_recognition=False
-    )
-    return cached["file_path"], fingerprint
+    return generation, fingerprint
 
 
-def _notes_task(task_id, media_id, cache_dir, tracker):
+def _notes_task(task_id, media_id, generation, tracker):
     return {
         "task_id": task_id,
         "url": f"https://example.com/{media_id}",
@@ -89,7 +88,7 @@ def _notes_task(task_id, media_id, cache_dir, tracker):
         "transcript": "calibrated transcript",
         "use_speaker_recognition": False,
         "transcription_data": None,
-        "cache_dir": cache_dir,
+        "expected_files_loc": generation,
         "notification_webhooks": {},
         "perf_tracker": tracker,
         "processing_options": {
@@ -290,7 +289,7 @@ def test_notes_worker_snapshot_survives_cache_cleanup_and_cli_reports_real_failu
     try:
         for name, result_status in (("success", NotesStatus.GENERATED), ("failed", NotesStatus.FAILED)):
             media_id = f"media-{name}"
-            cache_dir, fingerprint = _seed_notes_cache(cache_manager, media_id)
+            generation, fingerprint = _seed_notes_cache(cache_manager, media_id)
             task_id = cache_manager.create_task(
                 url=f"https://example.com/{media_id}",
                 platform="youtube",
@@ -310,7 +309,7 @@ def test_notes_worker_snapshot_survives_cache_cleanup_and_cli_reports_real_failu
             )
             _run_notes_worker(
                 cache_manager,
-                _notes_task(task_id, media_id, cache_dir, tracker),
+                _notes_task(task_id, media_id, generation, tracker),
                 result,
             )
             created_tasks.append(task_id)
@@ -385,7 +384,7 @@ def test_notes_terminal_exception_preserves_generated_artifact_and_snapshot(
         status=TaskStatus.CALIBRATING,
         request=request,
     )
-    cache_dir, fingerprint = _seed_notes_cache(cache_manager, media_id)
+    generation, fingerprint = _seed_notes_cache(cache_manager, media_id)
     result = MagicMock(
         status=NotesStatus.GENERATED,
         text="## [00:00:00 - 00:01:00] Chapter\n- Notes",
@@ -405,7 +404,7 @@ def test_notes_terminal_exception_preserves_generated_artifact_and_snapshot(
 
     _run_notes_worker(
         cache_manager,
-        _notes_task(task_id, media_id, cache_dir, PerfTracker(task_id)),
+        _notes_task(task_id, media_id, generation, PerfTracker(task_id)),
         result,
         fail_around_success_cas,
     )
@@ -419,7 +418,7 @@ def test_notes_terminal_exception_preserves_generated_artifact_and_snapshot(
     )
     assert task["status"] == expected_task_status
     assert media_status == NotesStatus.GENERATED
-    assert (Path(cache_dir) / "llm_notes.txt").is_file()
+    assert (cache_manager.cache_dir / generation / "llm_notes.txt").is_file()
     assert snapshot["result"]["notes_status"] == NotesStatus.GENERATED
     assert snapshot["observability"]["stages"]["llm_processing"]["successes"] == 1
 
@@ -465,7 +464,7 @@ def test_startup_repair_archives_observation_without_backfilling_notes_from_medi
     audit_logger = AuditLogger(str(tmp_path / "audit.db"))
     cache_manager.audit_logger = audit_logger
     try:
-        cache_manager.save_cache(
+        generation = cache_manager.save_cache(
             platform="youtube",
             url="https://example.com/repair",
             media_id="repair",
@@ -474,11 +473,12 @@ def test_startup_repair_archives_observation_without_backfilling_notes_from_medi
             transcript_type="capswriter",
             title="Repair fixture",
             author="Fixture author",
-        )
+        )["files_loc"]
         cache_manager.save_llm_status(
             platform="youtube",
             media_id="repair",
             use_speaker_recognition=False,
+            expected_files_loc=generation,
             notes_status=NotesStatus.GENERATED,
         )
         assert cache_manager.get_cache(
