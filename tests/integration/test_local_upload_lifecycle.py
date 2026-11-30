@@ -913,7 +913,9 @@ def test_dispatcher_uses_real_transcriber_then_cleans_owned_media_before_llm(
     llm_started = threading.Event()
     llm_done = threading.Event()
 
-    def capswriter_fixture(audio_path, *, media_duration=None):
+    # scope dlg-20261130-055819-43e931 seq=1：transcribe_file 新契约要求调用方
+    # 传任务级 output_base（#341），fixture 原样转发给写盘路径，不改断言。
+    def capswriter_fixture(audio_path, output_base=None, *, media_duration=None):
         asr_calls.append((str(audio_path), Path(audio_path).read_bytes(), media_duration))
         raw_result = {
             "task_id": "local-upload-fixture",
@@ -929,7 +931,7 @@ def test_dispatcher_uses_real_transcriber_then_cleans_owned_media_before_llm(
         }
         generated = asyncio.run(
             real_transcriber.capswriter_client._save_results(
-                Path(audio_path), raw_result
+                Path(audio_path), raw_result, output_base
             )
         )
         asr_output_paths.extend(generated)

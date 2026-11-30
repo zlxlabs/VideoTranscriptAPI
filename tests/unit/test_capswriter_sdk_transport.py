@@ -138,7 +138,11 @@ def main():
     cc.DEADLINE_REALTIME_FACTOR, cc.DEADLINE_OVERHEAD_SECONDS = 0.1, 6.0
 
     started = time.monotonic()
-    success, files = client.transcribe_file(str(media_path), media_duration=0.2)
+    # 探针是自己的调用方：显式取媒体 stem（tone）作为 output base，产物名
+    # 与旧 stem 命名一致，父进程对产物清单的断言保持不变。
+    success, files = client.transcribe_file(
+        str(media_path), Path(media_path).stem, media_duration=0.2
+    )
     elapsed = time.monotonic() - started
 
     state["server"].close()  # sync in websockets.asyncio.server
@@ -596,7 +600,7 @@ def test_sdk_transport_passes_config_and_writes_transcript_sidecars(
         "video_transcript_api.transcriber.capswriter_client.transcribe_file_sync",
         return_value=transcript,
     ) as sdk_call:
-        success, generated_files = client.transcribe_file(str(media_path))
+        success, generated_files = client.transcribe_file(str(media_path), "audio")
 
     assert success is True
     assert set(generated_files) == {

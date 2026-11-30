@@ -131,7 +131,10 @@ def _run_end_to_end_cases():
     Config.generate_funasr_compat = True
 
     client = CapsWriterClient(output_dir=str(output_dir))
-    success, generated_files = client.transcribe_file(str(audio_file))
+    # 手动脚本是自己的调用方：显式传音频 stem 作为 output base（#341 契约）。
+    success, generated_files = client.transcribe_file(
+        str(audio_file), output_base=audio_file.stem
+    )
     assert success, 'Transcription failed!'
     print(f'Generated {len(generated_files)} files')
 

@@ -63,7 +63,9 @@ class TestTranscriber(unittest.TestCase):
         transcriber = Transcriber(config=self.test_config)
         result = transcriber.transcribe(self.test_audio_file, "test_output")
 
-        mock_client.transcribe_file.assert_called_once_with(self.test_audio_file)
+        mock_client.transcribe_file.assert_called_once_with(
+            self.test_audio_file, "test_output"
+        )
         self.assertIn("transcript", result)
         self.assertEqual(result["transcript"], "This is the transcribed text.")
 

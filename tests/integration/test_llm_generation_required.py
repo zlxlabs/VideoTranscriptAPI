@@ -60,6 +60,53 @@ def seed_chapters(cache, generation, variant):
     return fingerprint
 
 
+def install_exact_read_republish_hook(cache, generation_a, monkeypatch):
+    """After the resolver's exact-variant read, synchronously publish a newer generation."""
+    state = {"fired": False, "generation_b": None}
+    original_get_cache = cache.get_cache
+
+    def hooked_get_cache(*args, **kwargs):
+        result = original_get_cache(*args, **kwargs)
+        if (
+            not state["fired"]
+            and kwargs.get("exact_variant") is True
+            and kwargs.get("platform") == PLATFORM
+            and kwargs.get("media_id") == MEDIA_ID
+            and not kwargs.get("use_speaker_recognition")
+            and result is not None
+            and result.get("files_loc") == generation_a
+        ):
+            state["generation_b"] = publish(cache, "transcript B")
+            state["fired"] = True
+        return result
+
+    monkeypatch.setattr(cache, "get_cache", hooked_get_cache)
+    return state
+
+
+@pytest.mark.parametrize("route", ROUTES)
+def test_enqueue_payload_pins_generation_after_exact_read_race(cache, producer, monkeypatch, route):
+    post, llm_queue = producer
+    generation_a = publish(cache, "transcript A")
+    if route == "generate_notes":
+        seed_chapters(cache, generation_a, False)
+    race = install_exact_read_republish_hook(cache, generation_a, monkeypatch)
+
+    response = post(route)
+    assert response.status_code == 200 and response.json()["code"] == 202
+    assert race["fired"] and race["generation_b"] != generation_a
+
+    current = cache.get_cache(
+        PLATFORM, MEDIA_ID, use_speaker_recognition=False, exact_variant=True,
+    )
+    assert current["files_loc"] == race["generation_b"]
+    assert current["transcript_data"] == "transcript B"
+
+    payload = llm_queue.get_nowait()
+    assert payload["expected_files_loc"] == generation_a
+    assert payload["transcript"] == "transcript A"
+
+
 @pytest.mark.parametrize("route", ROUTES)
 @pytest.mark.parametrize("replace", (False, True))
 def test_real_payload_and_worker_generation(cache, producer, monkeypatch, route, replace):

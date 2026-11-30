@@ -23,5 +23,10 @@
     "path": "src/video_transcript_api/api/context.py",
     "ceiling": 2186,
     "reason": "#350: inflight task wall-clock (started_at in _InflightTaskRegistry) needs <=60 lines on top of the existing 2126; remove this entry when context.py is independently split"
+  },
+  {
+    "path": "tests/unit/test_runtime_lifecycle.py",
+    "ceiling": 2936,
+    "reason": "#350: zero-growth ceiling for the existing 2936-line test file so the inflight wall-clock card can update two Runtime stubs in place; remove this entry when this file is split by domain"
   }
 ]
