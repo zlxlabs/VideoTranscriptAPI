@@ -7,6 +7,7 @@ Zero declared targets still settle once. Cross-process proof is SQLite bytes.
 
 import json
 import sqlite3
+from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -15,9 +16,11 @@ from loguru import logger as loguru_logger
 from src.video_transcript_api.api.services.terminal_status import (
     _notification_accepted,
     deliver_pending_terminal_notifications,
+    deliver_terminal_notification,
     finalize_terminal_status_and_notify,
 )
 from src.video_transcript_api.cache.cache_manager import CacheManager
+from src.video_transcript_api.utils.logging.audit_logger import AuditLogger
 from src.video_transcript_api.utils.notifications.router import NotificationRouter
 from src.video_transcript_api.utils.task_status import TaskStatus
 
@@ -149,6 +152,75 @@ def test_single_declared_unassembled_stays_pending_for_replay(cm):
     assert deliver_pending_terminal_notifications(cm, router=router) == 1
     assert _outbox_notified_at(cm, task_id) is not None
     wechat.notify_task_status.assert_called_once()
+
+
+def test_retention_keeps_pending_task_until_notification_settles(cm, tmp_path):
+    cm.audit_logger = AuditLogger(str(tmp_path / "audit.db"))
+    wechat = _make_channel("wechat", send_ok=False)
+    router = _router_with([wechat])
+    task_id = cm.create_task(
+        url="https://example.test/expired-pending",
+        notify_targets={"wechat": WECHAT_HOOK},
+    )["task_id"]
+    cm.update_task_status(task_id, TaskStatus.PROCESSING)
+    assert finalize_terminal_status_and_notify(
+        task_id, TaskStatus.FAILED, cache_manager=cm, router=router,
+    ) is True
+    wechat.notify_task_status.assert_called_once()
+    expiry = datetime.now(timezone.utc) + timedelta(days=181)
+
+    assert cm.cleanup_task_status(retention_days=180, now=expiry) == 0
+    assert cm.get_task_by_id(task_id)["notify_targets"] == {"wechat": WECHAT_HOOK}
+    assert _outbox_notified_at(cm, task_id) is None
+
+    wechat.notify_task_status.reset_mock()
+    wechat.notify_task_status.return_value = True
+    assert deliver_pending_terminal_notifications(cm, router=router) == 1
+    wechat.notify_task_status.assert_called_once()
+    assert _outbox_notified_at(cm, task_id) is not None
+    assert _outbox_channel_sent(cm, task_id) == {"wechat": True}
+    assert cm.cleanup_task_status(retention_days=180, now=expiry) == 1
+    assert cm.get_task_by_id(task_id) is None
+
+
+@pytest.mark.parametrize("entry_point", ["inline", "replay"])
+def test_sqlite_task_read_failure_keeps_outbox_pending(cm, entry_point):
+    wechat = _make_channel("wechat")
+    router = _router_with([wechat])
+    task_id = cm.create_task(
+        url="https://example.test/unreadable-task",
+        notify_targets={"wechat": WECHAT_HOOK},
+    )["task_id"]
+    cm.update_task_status(task_id, TaskStatus.PROCESSING)
+    assert finalize_terminal_status_and_notify(
+        task_id, TaskStatus.FAILED, cache_manager=cm, defer_delivery=True,
+    ) is True
+
+    def deny_task_read(action, table, *_):
+        if action == sqlite3.SQLITE_READ and table == "task_status":
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    connection = cm._get_connection()
+    connection.set_authorizer(deny_task_read)
+    records = []
+    sink_id = loguru_logger.add(lambda message: records.append(message.record), level="ERROR")
+    try:
+        if entry_point == "inline":
+            deliver_terminal_notification(task_id, TaskStatus.FAILED, cache_manager=cm, router=router)
+        else:
+            assert deliver_pending_terminal_notifications(cm, router=router) == 0
+    finally:
+        loguru_logger.remove(sink_id)
+        connection.set_authorizer(None)
+
+    assert _outbox_notified_at(cm, task_id) is None
+    marker = "NOTIFY-TASK-MISSING" if entry_point == "inline" else "NOTIFY_TARGETS_RESOLVE_FAILED"
+    assert any(f"{marker} task_id={task_id}" in r["message"] for r in records)
+    wechat.notify_task_status.assert_not_called()
+    assert deliver_pending_terminal_notifications(cm, router=router) == 1
+    wechat.notify_task_status.assert_called_once()
+    assert _outbox_notified_at(cm, task_id) is not None
 
 
 def test_zero_declared_targets_settle_and_leave_replay(cm):

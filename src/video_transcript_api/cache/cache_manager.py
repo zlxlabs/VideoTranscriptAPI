@@ -2460,6 +2460,7 @@ class CacheManager:
         仅删除已进入终态（success/failed）且完成时间早于保留期的记录；
         非终态任务（queued/processing/calibrating）一律保留，避免误删仍在
         处理中、或崩溃后等待启动恢复扫描（recover_orphaned_tasks）的任务。
+        仍待投递终态通知的任务也必须保留，补发依赖其持久化目标和快照。
 
         下游消费方保护：task_status 行被 /view/{view_token} 的解析链路依赖；
         审计历史已由 audit.db 自有快照承载。删除前严格完成快照归档与 capability
@@ -2535,6 +2536,11 @@ class CacheManager:
                         WHERE status IN (?, ?)
                           AND COALESCE(completed_at, created_at) < ?
                           AND task_id > ?
+                          AND NOT EXISTS (
+                              SELECT 1 FROM task_terminal_notifications AS notice
+                              WHERE notice.task_id = task_status.task_id
+                                AND notice.notified_at IS NULL
+                          )
                         ORDER BY task_id
                         LIMIT 500
                     ''', (TaskStatus.SUCCESS, TaskStatus.FAILED, cutoff, last_task_id))
@@ -2561,7 +2567,11 @@ class CacheManager:
                             cursor.execute(
                                 "SELECT * FROM task_status WHERE task_id=? "
                                 "AND status IN (?, ?) "
-                                "AND COALESCE(completed_at, created_at) < ?",
+                                "AND COALESCE(completed_at, created_at) < ? "
+                                "AND NOT EXISTS ("
+                                "SELECT 1 FROM task_terminal_notifications AS notice "
+                                "WHERE notice.task_id = task_status.task_id "
+                                "AND notice.notified_at IS NULL)",
                                 (
                                     task_id,
                                     TaskStatus.SUCCESS,
