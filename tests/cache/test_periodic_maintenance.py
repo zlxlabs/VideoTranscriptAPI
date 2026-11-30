@@ -86,6 +86,9 @@ class _FakeInflightRegistry:
     def all_task_ids(self) -> set:
         return self._task_ids
 
+    def overdue_entries(self, max_wallclock_seconds, *, now=None):
+        return []
+
 
 class _FakeRuntimeForMaintenance:
     """Stand-in for RuntimeContext.run_maintenance in tests that don't need

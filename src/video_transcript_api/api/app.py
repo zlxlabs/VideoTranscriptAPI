@@ -11,8 +11,10 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
+from ..cache.cache_manager import MAX_EXPECTED_TASK_DURATION_SECONDS
 from ..utils.notifications import init_all_notifiers, shutdown_all_notifiers
 from ..utils.observability import init_observability
+from ..utils.task_status import TaskStatus
 from ..utils.ytdlp import YtdlpConfigBuilder
 from ..llm import set_default_config, log_llm_stats
 from ..llm.llm import log_llm_config_summary
@@ -35,6 +37,8 @@ from .context import (
 from .routes import audit, health, metadata, tasks, uploads, users, views
 from .services.transcription import process_llm_queue, process_task_queue
 from .services.terminal_status import run_terminal_notification_dispatcher
+
+TASK_WALLCLOCK_EXCEEDED = "TASK-WALLCLOCK-EXCEEDED"
 
 
 class NoCacheStaticFiles(StaticFiles):
@@ -90,6 +94,44 @@ async def _close_runtime_in_order(
         finally:
             if close_notifiers and resources_safe is not False:
                 shutdown_all_notifiers()
+
+
+def fail_inflight_wallclock_exceeded(
+    cache_manager,
+    registry,
+    logger,
+    *,
+    max_wallclock_seconds: float,
+    now: float | None = None,
+) -> int:
+    """CAS overdue in-flight tasks to failed and release their registry slots."""
+    overdue = registry.overdue_entries(max_wallclock_seconds, now=now)
+    if not overdue:
+        return 0
+    recovered_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    count = 0
+    for kind, task_id in overdue:
+        updated = cache_manager.update_task_status(
+            task_id,
+            TaskStatus.FAILED,
+            error_message=(
+                f"{TASK_WALLCLOCK_EXCEEDED}: in-flight task exceeded "
+                f"{max_wallclock_seconds:.0f}s wallclock"
+            ),
+            terminal_snapshot={
+                "recovered": True,
+                "reason": "inflight_wallclock",
+                "recovered_at": recovered_at,
+            },
+        )
+        registry.release(kind, task_id)
+        logger.warning(
+            f"{TASK_WALLCLOCK_EXCEEDED}: {task_id} kind={kind} "
+            f"cas_updated={updated}"
+        )
+        if updated:
+            count += 1
+    return count
 
 
 async def _periodic_maintenance(config: dict) -> None:
@@ -186,14 +228,26 @@ async def _periodic_maintenance(config: dict) -> None:
                 else:
                     logger.info("启动恢复重试：无中断任务需要处理")
 
+            # 墙钟上限（#350 / #337 CE-1）：登记表内已开始执行、超过
+            # MAX_EXPECTED_TASK_DURATION_SECONDS 的任务不再豁免。先 CAS 为
+            # failed 并释放槽，再把剩余登记 id 交给孤儿对账作排除名单。
+            wallclock_failed = await runtime.run_maintenance(
+                fail_inflight_wallclock_exceeded,
+                get_cache_manager(),
+                runtime.inflight_registry,
+                logger,
+                max_wallclock_seconds=MAX_EXPECTED_TASK_DURATION_SECONDS,
+            )
+            if wallclock_failed:
+                logger.warning(
+                    f"运行期对账：已将 {wallclock_failed} 个超墙钟在途任务"
+                    f"标记为 failed ({TASK_WALLCLOCK_EXCEEDED})"
+                )
+
             # 运行期对账（本地 codex review 第 12 轮 P1 发现 c）：把非终态
             # 且不在进程内在途任务登记表、created_at 早于宽限期的任务行
-            # 收敛为 failed——闭合"队列拒绝清理写入自身也失败"这类场景在
-            # 服务持续运行期间无人处理的缺口（见 CacheManager.reconcile_
-            # runtime_orphaned_tasks 的详细说明）。exclude_task_ids 传入
-            # 登记表当前的全部 task_id（两个 kind 并集），确保仍在正常处理
-            # 中的任务不会被误杀——登记表是比 created_at 时间阈值更强的
-            # 保护。
+            # 收敛为 failed。exclude_task_ids 传入墙钟收敛之后仍登记的
+            # task_id，未超时的长任务不会被孤儿对账误杀。
             reconciled = await runtime.run_maintenance(
                 get_cache_manager().reconcile_runtime_orphaned_tasks,
                 exclude_task_ids=runtime.inflight_registry.all_task_ids(),

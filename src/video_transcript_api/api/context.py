@@ -808,7 +808,8 @@ class _InflightTaskRegistry:
 
     def __init__(self, capacities: Dict[str, int]):
         self._capacities = dict(capacities)
-        self._entries: Dict[str, Dict[str, float]] = {
+        # task_id -> (admitted_at monotonic, started_at monotonic | None)
+        self._entries: Dict[str, Dict[str, tuple[float, float | None]]] = {
             kind: {} for kind in self._capacities
         }
         self._guard = threading.Lock()
@@ -825,7 +826,7 @@ class _InflightTaskRegistry:
                 return True
             if len(bucket) >= self._capacities[kind]:
                 return False
-            bucket[task_id] = time.monotonic()
+            bucket[task_id] = (time.monotonic(), None)
             return True
 
     def register_internal(self, kind: str, task_id: str) -> None:
@@ -898,7 +899,7 @@ class _InflightTaskRegistry:
         """
         with self._guard:
             bucket = self._entries[kind]
-            bucket.setdefault(task_id, time.monotonic())
+            bucket.setdefault(task_id, (time.monotonic(), None))
 
     def release(self, kind: str, task_id: str) -> None:
         """注销 task_id 在 kind 桶里的登记，归还一个名额。
@@ -910,10 +911,39 @@ class _InflightTaskRegistry:
             if bucket is not None:
                 bucket.pop(task_id, None)
 
+    def mark_started(
+        self, kind: str, task_id: str, *, now: float | None = None,
+    ) -> None:
+        """Record execution start (first call wins). Unknown kind/id is a no-op."""
+        started = time.monotonic() if now is None else now
+        with self._guard:
+            bucket = self._entries.get(kind)
+            entry = None if bucket is None else bucket.get(task_id)
+            if entry is None:
+                return
+            admitted_at, started_at = entry
+            if started_at is None:
+                bucket[task_id] = (admitted_at, started)
+
+    def overdue_entries(
+        self, max_wallclock_seconds: float, *, now: float | None = None,
+    ) -> list:
+        """(kind, task_id) pairs whose started_at exceeded max_wallclock_seconds."""
+        clock = time.monotonic() if now is None else now
+        with self._guard:
+            found = []
+            for kind, bucket in self._entries.items():
+                for task_id, (_admitted, started_at) in bucket.items():
+                    if (
+                        started_at is not None
+                        and (clock - started_at) > max_wallclock_seconds
+                    ):
+                        found.append((kind, task_id))
+            return found
+
     def all_task_ids(self) -> set:
-        """返回当前所有 kind 登记的 task_id 并集快照，供运行期对账
-        （CacheManager.reconcile_runtime_orphaned_tasks）用作排除名单——
-        只要任务仍在这张表里，不论运行多久都不能被对账判定为孤儿。"""
+        """当前所有 kind 登记的 task_id 并集快照，供孤儿对账作排除名单。
+        墙钟超时项由 app.py 先 CAS 为 failed 并 release，随后不会出现在这里。"""
         with self._guard:
             return {
                 task_id
@@ -1162,6 +1192,8 @@ class RuntimeContext:
         """
         with self._worker_futures_condition:
             self.worker_futures.add((kind, future))
+        if task_id is not None:
+            self.inflight_registry.mark_started(kind, task_id)
 
         def discard(done_future):
             try:

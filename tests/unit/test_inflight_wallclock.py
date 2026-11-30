@@ -1,0 +1,252 @@
+"""Wallclock cap for in-flight registered tasks (#350 / #337 CE-1).
+
+Hung LLM/transcription work stays in the process registry until its future
+completes. Periodic reconcile previously excluded every registered id, so a
+never-returning call leaked the slot forever. These tests drive the real
+registry, the production wallclock helper, and CacheManager SQLite rows.
+Console output: English only.
+"""
+import concurrent.futures
+import datetime
+import importlib
+from pathlib import Path
+from unittest.mock import MagicMock
+
+from video_transcript_api.api.context import RuntimeContext, _InflightTaskRegistry
+from video_transcript_api.cache.cache_manager import (
+    MAX_EXPECTED_TASK_DURATION_SECONDS,
+    RUNTIME_RECONCILE_GRACE_SECONDS,
+    CacheManager,
+)
+from video_transcript_api.utils.task_status import TaskStatus
+
+app_module = importlib.import_module("src.video_transcript_api.api.app")
+
+
+def _registry(transcription: int = 1, llm: int = 1) -> _InflightTaskRegistry:
+    return _InflightTaskRegistry({"transcription": transcription, "llm": llm})
+
+
+def _cache(tmp_path: Path) -> CacheManager:
+    return CacheManager(
+        cache_dir=str(tmp_path / "cache"), db_path=str(tmp_path / "cache.db"),
+    )
+
+
+def _calibrating(cm: CacheManager, url: str) -> str:
+    task_id = cm.create_task(url=url)["task_id"]
+    cm.update_task_status(task_id, TaskStatus.CALIBRATING)
+    return task_id
+
+
+def _backdate(cm: CacheManager, task_id: str, *, older_than: float) -> None:
+    now = datetime.datetime.now(datetime.timezone.utc)
+    created = (now - datetime.timedelta(seconds=older_than)).strftime(
+        "%Y-%m-%d %H:%M:%S"
+    )
+    with cm._get_cursor() as cursor:
+        cursor.execute(
+            "UPDATE task_status SET created_at = ? WHERE task_id = ?",
+            (created, task_id),
+        )
+
+
+def _fail_wallclock(cm, registry, *, now: float, max_wallclock: float):
+    return app_module.fail_inflight_wallclock_exceeded(
+        cm, registry, MagicMock(),
+        max_wallclock_seconds=max_wallclock, now=now,
+    )
+
+
+def _reconcile_pair(cm, registry, *, now_mono: float, now_dt, max_wallclock: float):
+    n_wall = _fail_wallclock(cm, registry, now=now_mono, max_wallclock=max_wallclock)
+    n_orphan = cm.reconcile_runtime_orphaned_tasks(
+        exclude_task_ids=registry.all_task_ids(), now=now_dt,
+    )
+    return n_wall, n_orphan
+
+
+def _minimal_config(tmp_path: Path, *, queue_size: int = 1) -> dict:
+    return {
+        "api": {"host": "127.0.0.1", "port": 8000, "auth_token": "t"},
+        "concurrent": {
+            "max_workers": 1, "queue_size": queue_size, "llm_max_workers": 1,
+        },
+        "storage": {
+            "cache_dir": str(tmp_path / "cache"),
+            "workspace_dir": str(tmp_path / "workspace"),
+            "temp_dir": str(tmp_path / "temp"),
+            "audit_db": str(tmp_path / "audit.db"),
+        },
+        "web": {"base_url": "http://localhost:8000"},
+        "llm": {
+            "api_key": "k", "base_url": "http://127.0.0.1:1/v1",
+            "calibrate_model": "m", "summary_model": "m",
+        },
+        "log": {"file": str(tmp_path / "app.log")},
+    }
+
+
+class TestInflightRegistryWallclock:
+    def test_not_started_is_never_overdue(self):
+        registry = _registry()
+        registry.try_register("llm", "t1")
+        assert registry.overdue_entries(0, now=10**9) == []
+
+    def test_boundary_is_strict_greater_than(self):
+        registry = _registry()
+        registry.try_register("llm", "t1")
+        registry.mark_started("llm", "t1", now=0.0)
+        limit = MAX_EXPECTED_TASK_DURATION_SECONDS
+        assert registry.overdue_entries(limit, now=float(limit)) == []
+        assert registry.overdue_entries(limit, now=float(limit) + 0.1) == [
+            ("llm", "t1")
+        ]
+
+    def test_mark_started_first_call_wins(self):
+        registry = _registry()
+        registry.try_register("llm", "t1")
+        registry.mark_started("llm", "t1", now=100.0)
+        registry.mark_started("llm", "t1", now=500.0)
+        registry.register_internal("llm", "t1")
+        assert registry.overdue_entries(50, now=140.0) == []
+        assert registry.overdue_entries(50, now=160.0) == [("llm", "t1")]
+
+    def test_track_future_records_started_at(self, tmp_path):
+        runtime = RuntimeContext(_minimal_config(tmp_path, queue_size=1))
+        registry = runtime.inflight_registry
+        assert registry.try_register("transcription", "t1") is True
+        future = concurrent.futures.Future()
+        runtime.track_future(future, task_id="t1")
+        assert registry.overdue_entries(0, now=10**9) == [("transcription", "t1")]
+        future.set_result(None)
+        assert registry.overdue_entries(0, now=10**9) == []
+
+
+class TestWallclockReconcileSqlite:
+    def test_overdue_cas_failed_releases_slot_and_admits_new(self, tmp_path):
+        cm = _cache(tmp_path)
+        registry = _registry(llm=1)
+        task_id = _calibrating(cm, "https://example.com/hang")
+        registry.register_internal("llm", task_id)
+        registry.mark_started("llm", task_id, now=0.0)
+        assert registry.try_register("llm", "fresh") is False
+
+        now_dt = datetime.datetime.now(datetime.timezone.utc)
+        n_wall, n_orphan = _reconcile_pair(
+            cm, registry,
+            now_mono=float(MAX_EXPECTED_TASK_DURATION_SECONDS) + 1.0,
+            now_dt=now_dt,
+            max_wallclock=float(MAX_EXPECTED_TASK_DURATION_SECONDS),
+        )
+
+        row = cm.get_task_by_id(task_id)
+        assert n_wall == 1
+        assert n_orphan == 0
+        assert row["status"] == "failed"
+        assert app_module.TASK_WALLCLOCK_EXCEEDED in (row["error_message"] or "")
+        assert registry.size("llm") == 0
+        assert registry.try_register("llm", "fresh") is True
+        registry.mark_started("llm", "fresh", now=0.0)
+        assert registry.overdue_entries(
+            MAX_EXPECTED_TASK_DURATION_SECONDS, now=1.0,
+        ) == []
+
+    def test_late_success_does_not_overwrite_or_notify_success(self, tmp_path):
+        cm = _cache(tmp_path)
+        registry = _registry()
+        task_id = _calibrating(cm, "https://example.com/late")
+        registry.register_internal("llm", task_id)
+        registry.mark_started("llm", task_id, now=0.0)
+        _fail_wallclock(
+            cm, registry,
+            now=float(MAX_EXPECTED_TASK_DURATION_SECONDS) + 1.0,
+            max_wallclock=float(MAX_EXPECTED_TASK_DURATION_SECONDS),
+        )
+
+        assert cm.update_task_status(task_id, TaskStatus.SUCCESS) is False
+        row = cm.get_task_by_id(task_id)
+        assert row["status"] == "failed"
+        assert app_module.TASK_WALLCLOCK_EXCEEDED in (row["error_message"] or "")
+        notifs = [
+            n for n in cm.list_unattempted_terminal_notifications(limit=20)
+            if n["task_id"] == task_id
+        ]
+        assert [n["status"] for n in notifs] == ["failed"]
+
+    def test_under_wallclock_registered_task_is_not_killed(self, tmp_path):
+        cm = _cache(tmp_path)
+        registry = _registry()
+        task_id = _calibrating(cm, "https://example.com/long")
+        registry.register_internal("llm", task_id)
+        registry.mark_started("llm", task_id, now=0.0)
+        _backdate(cm, task_id, older_than=RUNTIME_RECONCILE_GRACE_SECONDS + 60)
+        now_dt = datetime.datetime.now(datetime.timezone.utc)
+
+        n_wall, n_orphan = _reconcile_pair(
+            cm, registry,
+            now_mono=float(MAX_EXPECTED_TASK_DURATION_SECONDS),
+            now_dt=now_dt,
+            max_wallclock=float(MAX_EXPECTED_TASK_DURATION_SECONDS),
+        )
+
+        assert n_wall == 0
+        assert n_orphan == 0
+        assert cm.get_task_by_id(task_id)["status"] == "calibrating"
+        assert task_id in registry.all_task_ids()
+
+    def test_unregistered_orphan_still_converges_via_grace(self, tmp_path):
+        cm = _cache(tmp_path)
+        registry = _registry()
+        task_id = _calibrating(cm, "https://example.com/orphan")
+        _backdate(cm, task_id, older_than=RUNTIME_RECONCILE_GRACE_SECONDS + 60)
+        now_dt = datetime.datetime.now(datetime.timezone.utc)
+
+        n_wall, n_orphan = _reconcile_pair(
+            cm, registry,
+            now_mono=10**9,
+            now_dt=now_dt,
+            max_wallclock=float(MAX_EXPECTED_TASK_DURATION_SECONDS),
+        )
+
+        assert n_wall == 0
+        assert n_orphan == 1
+        assert cm.get_task_by_id(task_id)["status"] == "failed"
+        assert app_module.TASK_WALLCLOCK_EXCEEDED not in (
+            cm.get_task_by_id(task_id)["error_message"] or ""
+        )
+
+
+class TestMaintenanceWiresWallclock:
+    def test_maintenance_runs_wallclock_before_orphan_reconcile(self, monkeypatch):
+        from tests.cache.test_periodic_maintenance import (
+            _FakeRuntimeForMaintenance,
+            _build_fake_managers,
+            _run_one_maintenance_pass,
+        )
+
+        cache_manager, audit_logger = _build_fake_managers()
+        cache_manager.reconcile_runtime_orphaned_tasks.return_value = 0
+        order = []
+
+        def fake_wallclock(*_a, **kwargs):
+            order.append(("wallclock", kwargs.get("max_wallclock_seconds")))
+            return 0
+
+        def fake_reconcile(*_a, **kwargs):
+            order.append(("reconcile", kwargs.get("exclude_task_ids")))
+            return 0
+
+        monkeypatch.setattr(
+            app_module, "fail_inflight_wallclock_exceeded", fake_wallclock,
+        )
+        cache_manager.reconcile_runtime_orphaned_tasks.side_effect = fake_reconcile
+        runtime = _FakeRuntimeForMaintenance()
+
+        _run_one_maintenance_pass(
+            monkeypatch, {"storage": {}}, cache_manager, audit_logger,
+            runtime=runtime,
+        )
+
+        assert order[0] == ("wallclock", MAX_EXPECTED_TASK_DURATION_SECONDS)
+        assert order[1][0] == "reconcile"
