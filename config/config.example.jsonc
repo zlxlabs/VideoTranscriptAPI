@@ -99,7 +99,6 @@
     // ============================================================
     "web": {
         "base_url": "http://localhost:8000",  // Web 服务基础 URL / Base URL of the web service
-        "enable_view_links": true,       // 是否在响应中返回查看链接 / Whether to return view links in responses
         "timezone": "UTC+8",             // 时区设置 / Timezone
         // 一键复制深度阅读 Prompt（可选；每项 template 必须包含 {url}） / One-click "deep read" prompt (optional; every template must contain {url})
         "deep_read_prompts": [
@@ -153,7 +152,6 @@
     // ============================================================
     "log": {
         "level": "INFO",                 // 日志级别: DEBUG, INFO, WARNING, ERROR / Log level: DEBUG, INFO, WARNING, ERROR
-        "format": "%(asctime)s - %(name)s - %(levelname)s - %(message)s",
         "file": "./data/logs/app.log",   // 日志文件路径 / Log file path
         "debug_dir": "./data/logs/debug",      // 调试日志目录 / Debug log directory
         "llm_debug_dir": "./data/logs/llm_debug",  // LLM 调试日志目录 / LLM debug log directory

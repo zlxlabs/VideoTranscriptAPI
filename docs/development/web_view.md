@@ -19,23 +19,20 @@
 ```json
 {
   "web": {
-    "base_url": "https://your-domain.com",
-    "enable_view_links": true
+    "base_url": "https://your-domain.com"
   }
 }
 ```
 
 **配置说明：**
 - `base_url`: 外部访问的根域名，用于生成查看链接
-- `enable_view_links`: 是否启用查看链接功能
 
 ### 2. 生产环境配置示例
 
 ```json
 {
   "web": {
-    "base_url": "https://transcript.your-company.com",
-    "enable_view_links": true
+    "base_url": "https://transcript.your-company.com"
   }
 }
 ```
@@ -45,8 +42,7 @@
 ```json
 {
   "web": {
-    "base_url": "http://localhost:8000",
-    "enable_view_links": true
+    "base_url": "http://localhost:8000"
   }
 }
 ```
@@ -174,7 +170,6 @@ python test_core_features.py
 - 查看服务器日志错误信息
 
 ### 3. 企业微信不发送链接
-- 确认 config.json 中 enable_view_links 为 true
 - 检查LLM处理是否完成
 - 验证企业微信webhook配置
 

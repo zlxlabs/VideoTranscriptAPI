@@ -210,20 +210,13 @@ rm ./data/risk_control/sensitive_words.txt
 
 ## 测试验证
 
-### 运行测试脚本
+### 运行风控单元测试
 
 ```bash
-python tests/features/test_risk_control.py
+uv run --frozen pytest -q tests/unit/test_risk_control.py
 ```
 
-测试内容：
-1. 普通文本敏感词移除
-2. 总结文本风控提示替换
-3. 标题/作者截断处理
-4. URL排除功能
-5. 不区分大小写匹配
-6. 中英文混合处理
-7. 长文本处理
+测试覆盖敏感词解析和加载，以及文本消敏、URL 排除、总结提示替换和标题/作者截断。
 
 ### 手动测试
 
