@@ -167,6 +167,7 @@ def test_chunk_validation_disabled():
 
     result = processor.process(
         dialogs=dialogs,
+        expected_files_loc=None, use_speaker_recognition=False,
         title="Test Video - Chunk Validation Disabled",
         author="Test Author",
         description="Testing chunk validation logic",
@@ -244,6 +245,7 @@ def test_chunk_validation_enabled():
 
     result = processor.process(
         dialogs=dialogs,
+        expected_files_loc=None, use_speaker_recognition=False,
         title="Test Video - Chunk Validation Enabled",
         author="Test Author",
         description="Testing chunk validation logic",

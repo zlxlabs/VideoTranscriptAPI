@@ -28,6 +28,7 @@ def test_process_skips_whitespace_only_calibration_chunks(has_body):
     )
     result = processor.process(
         [{"speaker": "A", "text": body + "   ", "start_time": 0, "end_time": 120}],
+        expected_files_loc=None, use_speaker_recognition=False,
         title="Test Video", infer_speaker_names=False, contradiction_scan=False,
     )
 

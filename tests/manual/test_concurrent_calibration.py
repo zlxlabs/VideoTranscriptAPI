@@ -42,6 +42,7 @@ def test_concurrent_calibration():
 
     try:
         result = coordinator.process(
+            expected_files_loc=None, use_speaker_recognition=False,
             content=transcript_text,
             title="YouTube视频转录测试",
             author="",

@@ -66,7 +66,8 @@ def test_plain_text_flat_calibration_status_is_normalized_to_top(coordinator):
     )
     coordinator.summary_processor.process = Mock()
 
-    result = coordinator.process(content="short text", title="t")
+    result = coordinator.process(content="short text", title="t",
+                                 expected_files_loc=None, use_speaker_recognition=False)
 
     assert result["stats"]["calibration_status"] == CalibrationStatus.NONE
     assert result["stats"]["calibration_stats"]["total_segments"] == 1
@@ -102,6 +103,7 @@ def test_speaker_aware_nested_calibration_status_is_normalized_to_top(coordinato
 
     result = coordinator.process(
         content=[{"speaker": "A", "text": "hi"}],
+        expected_files_loc=None, use_speaker_recognition=False,
         title="t",
     )
 
@@ -121,7 +123,8 @@ def test_missing_calibration_status_stays_none_no_crash(coordinator):
     )
     coordinator.summary_processor.process = Mock()
 
-    result = coordinator.process(content="short text", title="t")
+    result = coordinator.process(content="short text", title="t",
+                                 expected_files_loc=None, use_speaker_recognition=False)
 
     assert result["stats"]["calibration_status"] is None
     assert result["stats"]["calibration_stats"] is None

@@ -1504,18 +1504,6 @@ class CacheManager:
             logger.error(f"获取缓存失败: {e}")
             return None
 
-    def _speaker_artifact_dir(self, platform: str, media_id: str) -> Optional[Path]:
-        """Resolve the canonical artifact directory from video_cache.files_loc."""
-        with self._get_cursor() as cursor:
-            cursor.execute(
-                "SELECT files_loc FROM video_cache "
-                "WHERE platform=? AND media_id=? "
-                "ORDER BY use_speaker_recognition DESC, updated_at DESC LIMIT 1",
-                (platform, media_id),
-            )
-            row = cursor.fetchone()
-        return self.cache_dir / Path(row[0]) if row else None
-
     def _resolve_variant_artifact_dir(
         self, platform: str, media_id: str, use_speaker_recognition: bool, *,
         expected_files_loc: str,
@@ -1614,60 +1602,44 @@ class CacheManager:
         *,
         input_fingerprint: str,
         speakers: List[str],
+        expected_files_loc: str,
+        use_speaker_recognition: bool,
     ) -> Optional[Dict[str, Any]]:
-        """Load a complete, current speaker artifact from canonical media storage.
+        """Load the speaker artifact for the transcript snapshot's exact variant.
 
-        损坏/不完整/形状不符的 artifact 一律视为 cache miss（返回 None），
-        绝不让异常传播给调用方（本地 Codex review 发现的缺口）：
-        SpeakerInferencer.infer() 对这个方法的调用没有包 try/except，任何
-        未捕获的异常都会直接冒泡穿透 speaker-aware 处理管线，把"这份历史
-        产物碰巧坏了"变成整个任务失败——而设计意图是自愈：读不到就当没有，
-        让上游走通用标签或重新推断即可。
-
-        此前只在 JSON 解析层（read_text/json.loads）兜底，下面的形状校验
-        （尤其 `set(payload.get("speakers") or [])`）在 speakers 字段被存成
-        非可迭代的标量（如整数/布尔，JSON 里合法但语义上是脏数据）时会直接
-        抛 TypeError，未被捕获。这里把 JSON 解析之后、直到函数返回之前的
-        全部校验逻辑一并纳入 try/except，捕获同一大类"形状不符"异常
-        （TypeError/AttributeError），与已有的 OSError/JSONDecodeError
-        （文件系统/语法层面的损坏）合并处理，行为始终是记录一条 warning
-        并返回 None，不改变任何"合法但过期/不匹配"分支原有的 None 语义。
-
-        深层形状校验（meta 每个条目的内部形状、low_confidence 可迭代性等）
-        委托给 _speaker_mapping_result_is_valid——与 save_speaker_mapping
-        （写侧）共用同一份实现（R5），不在这里重复维护第二份判断逻辑。
+        A missing variant or a missing, malformed, or nonmatching artifact is
+        a cache miss. Missing or stale generation is a caller contract error:
+        CacheGenerationMismatch propagates unchanged.
         """
-        artifact_dir = self._speaker_artifact_dir(platform, media_id)
-        if artifact_dir is None:
-            return None
-        path = artifact_dir / "speaker_mapping.json"
-        try:
-            payload = json.loads(path.read_text(encoding="utf-8"))
-            if not isinstance(payload, dict):
-                return None
-            # schema v1（confidence 门控产物）仍可读：指纹不匹配时自然 miss
-            # （v1 的指纹是旧算法值），不会错误复用；schema v2（证据裁决）
-            # 是当前写侧唯一版本。v1 result 的重放语义（旧 confidence 门控
-            # 重判）由 SpeakerInferencer._normalize_cached_result 按形状分叉。
-            if (
-                payload.get("schema_version") not in (1, SPEAKER_MAPPING_SCHEMA_VERSION)
-                or payload.get("input_fingerprint") != input_fingerprint
-                or set(payload.get("speakers") or []) != set(speakers)
-                or payload.get("source") != "llm"
-            ):
-                return None
-            result = payload.get("result")
-            if not isinstance(result, dict):
-                return None
-            if not self._speaker_mapping_result_is_valid(result, speakers):
-                return None
-            return result
-        except (OSError, json.JSONDecodeError, TypeError, AttributeError) as exc:
-            logger.warning(
-                f"说话人映射产物损坏或格式异常，按缓存未命中处理: "
-                f"{platform}/{media_id}: {exc}"
+        with self.media_lock(platform, media_id):
+            artifact_dir = resolve_variant_artifact_dir(
+                self, platform, media_id, use_speaker_recognition,
+                expected_files_loc=expected_files_loc, caller="get_speaker_mapping",
             )
+            if artifact_dir is None:
+                return None
+            try:
+                payload = json.loads((artifact_dir / "speaker_mapping.json").read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                logger.warning(f"Speaker mapping unreadable: {platform}/{media_id}: {exc}")
+                return None
+        if not isinstance(payload, dict):
             return None
+        # v1 confidence-gated artifacts remain readable; v2 is the only write format.
+        stored_speakers = payload.get("speakers")
+        if (
+            payload.get("schema_version") not in (1, SPEAKER_MAPPING_SCHEMA_VERSION)
+            or payload.get("input_fingerprint") != input_fingerprint
+            or not isinstance(stored_speakers, list)
+            or not all(isinstance(speaker, str) for speaker in stored_speakers)
+            or set(stored_speakers) != set(speakers)
+            or payload.get("source") != "llm"
+        ):
+            return None
+        result = payload.get("result")
+        if isinstance(result, dict) and self._speaker_mapping_result_is_valid(result, speakers):
+            return result
+        return None
 
     def save_speaker_mapping(
         self,
@@ -1677,6 +1649,8 @@ class CacheManager:
         *,
         input_fingerprint: str,
         speakers: List[str],
+        expected_files_loc: str,
+        use_speaker_recognition: bool,
         source: str = "llm",
     ) -> None:
         """Atomically save a versioned speaker artifact under the media lock."""
@@ -1695,9 +1669,12 @@ class CacheManager:
                 f"persist a payload the reader would reject: {platform}/{media_id}"
             )
         with self.media_lock(platform, media_id):
-            artifact_dir = self._speaker_artifact_dir(platform, media_id)
+            artifact_dir = resolve_variant_artifact_dir(
+                self, platform, media_id, use_speaker_recognition,
+                expected_files_loc=expected_files_loc, caller="save_speaker_mapping",
+            )
             if artifact_dir is None:
-                raise FileNotFoundError(f"video cache not found: {platform}/{media_id}")
+                raise FileNotFoundError(f"video cache variant not found: {platform}/{media_id}")
             artifact_dir.mkdir(parents=True, exist_ok=True)
             path = artifact_dir / "speaker_mapping.json"
             temp_path = artifact_dir / f".{path.name}.{uuid.uuid4().hex}.tmp"
@@ -1717,7 +1694,9 @@ class CacheManager:
             finally:
                 temp_path.unlink(missing_ok=True)
 
-    def invalidate_speaker_mapping(self, platform: str, media_id: str) -> None:
+    def invalidate_speaker_mapping(
+        self, platform: str, media_id: str, *, expected_files_loc: str, use_speaker_recognition: bool,
+    ) -> None:
         """删除既有的 speaker_mapping.json，让下一次推断请求视为缓存未命中。
 
         用于"仅补说话人姓名"场景的回滚（见 api/services/llm_ops.py::
@@ -1735,18 +1714,15 @@ class CacheManager:
         （缓存未命中），从而重新触发一次完整的推断 + 刷新尝试，而不是静默
         维持不一致状态。
 
-        找不到 artifact 目录、或文件本就不存在，都视为"没有需要清理的东西"，
-        静默返回；只有真正的文件系统异常才记 warning——回滚本身失败不应该
-        掩盖调用方即将抛出的、更重要的刷新失败信号。
+        No exact row or file means there is nothing to remove.
         """
-        artifact_dir = self._speaker_artifact_dir(platform, media_id)
-        if artifact_dir is None:
-            return
-        path = artifact_dir / "speaker_mapping.json"
-        try:
-            path.unlink(missing_ok=True)
-        except OSError as exc:
-            logger.warning(f"回滚说话人映射缓存失败，忽略: {platform}/{media_id}: {exc}")
+        with self.media_lock(platform, media_id):
+            artifact_dir = resolve_variant_artifact_dir(
+                self, platform, media_id, use_speaker_recognition,
+                expected_files_loc=expected_files_loc, caller="invalidate_speaker_mapping",
+            )
+            if artifact_dir is not None:
+                (artifact_dir / "speaker_mapping.json").unlink(missing_ok=True)
 
     def invalidate_llm_status(
         self, platform: str, media_id: str, use_speaker_recognition: bool, *,

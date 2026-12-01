@@ -90,6 +90,7 @@ def test_route_plain_text_to_plain_processor(coordinator):
     content = "This is a plain text transcript"
 
     coordinator.process(
+        expected_files_loc=None, use_speaker_recognition=False,
         content=content,
         title="Test Video",
         author="Test Author",
@@ -113,6 +114,7 @@ def test_route_dialog_list_to_speaker_processor(coordinator):
         title="Test Video",
         author="Test Author",
         description="Test Description",
+        expected_files_loc=None, use_speaker_recognition=False,
     )
 
     # Verify SpeakerAwareProcessor was called
@@ -133,6 +135,7 @@ def test_route_dict_with_segments_to_speaker_processor(coordinator):
     content = {"segments": segments, "speakers": ["Speaker1", "Speaker2"]}
 
     coordinator.process(
+        expected_files_loc=None, use_speaker_recognition=False,
         content=content,
         title="Test Video",
         author="Test Author",
@@ -153,6 +156,7 @@ def test_route_dict_without_segments_raises_error(coordinator):
 
     with pytest.raises(ValueError, match="dict without 'segments' key"):
         coordinator.process(
+            expected_files_loc=None, use_speaker_recognition=False,
             content=content,
             title="Test Video",
             author="Test Author",
@@ -168,6 +172,7 @@ def test_route_invalid_type_raises_error(coordinator):
         ValueError, match="Unsupported content type.*Expected str.*or list"
     ):
         coordinator.process(
+            expected_files_loc=None, use_speaker_recognition=False,
             content=content,
             title="Test Video",
             author="Test Author",
@@ -247,6 +252,7 @@ class TestSpeakerCountHintOverridesAutoInference:
         # even though the media actually has 3 speakers.
         coordinator.process(
             content=long_text,
+            expected_files_loc=None, use_speaker_recognition=False,
             title="Test Video",
             speaker_count_hint=3,
         )
@@ -277,6 +283,7 @@ class TestSpeakerCountHintOverridesAutoInference:
         with patch.object(coordinator, "_extract_speaker_count") as mock_extract:
             coordinator.process(
                 content=long_text,
+                expected_files_loc=None, use_speaker_recognition=False,
                 title="Test Video",
                 speaker_count_hint=3,
             )
@@ -302,7 +309,8 @@ class TestSpeakerCountHintOverridesAutoInference:
         summary_result.status = "generated"
         coordinator.summary_processor.process = Mock(return_value=summary_result)
 
-        coordinator.process(content=long_text, title="Test Video")
+        coordinator.process(content=long_text, title="Test Video",
+                            expected_files_loc=None, use_speaker_recognition=False)
 
         call_kwargs = coordinator.summary_processor.process.call_args.kwargs
         assert call_kwargs["speaker_count"] == 0

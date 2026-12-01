@@ -69,6 +69,7 @@ def test_coordinator_fingerprints_actual_calibration_and_summary_processor_input
 
     result = coordinator.process(
         content=content,
+        expected_files_loc=None, use_speaker_recognition=False,
         title="Video title",
         author="Author",
         description="Description",
@@ -144,6 +145,7 @@ def test_dict_segments_fingerprint_matches_the_list_sent_to_processor(tmp_path):
     )
     result = coordinator.process(
         content={"segments": segments, "unused": "not passed to processor"},
+        expected_files_loc=None, use_speaker_recognition=False,
         title="Video",
         skip_summary=True,
         skip_chapters=True,

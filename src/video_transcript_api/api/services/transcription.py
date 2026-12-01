@@ -1353,6 +1353,8 @@ def process_transcription(
                     current_speaker_mapping = cache_manager.get_speaker_mapping(
                         cache_data.get("platform"),
                         cache_data.get("media_id"),
+                        expected_files_loc=cache_data.get("files_loc"),
+                        use_speaker_recognition=has_speaker_recognition,
                         input_fingerprint=fingerprint,
                         speakers=speakers,
                     )

@@ -238,7 +238,8 @@ class TestWallclockReconcileSqlite:
             cm.save_speaker_mapping("youtube", "vid1", {
                 "mapping": {"Speaker1": "Previous"}, "low_confidence": [],
                 "meta": {"Speaker1": {"name": "Previous", "confidence": 0.9, "applied": True}},
-            }, input_fingerprint="previous-input", speakers=["Speaker1"])
+            }, input_fingerprint="previous-input", speakers=["Speaker1"],
+                expected_files_loc=generation, use_speaker_recognition=True)
             mapping = cm.cache_dir / generation / "speaker_mapping.json"
             previous = mapping.read_bytes()
             arrived, release = threading.Event(), threading.Event()

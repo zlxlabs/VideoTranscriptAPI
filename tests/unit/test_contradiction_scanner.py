@@ -552,6 +552,7 @@ def test_processor_normalizes_scanner_skipped_status_to_failed():
 
     result = processor.process(
         [{"speaker": "Speaker1", "text": "hello", "start_time": 0, "end_time": 1}],
+        expected_files_loc=None, use_speaker_recognition=False,
         title="slice",
         skip_calibration=True,
     )
@@ -595,6 +596,7 @@ def test_processor_normalizes_non_completed_scanner_results_to_failed(scanner_re
         [{"speaker": "Speaker1", "text": "x", "start_time": 0, "end_time": 1}],
         title="t",
         skip_calibration=True,
+        expected_files_loc=None, use_speaker_recognition=False,
     )
 
     scanner.scan_contradictions.assert_called_once()
@@ -632,6 +634,7 @@ def test_processor_runs_scan_after_segment_dedup_and_keeps_skip_calibration():
 
     result = processor.process(
         [{"speaker": "Speaker1", "text": "刚才大卫", "start_time": 0, "end_time": 1}],
+        expected_files_loc=None, use_speaker_recognition=False,
         title="slice",
         skip_calibration=True,
     )
@@ -685,6 +688,7 @@ def test_processor_scanner_gate_uses_speaker_and_own_switch_only():
             [{"speaker": "Speaker1", "text": "x", "start_time": 0, "end_time": 1}]
             if has_speaker
             else [{"text": "x", "start_time": 0, "end_time": 1}],
+            expected_files_loc=None, use_speaker_recognition=False,
             title="t",
             skip_calibration=True,
             has_speaker=has_speaker,
@@ -743,6 +747,7 @@ def test_processor_task_gate_overrides_config(
         title="t",
         skip_calibration=True,
         contradiction_scan=task_enabled,
+        expected_files_loc=None, use_speaker_recognition=False,
     )
     assert result["stats"]["contradiction_scan_status"] == expected
     if expected == "completed":
@@ -930,7 +935,8 @@ def test_production_slice_s2_direct_address_override_and_flag():
     processor = SpeakerAwareProcessor(
         _config(), client, key_info, inferencer, MagicMock(), contradiction_scanner=scanner
     )
-    result = processor.process(fixture["segments"], title="production slice", skip_calibration=True)
+    result = processor.process(fixture["segments"], title="production slice", skip_calibration=True,
+                               expected_files_loc=None, use_speaker_recognition=False)
     assert result["stats"]["contradiction_scan_status"] == "completed"
     assert "semantic_contradiction_detected" in result["structured_data"]["speaker_risk_flags"]
     assert len(result["structured_data"]["segment_overrides"]) == 1

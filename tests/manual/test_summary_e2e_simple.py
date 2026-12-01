@@ -49,6 +49,7 @@ class TestSummaryE2ESimple(unittest.TestCase):
         short_text = "This is a short test text. It should not generate a summary."
 
         result = coordinator.process(
+            expected_files_loc=None, use_speaker_recognition=False,
             content=short_text,
             title="Short Test",
             author="Test Author",
@@ -95,6 +96,7 @@ class TestSummaryE2ESimple(unittest.TestCase):
         """ * 2  # Repeat to ensure > 500 chars
 
         result = coordinator.process(
+            expected_files_loc=None, use_speaker_recognition=False,
             content=long_text,
             title="AI and NLP Progress",
             author="Test Author",

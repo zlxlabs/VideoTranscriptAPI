@@ -81,7 +81,8 @@ class TestSpeakerAwareProcessorStats(unittest.TestCase):
             {"speaker": "Speaker2", "text": "hi back", "start_time": 1.0, "end_time": 2.0},
         ]
 
-        result = processor.process(dialogs=dialogs, title="Test Video")
+        result = processor.process(dialogs=dialogs, title="Test Video",
+                                   expected_files_loc=None, use_speaker_recognition=False)
 
         # speaker_inference metadata surfaces next to calibration_stats.
         self.assertIn("calibration_stats", result["stats"])

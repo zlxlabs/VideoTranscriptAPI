@@ -99,6 +99,7 @@ def _seed_identity_mapping(cache):
         PLATFORM, MEDIA_ID,
         {"mapping": REAL_NAMES, "meta": {s: {"name": n, "confidence": 0.9}
                                           for s, n in REAL_NAMES.items()}},
+        expected_files_loc=published["files_loc"], use_speaker_recognition=True,
         input_fingerprint=SpeakerInferencer.input_fingerprint(
             speakers, SEGMENTS, title="Demo video", author="Channel", description=""
         ),
@@ -124,6 +125,7 @@ def _produce_and_save(
         content = "Raw transcript for a plain-text video"
     produced = coordinator.process(
         content=content, title=title, author="Channel", description="Description",
+        expected_files_loc=None, use_speaker_recognition=False,
         platform=PLATFORM, media_id=MEDIA_ID, skip_summary=not summarize,
         skip_chapters=True, infer_speaker_names=True, contradiction_scan=False,
     )

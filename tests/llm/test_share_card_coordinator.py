@@ -103,6 +103,7 @@ class TestShareCardWiring:
         result = coordinator.process(
             content="Long enough text for summary. " * 100,
             title="Test Title",
+            expected_files_loc=None, use_speaker_recognition=False,
             platform="youtube",
         )
 
@@ -133,6 +134,7 @@ class TestShareCardWiring:
         coordinator = _make_coordinator()
 
         result = coordinator.process(
+            expected_files_loc=None, use_speaker_recognition=False,
             content="Long enough text for summary. " * 100,
             title="Test Title",
         )
@@ -152,6 +154,7 @@ class TestShareCardWiring:
         result = coordinator.process(
             content="Long enough text for summary. " * 100,
             title="Test Title",
+            expected_files_loc=None, use_speaker_recognition=False,
             skip_summary=True,
         )
 
@@ -180,6 +183,7 @@ class TestShareCardWiring:
         coordinator = _make_coordinator()
 
         result = coordinator.process(
+            expected_files_loc=None, use_speaker_recognition=False,
             content="Long enough text for summary. " * 100,
             title="Test Title",
         )

@@ -97,6 +97,7 @@ class TestCoordinatorWithSummary(unittest.TestCase):
         )
 
         result = coordinator.process(
+            expected_files_loc=None, use_speaker_recognition=False,
             content="This is a very short text.",  # < 500 chars
             title="Test Title",
         )
@@ -152,6 +153,7 @@ class TestCoordinatorWithSummary(unittest.TestCase):
             return_value="en",
         ):
             result = coordinator.process(
+                expected_files_loc=None, use_speaker_recognition=False,
                 content="This is a very long text... " * 100,  # > 500 chars
                 title="Test Title",
             )
@@ -194,6 +196,7 @@ class TestCoordinatorWithSummary(unittest.TestCase):
         )
 
         result = coordinator.process(
+            expected_files_loc=None, use_speaker_recognition=False,
             content="Short text",
             title="Test Title",
         )
