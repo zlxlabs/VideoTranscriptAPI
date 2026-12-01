@@ -18,6 +18,7 @@ FunASR Speaker Recognition Server Client
 """
 
 import json
+import sys
 import time
 import asyncio
 import websockets
@@ -247,12 +248,12 @@ class FunASRSpeakerClient:
             request["data"]["terms"] = list(self._connection_terms)
             self._terms_count_sent = len(self._connection_terms)
 
-    async def disconnect_from_server(self, deadline):
-        """Close within budget, aborting the transport if necessary."""
+    async def disconnect_from_server(self, deadline, *, abort=False):
+        """Close within budget, or abort without waiting if cancelled."""
         ws, self.websocket = self.websocket, None
         if ws is None:
             return
-        if time.monotonic() >= deadline:
+        if abort or time.monotonic() >= deadline:
             ws.transport.abort()
             return
         closed = False
@@ -626,6 +627,7 @@ class FunASRSpeakerClient:
         task_id = None          # 已入队任务；断线重连时保留以避免重传
         first_delay = 0
         unexpected_errors = 0
+        caller_exception = sys.exception()
 
         while True:
             try:
@@ -676,7 +678,10 @@ class FunASRSpeakerClient:
                 first_delay = 0  # 若已有 task_id 则续轮，否则重投
                 await self._sleep_within(self.retry_delay, deadline)
             finally:
-                await self.disconnect_from_server(deadline)
+                # Ignore an exception already being handled by the caller.
+                exc = sys.exception()
+                abort = exc is not caller_exception and isinstance(exc, asyncio.CancelledError)
+                await self.disconnect_from_server(deadline, abort=abort)
 
     @staticmethod
     def _remaining(deadline, phase):
@@ -689,7 +694,8 @@ class FunASRSpeakerClient:
         remaining = self._remaining(deadline, phase)
         capped = timeout is None or remaining <= timeout
         try:
-            result = await asyncio.wait_for(operation(), remaining if capped else timeout)
+            async with asyncio.timeout(remaining if capped else timeout):
+                result = await operation()
         except TimeoutError as e:
             if capped:
                 raise FunASRTimeout(f"FUNASR-DEADLINE-EXCEEDED: {phase}") from e

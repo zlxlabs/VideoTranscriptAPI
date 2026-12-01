@@ -11,6 +11,7 @@ All console output must be English only (no emoji, no Chinese).
 from __future__ import annotations
 
 import re
+from random import Random
 from unittest.mock import Mock
 
 import pytest
@@ -61,9 +62,7 @@ class TestDialogSegmenterChunkCap:
             total = sum(len(dialog.get("text", "")) for dialog in chunk)
             assert total <= segmenter.max_chunk_length
         fragments = [dialog for chunk in chunks for dialog in chunk]
-        assert "".join(dialog["text"] for dialog in fragments).replace(
-            " ", ""
-        ) == text.replace(" ", "")
+        assert "".join(dialog["text"] for dialog in fragments) == text
 
     def test_single_sentence_longer_than_cap_is_hard_split(self):
         text = "字" * 3200
@@ -115,6 +114,114 @@ class TestDialogSegmenterChunkCap:
             sentence * 4
         ]
 
+    @pytest.mark.parametrize(
+        ("text", "end", "boundaries"),
+        [
+            pytest.param(
+                "Short responses! " + "word " * 296 + "talking!", "00:01:34",
+                ["00:00:01"], id="first-tick",
+            ),
+            pytest.param(
+                "word " * 300 + "!   ", "00:02:00",
+                ["00:01:58", "00:01:59"], id="reserve-tail-ticks",
+            ),
+            pytest.param(
+                "word " * 300 + "!   ", "00:00:00.3",
+                ["00:00:00.1", "00:00:00.2"], id="fractional-ticks",
+            ),
+            pytest.param("word " * 300 + "!   ", "00:00:02", None, id="insufficient-ticks"),
+        ],
+    )
+    def test_split_timeline_allocates_clock_ticks(self, text, end, boundaries):
+        start = "00:00:00.0" if "." in end else "00:00:00"
+        chunks = _make_segmenter().segment([{"text": text, "start_time": start, "end_time": end}])
+        fragments = [dialog for chunk in chunks for dialog in chunk]
+        assert "".join(dialog["text"] for dialog in fragments) == text
+        assert all(sum(len(dialog["text"]) for dialog in chunk) <= 1500 for chunk in chunks)
+        if boundaries is None:
+            assert len(fragments) == 3
+            assert all(
+                d["start_time"] is d["end_time"] is d["duration"] is None for d in fragments
+            )
+        else:
+            ticks = [start, *boundaries, end]
+            assert [(d["start_time"], d["end_time"]) for d in fragments] == list(
+                zip(ticks, ticks[1:])
+            )
+            assert all(d["duration"] > 0 for d in fragments)
+
+    @pytest.mark.parametrize(
+        ("start", "end", "expected"),
+        [
+            (68.04, "00:01:08.08", ["00:01:08.04", "00:01:08.06", "00:01:08.08"]),
+            (0.5, "00:00:02", ["00:00:00", "00:00:01", "00:00:02"]),
+            (1.5, "00:00:03", ["00:00:01", "00:00:02", "00:00:03"]),
+            (0.15, "00:00:00.5", ["00:00:00.2", "00:00:00.3", "00:00:00.5"]),
+        ],
+        ids=["mixed-format", "half-second", "odd-half-second", "half-decimal"],
+    )
+    def test_split_timeline_uses_legacy_endpoint_rounding(self, start, end, expected):
+        text = "hi!yo?"
+        chunks = _make_segmenter(3).segment([{"text": text, "start_time": start, "end_time": end}])
+        parts = [d for chunk in chunks for d in chunk]
+        assert [d["text"] for d in parts] == ["hi!", "yo?"]
+        assert [(d["start_time"], d["end_time"]) for d in parts] == list(
+            zip(expected, expected[1:])
+        )
+        assert all(d["duration"] > 0 for d in parts)
+
+    @pytest.mark.parametrize("start", ["00:00:00", "00:00:00.0"], ids=["integer", "decimal"])
+    def test_split_timeline_retains_text_when_legacy_timestamp_overflows(self, start):
+        text = "ab!cd?"
+        chunks = _make_segmenter(3).segment([
+            {"text": text, "start_time": start, "end_time": 1e308},
+        ])
+        parts = [d for chunk in chunks for d in chunk]
+        assert [d["text"] for d in parts] == ["ab!", "cd?"]
+        assert all(d["start_time"] is d["end_time"] is d["duration"] is None for d in parts)
+
+    @pytest.mark.parametrize("places", range(4))
+    def test_split_timeline_tick_capacity_property(self, places):
+        rng = Random(366375 + places)
+        segmenter = _make_segmenter(10)
+        scale = 10**places
+
+        def clock(units):
+            seconds, fraction = divmod(units, scale)
+            suffix = f".{fraction:0{places}d}" if places else ""
+            return f"00:00:{seconds:02d}{suffix}"
+
+        for span_offset in (-1, 0, 1):
+            for sample in range(32):
+                n = rng.randint(2, 8)
+                text = "".join(
+                    "".join(rng.choices("abc \t", k=rng.randint(5, 9))) + "!"
+                    for _ in range(n)
+                )
+                # Alternate aligned starts and starts between two clock ticks.
+                start = (rng.randrange(1, 30) + (0.75 if sample % 2 else 0)) / scale
+                start_units = round(start * scale) if places else int(start)
+                end = clock(start_units + n + span_offset)
+                chunks = segmenter.segment([
+                    {"text": text, "start_time": start, "end_time": end},
+                ])
+                parts = [d for chunk in chunks for d in chunk]
+                assert len(parts) == n
+                assert "".join(d["text"] for d in parts) == text
+                assert all(sum(len(d["text"]) for d in chunk) <= 10 for chunk in chunks)
+                if span_offset < 0:
+                    assert all(
+                        d["start_time"] is d["end_time"] is d["duration"] is None
+                        for d in parts
+                    )
+                else:
+                    assert parts[0]["start_time"] == clock(start_units)
+                    assert parts[-1]["end_time"] == end
+                    assert all(
+                        d["duration"] > 0 and d["start_time"] < d["end_time"] for d in parts
+                    )
+                    assert all(a["end_time"] == b["start_time"] for a, b in zip(parts, parts[1:]))
+
     def test_invalid_times_still_degrade_to_none(self):
         text = "字" * 3200
         segmenter = _make_segmenter()
@@ -145,8 +252,7 @@ class TestDialogSegmenterChunkCap:
 #
 # Scope lock (see design note #156): only the oversized-dialog path splits, and
 # ASCII "." stays out of the sentence set on purpose. Tests below pin the split
-# shape, verbatim conservation of the direct split, and the pre-existing
-# whitespace-tail contract (a whitespace-only fragment is still filtered out).
+# shape and verbatim conservation of the split, including whitespace-only fragments.
 # ---------------------------------------------------------------------------
 
 _ASCII_SENTENCES = (
@@ -240,11 +346,22 @@ class TestDialogSegmenterAsciiSentenceEnd:
 
         assert "".join(segmenter._split_by_sentences(text)) == text
 
-    def test_whitespace_only_tail_fragment_is_still_filtered(self):
-        """Pre-existing contract: whitespace-only fragments never become sentences."""
-        segmenter = _make_segmenter()
+    @pytest.mark.parametrize(
+        ("text", "cap"),
+        [
+            pytest.param("  Hi! \tGo?\n", 8, id="boundary-whitespace"),
+            pytest.param("a" * 1000 + "! " + "b" * 700 + "!", 1500, id="sentence-space"),
+            pytest.param("a" * 1500 + "!   ", 1500, id="oversized-sentence-tail"),
+            pytest.param("Ready to roll!   \n", 14, id="whitespace-only-tail"),
+            pytest.param(" \t\n" * 7, 8, id="all-whitespace"),
+        ],
+    )
+    def test_long_dialog_split_preserves_every_character(self, text, cap):
+        chunks = _chunks_for(_make_segmenter(cap), text)
+        pieces = ["".join(dialog["text"] for dialog in chunk) for chunk in chunks]
 
-        assert segmenter._split_by_sentences("Ready to roll!   \n") == ["Ready to roll!"]
+        assert "".join(pieces) == text
+        assert all(0 < len(piece) <= cap for piece in pieces)
 
     def test_ascii_period_only_text_is_not_sentence_split(self):
         """Non-goal: "." is not a sentence end in this segmenter (#146 stays open)."""
@@ -259,15 +376,8 @@ class TestDialogSegmenterAsciiSentenceEnd:
         segmenter = factory(200)
         text = _long_ascii_dialog_text()
 
-        fragments = segmenter._split_long_dialog(
-            {
-                "id": "7",
-                "speaker_id": "A",
-                "text": text,
-                "start_time": "00:00:00",
-                "end_time": "00:10:00",
-            }
-        )
+        chunks = _chunks_for(segmenter, text)
+        fragments = [dialog for chunk in chunks for dialog in chunk]
 
         assert len(fragments) == 10
         assert all(len(fragment["text"]) <= segmenter.max_chunk_length for fragment in fragments)
@@ -281,13 +391,11 @@ class TestDialogSegmenterAsciiSentenceEnd:
             "Is the recording still running?"
         )
         assert fragments[-1]["text"] == (
-            "Please confirm the microphone level! "
+            " Please confirm the microphone level! "
             "Did the calibration finish in time? "
             "Great, we can start the export!"
         )
-        assert "".join(fragment["text"] for fragment in fragments).replace(
-            " ", ""
-        ) == text.replace(" ", "")
+        assert "".join(fragment["text"] for fragment in fragments) == text
 
     @pytest.mark.parametrize("factory", [_make_segmenter, _plain_style_segmenter])
     def test_full_ascii_dialog_chunking_stays_within_cap(self, factory):
@@ -305,9 +413,7 @@ class TestDialogSegmenterAsciiSentenceEnd:
         )
         assert all(dialog["text"].endswith(("!", "?")) for dialog in fragments)
         assert all(dialog["text"] not in _BARE_MARKS for dialog in fragments)
-        assert "".join(dialog["text"] for dialog in fragments).replace(
-            " ", ""
-        ) == text.replace(" ", "")
+        assert "".join(dialog["text"] for dialog in fragments) == text
 
     @pytest.mark.parametrize("factory", [_make_segmenter, _plain_style_segmenter])
     def test_full_ascii_dialog_keeps_identity_and_timeline(self, factory):
@@ -343,9 +449,7 @@ class TestDialogSegmenterAsciiSentenceEnd:
         assert all(len(dialog["text"]) <= segmenter.max_chunk_length for dialog in fragments)
         assert all(dialog["text"].endswith(("!", "?", "。")) for dialog in fragments)
         assert all(dialog["text"] not in _BARE_MARKS for dialog in fragments)
-        assert "".join(dialog["text"] for dialog in fragments).replace(
-            " ", ""
-        ) == text.replace(" ", "")
+        assert "".join(dialog["text"] for dialog in fragments) == text
 
 
 @pytest.mark.parametrize("max_chunk_length", [1500])

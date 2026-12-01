@@ -766,12 +766,14 @@ class SpeakerAwareProcessor:
             has_speaker: 是否含说话人（选择 prompt 变体与行格式/合并兜底）
 
         Returns:
-            (calibrated_chunks, calibration_stats) 元组:
-            - calibrated_chunks: 校对后的分块列表（包含成功+降级的混合结果）
-            - calibration_stats: 校准统计 {total_chunks, success_count, fallback_count, failed_count}
+            分块结果（含空白块原位透传）和仅统计可校对块的校准指标。
         """
-        if not chunks:
-            return [], {
+        pending = [
+            (i, chunk) for i, chunk in enumerate(chunks)
+            if any(dialog.get("text", "").strip() for dialog in chunk)
+        ]
+        if not pending:
+            return chunks, {
                 "total_chunks": 0,
                 "success_count": 0,
                 "partial_count": 0,
@@ -823,10 +825,8 @@ class SpeakerAwareProcessor:
                 else STRUCTURED_CALIBRATE_NO_SPEAKER_SYSTEM_PROMPT
             )
 
-        calibrated_chunks = [None] * len(chunks)
-        # 跟踪每个 chunk 的校准状态: "success" | "partial" | "fallback" | "failed"
-        chunk_statuses = ["failed"] * len(chunks)
-        # 每个 chunk 的 ID 锚点合并计数（applied/kept_original/unknown_id/duplicate_id/malformed），用于统计
+        calibrated_chunks = list(chunks)
+        chunk_statuses = ["skipped"] * len(chunks)
         chunk_counts = [None] * len(chunks)
 
         def _fallback_counts(n: int) -> Dict:
@@ -1026,13 +1026,13 @@ class SpeakerAwareProcessor:
         # 注意：ThreadPoolExecutor worker 线程不会自动继承主线程的 contextvars
         # （task_id/stage 审计上下文），必须显式 contextvars.copy_context().run
         # 传播，否则 worker 线程内的 LLM 调用会被记成 task_id='unknown'
-        max_workers = min(len(chunks), self.config.calibration_concurrent_limit)
+        max_workers = min(len(pending), self.config.calibration_concurrent_limit)
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
             futures = [
                 executor.submit(
                     contextvars.copy_context().run, calibrate_single_chunk, i, chunk
                 )
-                for i, chunk in enumerate(chunks)
+                for i, chunk in pending
             ]
 
             for future in concurrent.futures.as_completed(futures):
@@ -1043,7 +1043,7 @@ class SpeakerAwareProcessor:
         partial_count = chunk_statuses.count("partial")
         fallback_count = chunk_statuses.count("fallback")
         failed_count = chunk_statuses.count("failed")
-        total = len(chunks)
+        total = len(pending)
 
         # 聚合 ID 锚点合并的对话级计数（可观测：哪些 id 被改/保留/异常）
         dialog_counts = {
