@@ -90,6 +90,9 @@ class SpeakerAwareProcessor:
         contradiction_scan: Optional[bool] = None,
         has_speaker: Optional[bool] = None,
         publication_guard=nullcontext,
+        *,
+        expected_files_loc: Optional[str] = None,
+        use_speaker_recognition: bool = False,
     ) -> Dict:
         """处理有说话人文本
 
@@ -166,16 +169,22 @@ class SpeakerAwareProcessor:
         if has_speaker:
             speakers = SpeakerInferencer.extract_speaker_labels(base_dialogs)
             inferencer = self.speaker_inferencer
+            cache = inferencer.cache_manager
+            # Import here: the media cache also imports the speaker artifact schema.
+            from ...cache.cache_manager import CacheManager as MediaCacheManager
+
+            media_bound = isinstance(cache, MediaCacheManager)
             pending_mapping = []
-            if publication_guard is not nullcontext and inferencer.cache_manager:
+            if cache and (media_bound or publication_guard is not nullcontext):
                 # Defer the write past infer()'s model-error handler, without
                 # changing the shared inferencer or holding a lock over the model call.
                 inferencer = copy(inferencer)
-                cache = inferencer.cache_manager
+                snapshot = dict(expected_files_loc=expected_files_loc,
+                                use_speaker_recognition=use_speaker_recognition) if media_bound else {}
                 inferencer.cache_manager = SimpleNamespace(
-                    get_speaker_mapping=cache.get_speaker_mapping,
+                    get_speaker_mapping=partial(cache.get_speaker_mapping, **snapshot),
                     save_speaker_mapping=lambda *args, **kwargs: pending_mapping.append(
-                        partial(cache.save_speaker_mapping, *args, **kwargs)
+                        partial(cache.save_speaker_mapping, *args, **kwargs, **snapshot)
                     ),
                 )
             # 细化 stage=speaker_inference，仅覆盖本次说话人推断调用的审计标签，

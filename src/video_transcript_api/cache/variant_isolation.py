@@ -43,8 +43,11 @@ def resolve_variant_artifact_dir(
     use_speaker_recognition: bool,
     *,
     expected_files_loc: str,
+    caller: Optional[str] = None,
 ) -> Optional[Path]:
     """Resolve only the exact variant and reject stale generation handoffs."""
+    if caller is not None:
+        require_cache_generation(expected_files_loc, platform, media_id, caller=caller)
     variant = int(bool(use_speaker_recognition))
     with cache_manager._get_cursor() as cursor:
         cursor.execute(
@@ -57,8 +60,12 @@ def resolve_variant_artifact_dir(
         return None
     files_loc = row["files_loc"]
     if files_loc != expected_files_loc:
-        raise CacheGenerationMismatch(
+        error = (
             f"CACHE-GENERATION-MISMATCH: cache generation superseded for {platform}/{media_id} "
             f"variant={variant} expected={expected_files_loc!r} current={files_loc!r}"
         )
+        if caller is not None:
+            error = f"{error} caller={caller}"
+            logger.error(error)
+        raise CacheGenerationMismatch(error)
     return cache_manager.cache_dir / Path(files_loc)

@@ -156,6 +156,9 @@ class LLMCoordinator:
         timeline_segments: Optional[List[Dict]] = None,
         timeline_segments_kind: Optional[str] = None,
         publication_guard=nullcontext,
+        *,
+        expected_files_loc: Optional[str] = None,
+        use_speaker_recognition: bool = False,
     ) -> Dict:
         """处理文本（统一入口）
 
@@ -261,6 +264,8 @@ class LLMCoordinator:
                 infer_speaker_names=infer_speaker_names,
                 contradiction_scan=contradiction_scan,
                 publication_guard=publication_guard,
+                expected_files_loc=expected_files_loc,
+                use_speaker_recognition=use_speaker_recognition,
             )
 
         # 提取校对文本和说话人信息
@@ -469,6 +474,9 @@ class LLMCoordinator:
         infer_speaker_names: bool = True,
         contradiction_scan: Optional[bool] = None,
         publication_guard=nullcontext,
+        *,
+        expected_files_loc: Optional[str],
+        use_speaker_recognition: bool,
     ) -> Dict:
         """路由到对应的校对处理器
 
@@ -514,6 +522,8 @@ class LLMCoordinator:
                 infer_speaker_names=infer_speaker_names,
                 contradiction_scan=contradiction_scan,
                 publication_guard=publication_guard,
+                expected_files_loc=expected_files_loc,
+                use_speaker_recognition=use_speaker_recognition,
             )
         elif isinstance(content, dict):
             # 如果传入字典，尝试提取 segments 字段
@@ -535,6 +545,8 @@ class LLMCoordinator:
                     infer_speaker_names=infer_speaker_names,
                     contradiction_scan=contradiction_scan,
                     publication_guard=publication_guard,
+                    expected_files_loc=expected_files_loc,
+                    use_speaker_recognition=use_speaker_recognition,
                 )
             else:
                 raise ValueError(

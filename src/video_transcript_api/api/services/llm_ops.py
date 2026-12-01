@@ -829,6 +829,8 @@ def _handle_llm_task(llm_task: dict):
                         timeline_segments=timeline_segments_seed,
                         timeline_segments_kind=chapters_seed_kind,
                         publication_guard=partial(inflight_result_guard, cache_manager, task_id),
+                        expected_files_loc=expected_files_loc,
+                        use_speaker_recognition=use_speaker_recognition,
                     )
 
                 # 适配返回格式
@@ -1697,7 +1699,10 @@ def _refresh_speaker_names_in_existing_structured_artifact(
                 f"{platform}/{media_id}"
             )
         else:
-            cache_manager.invalidate_speaker_mapping(platform, media_id)
+            cache_manager.invalidate_speaker_mapping(
+                platform, media_id, expected_files_loc=expected_files_loc,
+                use_speaker_recognition=use_speaker_recognition,
+            )
         raise OSError(f"说话人姓名补层{log_verb}展示产物失败: {task_id}")
 
     old_structured = (existing_snapshot or {}).get("llm_processed")
@@ -1952,6 +1957,8 @@ def _restore_real_names_after_identity_fallback(
         cache_manager.get_speaker_mapping(
             platform,
             media_id,
+            expected_files_loc=existing_snapshot.get("files_loc"),
+            use_speaker_recognition=bool(existing_snapshot.get("use_speaker_recognition")),
             input_fingerprint=SpeakerInferencer.input_fingerprint(
                 current_speakers,
                 current_dialogs,

@@ -1504,18 +1504,6 @@ class CacheManager:
             logger.error(f"获取缓存失败: {e}")
             return None
 
-    def _speaker_artifact_dir(self, platform: str, media_id: str) -> Optional[Path]:
-        """Resolve the canonical artifact directory from video_cache.files_loc."""
-        with self._get_cursor() as cursor:
-            cursor.execute(
-                "SELECT files_loc FROM video_cache "
-                "WHERE platform=? AND media_id=? "
-                "ORDER BY use_speaker_recognition DESC, updated_at DESC LIMIT 1",
-                (platform, media_id),
-            )
-            row = cursor.fetchone()
-        return self.cache_dir / Path(row[0]) if row else None
-
     def _resolve_variant_artifact_dir(
         self, platform: str, media_id: str, use_speaker_recognition: bool, *,
         expected_files_loc: str,
@@ -1614,8 +1602,10 @@ class CacheManager:
         *,
         input_fingerprint: str,
         speakers: List[str],
+        expected_files_loc: str,
+        use_speaker_recognition: bool,
     ) -> Optional[Dict[str, Any]]:
-        """Load a complete, current speaker artifact from canonical media storage.
+        """Load the speaker artifact for the transcript snapshot's exact variant.
 
         损坏/不完整/形状不符的 artifact 一律视为 cache miss（返回 None），
         绝不让异常传播给调用方（本地 Codex review 发现的缺口）：
@@ -1637,12 +1627,15 @@ class CacheManager:
         委托给 _speaker_mapping_result_is_valid——与 save_speaker_mapping
         （写侧）共用同一份实现（R5），不在这里重复维护第二份判断逻辑。
         """
-        artifact_dir = self._speaker_artifact_dir(platform, media_id)
-        if artifact_dir is None:
-            return None
-        path = artifact_dir / "speaker_mapping.json"
         try:
-            payload = json.loads(path.read_text(encoding="utf-8"))
+            with self.media_lock(platform, media_id):
+                artifact_dir = resolve_variant_artifact_dir(
+                    self, platform, media_id, use_speaker_recognition,
+                    expected_files_loc=expected_files_loc, caller="get_speaker_mapping",
+                )
+                if artifact_dir is None:
+                    return None
+                payload = json.loads((artifact_dir / "speaker_mapping.json").read_text(encoding="utf-8"))
             if not isinstance(payload, dict):
                 return None
             # schema v1（confidence 门控产物）仍可读：指纹不匹配时自然 miss
@@ -1677,6 +1670,8 @@ class CacheManager:
         *,
         input_fingerprint: str,
         speakers: List[str],
+        expected_files_loc: str,
+        use_speaker_recognition: bool,
         source: str = "llm",
     ) -> None:
         """Atomically save a versioned speaker artifact under the media lock."""
@@ -1695,9 +1690,12 @@ class CacheManager:
                 f"persist a payload the reader would reject: {platform}/{media_id}"
             )
         with self.media_lock(platform, media_id):
-            artifact_dir = self._speaker_artifact_dir(platform, media_id)
+            artifact_dir = resolve_variant_artifact_dir(
+                self, platform, media_id, use_speaker_recognition,
+                expected_files_loc=expected_files_loc, caller="save_speaker_mapping",
+            )
             if artifact_dir is None:
-                raise FileNotFoundError(f"video cache not found: {platform}/{media_id}")
+                raise FileNotFoundError(f"video cache variant not found: {platform}/{media_id}")
             artifact_dir.mkdir(parents=True, exist_ok=True)
             path = artifact_dir / "speaker_mapping.json"
             temp_path = artifact_dir / f".{path.name}.{uuid.uuid4().hex}.tmp"
@@ -1717,7 +1715,9 @@ class CacheManager:
             finally:
                 temp_path.unlink(missing_ok=True)
 
-    def invalidate_speaker_mapping(self, platform: str, media_id: str) -> None:
+    def invalidate_speaker_mapping(
+        self, platform: str, media_id: str, *, expected_files_loc: str, use_speaker_recognition: bool,
+    ) -> None:
         """删除既有的 speaker_mapping.json，让下一次推断请求视为缓存未命中。
 
         用于"仅补说话人姓名"场景的回滚（见 api/services/llm_ops.py::
@@ -1735,18 +1735,15 @@ class CacheManager:
         （缓存未命中），从而重新触发一次完整的推断 + 刷新尝试，而不是静默
         维持不一致状态。
 
-        找不到 artifact 目录、或文件本就不存在，都视为"没有需要清理的东西"，
-        静默返回；只有真正的文件系统异常才记 warning——回滚本身失败不应该
-        掩盖调用方即将抛出的、更重要的刷新失败信号。
+        No exact row or file means there is nothing to remove.
         """
-        artifact_dir = self._speaker_artifact_dir(platform, media_id)
-        if artifact_dir is None:
-            return
-        path = artifact_dir / "speaker_mapping.json"
-        try:
-            path.unlink(missing_ok=True)
-        except OSError as exc:
-            logger.warning(f"回滚说话人映射缓存失败，忽略: {platform}/{media_id}: {exc}")
+        with self.media_lock(platform, media_id):
+            artifact_dir = resolve_variant_artifact_dir(
+                self, platform, media_id, use_speaker_recognition,
+                expected_files_loc=expected_files_loc, caller="invalidate_speaker_mapping",
+            )
+            if artifact_dir is not None:
+                (artifact_dir / "speaker_mapping.json").unlink(missing_ok=True)
 
     def invalidate_llm_status(
         self, platform: str, media_id: str, use_speaker_recognition: bool, *,
