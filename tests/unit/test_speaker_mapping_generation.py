@@ -8,6 +8,7 @@ from loguru import logger
 from video_transcript_api.cache.cache_manager import CacheManager
 from video_transcript_api.cache.variant_isolation import CacheGenerationMismatch
 from video_transcript_api.llm.coordinator import LLMCoordinator
+from tests.unit.test_speaker_self_intro_verifier import speaker_llm_side_effect
 
 
 def _snapshot_args(operation, snapshot):
@@ -41,17 +42,18 @@ def _process(cache, snapshot, name, before_model_return=None):
                                           "calibrate_model": "test-model", "summary_model": "test-model"}},
                                  str(cache.cache_dir), media_cache_manager=cache)
 
+    speaker_model = speaker_llm_side_effect(SimpleNamespace(structured_output={
+        "speaker_mapping": {"Speaker1": name}, "confidence": {"Speaker1": 0.95},
+        "candidates": {"Speaker1": [{"name": name, "evidence_type": "dialog_address",
+                                    "evidence_quote": "Ask Alice or Amber."}]},
+    }))
+
     def model_call(*, task_type, **kwargs):
         if task_type == "key_info":
             return SimpleNamespace(structured_output={})
-        assert task_type == "speaker_inference"
-        if before_model_return:
+        if task_type == "speaker_inference" and before_model_return:
             before_model_return()
-        return SimpleNamespace(structured_output={
-            "speaker_mapping": {"Speaker1": name}, "confidence": {"Speaker1": 0.95},
-            "candidates": {"Speaker1": [{"name": name, "evidence_type": "dialog_address",
-                                        "evidence_quote": "Ask Alice or Amber."}]},
-        })
+        return speaker_model(task_type=task_type, **kwargs)
 
     coordinator.llm_client.call = model_call
     return coordinator.process(
