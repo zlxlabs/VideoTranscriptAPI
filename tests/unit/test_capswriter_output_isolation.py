@@ -13,9 +13,10 @@
 All console output must be English only (no emoji, no Chinese).
 """
 
+import asyncio
 import json
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import Mock, patch
 
 import pytest
 from capswriter_asr import Transcript
@@ -149,25 +150,46 @@ def test_distinct_stems_control_also_keys_products_by_base(tmp_path, monkeypatch
     )
 
 
-def test_transcribe_file_without_output_base_fails_fast(tmp_path, monkeypatch):
-    """直接调用写盘路径且不给 output_base：抛契约异常并记日志，磁盘零落盘。"""
-    audio = tmp_path / "audio.mp4"
-    audio.write_bytes(b"fixture")
-    with patch.object(CapsWriterClient, "__init__", lambda self: None):
-        client = CapsWriterClient()
-    client.output_dir = str(tmp_path)
-    client.log = MagicMock()
+@pytest.fixture
+def contract_client(tmp_path, monkeypatch):
+    monkeypatch.setattr(cc, "load_config", dict)
+    isolated_config = type("IsolatedConfig", (cc.Config,), {"generate_txt": True})
+    monkeypatch.setattr(cc, "Config", isolated_config)
+    return CapsWriterClient(output_dir=str(tmp_path / "products"))
 
-    def _sdk_must_not_run(*_args, **_kwargs):
-        raise AssertionError("SDK must not be reached without output_base")
 
-    monkeypatch.setattr(cc, "transcribe_file_sync", _sdk_must_not_run)
+@pytest.fixture
+def contract_sdk(monkeypatch):
+    sdk = Mock(return_value=_transcript("fixture", "task"))
+    monkeypatch.setattr(cc, "transcribe_file_sync", sdk)
+    return sdk
 
-    with pytest.raises(CapsWriterContractError) as excinfo:
-        client.transcribe_file(str(audio))
 
-    assert _OUTPUT_BASE_REQUIRED in str(excinfo.value)
-    logged = [call.args[0] for call in client.log.call_args_list if call.args]
-    assert any(_OUTPUT_BASE_REQUIRED in line for line in logged)
-    assert not list(tmp_path.glob("*.txt"))
-    assert not list(tmp_path.glob("*_funasr.json"))
+def test_transcribe_file_rejects_positional_duration(tmp_path, contract_client, contract_sdk):
+    with pytest.raises(TypeError):
+        contract_client.transcribe_file(str(tmp_path / "audio.mp4"), 60.0)
+
+    contract_sdk.assert_not_called()
+    assert not list(Path(contract_client.output_dir).iterdir())
+
+
+def test_save_results_rejects_missing_output_base(tmp_path, contract_client):
+    result = {"text_accu": "fixture", "tokens": ["fixture"], "timestamps": [0.0]}
+    with pytest.raises(CapsWriterContractError, match=_OUTPUT_BASE_REQUIRED):
+        asyncio.run(contract_client._save_results(tmp_path / "audio.mp4", result, output_base=None))
+
+    assert not list(Path(contract_client.output_dir).iterdir())
+
+
+def test_transcribe_file_without_output_base_fails_fast(tmp_path, contract_client, contract_sdk):
+    audio = str(tmp_path / "audio.mp4")
+    with pytest.raises(TypeError, match="output_base"):
+        contract_client.transcribe_file(audio)
+
+    with patch.object(cc.logger, "error") as log_error:
+        with pytest.raises(CapsWriterContractError, match=_OUTPUT_BASE_REQUIRED):
+            contract_client.transcribe_file(audio, output_base=None)
+
+    assert _OUTPUT_BASE_REQUIRED in log_error.call_args.args[0]
+    contract_sdk.assert_not_called()
+    assert not list(Path(contract_client.output_dir).iterdir())

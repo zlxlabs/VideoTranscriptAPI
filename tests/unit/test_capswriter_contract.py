@@ -169,7 +169,7 @@ def test_contract_error_propagates_through_transcribe_file(tmp_path, monkeypatch
         return_value=transcript,
     ):
         with pytest.raises(CapsWriterContractError) as excinfo:
-            client.transcribe_file(str(tmp_path / "audio.mp3"), "audio")
+            client.transcribe_file(str(tmp_path / "audio.mp3"), output_base="audio")
 
     assert excinfo.value.condition == COND_LENGTH_MISMATCH
     _assert_nothing_on_disk(tmp_path)
@@ -208,7 +208,7 @@ def test_body_is_token_join_not_transcript_text(tmp_path, monkeypatch):
         "video_transcript_api.transcriber.capswriter_client.transcribe_file_sync",
         return_value=transcript,
     ):
-        success, _ = client.transcribe_file(str(media), "audio")
+        success, _ = client.transcribe_file(str(media), output_base="audio")
 
     assert success is True
     assert (output_dir / "audio.txt").read_text(encoding="utf-8") == "你好。"
