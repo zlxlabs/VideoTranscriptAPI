@@ -2133,54 +2133,6 @@ class CacheManager:
             logger.error(f"获取缓存统计失败: {e}")
             return {}
             
-    def validate_cache_integrity(self) -> int:
-        """
-        验证缓存完整性，删除文件不存在的记录
-        
-        Returns:
-            int: 删除的无效记录数
-        """
-        try:
-            deleted_count = 0
-            
-            with self._get_cursor() as cursor:
-                # 获取所有缓存记录
-                cursor.execute("SELECT id, files_loc FROM video_cache")
-                records = cursor.fetchall()
-                
-                invalid_records = []
-                
-                for record in records:
-                    files_loc = Path(record['files_loc'])
-                    file_path = self.cache_dir / files_loc
-                    
-                    # 检查文件夹是否存在
-                    if not file_path.exists():
-                        invalid_records.append(record['id'])
-                        logger.warning(f"缓存文件夹不存在: {file_path}")
-                        continue
-                    
-                    # 检查转录文件是否存在
-                    transcript_funasr = file_path / "transcript_funasr.json"
-                    transcript_capswriter = file_path / "transcript_capswriter.txt"
-                    
-                    if not transcript_funasr.exists() and not transcript_capswriter.exists():
-                        invalid_records.append(record['id'])
-                        logger.warning(f"转录文件不存在: {file_path}")
-                
-                # 批量删除无效记录
-                if invalid_records:
-                    placeholders = ','.join(['?'] * len(invalid_records))
-                    cursor.execute(f"DELETE FROM video_cache WHERE id IN ({placeholders})", invalid_records)
-                    deleted_count = len(invalid_records)
-                    logger.info(f"批量删除了 {deleted_count} 条无效缓存记录")
-                
-                return deleted_count
-                
-        except Exception as e:
-            logger.error(f"验证缓存完整性失败: {e}")
-            return 0
-
     def cleanup_old_cache(self, days: int = 30, now: Optional[datetime.datetime] = None) -> int:
         """
         清理旧缓存

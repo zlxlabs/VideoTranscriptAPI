@@ -798,13 +798,6 @@ class CapsWriterClient:
             else:
                 print(message)
 
-    async def _check_file(self, file_path: Path) -> bool:
-        """检查文件是否存在"""
-        if not file_path.exists():
-            self.log(f"错误: 文件不存在: {file_path}", "error")
-            return False
-        return True
-
     def _build_funasr_payload(
         self,
         file_path: Path,

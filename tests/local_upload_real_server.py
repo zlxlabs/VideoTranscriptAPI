@@ -70,7 +70,6 @@ def _temporary_config(run_dir: Path, api_port: int, upstream_port: int) -> Path:
     config["llm"]["min_calibrate_ratio"] = 0.5
     config["web"].update(
         base_url=f"http://127.0.0.1:{api_port}",
-        enable_view_links=True,
         timezone="UTC+8",
     )
     config["wechat"]["webhook"] = ""

@@ -1,9 +1,4 @@
-"""Unit tests for CacheManager.
-
-NOTE: The integration-style tests in tests/cache/test_cache_manager.py cover
-manual end-to-end flows. This file focuses on isolated, pytest-based unit tests
-with tmp_path fixtures and no side effects.
-"""
+"""Unit tests for CacheManager."""
 import json
 import sqlite3
 import threading
