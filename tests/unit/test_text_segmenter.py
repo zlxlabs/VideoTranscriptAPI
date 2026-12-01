@@ -14,6 +14,7 @@ All console output must be in English only (no emoji, no Chinese).
 
 import os
 import re
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -92,53 +93,50 @@ class TestTextSegmenter:
         assert len(result) >= 1
 
 
-def _run_in_subprocess(script: str, timeout: float = 10.0) -> subprocess.CompletedProcess:
-    """Run ``script`` in a child interpreter that can actually be killed.
+def _run_in_subprocess(
+    script: str, cpu_timeout: float = 0.25
+) -> subprocess.CompletedProcess:
+    """Bound the probe's CPU time, not interpreter startup or shutdown.
 
-    Isolation, not decoration. ``_append_fragment`` loops while the remainder is
-    non-empty, so a missing ``max_segment_size > 0`` guard means an infinite loop
-    with an unbounded ``segments`` list. A daemon thread can only be *observed*
-    (``join(timeout)``), never stopped: it keeps burning a core and growing that
-    list for the rest of the session, turning one regression into a slow or
-    OOM-killed CI run. ``subprocess.run`` kills the child when the timeout
-    fires, so a hung regression costs 10 seconds and leaves nothing behind.
-
-    The child imports the package under test from ``<repo>/src`` via PYTHONPATH
-    and reports through stdout; nothing crosses the exception boundary.
+    A missing max_segment_size guard can spin and grow the segments list.
+    Let the kernel terminate the child before that loop can consume much memory.
     """
     env = dict(os.environ)
     src = str(REPO_ROOT / "src")
     env["PYTHONPATH"] = (
         src + os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else src
     )
-    try:
-        return subprocess.run(
-            [sys.executable, "-c", script],
-            cwd=str(REPO_ROOT),
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-        )
-    except subprocess.TimeoutExpired as exc:
-        # subprocess.run has already killed and reaped the child at this point,
-        # so this branch is a plain assertion failure with nothing left running.
+    child_script = (
+        "import os, signal, sys\n"
+        "from video_transcript_api.llm.core.config import LLMConfig\n"
+        "from video_transcript_api.llm.segmenters.text_segmenter import TextSegmenter\n"
+        "signal.signal(signal.SIGVTALRM, signal.SIG_DFL)\n"
+        f"signal.setitimer(signal.ITIMER_VIRTUAL, {cpu_timeout!r})\n"
+        f"{script}\n"
+        "signal.setitimer(signal.ITIMER_VIRTUAL, 0)\n"
+        "sys.stdout.flush()\n"
+        "sys.stderr.flush()\n"
+        "os._exit(0)\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", child_script],
+        cwd=str(REPO_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode == -signal.SIGVTALRM:
         raise AssertionError(
-            f"child interpreter exceeded {timeout}s (infinite loop?): {exc.stderr!r}"
-        ) from exc
+            f"TextSegmenter probe timed out after {cpu_timeout}s of user CPU time: "
+            f"{result.stdout!r}\n{script}"
+        )
+    return result
 
 
 def _guard_probe(max_segment_size, body: str) -> str:
-    """Build a child script: build a real config, run ``body``, print the outcome.
-
-    ``max_segment_size`` is interpolated with ``repr`` so every invalid form the
-    guard has to reject survives the trip into the child's source: ``0``, ``-1``,
-    ``'3000'``, ``3000.5``, ``None``, ``True``.
-    """
+    """Build a real config and run the probe, preserving the input's type."""
     return (
-        "from video_transcript_api.llm.core.config import LLMConfig\n"
-        "from video_transcript_api.llm.segmenters.text_segmenter import TextSegmenter\n"
         "config = LLMConfig(api_key='k', base_url='u', calibrate_model='m',\n"
         "    summary_model='m', segment_size=100,\n"
         f"    max_segment_size={max_segment_size!r})\n"
@@ -160,6 +158,9 @@ INVALID_MAX_SEGMENT_SIZE_CASES = [
 ]
 
 
+@pytest.mark.skipif(
+    not hasattr(signal, "ITIMER_VIRTUAL"), reason="requires POSIX CPU timer"
+)
 class TestMaxSegmentSizeFailFast:
     """P1-A: a non-positive ``max_segment_size`` must be rejected at construction.
 
@@ -203,11 +204,7 @@ class TestMaxSegmentSizeFailFast:
         ``bool`` exclusion, or swapping the two condition names, turns this red
         instead of silently widening what the guard accepts.
         """
-        script = (
-            "from video_transcript_api.llm.core.config import LLMConfig\n"
-            "from video_transcript_api.llm.segmenters.text_segmenter import TextSegmenter\n"
-            "cases = [\n"
-        )
+        script = "cases = [\n"
         for label, value, _ in INVALID_MAX_SEGMENT_SIZE_CASES:
             script += f"    ({label!r}, {value!r}),\n"
         script += (
@@ -262,7 +259,6 @@ class TestMaxSegmentSizeFailFast:
         """segment_size only drives flush decisions, so it is not validated."""
         script = _guard_probe(
             200,
-            "from video_transcript_api.llm.core.config import LLMConfig\n"
             "config = LLMConfig(api_key='k', base_url='u', calibrate_model='m',\n"
             "    summary_model='m', max_segment_size=200,\n"
             f"    segment_size={segment_size!r})\n"
@@ -273,6 +269,35 @@ class TestMaxSegmentSizeFailFast:
 
         assert result.returncode == 0, result.stderr
         assert "JOINED:'hello world。'" in result.stdout, result.stdout
+
+    def test_probe_kills_spinning_segmenter(self):
+        script = _guard_probe(
+            200,
+            "import signal\n"
+            "def spin(self, text):\n"
+            "    print('ENTERED_SEGMENT', flush=True)\n"
+            "    # Let a broken watchdog fail the test without hanging pytest.\n"
+            "    signal.setitimer(signal.ITIMER_PROF, 2)\n"
+            "    while True:\n"
+            "        pass\n"
+            "TextSegmenter.segment = spin\n"
+            "TextSegmenter(config).segment('hello world')",
+        )
+
+        with pytest.raises(
+            AssertionError, match=r"TextSegmenter probe timed out.*ENTERED_SEGMENT"
+        )::
+            _run_in_subprocess(script)
+
+    def test_probe_reports_result_without_running_exit_hooks(self):
+        result = _run_in_subprocess(
+            "import atexit, os\n"
+            "atexit.register(os._exit, 97)\n"
+            "print('RESULT')"
+        )
+
+        assert result.returncode == 0, result.stderr
+        assert result.stdout == "RESULT\n"
 
 
 class TestBodyTextConservation:
