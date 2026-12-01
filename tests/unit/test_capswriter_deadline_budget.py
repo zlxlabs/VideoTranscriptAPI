@@ -79,7 +79,7 @@ def test_probed_duration_reaches_sdk_deadline_kwarg(tmp_path, sdk_config, audio)
     media_duration = getattr(downloader, "last_media_duration", None)
     assert media_duration == 600.0
     with _patch_sdk() as sdk_call:
-        success, _ = _make_client(out).transcribe_file(str(audio), "audio", media_duration=media_duration)
+        success, _ = _make_client(out).transcribe_file(str(audio), output_base="audio", media_duration=media_duration)
     assert success is True and sdk_call.call_args.kwargs["deadline_total"] == 2520.0
 
 
@@ -99,14 +99,14 @@ def test_duration_flows_through_transcriber_layer(tmp_path, sdk_config, audio):
 ])
 def test_known_duration_formula(tmp_path, sdk_config, audio, duration, expected):
     with _patch_sdk() as sdk_call:
-        _make_client(tmp_path).transcribe_file(str(audio), "audio", media_duration=duration)
+        _make_client(tmp_path).transcribe_file(str(audio), output_base="audio", media_duration=duration)
     assert sdk_call.call_args.kwargs["deadline_total"] == pytest.approx(expected)
 
 
 @pytest.mark.parametrize("media_duration", [None, 0, 0.0, -1.0, -5.0, float("nan"), float("inf"), float("-inf")])
 def test_unknown_duration_omits_deadline_kwarg(tmp_path, sdk_config, audio, media_duration):
     with _patch_sdk() as sdk_call:
-        _make_client(tmp_path).transcribe_file(str(audio), "audio", media_duration=media_duration)
+        _make_client(tmp_path).transcribe_file(str(audio), output_base="audio", media_duration=media_duration)
     assert "deadline_total" not in sdk_call.call_args.kwargs
 
 
@@ -124,7 +124,7 @@ def test_non_positive_duration_is_treated_as_unknown(tmp_path, sdk_config, audio
     assert _transcription_deadline(media_duration) is None
     with _patch_sdk() as sdk_call:
         success, _ = _make_client(tmp_path).transcribe_file(
-            str(audio), "audio", media_duration=media_duration
+            str(audio), output_base="audio", media_duration=media_duration
         )
     assert success is True
     assert "deadline_total" not in sdk_call.call_args.kwargs
@@ -150,7 +150,7 @@ def test_unknown_duration_emits_greppable_log(tmp_path, sdk_config, audio):
     sink_id = loguru_logger.add(lambda m: records.append(str(m)), level="WARNING")
     try:
         with _patch_sdk():
-            _make_client(tmp_path).transcribe_file(str(audio), "audio")
+            _make_client(tmp_path).transcribe_file(str(audio), output_base="audio")
     finally:
         loguru_logger.remove(sink_id)
     hits = [line for line in records if "transcription_deadline" in line]

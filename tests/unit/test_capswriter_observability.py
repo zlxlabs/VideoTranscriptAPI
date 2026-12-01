@@ -93,7 +93,7 @@ def test_sdk_gets_on_progress_and_task_id_reaches_progress_and_terminal_logs(
         {"type": "result", "is_final": False, "task_id": TASK_ID, "duration": 900.0},
     ]
     with _sdk(final=_final_transcript(), progress=progress) as sdk_call:
-        success, _ = client.transcribe_file(str(audio), "audio", media_duration=MEDIA_DURATION)
+        success, _ = client.transcribe_file(str(audio), output_base="audio", media_duration=MEDIA_DURATION)
 
     assert success is True
     assert callable(sdk_call.call_args.kwargs["on_progress"])
@@ -111,7 +111,7 @@ def test_task_id_comes_from_sdk_payload_never_fabricated(tmp_path, quiet_config,
     """SDK 没给 task_id 时只能诚实写 unknown，不许编一个占位 id。"""
     client, records = _make_client(tmp_path)
     with _sdk(final=_final_transcript(task_id=None)):
-        success, _ = client.transcribe_file(str(audio), "audio", media_duration=10.0)
+        success, _ = client.transcribe_file(str(audio), output_base="audio", media_duration=10.0)
 
     assert success is True
     task_id_lines = [line for line in records if "capswriter_task_id=" in line]
@@ -129,7 +129,7 @@ def test_progress_log_is_throttled_but_first_event_always_logged(
         for i in range(200)
     ]
     with _sdk(final=_final_transcript(), progress=progress):
-        success, _ = client.transcribe_file(str(audio), "audio", media_duration=MEDIA_DURATION)
+        success, _ = client.transcribe_file(str(audio), output_base="audio", media_duration=MEDIA_DURATION)
 
     assert success is True
     lines = _hits(records, "capswriter_progress=")
@@ -156,7 +156,7 @@ def test_progress_without_known_total_omits_percent(tmp_path, quiet_config, audi
     """媒体总时长未知时只写已处理秒数，绝不编百分比。"""
     client, records = _make_client(tmp_path)
     with _sdk(final=_final_transcript(), progress=[{"task_id": TASK_ID, "timestamps": [0.0, 42.5]}]):
-        client.transcribe_file(str(audio), "audio")
+        client.transcribe_file(str(audio), output_base="audio")
 
     line = _hits(records, "capswriter_progress=")[0]
     assert "processed=42.5s" in line and "percent=" not in line
@@ -174,7 +174,7 @@ def test_progress_callback_exception_does_not_break_transcription(
             final=_final_transcript(),
             progress=[object()],  # 非 dict 载荷：payload.get 直接抛异常
         ):
-            success, generated = client.transcribe_file(str(audio), "audio", media_duration=10.0)
+            success, generated = client.transcribe_file(str(audio), output_base="audio", media_duration=10.0)
     finally:
         loguru_logger.remove(sink_id)
 
@@ -262,10 +262,10 @@ def test_successful_run_clears_stale_failure_detail(tmp_path, quiet_config, audi
     """上一次失败的细节不能串进下一次调用（否则通知会报错的 code）。"""
     client, _ = _make_client(tmp_path)
     with _sdk(side_effect=AsrError("overloaded", "try again", retryable=False)):
-        client.transcribe_file(str(audio), "audio", media_duration=10.0)
+        client.transcribe_file(str(audio), output_base="audio", media_duration=10.0)
     assert "code=overloaded" in client.last_failure_detail
     with _sdk(final=_final_transcript()):
-        success, _ = client.transcribe_file(str(audio), "audio", media_duration=10.0)
+        success, _ = client.transcribe_file(str(audio), output_base="audio", media_duration=10.0)
     assert success is True and client.last_failure_detail == ""
 
 
@@ -274,6 +274,6 @@ def test_progress_observability_adds_no_new_media_io(tmp_path, quiet_config, aud
     client, records = _make_client(tmp_path)
     with patch("subprocess.run", side_effect=AssertionError("进度观测不得探测媒体")):
         with _sdk(final=_final_transcript(), progress=[{"task_id": TASK_ID, "duration": 3.0}]):
-            success, _ = client.transcribe_file(str(audio), "audio", media_duration=30.0)
+            success, _ = client.transcribe_file(str(audio), output_base="audio", media_duration=30.0)
     assert success is True
     assert "percent=10.0%" in _hits(records, "capswriter_progress=")[0]

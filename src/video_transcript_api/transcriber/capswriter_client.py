@@ -867,6 +867,17 @@ class CapsWriterClient:
         )
         return json.dumps(funasr_data, ensure_ascii=False, indent=2)
 
+    def _validate_output_base(self, file_path: Path, output_base: Optional[str]) -> None:
+        if not output_base:
+            self.log(
+                f"{COND_OUTPUT_BASE_REQUIRED}: missing output_base, file={file_path}",
+                "error",
+            )
+            raise CapsWriterContractError(
+                COND_OUTPUT_BASE_REQUIRED,
+                f"file={file_path} requires a caller-supplied task output_base",
+            )
+
     async def _save_results(
         self, file_path: Path, result: Dict[str, Any], output_base: str
     ) -> List[Path]:
@@ -878,6 +889,7 @@ class CapsWriterClient:
         不变式：任何构建失败都在写盘前上抛，因此失败时磁盘上不会留下本次任务
         的任何产物。否则「任务标记成功却没有产物」会被报成成功。
         """
+        self._validate_output_base(file_path, output_base)
         if not result:
             return []
 
@@ -936,7 +948,8 @@ class CapsWriterClient:
     def transcribe_file(
         self,
         file_path: str,
-        output_base: Optional[str] = None,
+        *,
+        output_base: str,
         media_duration: Optional[float] = None,
     ) -> Tuple[bool, List[Path]]:
         """
@@ -944,8 +957,8 @@ class CapsWriterClient:
 
         参数:
             file_path: 要转录的文件路径
-            output_base: 产物文件基名，由调用方传入的任务级身份（含 task_id，
-                见 transcription.py 的 temp_output_base）；缺失即抛
+            output_base: 必填关键字，产物文件基名，由调用方传入的任务级身份（含 task_id，
+                见 transcription.py 的 temp_output_base）；空值抛
                 CapsWriterContractError，绝不按音频 stem 自行命名（#341）
             media_duration: 媒体时长（秒），由下载阶段的探测给出；为 None 时
                 不传 deadline_total，保持 SDK 自动预算（见
@@ -957,16 +970,7 @@ class CapsWriterClient:
         file_path = Path(file_path)
         # 契约前置校验：产物命名只认调用方的任务级 base（#341）。进重试循环
         # 之前 fail fast——不联网、不落盘、不重试。
-        if not output_base:
-            self.log(
-                f"{COND_OUTPUT_BASE_REQUIRED}: transcribe_file 缺少调用方指定的 "
-                f"output base, file={file_path}",
-                "error",
-            )
-            raise CapsWriterContractError(
-                COND_OUTPUT_BASE_REQUIRED,
-                f"file={file_path} 调用方必须传入任务级 output base",
-            )
+        self._validate_output_base(file_path, output_base)
         attempts = 0
         last_error = None
         last_error_code = None

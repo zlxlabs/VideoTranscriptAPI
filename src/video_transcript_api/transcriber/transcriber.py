@@ -124,7 +124,7 @@ class Transcriber:
             # ._transcription_deadline），而既有单参调用形状有外部 mock 锁着。
             extra = {} if media_duration is None else {"media_duration": media_duration}
             success, generated_files = self.capswriter_client.transcribe_file(
-                audio_path, output_base, **extra
+                audio_path, output_base=output_base, **extra
             )
 
             if success and generated_files:
