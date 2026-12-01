@@ -4,7 +4,7 @@ import asyncio
 import json
 import os
 import socket as socket_module
-import time
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 
 import httpx
@@ -35,11 +35,11 @@ class Clock:
         self.sleeps.append(seconds)
         self.now += seconds
 
-    async def wait_for(self, operation, timeout):
-        self.waits.append((operation.cr_code.co_name, timeout))
-        self.limit = timeout
+    @asynccontextmanager
+    async def timeout(self, limit):
+        self.limit = limit
         try:
-            return await operation
+            yield
         finally:
             self.limit = None
 
@@ -65,10 +65,12 @@ class Socket:
         self.aborted = True
 
     async def send(self, raw):
+        self.clock.waits.append(("send", self.clock.limit))
         self.clock.delay(self.send_delay)
         self.sent.append(json.loads(raw))
 
     async def recv(self):
+        self.clock.waits.append(("recv", self.clock.limit))
         frame = next(self.frames)
         if isinstance(frame, Exception):
             raise frame
@@ -80,6 +82,7 @@ class Socket:
         return json.dumps(frame)
 
     async def close(self):
+        self.clock.waits.append(("close", self.clock.limit))
         self.clock.delay(self.close_delay)
 
 
@@ -96,7 +99,7 @@ def run(monkeypatch, path, clock, sessions, **config):
 
     monkeypatch.setattr(fc, "time", SimpleNamespace(time=lambda: clock.now, monotonic=lambda: clock.now))
     monkeypatch.setattr(fc.asyncio, "sleep", clock.sleep)
-    monkeypatch.setattr(fc.asyncio, "wait_for", clock.wait_for)
+    monkeypatch.setattr(fc.asyncio, "timeout", clock.timeout)
     monkeypatch.setattr(fc.websockets, "connect", connect)
     monkeypatch.setattr(fc, "load_config", lambda: {"funasr_spk_server": dict(total_timeout=10, **config)})
     return asyncio.run(fc.FunASRSpeakerClient().transcribe_with_speaker_recognition(path))
@@ -208,14 +211,92 @@ def test_slow_terms_probe_does_not_send_upload(monkeypatch, audio):
     assert ws.aborted
 
 
-def test_large_upload_write_starts_before_deadline(monkeypatch, tmp_path):
+def test_wait_result_racing_with_external_cancel(monkeypatch):
+    monkeypatch.setattr(fc, "load_config", dict)
+
+    async def scenario():
+        ready = asyncio.Event()
+        result = asyncio.get_running_loop().create_future()
+
+        def operation():
+            ready.set()
+            return result
+
+        client = fc.FunASRSpeakerClient()
+        task = asyncio.create_task(client._wait_within(operation, float("inf"), "receive"))
+        await ready.wait()
+        result.set_result("done")
+        task.cancel("external")
+        with pytest.raises(asyncio.CancelledError, match="external"):
+            await task
+
+    asyncio.run(scenario())
+
+
+def test_transcribe_cancel_aborts_without_waiting_for_close(monkeypatch, audio):
+    async def scenario():
+        clock = Clock()
+        monkeypatch.setattr(asyncio.get_running_loop(), "time", lambda: clock.now)
+        monkeypatch.setattr(fc, "time", SimpleNamespace(monotonic=lambda: clock.now))
+        monkeypatch.setattr(fc, "load_config", lambda: {"funasr_spk_server": {"total_timeout": 10}})
+        waiting = asyncio.Event()
+        ws = Socket(clock, WELCOME)
+        recv_welcome = ws.recv
+
+        async def recv():
+            if not ws.sent:
+                return await recv_welcome()
+            waiting.set()
+            await asyncio.Future()
+
+        async def close():
+            clock.now = 11
+            await asyncio.Future()
+
+        async def connect(*args, **kwargs):
+            return ws
+
+        monkeypatch.setattr(ws, "recv", recv)
+        monkeypatch.setattr(ws, "close", close)
+        monkeypatch.setattr(fc.websockets, "connect", connect)
+        client = fc.FunASRSpeakerClient()
+        task = asyncio.create_task(client.transcribe_with_speaker_recognition(audio))
+        await waiting.wait()
+        clock.now = 9
+        task.cancel("external")
+        with pytest.raises(asyncio.CancelledError, match="external"):
+            await task
+        assert clock.now == 9  # The deadline-crossing close was never entered.
+        assert ws.aborted
+        assert client.websocket is None
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("expire_before_send", [False, True], ids=["backpressure", "expired"])
+def test_large_upload_write_starts_before_deadline(monkeypatch, tmp_path, expire_before_send):
     async def scenario():
         audio_path = tmp_path / "large.mp3"
         audio_path.write_bytes(os.urandom(5 * 1024 * 1024))
-        budget = 0.2
+        budget = 10
+        clock = Clock()
+        loop = asyncio.get_running_loop()
+        monkeypatch.setattr(loop, "time", lambda: clock.now)
+        monkeypatch.setattr(fc, "time", SimpleNamespace(time=loop.time, monotonic=loop.time))
         frames = []
         extension_offers = []
-        write_started = None
+        writes = []
+        blocked_writes = []
+        client_finished = asyncio.Event()
+
+        if expire_before_send:
+            encode = fc.base64.b64encode
+
+            def encode_after_deadline(data):
+                clock.now = budget
+                return encode(data)
+
+            monkeypatch.setattr(fc, "base64", SimpleNamespace(b64encode=encode_after_deadline))
 
         async def process_request(connection, request):
             extension_offers.append(request.headers.get("Sec-WebSocket-Extensions"))
@@ -225,8 +306,11 @@ def test_large_upload_write_starts_before_deadline(monkeypatch, tmp_path):
             request = json.loads(await websocket.recv())
             frames.append(request["type"])
             websocket.transport.pause_reading()
-            await websocket.send(json.dumps(READY))
-            await websocket.wait_closed()
+            try:
+                await websocket.send(json.dumps(READY))
+                await client_finished.wait()
+            finally:
+                websocket.transport.resume_reading()
 
         async with websockets.serve(
             session,
@@ -239,16 +323,19 @@ def test_large_upload_write_starts_before_deadline(monkeypatch, tmp_path):
             original_connect = fc.websockets.connect
 
             async def traced_connect(url, **kwargs):
-                assert "compression" in kwargs and kwargs["compression"] is None
                 connection = await original_connect(url, **kwargs)
                 raw_socket = connection.transport.get_extra_info("socket")
                 raw_socket.setsockopt(socket_module.SOL_SOCKET, socket_module.SO_SNDBUF, 32768)
                 original_write = connection.transport.write
 
+                def expire():
+                    blocked_writes.append(connection.paused and bool(connection.drain_waiters))
+                    clock.now = budget
+
                 def record_write(data):
-                    nonlocal write_started
                     if len(data) > 1024 * 1024:
-                        write_started = time.monotonic()
+                        writes.append(clock.now)
+                        loop.call_soon(expire)  # Run after the sender starts waiting for drain.
                     return original_write(data)
 
                 connection.transport.write = record_write
@@ -267,14 +354,17 @@ def test_large_upload_write_starts_before_deadline(monkeypatch, tmp_path):
                 },
             )
             client = fc.FunASRSpeakerClient()
-            started = time.monotonic()
-            with pytest.raises(fc.FunASRTimeout) as error:
-                await client.transcribe_with_speaker_recognition(audio_path)
-            elapsed = time.monotonic() - started
+            try:
+                with pytest.raises(fc.FunASRTimeout) as error:
+                    await client.transcribe_with_speaker_recognition(audio_path)
+            finally:
+                client_finished.set()
 
         assert str(error.value) == "FUNASR-DEADLINE-EXCEEDED: send"
-        assert write_started is not None and write_started - started <= budget
-        assert elapsed < budget + 0.2
+        assert isinstance(error.value.__cause__, TimeoutError) == (not expire_before_send)
+        assert clock.now == budget
+        assert writes == ([] if expire_before_send else [0])
+        assert blocked_writes == ([] if expire_before_send else [True])
         assert extension_offers == [None]
         assert frames == ["upload_request"]
         assert client.websocket is None
