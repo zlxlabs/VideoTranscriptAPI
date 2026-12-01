@@ -37,7 +37,8 @@ def _path(cache, snapshot):
 
 
 def _process(cache, snapshot, name, before_model_return=None):
-    coordinator = LLMCoordinator({"llm": {"api_key": "test-key", "calibrate_model": "test-model"}},
+    coordinator = LLMCoordinator({"llm": {"api_key": "test-key", "base_url": "http://test.invalid",
+                                          "calibrate_model": "test-model", "summary_model": "test-model"}},
                                  str(cache.cache_dir), media_cache_manager=cache)
 
     def model_call(*, task_type, **kwargs):
