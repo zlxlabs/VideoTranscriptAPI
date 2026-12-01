@@ -629,12 +629,12 @@ def _handle_llm_task(llm_task: dict):
             transcript = llm_task["transcript"]
             use_speaker_recognition = bool(llm_task.get("use_speaker_recognition", False))
             notification_channel = llm_task.get("notification_channel")
-            notification_webhooks = load_task_targets(cache_manager, task_id)
             logger.info(f"开始处理LLM任务: {task_id}, 标题: {video_title}")
 
             notes_attempted = False
             notes_outcome = {}
             try:
+                notification_webhooks = load_task_targets(cache_manager, task_id)
                 raw_processing_options = llm_task.get("processing_options") or {}
                 expected_files_loc = llm_task.get("expected_files_loc")
                 if platform and media_id:
@@ -1031,7 +1031,6 @@ def _handle_llm_task(llm_task: dict):
                         notify_error=str(exc) if isinstance(exc, CacheGenerationMismatch) else f"【LLM API调用异常】{exc}",
                         terminal_snapshot=failure_snapshot,
                         channel_name=notification_channel,
-                        webhooks=notification_webhooks,
                         cache_manager=cache_manager,
                         router=get_notification_router(),
                     )

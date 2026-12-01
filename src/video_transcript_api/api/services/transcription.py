@@ -967,7 +967,6 @@ def process_transcription(
         url_parse_attempted: API 是否已经尝试过 URL 解析。解析失败时为 True，
             worker 直接走 generic 回退而不再尝试短链跳转。
     """
-    notification_webhooks = load_task_targets(cache_manager, task_id)
     processing_options = normalize_processing_options(processing_options)
     # 性能追踪器：记录各阶段耗时
     tracker = PerfTracker(task_id=task_id)
@@ -987,6 +986,7 @@ def process_transcription(
         logger.warning(f"惰性清扫失败（不影响主流程）: {sweep_exc}")
 
     try:
+        notification_webhooks = load_task_targets(cache_manager, task_id)
         # 规范化 download_url：将空字符串转换为 None
         if download_url is not None and isinstance(download_url, str) and not download_url.strip():
             download_url = None
@@ -2684,7 +2684,6 @@ def process_transcription(
                 url=display_url,
                 notify_error=str(exc),
                 channel_name=notification_channel,
-                webhooks=notification_webhooks,
                 terminal_snapshot={"observability": tracker.observation()},
                 cache_manager=cache_manager,
                 router=get_notification_router(),

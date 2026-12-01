@@ -266,8 +266,13 @@ def test_sqlite_task_read_failure_keeps_outbox_pending(cm, entry_point):
         connection.set_authorizer(None)
 
     assert _outbox_notified_at(cm, task_id) is None
-    marker = "NOTIFY-TASK-MISSING" if entry_point == "inline" else "NOTIFY_TARGETS_RESOLVE_FAILED"
-    assert any(f"{marker} task_id={task_id}" in r["message"] for r in records)
+    marker = (
+        f"status notification failed (terminal already persisted): {task_id}"
+        if entry_point == "inline"
+        else f"NOTIFY_TARGETS_RESOLVE_FAILED task_id={task_id}"
+    )
+    assert any(marker in r["message"] for r in records)
+    assert not any(f"NOTIFY-TASK-MISSING task_id={task_id}" in r["message"] for r in records)
     wechat.notify_task_status.assert_not_called()
     assert deliver_pending_terminal_notifications(cm, router=router) == 1
     wechat.notify_task_status.assert_called_once()

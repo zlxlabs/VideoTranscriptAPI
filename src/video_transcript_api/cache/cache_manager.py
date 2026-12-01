@@ -8,7 +8,7 @@ import secrets
 import shutil
 from pathlib import Path
 from typing import Optional, Dict, Any, List, Tuple, Union, Callable, Collection
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import threading
 import time
 from ..utils.logging import setup_logger
@@ -238,19 +238,18 @@ class CacheManager:
         return self._terminal_archive_lock
         
     @contextmanager
-    def _get_cursor(self):
+    def _get_cursor(self, *, task_id: Optional[str] = None):
         """获取数据库游标的上下文管理器"""
-        conn = self._get_connection()
-        cursor = conn.cursor()
         try:
-            yield cursor
-            conn.commit()
+            conn = self._get_connection()
+            with closing(conn.cursor()) as cursor, conn:
+                yield cursor
         except Exception as e:
-            conn.rollback()
-            logger.error(f"数据库操作失败: {e}")
+            if task_id is None:
+                logger.error(f"数据库操作失败: {e}")
+            else:
+                logger.error("TASK-READ-FAILED task_id={}: {}", task_id, e)
             raise
-        finally:
-            cursor.close()
 
     def _apply_connection_busy_timeout_ms(self, timeout_ms: int) -> None:
         """在当前线程的连接上设置 busy_timeout（毫秒，本地 codex review 第
@@ -3091,12 +3090,12 @@ class CacheManager:
                 and not skip_archive
             ):
                 with self._terminal_archive_lock:
-                    task = self.get_task_by_id(task_id)
-                    if task is not None and self.audit_logger is not None:
-                        try:
+                    try:
+                        task = self.get_task_by_id(task_id)
+                        if task is not None and self.audit_logger is not None:
                             self.audit_logger.archive_task_snapshot(task)
-                        except Exception:
-                            logger.exception("终态任务审计快照归档失败，将由修复任务重试: {}", task_id)
+                    except Exception:
+                        logger.exception("终态任务审计快照归档失败，将由修复任务重试: {}", task_id)
             return updated
 
         except Exception as e:
@@ -3660,15 +3659,11 @@ class CacheManager:
             task_id: 任务ID
             
         Returns:
-            Dict: 任务信息
+            Dict: 任务信息；仅查无此行时返回 None，读取异常原样上抛。
         """
-        try:
-            with self._get_cursor() as cursor:
-                cursor.execute("SELECT * FROM task_status WHERE task_id = ?", (task_id,))
-                row = cursor.fetchone()
-        except Exception as e:
-            logger.error(f"获取任务信息失败: {e}")
-            return None
+        with self._get_cursor(task_id=task_id) as cursor:
+            cursor.execute("SELECT * FROM task_status WHERE task_id = ?", (task_id,))
+            row = cursor.fetchone()
 
         if row is None:
             return None
