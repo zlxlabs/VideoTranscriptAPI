@@ -208,20 +208,31 @@ class DialogSegmenter:
 
         # Format each shared boundary once with a single template so adjacent
         # fragment end/start strings stay identical by construction.
-        formatted_pairs: List[Tuple[str, str]] = []
+        formatted_pairs: List[Tuple[Optional[str], Optional[str]]] = []
         template = self._pick_dialog_timestamp_template(start_raw, end_raw)
-        if template is not None and time_pairs:
-            boundaries = [time_pairs[0][0]]
-            boundaries.extend(pair[1] for pair in time_pairs)
-            formatted_boundaries = [
-                self._format_dialog_timestamp(boundary, template)
-                for boundary in boundaries
-            ]
-            if all(value is not None for value in formatted_boundaries):
-                formatted_pairs = [
-                    (formatted_boundaries[index], formatted_boundaries[index + 1])
-                    for index in range(len(time_pairs))
+        places = self._timestamp_template_decimal_places(template)
+        if (
+            places is not None
+            and start_seconds is not None
+            and end_seconds is not None
+            and start_seconds < end_seconds
+        ):
+            scale = 10**places
+            previous = round(start_seconds * scale)
+            last = round(end_seconds * scale)
+            if last - previous >= len(time_pairs):
+                boundaries = [start_seconds]
+                for i, (_, boundary) in enumerate(time_pairs[:-1], start=1):
+                    units = round(boundary * scale) if places else int(boundary)
+                    # Reserve one clock tick per remaining fragment before clamping.
+                    previous = min(max(units, previous + 1), last - (len(time_pairs) - i))
+                    boundaries.append(previous / scale)
+                boundaries.append(end_seconds)
+                formatted_boundaries = [
+                    self._format_dialog_timestamp(boundary, template)
+                    for boundary in boundaries
                 ]
+                formatted_pairs = list(zip(formatted_boundaries, formatted_boundaries[1:]))
 
         can_estimate = len(formatted_pairs) == len(sub_dialogs)
         if can_estimate:
@@ -232,11 +243,13 @@ class DialogSegmenter:
                 )
                 for start_time, end_time in formatted_pairs
             ]
-            can_estimate = all(
-                start_time is not None
-                and end_time is not None
-                and end_time > start_time
-                for start_time, end_time in formatted_seconds
+            can_estimate = (
+                formatted_seconds[0][0] == start_seconds
+                and formatted_seconds[-1][1] == end_seconds
+                and all(
+                    start_time is not None and end_time is not None and end_time > start_time
+                    for start_time, end_time in formatted_seconds
+                )
             )
 
         for index, sub_dialog in enumerate(sub_dialogs):

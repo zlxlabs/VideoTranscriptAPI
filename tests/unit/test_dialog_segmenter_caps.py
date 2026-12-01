@@ -113,6 +113,42 @@ class TestDialogSegmenterChunkCap:
             sentence * 4
         ]
 
+    @pytest.mark.parametrize(
+        ("text", "end", "boundaries"),
+        [
+            pytest.param(
+                "Short responses! " + "word " * 296 + "talking!", "00:01:34",
+                ["00:00:01"], id="first-tick",
+            ),
+            pytest.param(
+                "word " * 300 + "!   ", "00:02:00",
+                ["00:01:58", "00:01:59"], id="reserve-tail-ticks",
+            ),
+            pytest.param(
+                "word " * 300 + "!   ", "00:00:00.3",
+                ["00:00:00.1", "00:00:00.2"], id="fractional-ticks",
+            ),
+            pytest.param("word " * 300 + "!   ", "00:00:02", None, id="insufficient-ticks"),
+        ],
+    )
+    def test_split_timeline_allocates_clock_ticks(self, text, end, boundaries):
+        start = "00:00:00.0" if "." in end else "00:00:00"
+        chunks = _make_segmenter().segment([{"text": text, "start_time": start, "end_time": end}])
+        fragments = [dialog for chunk in chunks for dialog in chunk]
+        assert "".join(dialog["text"] for dialog in fragments) == text
+        assert all(sum(len(dialog["text"]) for dialog in chunk) <= 1500 for chunk in chunks)
+        if boundaries is None:
+            assert len(fragments) == 3
+            assert all(
+                d["start_time"] is d["end_time"] is d["duration"] is None for d in fragments
+            )
+        else:
+            ticks = [start, *boundaries, end]
+            assert [(d["start_time"], d["end_time"]) for d in fragments] == list(
+                zip(ticks, ticks[1:])
+            )
+            assert all(d["duration"] > 0 for d in fragments)
+
     def test_invalid_times_still_degrade_to_none(self):
         text = "字" * 3200
         segmenter = _make_segmenter()
