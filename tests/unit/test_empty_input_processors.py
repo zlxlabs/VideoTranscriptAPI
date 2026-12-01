@@ -191,6 +191,7 @@ class TestEmptyInputProcessors:
         )
 
         result = processor.process(
+            expected_files_loc=None, use_speaker_recognition=False,
             dialogs=[],
             title="12s Silent Recording",
             author="Author",
@@ -239,6 +240,7 @@ class TestEmptyInputProcessors:
         coord = LLMCoordinator(cfg, cache_dir=str(tmp_path))
 
         res_str = coord.process(
+            expected_files_loc=None, use_speaker_recognition=False,
             content="",
             title="Empty String",
             author="Author",
@@ -250,6 +252,7 @@ class TestEmptyInputProcessors:
         assert res_str["stats"]["calibration_status"] == CalibrationStatus.NONE
 
         res_list = coord.process(
+            expected_files_loc=None, use_speaker_recognition=False,
             content=[],
             title="Empty List",
             author="Author",

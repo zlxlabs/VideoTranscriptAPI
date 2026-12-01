@@ -86,6 +86,7 @@ def test_coordinator_with_funasr():
 
     try:
         result = coordinator.process(
+            expected_files_loc=None, use_speaker_recognition=False,
             content=segments,  # 直接传递 segments 列表
             title=title,
             author=author,

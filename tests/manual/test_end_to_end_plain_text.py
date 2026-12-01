@@ -73,6 +73,7 @@ def test_plain_text_e2e():
     print("  (This may take a while...)")
     try:
         result = coordinator.process(
+            expected_files_loc=None, use_speaker_recognition=False,
             content=transcript,  # Plain text mode (no speaker recognition)
             title="特朗普盯上委内瑞拉石油？小心赔了夫人又折兵！",
             author="差评",

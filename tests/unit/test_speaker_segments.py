@@ -28,7 +28,8 @@ def test_segment_ids_sources_and_override_container_survive_process():
             {"speaker": "Speaker1", "text": "second", "start_time": 1.25, "end_time": 3},
             {"speaker": "Speaker2", "text": "other", "start_time": 4, "end_time": 5},
             {"speaker": "Speaker1", "text": "third", "start_time": 5, "end_time": 6},
-        ], title="Test", skip_calibration=True
+        ], title="Test", skip_calibration=True,
+        expected_files_loc=None, use_speaker_recognition=False,
     )
     dialogs = result["structured_data"]["dialogs"]
     assert dialogs[0]["segment_id"] == "seg_00001250_speaker1"
@@ -63,7 +64,8 @@ def test_coerce_preserves_observability_fields_and_process_keeps_raw_speaker_id(
     coerced = processor._coerce_dialogs(raw)
     assert coerced[0]["segment_id"] == raw[0]["segment_id"]
     assert coerced[0]["assignment_source"] == "global_mapping"
-    result = processor.process(raw, title="Test", skip_calibration=True)
+    result = processor.process(raw, title="Test", skip_calibration=True,
+                               expected_files_loc=None, use_speaker_recognition=False)
     dialog = result["structured_data"]["dialogs"][0]
     assert dialog["speaker_id"] == "Speaker1"
     assert isinstance(result["structured_data"]["speaker_inference_meta"], dict)

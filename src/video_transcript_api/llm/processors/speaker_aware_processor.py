@@ -91,8 +91,8 @@ class SpeakerAwareProcessor:
         has_speaker: Optional[bool] = None,
         publication_guard=nullcontext,
         *,
-        expected_files_loc: Optional[str] = None,
-        use_speaker_recognition: bool = False,
+        expected_files_loc: Optional[str],
+        use_speaker_recognition: bool,
     ) -> Dict:
         """处理有说话人文本
 
@@ -119,14 +119,23 @@ class SpeakerAwareProcessor:
         Returns:
             处理结果字典
         """
-        # has_speaker 自动判定（None 时）：任一原始输入段能解析出说话人标签
-        # 即视为有说话人（混合输入维持现状 has_speaker=True 行为）。必须在
-        # _coerce_dialogs 之前判定——coerce 会把缺省说话人规范掉。
+        # Resolve labels before coercion, which supplies default labels.
         if has_speaker is None:
             has_speaker = any(
                 isinstance(d, dict)
                 and SpeakerInferencer.resolve_dialog_speaker(d) is not None
                 for d in dialogs or []
+            )
+        # The media cache imports the LLM schema; importing it eagerly cycles.
+        from ...cache.cache_manager import CacheManager as MediaCacheManager
+        from ...cache.variant_isolation import require_cache_generation
+
+        inferencer = self.speaker_inferencer
+        cache = inferencer.cache_manager if has_speaker else None
+        media_bound = isinstance(cache, MediaCacheManager)
+        if media_bound:
+            expected_files_loc = require_cache_generation(
+                expected_files_loc, platform, media_id, caller="SpeakerAwareProcessor.process",
             )
 
         base_dialogs = self._coerce_dialogs(dialogs, has_speaker=has_speaker)
@@ -141,8 +150,7 @@ class SpeakerAwareProcessor:
         detected_language = detect_language(dialog_text_sample)
         logger.info(f"Detected language: {detected_language}")
 
-        # Key info only feeds calibration and speaker-name inference prompts.
-        # Skipping both must not make a hidden LLM call.
+        # Only calibration and speaker-name inference need key info.
         need_key_info = (not skip_calibration) or (has_speaker and infer_speaker_names)
         if not need_key_info:
             key_info = KeyInfo([], [], [], [], [], [], [])
@@ -159,12 +167,6 @@ class SpeakerAwareProcessor:
         # 与转录预检共享说话人标签提取，保持映射指纹一致。
         if has_speaker:
             speakers = SpeakerInferencer.extract_speaker_labels(base_dialogs)
-            inferencer = self.speaker_inferencer
-            cache = inferencer.cache_manager
-            # Import here: the media cache also imports the speaker artifact schema.
-            from ...cache.cache_manager import CacheManager as MediaCacheManager
-
-            media_bound = isinstance(cache, MediaCacheManager)
             pending_mapping = []
             if cache and (media_bound or publication_guard is not nullcontext):
                 # Defer the write past infer()'s model-error handler, without
@@ -178,8 +180,6 @@ class SpeakerAwareProcessor:
                         partial(cache.save_speaker_mapping, *args, **kwargs, **snapshot)
                     ),
                 )
-            # 细化 stage=speaker_inference，仅覆盖本次说话人推断调用的审计标签，
-            # 退出 with 块后自动恢复为外层的 calibration
             with set_context(stage="speaker_inference"):
                 speaker_inference_result = inferencer.infer(
                     speakers=speakers,

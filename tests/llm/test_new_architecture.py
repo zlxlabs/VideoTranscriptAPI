@@ -58,6 +58,7 @@ class TestNewArchitecture(unittest.TestCase):
 
         # 测试短文本（不需要分段）
         result = coordinator.process(
+            expected_files_loc=None, use_speaker_recognition=False,
             content="这是一段测试文本。",
             title="测试标题",
             author="测试作者",
@@ -112,6 +113,7 @@ class TestNewArchitecture(unittest.TestCase):
         ]
 
         result = coordinator.process(
+            expected_files_loc=None, use_speaker_recognition=False,
             content=dialogs,
             title="测试对话",
             author="测试作者",

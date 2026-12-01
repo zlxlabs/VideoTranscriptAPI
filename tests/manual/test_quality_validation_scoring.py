@@ -330,6 +330,7 @@ def main():
 
     try:
         result = processor.process(
+            expected_files_loc=None, use_speaker_recognition=False,
             dialogs=dialogs,
             title=metadata["title"],
             author=metadata["author"],

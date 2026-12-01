@@ -111,7 +111,8 @@ class TestSpeakerAwareProcessorSkipCalibration:
             {"speaker": "Speaker2", "text": "hi back", "start_time": 1.0, "end_time": 2.0},
         ]
 
-        result = processor.process(dialogs=dialogs, title="t", skip_calibration=True)
+        result = processor.process(dialogs=dialogs, title="t", skip_calibration=True,
+                                   expected_files_loc=None, use_speaker_recognition=False)
 
         # Speaker inference deliverables still happened.
         speaker_inferencer.infer.assert_called_once()
@@ -173,7 +174,8 @@ class TestCoordinatorSkipCalibration:
         )
         coordinator.summary_processor.process = Mock()
 
-        result = coordinator.process(content="short text", title="t", skip_calibration=True)
+        result = coordinator.process(content="short text", title="t", skip_calibration=True,
+                                     expected_files_loc=None, use_speaker_recognition=False)
 
         _, kwargs = coordinator.plain_text_processor.process.call_args
         assert kwargs["skip_calibration"] is True
@@ -198,7 +200,8 @@ class TestCoordinatorSkipCalibration:
         coordinator.summary_processor.process = Mock()
 
         result = coordinator.process(
-            content=[{"speaker": "S1", "text": "hi"}], title="t", skip_calibration=True
+            content=[{"speaker": "S1", "text": "hi"}], title="t", skip_calibration=True,
+            expected_files_loc=None, use_speaker_recognition=False,
         )
 
         _, kwargs = coordinator.speaker_aware_processor.process.call_args
@@ -221,6 +224,7 @@ class TestCoordinatorSkipCalibration:
             }
         )
         coordinator.process(
+            expected_files_loc=None, use_speaker_recognition=False,
             content=[{"speaker": "S1", "text": "hi"}],
             title="t",
             skip_calibration=True,
@@ -247,7 +251,7 @@ class TestCoordinatorSkipCalibration:
         )
         coordinator.summary_processor.process = Mock()
 
-        coordinator.process(content="short text", title="t")
+        coordinator.process(content="short text", title="t", expected_files_loc=None, use_speaker_recognition=False)
 
         _, kwargs = coordinator.plain_text_processor.process.call_args
         assert kwargs["skip_calibration"] is False

@@ -713,6 +713,7 @@ def test_all_processing_features_disabled_make_zero_llm_calls(tmp_path):
         media_id="media-1",
         skip_calibration=True,
         skip_summary=True,
+        expected_files_loc=None, use_speaker_recognition=False,
         infer_speaker_names=False,
     )
 
@@ -776,6 +777,7 @@ def test_infer_speaker_names_alone_still_calls_llm_for_name_inference(tmp_path):
         media_id="media-1",
         skip_calibration=True,
         skip_summary=True,
+        expected_files_loc=None, use_speaker_recognition=False,
         infer_speaker_names=True,
     )
 

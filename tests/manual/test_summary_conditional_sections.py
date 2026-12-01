@@ -101,6 +101,7 @@ def run_test(coordinator, test_text: str, meta: dict, test_name: str) -> dict:
     logger.info(f"{'='*60}")
 
     result = coordinator.process(
+        expected_files_loc=None, use_speaker_recognition=False,
         content=test_text,
         title=meta['video_title'],
         author=meta['author'],

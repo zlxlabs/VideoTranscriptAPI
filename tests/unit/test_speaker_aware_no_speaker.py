@@ -130,7 +130,8 @@ class TestHasSpeakerAutoDetection:
             {"text": "第二句话。", "start_time": 1.0, "end_time": 2.0},
         ]
 
-        processor.process(dialogs=dialogs, title="Test", skip_calibration=True)
+        processor.process(dialogs=dialogs, title="Test", skip_calibration=True,
+                          expected_files_loc=None, use_speaker_recognition=False)
 
         speaker_inferencer.infer.assert_not_called()
 
@@ -148,7 +149,8 @@ class TestHasSpeakerAutoDetection:
             {"text": "缺说话人的一段。", "start_time": 1.0, "end_time": 2.0},
         ]
 
-        result = processor.process(dialogs=dialogs, title="Test", skip_calibration=True)
+        result = processor.process(dialogs=dialogs, title="Test", skip_calibration=True,
+                                   expected_files_loc=None, use_speaker_recognition=False)
 
         speaker_inferencer.infer.assert_called_once()
         out_dialogs = result["structured_data"]["dialogs"]
@@ -167,7 +169,8 @@ class TestHasSpeakerAutoDetection:
         ]
 
         result = processor.process(
-            dialogs=dialogs, title="Test", skip_calibration=True, has_speaker=True
+            dialogs=dialogs, title="Test", skip_calibration=True, has_speaker=True,
+            expected_files_loc=None, use_speaker_recognition=False,
         )
 
         speaker_inferencer.infer.assert_called_once()
@@ -192,7 +195,8 @@ class TestNoSpeakerSerialization:
             {"text": "第二段内容。", "start_time": 5.0, "end_time": 10.0},
         ]
 
-        result = processor.process(dialogs=dialogs, title="Test")
+        result = processor.process(dialogs=dialogs, title="Test",
+                                   expected_files_loc=None, use_speaker_recognition=False)
 
         serialized = json.dumps(result["structured_data"], ensure_ascii=False)
         assert "unknown" not in serialized
@@ -212,7 +216,8 @@ class TestNoSpeakerSerialization:
             {"text": "第二段内容。", "start_time": 5.0, "end_time": 10.0},
         ]
 
-        result = processor.process(dialogs=dialogs, title="Test")
+        result = processor.process(dialogs=dialogs, title="Test",
+                                   expected_files_loc=None, use_speaker_recognition=False)
 
         calibrated_text = result["calibrated_text"]
         assert "None：" not in calibrated_text
@@ -228,7 +233,8 @@ class TestNoSpeakerSerialization:
             {"text": "第二段内容。", "start_time": 5.0, "end_time": 10.0},
         ]
 
-        result = processor.process(dialogs=dialogs, title="Test")
+        result = processor.process(dialogs=dialogs, title="Test",
+                                   expected_files_loc=None, use_speaker_recognition=False)
 
         assert result["stats"]["dialog_count"] == len(
             result["structured_data"]["dialogs"]
@@ -247,7 +253,8 @@ class TestInferAndKeyInfo:
         processor, _, key_info_extractor, speaker_inferencer = _make_processor()
         dialogs = [{"text": "内容。", "start_time": 0.0, "end_time": 1.0}]
 
-        result = processor.process(dialogs=dialogs, title="Test")
+        result = processor.process(dialogs=dialogs, title="Test",
+                                   expected_files_loc=None, use_speaker_recognition=False)
 
         speaker_inferencer.infer.assert_not_called()
         key_info_extractor.extract.assert_called_once()
@@ -261,7 +268,8 @@ class TestInferAndKeyInfo:
         processor, llm_client, key_info_extractor, speaker_inferencer = _make_processor()
         dialogs = [{"text": "内容。", "start_time": 0.0, "end_time": 1.0}]
 
-        processor.process(dialogs=dialogs, title="Test", skip_calibration=True)
+        processor.process(dialogs=dialogs, title="Test", skip_calibration=True,
+                          expected_files_loc=None, use_speaker_recognition=False)
 
         speaker_inferencer.infer.assert_not_called()
         key_info_extractor.extract.assert_not_called()
@@ -285,7 +293,7 @@ class TestNoMergingBeforeCalibration:
             {"text": "第三段。", "start_time": 2.0, "end_time": 3.0},
         ]
 
-        processor.process(dialogs=dialogs, title="Test")
+        processor.process(dialogs=dialogs, title="Test", expected_files_loc=None, use_speaker_recognition=False)
 
         llm_client.call.assert_called_once()
         user_prompt = llm_client.call.call_args.kwargs["user_prompt"]
@@ -311,7 +319,8 @@ class TestNoneTimesPreserved:
             {"text": "第二段内容。"},
         ]
 
-        result = processor.process(dialogs=dialogs, title="Test", skip_calibration=True)
+        result = processor.process(dialogs=dialogs, title="Test", skip_calibration=True,
+                                   expected_files_loc=None, use_speaker_recognition=False)
 
         out_dialogs = result["structured_data"]["dialogs"]
         assert len(out_dialogs) >= 1
@@ -338,7 +347,8 @@ class TestParagraphizationIntegration:
             {"text": "呜呜呜呜呜呜。", "start_time": 15.5, "end_time": 20.0},
         ]
 
-        result = processor.process(dialogs=dialogs, title="Test", skip_calibration=True)
+        result = processor.process(dialogs=dialogs, title="Test", skip_calibration=True,
+                                   expected_files_loc=None, use_speaker_recognition=False)
 
         out = result["structured_data"]["dialogs"]
         # 4 条输入 → 2 段：断点落在 seg1/seg3（句末标点）之后
@@ -361,14 +371,16 @@ class TestParagraphizationIntegration:
             {"text": "AAAAAAAAAA", "start_time": 0.0, "end_time": 10.6},
             {"text": "BBBBBBBBBB", "start_time": 12.1, "end_time": 20.0},
         ]
-        result = processor.process(dialogs=base, title="Test", skip_calibration=True)
+        result = processor.process(dialogs=base, title="Test", skip_calibration=True,
+                                   expected_files_loc=None, use_speaker_recognition=False)
         assert len(result["structured_data"]["dialogs"]) == 1
 
         wider = [
             {"text": "AAAAAAAAAA", "start_time": 0.0, "end_time": 10.6},
             {"text": "BBBBBBBBBB", "start_time": 13.1, "end_time": 20.0},
         ]
-        result = processor.process(dialogs=wider, title="Test", skip_calibration=True)
+        result = processor.process(dialogs=wider, title="Test", skip_calibration=True,
+                                   expected_files_loc=None, use_speaker_recognition=False)
         assert len(result["structured_data"]["dialogs"]) == 2
 
     def test_calibrated_branch_also_paragraphizes(self):
@@ -380,7 +392,8 @@ class TestParagraphizationIntegration:
             {"text": "第二段内容。", "start_time": 5.0, "end_time": 10.0, "duration": 5.0},
         ]
 
-        result = processor.process(dialogs=dialogs, title="Test")
+        result = processor.process(dialogs=dialogs, title="Test",
+                                   expected_files_loc=None, use_speaker_recognition=False)
 
         llm_client.call.assert_called_once()
         out = result["structured_data"]["dialogs"]
@@ -407,7 +420,8 @@ class TestSkipCalibration:
             {"text": "呜呜呜呜呜呜。", "start_time": 15.5, "end_time": 20.0},
         ]
 
-        result = processor.process(dialogs=dialogs, title="Test", skip_calibration=True)
+        result = processor.process(dialogs=dialogs, title="Test", skip_calibration=True,
+                                   expected_files_loc=None, use_speaker_recognition=False)
 
         llm_client.call.assert_not_called()
         assert (
@@ -454,7 +468,7 @@ class TestPromptFormat:
         processor, llm_client, _, _ = _make_processor()
         dialogs = [{"text": "内容。", "start_time": 0.0, "end_time": 1.0}]
 
-        processor.process(dialogs=dialogs, title="Test")
+        processor.process(dialogs=dialogs, title="Test", expected_files_loc=None, use_speaker_recognition=False)
 
         system_prompt = llm_client.call.call_args.kwargs["system_prompt"]
         assert system_prompt == STRUCTURED_CALIBRATE_NO_SPEAKER_SYSTEM_PROMPT

@@ -39,10 +39,14 @@ def _path(cache, snapshot):
     return cache.cache_dir / snapshot["files_loc"] / "speaker_mapping.json"
 
 
+def _coordinator(cache):
+    return LLMCoordinator({"llm": {"api_key": "test-key", "base_url": "http://test.invalid",
+                                  "calibrate_model": "test-model", "summary_model": "test-model"}},
+                          str(cache.cache_dir), media_cache_manager=cache)
+
+
 def _process(cache, snapshot, name, before_model_return=None):
-    coordinator = LLMCoordinator({"llm": {"api_key": "test-key", "base_url": "http://test.invalid",
-                                          "calibrate_model": "test-model", "summary_model": "test-model"}},
-                                 str(cache.cache_dir), media_cache_manager=cache)
+    coordinator = _coordinator(cache)
 
     speaker_model = speaker_llm_side_effect(SimpleNamespace(structured_output={
         "speaker_mapping": {"Speaker1": name}, "confidence": {"Speaker1": 0.95},
@@ -64,6 +68,32 @@ def _process(cache, snapshot, name, before_model_return=None):
         skip_summary=True, skip_chapters=True, contradiction_scan=False,
         infer_speaker_names=name is not None, **_snapshot_args(coordinator.process, snapshot),
     )["structured_data"]["speaker_mapping"]
+
+
+def test_speaker_mapping_missing_generation_fails_before_model(media):
+    snapshot = _publish(media, True)
+    coordinator = _coordinator(media)
+    coordinator.llm_client.call = MagicMock(return_value=SimpleNamespace(structured_output={}))
+
+    with pytest.raises(CacheGenerationMismatch, match=r"CACHE-GENERATION-REQUIRED: youtube/video caller=SpeakerAwareProcessor\.process"):
+        coordinator.process(
+            snapshot["transcript_data"]["segments"], snapshot["title"],
+            platform="youtube", media_id="video", skip_calibration=True,
+            skip_summary=True, skip_chapters=True,
+            expected_files_loc=None, use_speaker_recognition=True,
+        )
+    coordinator.llm_client.call.assert_not_called()
+
+
+@pytest.mark.parametrize("omitted", ["expected_files_loc", "use_speaker_recognition"])
+def test_speaker_mapping_snapshot_keywords_are_required(media, omitted):
+    coordinator = _coordinator(media)
+    kwargs = {"expected_files_loc": "generation", "use_speaker_recognition": False}
+    del kwargs[omitted]
+
+    with pytest.raises(TypeError, match=rf"required keyword-only argument: '{omitted}'"):
+        coordinator.process("Text", "Title", skip_calibration=True, skip_summary=True,
+                            skip_chapters=True, **kwargs)
 
 
 def test_speaker_mapping_rejects_late_publication(media):
@@ -199,6 +229,30 @@ def test_llm_source_refresh_failure_still_rolls_back_mapping_and_raises(failing_
         "youtube", "media-llm-refresh-fail-explicit", expected_files_loc="speaker-refresh-generation",
         use_speaker_recognition=True,
     )
+
+
+def test_speaker_mapping_refresh_diagnostic_precedes_rollback_error(failing_speaker_refresh):
+    cache, result = failing_speaker_refresh
+    error = PermissionError("mapping cannot be removed")
+    messages = []
+
+    def fail_rollback(*args, **kwargs):
+        assert any("SPEAKER-REFRESH-FAILED task_id=t-double-failure youtube/video" in msg
+                   for msg in messages)
+        raise error
+
+    cache.invalidate_speaker_mapping.side_effect = fail_rollback
+    sink = logger.add(lambda message: messages.append(str(message)))
+    try:
+        with pytest.raises(PermissionError) as failure:
+            llm_ops._save_llm_results(
+                task_id="t-double-failure", platform="youtube", media_id="video",
+                use_speaker_recognition=True, result_dict=result, calibrate_only=False,
+                processing_options={"calibrate": False, "summarize": False, "infer_speaker_names": True},
+            )
+    finally:
+        logger.remove(sink)
+    assert failure.value is error
 
 
 def test_cache_hit_source_refresh_failure_preserves_mapping_and_raises(failing_speaker_refresh):

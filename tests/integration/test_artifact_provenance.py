@@ -125,6 +125,7 @@ def _produce_and_save(
         content = "Raw transcript for a plain-text video"
     produced = coordinator.process(
         content=content, title=title, author="Channel", description="Description",
+        expected_files_loc=None, use_speaker_recognition=False,
         platform=PLATFORM, media_id=MEDIA_ID, skip_summary=not summarize,
         skip_chapters=True, infer_speaker_names=True, contradiction_scan=False,
     )

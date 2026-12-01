@@ -74,6 +74,7 @@ def main():
     logger.info("Processing content with LLMCoordinator...")
 
     result = coordinator.process(
+        expected_files_loc=None, use_speaker_recognition=False,
         content=test_text,
         title='娃哈哈国有资产流失解密',
         author='王教授财经频道',

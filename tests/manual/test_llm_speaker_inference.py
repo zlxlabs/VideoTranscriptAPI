@@ -56,6 +56,7 @@ def test_speaker_inference():
         print("[步骤1] 开始LLM说话人推断 + 结构化校对...")
 
         result = coordinator.process(
+            expected_files_loc=None, use_speaker_recognition=False,
             content=segments,
             title="YouTube视频转录测试",
             author="",

@@ -168,6 +168,7 @@ def _run_chapters_round(
         }
     )
     return coordinator.process(
+        expected_files_loc=None, use_speaker_recognition=False,
         content="",
         title="Anchor source video",
         skip_summary=True,

@@ -157,8 +157,8 @@ class LLMCoordinator:
         timeline_segments_kind: Optional[str] = None,
         publication_guard=nullcontext,
         *,
-        expected_files_loc: Optional[str] = None,
-        use_speaker_recognition: bool = False,
+        expected_files_loc: Optional[str],
+        use_speaker_recognition: bool,
     ) -> Dict:
         """处理文本（统一入口）
 

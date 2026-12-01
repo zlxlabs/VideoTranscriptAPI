@@ -1699,6 +1699,7 @@ def _refresh_speaker_names_in_existing_structured_artifact(
                 f"{platform}/{media_id}"
             )
         else:
+            logger.error(f"SPEAKER-REFRESH-FAILED task_id={task_id} {platform}/{media_id} artifact=llm_processed.json")
             cache_manager.invalidate_speaker_mapping(
                 platform, media_id, expected_files_loc=expected_files_loc,
                 use_speaker_recognition=use_speaker_recognition,
