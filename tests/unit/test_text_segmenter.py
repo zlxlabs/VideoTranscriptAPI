@@ -286,7 +286,7 @@ class TestMaxSegmentSizeFailFast:
 
         with pytest.raises(
             AssertionError, match=r"TextSegmenter probe timed out.*ENTERED_SEGMENT"
-        )::
+        ):
             _run_in_subprocess(script)
 
     def test_probe_reports_result_without_running_exit_hooks(self):
