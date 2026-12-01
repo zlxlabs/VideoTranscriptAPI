@@ -14,7 +14,6 @@ All console output must be in English only (no emoji, no Chinese).
 
 import os
 import re
-import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -99,37 +98,53 @@ def _run_in_subprocess(
     """Bound the probe's CPU time, not interpreter startup or shutdown.
 
     A missing max_segment_size guard can spin and grow the segments list.
-    Let the kernel terminate the child before that loop can consume much memory.
+    A daemon watchdog stops that loop without using platform-specific signals.
     """
     env = dict(os.environ)
     src = str(REPO_ROOT / "src")
     env["PYTHONPATH"] = (
         src + os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else src
     )
+    env["PYTHONIOENCODING"] = "utf-8"
+    cpu_timeout_exit_code = 124
+    wall_timeout = 300  # Liveness only: imports alone took up to 52s under load.
     child_script = (
-        "import os, signal, sys\n"
+        "import os, sys, threading, time\n"
         "from video_transcript_api.llm.core.config import LLMConfig\n"
         "from video_transcript_api.llm.segmenters.text_segmenter import TextSegmenter\n"
-        "signal.signal(signal.SIGVTALRM, signal.SIG_DFL)\n"
-        f"signal.setitimer(signal.ITIMER_VIRTUAL, {cpu_timeout!r})\n"
+        "done = threading.Event()\n"
+        f"deadline = time.process_time() + {cpu_timeout!r}\n"
+        "def watch_cpu():\n"
+        "    while not done.wait(0.01):\n"
+        "        if time.process_time() >= deadline:\n"
+        "            print('CPU_BUDGET_EXCEEDED', file=sys.stderr, flush=True)\n"
+        f"            os._exit({cpu_timeout_exit_code})\n"
+        "threading.Thread(target=watch_cpu, daemon=True).start()\n"
         f"{script}\n"
-        "signal.setitimer(signal.ITIMER_VIRTUAL, 0)\n"
+        "done.set()\n"
         "sys.stdout.flush()\n"
         "sys.stderr.flush()\n"
         "os._exit(0)\n"
     )
-    result = subprocess.run(
-        [sys.executable, "-c", child_script],
-        cwd=str(REPO_ROOT),
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if result.returncode == -signal.SIGVTALRM:
+    try:
+        result = subprocess.run(
+            [sys.executable, "-c", child_script],
+            cwd=str(REPO_ROOT),
+            env=env,
+            capture_output=True,
+            encoding="utf-8",
+            check=False,
+            timeout=wall_timeout,
+        )
+    except subprocess.TimeoutExpired:
         raise AssertionError(
-            f"TextSegmenter probe timed out after {cpu_timeout}s of user CPU time: "
-            f"{result.stdout!r}\n{script}"
+            f"TextSegmenter probe exceeded the {wall_timeout}s wall limit "
+            f"(possible non-CPU hang)\n{script}"
+        ) from None
+    if result.returncode == cpu_timeout_exit_code:
+        raise AssertionError(
+            f"TextSegmenter probe timed out after {cpu_timeout}s of process CPU time: "
+            f"stdout={result.stdout!r} stderr={result.stderr!r}\n{script}"
         )
     return result
 
@@ -158,9 +173,6 @@ INVALID_MAX_SEGMENT_SIZE_CASES = [
 ]
 
 
-@pytest.mark.skipif(
-    not hasattr(signal, "ITIMER_VIRTUAL"), reason="requires POSIX CPU timer"
-)
 class TestMaxSegmentSizeFailFast:
     """P1-A: a non-positive ``max_segment_size`` must be rejected at construction.
 
@@ -273,11 +285,8 @@ class TestMaxSegmentSizeFailFast:
     def test_probe_kills_spinning_segmenter(self):
         script = _guard_probe(
             200,
-            "import signal\n"
             "def spin(self, text):\n"
             "    print('ENTERED_SEGMENT', flush=True)\n"
-            "    # Let a broken watchdog fail the test without hanging pytest.\n"
-            "    signal.setitimer(signal.ITIMER_PROF, 2)\n"
             "    while True:\n"
             "        pass\n"
             "TextSegmenter.segment = spin\n"
@@ -285,7 +294,8 @@ class TestMaxSegmentSizeFailFast:
         )
 
         with pytest.raises(
-            AssertionError, match=r"TextSegmenter probe timed out.*ENTERED_SEGMENT"
+            AssertionError,
+            match=r"TextSegmenter probe timed out.*ENTERED_SEGMENT.*CPU_BUDGET_EXCEEDED",
         ):
             _run_in_subprocess(script)
 
