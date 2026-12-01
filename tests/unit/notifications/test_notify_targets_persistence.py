@@ -3,6 +3,7 @@ import json
 import sqlite3
 import threading
 import uuid
+from functools import partial
 
 from loguru import logger
 import pytest
@@ -178,7 +179,7 @@ def test_legacy_target_fallback_emits_grepable_task_id(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def http_boundary(monkeypatch):
+def http_boundary(monkeypatch, assert_webhook_posts):
     """Real router, channels and notifier queues; only the final external
     HTTP POST is replaced so assertions land on actual request URLs.
     """
@@ -201,7 +202,7 @@ def http_boundary(monkeypatch):
 
     def post(url, *, json, **_kwargs):
         with condition:
-            records.append((url, json))
+            records.append(url)
             condition.notify_all()
         if "qyapi.weixin.qq.com" in url:
             return Response({"errcode": 0, "errmsg": "ok"})
@@ -221,21 +222,17 @@ def http_boundary(monkeypatch):
         channel, "_get_global_feishu_notifier", lambda: feishu_notifier,
     )
 
-    yield {"router": router.NotificationRouter(), "records": records,
-           "condition": condition}
+    yield {
+        "router": router.NotificationRouter(),
+        "assert_posts": partial(
+            assert_webhook_posts, condition, records, wecom_notifier, feishu_notifier,
+        ),
+    }
 
     for manager in wecom_notifier.webhook_managers.values():
         manager._stop_flag.set()
         manager.worker_thread.join(timeout=5)
     feishu_notifier.stop_all()
-
-
-def _wait_for_records(boundary, count):
-    with boundary["condition"]:
-        assert boundary["condition"].wait_for(
-            lambda: len(boundary["records"]) >= count, timeout=5
-        ), boundary["records"]
-    return list(boundary["records"])
 
 
 def test_dispatcher_round_isolates_poison_row_and_delivers_neighbors(
@@ -303,13 +300,10 @@ def test_dispatcher_round_isolates_poison_row_and_delivers_neighbors(
             assert deliver_pending_terminal_notifications(
                 cache, router=http_boundary["router"],
             ) == 2
-            payloads = _wait_for_records(http_boundary, 8)
+            # Each neighbor sends a full status and a receipt per channel.
+            http_boundary["assert_posts"]({_TENANT_WECHAT: 4, _TENANT_FEISHU: 4})
         finally:
             logger.remove(sink_id)
-
-        assert {url for url, _payload in payloads} == {
-            _TENANT_WECHAT, _TENANT_FEISHU,
-        }
         for neighbor_id in (task_ids[0], task_ids[2]):
             assert cache.is_terminal_notification_pending(neighbor_id) is False
 
