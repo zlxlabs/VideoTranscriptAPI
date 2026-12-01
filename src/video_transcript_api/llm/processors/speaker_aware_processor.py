@@ -143,9 +143,6 @@ class SpeakerAwareProcessor:
 
         # Key info only feeds calibration and speaker-name inference prompts.
         # Skipping both must not make a hidden LLM call.
-        # 无说话人模式推广：说话人推断整步跳过时，key_info 的唯一剩余消费者
-        # 是校准——need = not skip_calibration or (has_speaker and
-        # infer_speaker_names)；has_speaker=True 时与原条件完全等价。
         need_key_info = (not skip_calibration) or (has_speaker and infer_speaker_names)
         if not need_key_info:
             key_info = KeyInfo([], [], [], [], [], [], [])
@@ -159,13 +156,7 @@ class SpeakerAwareProcessor:
                 publication_guard=publication_guard,
             )
 
-        # 步骤1.5: 说话人推断
-        # 统一用 SpeakerInferencer.extract_speaker_labels（本地 codex review 第 7 轮 H7）：
-        # 原本此处是独立手写的列表推导式，与下方 _coerce_dialogs 内部的别名链解析点同源但独立维护；
-        # base_dialogs 是 _coerce_dialogs 的输出（只剩 "speaker"/"text" 两个规范字段且 text 已保证非空），
-        # 在这份输入上与原来的列表推导式行为完全等价，但与
-        # 读侧（transcription.py 的分层缓存预检）共用同一个实现，不再因两处各自手写悄悄漂移再次拉出
-        # 经典读/写指纹不一致 bug。
+        # 与转录预检共享说话人标签提取，保持映射指纹一致。
         if has_speaker:
             speakers = SpeakerInferencer.extract_speaker_labels(base_dialogs)
             inferencer = self.speaker_inferencer

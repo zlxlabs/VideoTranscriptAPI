@@ -99,6 +99,7 @@ def _seed_identity_mapping(cache):
         PLATFORM, MEDIA_ID,
         {"mapping": REAL_NAMES, "meta": {s: {"name": n, "confidence": 0.9}
                                           for s, n in REAL_NAMES.items()}},
+        expected_files_loc=published["files_loc"], use_speaker_recognition=True,
         input_fingerprint=SpeakerInferencer.input_fingerprint(
             speakers, SEGMENTS, title="Demo video", author="Channel", description=""
         ),

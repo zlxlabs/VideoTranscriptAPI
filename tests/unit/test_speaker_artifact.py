@@ -1,6 +1,7 @@
 import datetime
 import json
 import shutil
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -22,7 +23,7 @@ def _dialogs():
 
 
 def _seed_media(cache):
-    cache.save_cache(
+    return cache.save_cache(
         platform="youtube",
         url="https://example.com/watch?v=1",
         title="Title",
@@ -32,12 +33,12 @@ def _seed_media(cache):
         transcript_data={"segments": _dialogs()},
         transcript_type="funasr",
         use_speaker_recognition=True,
-    )
+    )["files_loc"]
 
 
 def test_artifact_uses_files_loc_and_validates_fingerprint(tmp_path):
     cache = CacheManager(str(tmp_path / "cache"))
-    _seed_media(cache)
+    generation = _seed_media(cache)
     speakers = ["Speaker1", "Speaker2"]
     fingerprint = SpeakerInferencer.input_fingerprint(speakers, _dialogs())
     result = {
@@ -52,6 +53,7 @@ def test_artifact_uses_files_loc_and_validates_fingerprint(tmp_path):
     cache.save_speaker_mapping(
         "youtube", "media-1", result,
         input_fingerprint=fingerprint, speakers=speakers, source="llm",
+        expected_files_loc=generation, use_speaker_recognition=True,
     )
     record = cache.get_cache("youtube", "media-1", use_speaker_recognition=True)
     artifact_path = cache.cache_dir / record["files_loc"] / "speaker_mapping.json"
@@ -62,10 +64,12 @@ def test_artifact_uses_files_loc_and_validates_fingerprint(tmp_path):
     assert artifact["speakers"] == speakers
     assert artifact["source"] == "llm"
     assert cache.get_speaker_mapping(
-        "youtube", "media-1", input_fingerprint=fingerprint, speakers=speakers
+        "youtube", "media-1", input_fingerprint=fingerprint, speakers=speakers,
+        expected_files_loc=generation, use_speaker_recognition=True,
     ) == result
     assert cache.get_speaker_mapping(
-        "youtube", "media-1", input_fingerprint="stale", speakers=speakers
+        "youtube", "media-1", input_fingerprint="stale", speakers=speakers,
+        expected_files_loc=generation, use_speaker_recognition=True,
     ) is None
 
 
@@ -78,7 +82,7 @@ def test_invalidate_speaker_mapping_removes_the_artifact(tmp_path):
     keeping a mapping that no longer matches what is actually displayed.
     invalidate_speaker_mapping is the primitive that rollback relies on."""
     cache = CacheManager(str(tmp_path / "cache"))
-    _seed_media(cache)
+    generation = _seed_media(cache)
     speakers = ["Speaker1", "Speaker2"]
     fingerprint = SpeakerInferencer.input_fingerprint(speakers, _dialogs())
     result = {
@@ -92,15 +96,20 @@ def test_invalidate_speaker_mapping_removes_the_artifact(tmp_path):
     cache.save_speaker_mapping(
         "youtube", "media-1", result,
         input_fingerprint=fingerprint, speakers=speakers, source="llm",
+        expected_files_loc=generation, use_speaker_recognition=True,
     )
     assert cache.get_speaker_mapping(
-        "youtube", "media-1", input_fingerprint=fingerprint, speakers=speakers
+        "youtube", "media-1", input_fingerprint=fingerprint, speakers=speakers,
+        expected_files_loc=generation, use_speaker_recognition=True,
     ) == result
 
-    cache.invalidate_speaker_mapping("youtube", "media-1")
+    cache.invalidate_speaker_mapping(
+        "youtube", "media-1", expected_files_loc=generation, use_speaker_recognition=True,
+    )
 
     assert cache.get_speaker_mapping(
-        "youtube", "media-1", input_fingerprint=fingerprint, speakers=speakers
+        "youtube", "media-1", input_fingerprint=fingerprint, speakers=speakers,
+        expected_files_loc=generation, use_speaker_recognition=True,
     ) is None
     record = cache.get_cache("youtube", "media-1", use_speaker_recognition=True)
     artifact_path = cache.cache_dir / record["files_loc"] / "speaker_mapping.json"
@@ -114,16 +123,20 @@ def test_invalidate_speaker_mapping_is_a_no_op_when_nothing_to_clean_up(tmp_path
     existence first."""
     cache = CacheManager(str(tmp_path / "cache"))
 
-    cache.invalidate_speaker_mapping("youtube", "no-such-media")  # must not raise
+    cache.invalidate_speaker_mapping(
+        "youtube", "no-such-media", expected_files_loc="removed-generation", use_speaker_recognition=True,
+    )
 
-    _seed_media(cache)
-    cache.invalidate_speaker_mapping("youtube", "media-1")  # must not raise
+    generation = _seed_media(cache)
+    cache.invalidate_speaker_mapping(
+        "youtube", "media-1", expected_files_loc=generation, use_speaker_recognition=True,
+    )
 
 
 def test_artifact_follows_files_loc_across_months(tmp_path):
     """Regression test for the "current-month recompute" bug.
 
-    ``_speaker_artifact_dir`` must resolve the artifact directory strictly
+    The mapping cache must resolve the artifact directory strictly
     from the persisted ``video_cache.files_loc`` column. A prior (buggy)
     implementation instead rebuilt the path from ``datetime.now()``, which
     happens to produce the *same* directory as the DB-driven approach right
@@ -170,6 +183,7 @@ def test_artifact_follows_files_loc_across_months(tmp_path):
     cache.save_speaker_mapping(
         "youtube", "media-1", result,
         input_fingerprint=fingerprint, speakers=speakers, source="llm",
+        expected_files_loc=persisted_files_loc, use_speaker_recognition=True,
     )
 
     # The artifact must land under the persisted (non-current-month) dir...
@@ -185,7 +199,8 @@ def test_artifact_follows_files_loc_across_months(tmp_path):
     assert not (recomputed_dir / "speaker_mapping.json").exists()
 
     assert cache.get_speaker_mapping(
-        "youtube", "media-1", input_fingerprint=fingerprint, speakers=speakers
+        "youtube", "media-1", input_fingerprint=fingerprint, speakers=speakers,
+        expected_files_loc=persisted_files_loc, use_speaker_recognition=True,
     ) == result
 
 
@@ -202,7 +217,7 @@ def test_artifact_rejects_mapping_that_replaces_an_expected_speaker(tmp_path):
     persist this payload, matching the same "fail closed" contract
     save_speaker_mapping already applies to `source != 'llm'`."""
     cache = CacheManager(str(tmp_path / "cache"))
-    _seed_media(cache)
+    generation = _seed_media(cache)
     speakers = ["Speaker1", "Speaker2"]
     fingerprint = SpeakerInferencer.input_fingerprint(speakers, _dialogs())
     invalid = {
@@ -213,6 +228,7 @@ def test_artifact_rejects_mapping_that_replaces_an_expected_speaker(tmp_path):
         cache.save_speaker_mapping(
             "youtube", "media-1", invalid,
             input_fingerprint=fingerprint, speakers=speakers, source="llm",
+            expected_files_loc=generation, use_speaker_recognition=True,
         )
 
     record = cache.get_cache("youtube", "media-1", use_speaker_recognition=True)
@@ -220,7 +236,8 @@ def test_artifact_rejects_mapping_that_replaces_an_expected_speaker(tmp_path):
     assert not artifact_path.exists(), "rejected payload must never be persisted"
 
     assert cache.get_speaker_mapping(
-        "youtube", "media-1", input_fingerprint=fingerprint, speakers=speakers
+        "youtube", "media-1", input_fingerprint=fingerprint, speakers=speakers,
+        expected_files_loc=generation, use_speaker_recognition=True,
     ) is None
 
 
@@ -232,7 +249,8 @@ def test_artifact_non_object_json_is_a_cache_miss(tmp_path):
     artifact_path.write_text("[]", encoding="utf-8")
 
     assert cache.get_speaker_mapping(
-        "youtube", "media-1", input_fingerprint="any", speakers=["Speaker1"]
+        "youtube", "media-1", input_fingerprint="any", speakers=["Speaker1"],
+        expected_files_loc=record["files_loc"], use_speaker_recognition=True,
     ) is None
 
 
@@ -273,11 +291,12 @@ def test_artifact_non_iterable_speakers_field_is_a_cache_miss_not_a_crash(
     )
 
     assert cache.get_speaker_mapping(
-        "youtube", "media-1", input_fingerprint="fp", speakers=["Speaker1"]
+        "youtube", "media-1", input_fingerprint="fp", speakers=["Speaker1"],
+        expected_files_loc=record["files_loc"], use_speaker_recognition=True,
     ) is None
 
 
-@pytest.mark.parametrize(
+_corrupt_mapping_cases = pytest.mark.parametrize(
     "corrupt_result",
     [
         # meta[speaker] itself is not a dict at all.
@@ -341,6 +360,9 @@ def test_artifact_non_iterable_speakers_field_is_a_cache_miss_not_a_crash(
         "mapping_value_empty_string",
     ],
 )
+
+
+@_corrupt_mapping_cases
 def test_artifact_deep_malformed_meta_or_low_confidence_is_a_cache_miss_not_a_crash(
     tmp_path, corrupt_result,
 ):
@@ -377,58 +399,12 @@ def test_artifact_deep_malformed_meta_or_low_confidence_is_a_cache_miss_not_a_cr
     )
 
     assert cache.get_speaker_mapping(
-        "youtube", "media-1", input_fingerprint=fingerprint, speakers=speakers
+        "youtube", "media-1", input_fingerprint=fingerprint, speakers=speakers,
+        expected_files_loc=record["files_loc"], use_speaker_recognition=True,
     ) is None
 
 
-@pytest.mark.parametrize(
-    "corrupt_result",
-    [
-        {"mapping": {"Speaker1": "Alice"}, "meta": {"Speaker1": "not-a-dict"}},
-        {"mapping": {"Speaker1": "Alice"}, "meta": {"Speaker1": {"confidence": 0.9}}},
-        {"mapping": {"Speaker1": "Alice"},
-         "meta": {"Speaker1": {"name": 123, "confidence": 0.9}}},
-        {"mapping": {"Speaker1": "Alice"}, "meta": {"Speaker1": {"name": "Alice"}}},
-        {"mapping": {"Speaker1": "Alice"},
-         "meta": {"Speaker1": {"name": "Alice", "confidence": "high"}}},
-        # confidence is a bool -- a valid int subclass in Python, but not a
-        # meaningful confidence value; must still be rejected.
-        {"mapping": {"Speaker1": "Alice"},
-         "meta": {"Speaker1": {"name": "Alice", "confidence": True}}},
-        {"mapping": {"Speaker1": "Alice"},
-         "meta": {"Speaker1": {"name": "Alice", "confidence": 0.9}},
-         "low_confidence": 42},
-        {"mapping": {"Speaker1": "Alice"},
-         "meta": {"Speaker1": {"name": "Alice", "confidence": 0.9}},
-         "low_confidence": "Speaker1"},
-        {"mapping": {"Speaker1": "Alice"},
-         "meta": {"Speaker1": {"name": "Alice", "confidence": 0.9}},
-         "low_confidence": [1, 2]},
-        {"mapping": {"Speaker1": 123},
-         "meta": {"Speaker1": {"name": "Alice", "confidence": 0.9}}},
-        {"mapping": {"Speaker1": None},
-         "meta": {"Speaker1": {"name": "Alice", "confidence": 0.9}}},
-        {"mapping": {"Speaker1": ["Alice"]},
-         "meta": {"Speaker1": {"name": "Alice", "confidence": 0.9}}},
-        {"mapping": {"Speaker1": ""},
-         "meta": {"Speaker1": {"name": "Alice", "confidence": 0.9}}},
-    ],
-    ids=[
-        "meta_entry_not_dict",
-        "meta_entry_missing_name",
-        "meta_entry_name_wrong_type",
-        "meta_entry_missing_confidence",
-        "meta_entry_confidence_wrong_type",
-        "meta_entry_confidence_is_bool",
-        "low_confidence_not_iterable",
-        "low_confidence_is_bare_string",
-        "low_confidence_contains_non_strings",
-        "mapping_value_wrong_type_int",
-        "mapping_value_wrong_type_none",
-        "mapping_value_wrong_type_list",
-        "mapping_value_empty_string",
-    ],
-)
+@_corrupt_mapping_cases
 def test_save_speaker_mapping_rejects_shapes_the_reader_would_reject(
     tmp_path, corrupt_result,
 ):
@@ -443,7 +419,7 @@ def test_save_speaker_mapping_rejects_shapes_the_reader_would_reject(
     request, silently burning another LLM call every time. The persisted
     file must never even be created."""
     cache = CacheManager(str(tmp_path / "cache"))
-    _seed_media(cache)
+    generation = _seed_media(cache)
     speakers = ["Speaker1"]
     fingerprint = SpeakerInferencer.input_fingerprint(speakers, _dialogs())
 
@@ -451,6 +427,7 @@ def test_save_speaker_mapping_rejects_shapes_the_reader_would_reject(
         cache.save_speaker_mapping(
             "youtube", "media-1", corrupt_result,
             input_fingerprint=fingerprint, speakers=speakers, source="llm",
+            expected_files_loc=generation, use_speaker_recognition=True,
         )
 
     record = cache.get_cache("youtube", "media-1", use_speaker_recognition=True)
@@ -475,7 +452,7 @@ def test_deep_malformed_artifact_falls_back_to_real_inference_not_a_task_failure
     _seed_media(cache)
     speakers = ["Speaker1", "Speaker2"]
     dialogs = _dialogs()
-    fingerprint = SpeakerInferencer.input_fingerprint(speakers, dialogs)
+    fingerprint = SpeakerInferencer.input_fingerprint(speakers, dialogs, title="Title")
     record = cache.get_cache("youtube", "media-1", use_speaker_recognition=True)
     artifact_path = cache.cache_dir / record["files_loc"] / "speaker_mapping.json"
     artifact_path.write_text(
@@ -511,7 +488,11 @@ def test_deep_malformed_artifact_falls_back_to_real_inference_not_a_task_failure
             },
         })
     )
-    inferencer = SpeakerInferencer(llm, cache_manager=cache)
+    snapshot = dict(expected_files_loc=record["files_loc"], use_speaker_recognition=True)
+    inferencer = SpeakerInferencer(llm, cache_manager=SimpleNamespace(
+        get_speaker_mapping=partial(cache.get_speaker_mapping, **snapshot),
+        save_speaker_mapping=partial(cache.save_speaker_mapping, **snapshot),
+    ))
 
     result = inferencer.infer(
         speakers, dialogs, "Title",

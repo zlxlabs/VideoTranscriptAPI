@@ -1,10 +1,12 @@
 import inspect
 import json
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 from loguru import logger
 
+from video_transcript_api.api.services import llm_ops
 from video_transcript_api.cache.cache_manager import CacheManager
 from video_transcript_api.cache.variant_isolation import CacheGenerationMismatch
 from video_transcript_api.llm.coordinator import LLMCoordinator
@@ -123,3 +125,97 @@ def test_speaker_mapping_rollback_only_deletes_its_variant_and_generation(media)
     media.invalidate_speaker_mapping("youtube", "video", **_snapshot_args(media.invalidate_speaker_mapping, current))
     assert not current_path.exists()
     assert sibling_path.read_bytes() == sibling_bytes
+
+
+@pytest.fixture
+def failing_speaker_refresh(monkeypatch):
+    cache = MagicMock()
+    cache.get_cache.return_value = {
+        "llm_calibrated": "old calibrated text",
+        "llm_processed": {
+            "dialogs": [{"speaker_id": "S1", "speaker": "Alice_old", "text": "line one"}],
+            "speaker_mapping": {"S1": "Alice_old"},
+        },
+    }
+    cache.save_llm_result.return_value = False
+    monkeypatch.setattr(llm_ops, "cache_manager", cache)
+    result = {
+        "expected_files_loc": "speaker-refresh-generation",
+        "校对文本": "unused placeholder text from this skip-calibration round",
+        "内容总结": None,
+        "skip_summary": True,
+        "stats": {},
+        "models_used": {},
+        "calibrate_success": True,
+        "summary_success": False,
+        "structured_data": {
+            "dialogs": [{"speaker_id": "S1", "speaker": "Alice_new", "text": "raw"}],
+            "speaker_mapping": {"S1": "Alice_new"},
+        },
+    }
+    return cache, result
+
+
+def test_refresh_save_failure_rolls_back_mapping_and_raises(failing_speaker_refresh):
+    """A failed display refresh must raise and roll back the mapping (implicit source)."""
+    cache, result = failing_speaker_refresh
+    with pytest.raises(OSError):
+        llm_ops._save_llm_results(
+            task_id="t-speaker-refresh-fail",
+            platform="youtube",
+            media_id="media-refresh-fail",
+            use_speaker_recognition=True,
+            result_dict=result,
+            calibrate_only=False,
+            processing_options={
+                "calibrate": False, "summarize": False, "infer_speaker_names": True,
+            },
+        )
+
+    cache.invalidate_speaker_mapping.assert_called_once_with(
+        "youtube", "media-refresh-fail", expected_files_loc="speaker-refresh-generation",
+        use_speaker_recognition=True,
+    )
+
+
+def test_llm_source_refresh_failure_still_rolls_back_mapping_and_raises(failing_speaker_refresh):
+    """An explicitly inferred mapping must also be rolled back on refresh failure."""
+    cache, result = failing_speaker_refresh
+    result["stats"] = {"speaker_inference_source": "llm"}
+    with pytest.raises(OSError):
+        llm_ops._save_llm_results(
+            task_id="t-llm-refresh-fail-explicit",
+            platform="youtube",
+            media_id="media-llm-refresh-fail-explicit",
+            use_speaker_recognition=True,
+            result_dict=result,
+            calibrate_only=False,
+            processing_options={
+                "calibrate": False, "summarize": False, "infer_speaker_names": True,
+            },
+        )
+
+    cache.invalidate_speaker_mapping.assert_called_once_with(
+        "youtube", "media-llm-refresh-fail-explicit", expected_files_loc="speaker-refresh-generation",
+        use_speaker_recognition=True,
+    )
+
+
+def test_cache_hit_source_refresh_failure_preserves_mapping_and_raises(failing_speaker_refresh):
+    """A failed display refresh must raise, but leave the previously cached mapping intact."""
+    cache, result = failing_speaker_refresh
+    result["stats"] = {"speaker_inference_source": "cache_hit"}
+    with pytest.raises(OSError):
+        llm_ops._save_llm_results(
+            task_id="t-cache-hit-refresh-fail",
+            platform="youtube",
+            media_id="media-cache-hit-refresh-fail",
+            use_speaker_recognition=True,
+            result_dict=result,
+            calibrate_only=False,
+            processing_options={
+                "calibrate": False, "summarize": False, "infer_speaker_names": True,
+            },
+        )
+
+    cache.invalidate_speaker_mapping.assert_not_called()
