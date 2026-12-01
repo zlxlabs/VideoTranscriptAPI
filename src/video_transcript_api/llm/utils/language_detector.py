@@ -14,7 +14,7 @@ _SAMPLE_SIZE = 2000
 _CJK_THRESHOLD = 0.30
 
 
-def detect_language(text: str) -> str:
+def detect_language(text: str) -> str | None:
     """Detect the primary language of the given text.
 
     Uses Unicode character ratio analysis: counts CJK Unified Ideographs
@@ -25,13 +25,10 @@ def detect_language(text: str) -> str:
         text: Input text to analyze.
 
     Returns:
-        Language code string:
         - "zh" for Chinese-dominant text
         - "en" for English/other-dominant text
+        - None if the sample contains neither CJK ideographs nor letters
     """
-    if not text or not text.strip():
-        return "zh"
-
     sample = text[:_SAMPLE_SIZE]
 
     cjk_count = 0
@@ -45,7 +42,7 @@ def detect_language(text: str) -> str:
 
     total = cjk_count + alpha_count
     if total == 0:
-        return "zh"
+        return None
 
     cjk_ratio = cjk_count / total
     return "zh" if cjk_ratio > _CJK_THRESHOLD else "en"
