@@ -108,13 +108,13 @@ def finalize_terminal_status_and_notify(
         raise
 
     if not written:
+        release_for_task(task_id)
         current_task = cache_manager.get_task_by_id(task_id)
         current_status = current_task.get("status") if current_task else "unknown"
         logger.warning(
             f"terminal CAS lost (task already {current_status}), "
             f"skip status notify: {task_id}"
         )
-        release_for_task(task_id)
         return False
 
     try:

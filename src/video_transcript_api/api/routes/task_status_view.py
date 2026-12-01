@@ -41,7 +41,17 @@ async def get_task_status_impl(
     try:
         # 状态以持久化的 task_status 表为唯一真相源（重启不丢、覆盖全流程）
         task_info = cache_manager.get_task_by_id(task_id)
-        if not task_info:
+        # C3 长轮询：非终态时挂起至终态或超时；循环期间不写审计（一次请求一行）。
+        if wait is not None:
+            deadline = time.monotonic() + wait
+            while task_info is not None and task_info.get("status") not in TERMINAL_STATUSES:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                await asyncio.sleep(min(TASK_WAIT_POLL_INTERVAL_SECONDS, remaining))
+                task_info = cache_manager.get_task_by_id(task_id)
+
+        if task_info is None:
             processing_time_ms = int(
                 (datetime.datetime.now() - start_time).total_seconds() * 1000
             )
@@ -59,18 +69,6 @@ async def get_task_status_impl(
             raise ApiError(404, "task_id_not_found", task_id=task_id)
 
         status = task_info.get("status") or TaskStatus.QUEUED
-
-        # C3 长轮询：非终态时挂起至终态或超时；循环期间不写审计（一次请求一行）。
-        if wait is not None:
-            deadline = time.monotonic() + wait
-            while status not in TERMINAL_STATUSES:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
-                await asyncio.sleep(min(TASK_WAIT_POLL_INTERVAL_SECONDS, remaining))
-                task_info = cache_manager.get_task_by_id(task_id)
-                status = task_info.get("status") or TaskStatus.QUEUED
-
         code = http_code_for_status(status)
 
         # progress is already dict|None from CacheManager.get_task_by_id
