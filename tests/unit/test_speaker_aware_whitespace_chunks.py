@@ -23,7 +23,7 @@ def test_process_skips_whitespace_only_calibration_chunks(has_body):
         ),
         llm_client=client,
         key_info_extractor=Mock(extract=Mock(return_value=KeyInfo([], [], [], [], [], [], []))),
-        speaker_inferencer=Mock(),
+        speaker_inferencer=Mock(infer=Mock(return_value={"mapping": {}, "meta": {}})),
         quality_validator=None,
     )
     result = processor.process(
