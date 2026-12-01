@@ -61,9 +61,7 @@ class TestDialogSegmenterChunkCap:
             total = sum(len(dialog.get("text", "")) for dialog in chunk)
             assert total <= segmenter.max_chunk_length
         fragments = [dialog for chunk in chunks for dialog in chunk]
-        assert "".join(dialog["text"] for dialog in fragments).replace(
-            " ", ""
-        ) == text.replace(" ", "")
+        assert "".join(dialog["text"] for dialog in fragments) == text
 
     def test_single_sentence_longer_than_cap_is_hard_split(self):
         text = "字" * 3200
@@ -145,8 +143,7 @@ class TestDialogSegmenterChunkCap:
 #
 # Scope lock (see design note #156): only the oversized-dialog path splits, and
 # ASCII "." stays out of the sentence set on purpose. Tests below pin the split
-# shape, verbatim conservation of the direct split, and the pre-existing
-# whitespace-tail contract (a whitespace-only fragment is still filtered out).
+# shape and verbatim conservation of the split, including whitespace-only fragments.
 # ---------------------------------------------------------------------------
 
 _ASCII_SENTENCES = (
@@ -240,11 +237,22 @@ class TestDialogSegmenterAsciiSentenceEnd:
 
         assert "".join(segmenter._split_by_sentences(text)) == text
 
-    def test_whitespace_only_tail_fragment_is_still_filtered(self):
-        """Pre-existing contract: whitespace-only fragments never become sentences."""
-        segmenter = _make_segmenter()
+    @pytest.mark.parametrize(
+        ("text", "cap"),
+        [
+            pytest.param("  Hi! \tGo?\n", 8, id="boundary-whitespace"),
+            pytest.param("a" * 1000 + "! " + "b" * 700 + "!", 1500, id="sentence-space"),
+            pytest.param("a" * 1500 + "!   ", 1500, id="oversized-sentence-tail"),
+            pytest.param("Ready to roll!   \n", 14, id="whitespace-only-tail"),
+            pytest.param(" \t\n" * 7, 8, id="all-whitespace"),
+        ],
+    )
+    def test_long_dialog_split_preserves_every_character(self, text, cap):
+        chunks = _chunks_for(_make_segmenter(cap), text)
+        pieces = ["".join(dialog["text"] for dialog in chunk) for chunk in chunks]
 
-        assert segmenter._split_by_sentences("Ready to roll!   \n") == ["Ready to roll!"]
+        assert "".join(pieces) == text
+        assert all(0 < len(piece) <= cap for piece in pieces)
 
     def test_ascii_period_only_text_is_not_sentence_split(self):
         """Non-goal: "." is not a sentence end in this segmenter (#146 stays open)."""
@@ -259,15 +267,8 @@ class TestDialogSegmenterAsciiSentenceEnd:
         segmenter = factory(200)
         text = _long_ascii_dialog_text()
 
-        fragments = segmenter._split_long_dialog(
-            {
-                "id": "7",
-                "speaker_id": "A",
-                "text": text,
-                "start_time": "00:00:00",
-                "end_time": "00:10:00",
-            }
-        )
+        chunks = _chunks_for(segmenter, text)
+        fragments = [dialog for chunk in chunks for dialog in chunk]
 
         assert len(fragments) == 10
         assert all(len(fragment["text"]) <= segmenter.max_chunk_length for fragment in fragments)
@@ -281,13 +282,11 @@ class TestDialogSegmenterAsciiSentenceEnd:
             "Is the recording still running?"
         )
         assert fragments[-1]["text"] == (
-            "Please confirm the microphone level! "
+            " Please confirm the microphone level! "
             "Did the calibration finish in time? "
             "Great, we can start the export!"
         )
-        assert "".join(fragment["text"] for fragment in fragments).replace(
-            " ", ""
-        ) == text.replace(" ", "")
+        assert "".join(fragment["text"] for fragment in fragments) == text
 
     @pytest.mark.parametrize("factory", [_make_segmenter, _plain_style_segmenter])
     def test_full_ascii_dialog_chunking_stays_within_cap(self, factory):
@@ -305,9 +304,7 @@ class TestDialogSegmenterAsciiSentenceEnd:
         )
         assert all(dialog["text"].endswith(("!", "?")) for dialog in fragments)
         assert all(dialog["text"] not in _BARE_MARKS for dialog in fragments)
-        assert "".join(dialog["text"] for dialog in fragments).replace(
-            " ", ""
-        ) == text.replace(" ", "")
+        assert "".join(dialog["text"] for dialog in fragments) == text
 
     @pytest.mark.parametrize("factory", [_make_segmenter, _plain_style_segmenter])
     def test_full_ascii_dialog_keeps_identity_and_timeline(self, factory):
@@ -343,9 +340,7 @@ class TestDialogSegmenterAsciiSentenceEnd:
         assert all(len(dialog["text"]) <= segmenter.max_chunk_length for dialog in fragments)
         assert all(dialog["text"].endswith(("!", "?", "。")) for dialog in fragments)
         assert all(dialog["text"] not in _BARE_MARKS for dialog in fragments)
-        assert "".join(dialog["text"] for dialog in fragments).replace(
-            " ", ""
-        ) == text.replace(" ", "")
+        assert "".join(dialog["text"] for dialog in fragments) == text
 
 
 @pytest.mark.parametrize("max_chunk_length", [1500])

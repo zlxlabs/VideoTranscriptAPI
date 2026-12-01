@@ -135,16 +135,16 @@ class DialogSegmenter:
             if len(current_text + sentence) > self.max_chunk_length and current_text:
                 # 创建子对话
                 sub_dialog = dialog.copy()
-                sub_dialog["text"] = current_text.strip()
+                sub_dialog["text"] = current_text
                 sub_dialogs.append(sub_dialog)
                 current_text = sentence
             else:
                 current_text += sentence
 
-        # 处理剩余文本
-        if current_text.strip():
+        # 保留所有字符，使子对话直接拼接等于原文。
+        if current_text:
             sub_dialog = dialog.copy()
-            sub_dialog["text"] = current_text.strip()
+            sub_dialog["text"] = current_text
             sub_dialogs.append(sub_dialog)
 
         # 兜底（issue #142）：句末切分对「无句末标点」的长文本（整篇英文独白最常见）
@@ -354,7 +354,7 @@ class DialogSegmenter:
             sentence = sentences[i]
             if i + 1 < len(sentences):
                 sentence += sentences[i + 1]
-            if sentence.strip():
+            if sentence:
                 result.append(sentence)
 
         return result
