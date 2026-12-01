@@ -11,6 +11,7 @@ All console output must be English only (no emoji, no Chinese).
 from __future__ import annotations
 
 import re
+from random import Random
 from unittest.mock import Mock
 
 import pytest
@@ -148,6 +149,78 @@ class TestDialogSegmenterChunkCap:
                 zip(ticks, ticks[1:])
             )
             assert all(d["duration"] > 0 for d in fragments)
+
+    @pytest.mark.parametrize(
+        ("start", "end", "expected"),
+        [
+            (68.04, "00:01:08.08", ["00:01:08.04", "00:01:08.06", "00:01:08.08"]),
+            (0.5, "00:00:02", ["00:00:00", "00:00:01", "00:00:02"]),
+            (1.5, "00:00:03", ["00:00:01", "00:00:02", "00:00:03"]),
+            (0.15, "00:00:00.5", ["00:00:00.2", "00:00:00.3", "00:00:00.5"]),
+        ],
+        ids=["mixed-format", "half-second", "odd-half-second", "half-decimal"],
+    )
+    def test_split_timeline_uses_legacy_endpoint_rounding(self, start, end, expected):
+        text = "hi!yo?"
+        chunks = _make_segmenter(3).segment([{"text": text, "start_time": start, "end_time": end}])
+        parts = [d for chunk in chunks for d in chunk]
+        assert [d["text"] for d in parts] == ["hi!", "yo?"]
+        assert [(d["start_time"], d["end_time"]) for d in parts] == list(
+            zip(expected, expected[1:])
+        )
+        assert all(d["duration"] > 0 for d in parts)
+
+    @pytest.mark.parametrize("start", ["00:00:00", "00:00:00.0"], ids=["integer", "decimal"])
+    def test_split_timeline_retains_text_when_legacy_timestamp_overflows(self, start):
+        text = "ab!cd?"
+        chunks = _make_segmenter(3).segment([
+            {"text": text, "start_time": start, "end_time": 1e308},
+        ])
+        parts = [d for chunk in chunks for d in chunk]
+        assert [d["text"] for d in parts] == ["ab!", "cd?"]
+        assert all(d["start_time"] is d["end_time"] is d["duration"] is None for d in parts)
+
+    @pytest.mark.parametrize("places", range(4))
+    def test_split_timeline_tick_capacity_property(self, places):
+        rng = Random(366375 + places)
+        segmenter = _make_segmenter(10)
+        scale = 10**places
+
+        def clock(units):
+            seconds, fraction = divmod(units, scale)
+            suffix = f".{fraction:0{places}d}" if places else ""
+            return f"00:00:{seconds:02d}{suffix}"
+
+        for span_offset in (-1, 0, 1):
+            for sample in range(32):
+                n = rng.randint(2, 8)
+                text = "".join(
+                    "".join(rng.choices("abc \t", k=rng.randint(5, 9))) + "!"
+                    for _ in range(n)
+                )
+                # Alternate aligned starts and starts between two clock ticks.
+                start = (rng.randrange(1, 30) + (0.75 if sample % 2 else 0)) / scale
+                start_units = round(start * scale) if places else int(start)
+                end = clock(start_units + n + span_offset)
+                chunks = segmenter.segment([
+                    {"text": text, "start_time": start, "end_time": end},
+                ])
+                parts = [d for chunk in chunks for d in chunk]
+                assert len(parts) == n
+                assert "".join(d["text"] for d in parts) == text
+                assert all(sum(len(d["text"]) for d in chunk) <= 10 for chunk in chunks)
+                if span_offset < 0:
+                    assert all(
+                        d["start_time"] is d["end_time"] is d["duration"] is None
+                        for d in parts
+                    )
+                else:
+                    assert parts[0]["start_time"] == clock(start_units)
+                    assert parts[-1]["end_time"] == end
+                    assert all(
+                        d["duration"] > 0 and d["start_time"] < d["end_time"] for d in parts
+                    )
+                    assert all(a["end_time"] == b["start_time"] for a, b in zip(parts, parts[1:]))
 
     def test_invalid_times_still_degrade_to_none(self):
         text = "字" * 3200

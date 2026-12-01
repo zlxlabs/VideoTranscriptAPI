@@ -5,9 +5,11 @@
 
 import math
 import re
-from typing import Any, Dict, List, Optional, Tuple
+from fractions import Fraction
+from sys import float_info
+from typing import Any, Dict, List, Optional
 
-from ...transcriber.segments import interpolate_segment_times, parse_time_to_seconds
+from ...transcriber.segments import parse_time_to_seconds
 from ...utils.logging import setup_logger
 # 长度兜底的唯一实现（issue #142）：上限不可放弃这条不变式只靠一份代码成立
 from ...utils.text_split import split_oversized_text
@@ -200,74 +202,56 @@ class DialogSegmenter:
         end_raw = dialog.get("end_time")
         start_seconds = parse_time_to_seconds(start_raw)
         end_seconds = parse_time_to_seconds(end_raw)
-        time_pairs = interpolate_segment_times(
-            start_seconds,
-            end_seconds,
-            [sub_dialog.get("text", "") for sub_dialog in sub_dialogs],
-        )
-
-        # Format each shared boundary once with a single template so adjacent
-        # fragment end/start strings stay identical by construction.
-        formatted_pairs: List[Tuple[Optional[str], Optional[str]]] = []
         template = self._pick_dialog_timestamp_template(start_raw, end_raw)
         places = self._timestamp_template_decimal_places(template)
+        scale = 10**places if places is not None else 1
+        count = len(sub_dialogs)
+        ticks: List[int] = []
         if (
             places is not None
             and start_seconds is not None
             and end_seconds is not None
             and start_seconds < end_seconds
+            and scale <= float_info.max
         ):
-            scale = 10**places
-            previous = round(start_seconds * scale)
-            last = round(end_seconds * scale)
-            if last - previous >= len(time_pairs):
-                boundaries = [start_seconds]
-                for i, (_, boundary) in enumerate(time_pairs[:-1], start=1):
-                    units = round(boundary * scale) if places else int(boundary)
-                    # Reserve one clock tick per remaining fragment before clamping.
-                    previous = min(max(units, previous + 1), last - (len(time_pairs) - i))
-                    boundaries.append(previous / scale)
-                boundaries.append(end_seconds)
-                formatted_boundaries = [
-                    self._format_dialog_timestamp(boundary, template)
-                    for boundary in boundaries
-                ]
-                formatted_pairs = list(zip(formatted_boundaries, formatted_boundaries[1:]))
+            scaled_start = start_seconds * scale
+            scaled_end = end_seconds * scale
+            if math.isfinite(scaled_start) and math.isfinite(scaled_end):
+                quantize = round if places else int
+                first, last = quantize(scaled_start), quantize(scaled_end)
+                span = last - first
+                weights = [len(part.get("text", "")) for part in sub_dialogs]
+                total_weight = sum(weights)
+                if not total_weight:
+                    weights, total_weight = [1] * count, count
+                # Preserve the old unsupported range without multiplying floats.
+                max_prefix = total_weight - weights[-1]
+                if span >= count and span * max_prefix <= int(float_info.max) * scale:
+                    ticks.append(first)
+                    prefix = 0
+                    for i, weight in enumerate(weights[:-1], start=1):
+                        prefix += weight
+                        target = first + span * prefix // total_weight
+                        ticks.append(min(max(target, ticks[-1] + 1), last - (count - i)))
+                    ticks.append(last)
 
-        can_estimate = len(formatted_pairs) == len(sub_dialogs)
-        if can_estimate:
-            formatted_seconds: List[Tuple[Optional[float], Optional[float]]] = [
-                (
-                    parse_time_to_seconds(start_time),
-                    parse_time_to_seconds(end_time),
-                )
-                for start_time, end_time in formatted_pairs
-            ]
-            can_estimate = (
-                formatted_seconds[0][0] == start_seconds
-                and formatted_seconds[-1][1] == end_seconds
-                and all(
-                    start_time is not None and end_time is not None and end_time > start_time
-                    for start_time, end_time in formatted_seconds
-                )
-            )
-
+        # Pass exact seconds to the existing clock formatter, never float ticks.
+        boundaries = [
+            self._format_dialog_timestamp(Fraction(tick, scale), template) for tick in ticks
+        ]
         for index, sub_dialog in enumerate(sub_dialogs):
             sub_dialog["time_estimated"] = True
-            if not can_estimate:
+            if not ticks:
                 sub_dialog["start_time"] = None
                 sub_dialog["end_time"] = None
                 sub_dialog["duration"] = None
                 continue
 
-            start_time, end_time = formatted_pairs[index]
-            start_value = parse_time_to_seconds(start_time)
-            end_value = parse_time_to_seconds(end_time)
-            sub_dialog["start_time"] = start_time
-            sub_dialog["end_time"] = end_time
-            sub_dialog["duration"] = end_value - start_value
+            sub_dialog["start_time"] = boundaries[index]
+            sub_dialog["end_time"] = boundaries[index + 1]
+            sub_dialog["duration"] = (ticks[index + 1] - ticks[index]) / scale
 
-        if can_estimate:
+        if ticks:
             logger.warning(
                 "Estimated dialog timestamps after splitting segment: "
                 f"span_seconds={end_seconds - start_seconds:.2f} "
@@ -311,7 +295,7 @@ class DialogSegmenter:
 
     @staticmethod
     def _format_dialog_timestamp(
-        seconds: Optional[float], template: Any
+        seconds: Optional[float | Fraction], template: Any
     ) -> Optional[str]:
         """Format an interpolated timestamp without changing the source field type."""
         if seconds is None or not math.isfinite(seconds) or not isinstance(template, str):
