@@ -34,6 +34,7 @@ from video_transcript_api.utils.llm_status import (
     NotesStatus,
     SummaryStatus,
 )
+from video_transcript_api.utils.logging.logger import load_config
 
 _LONG_ZH = "这是一段足够长的中文内容，用来满足总结下限并模拟完整模型输出。" * 10
 _INPUT_ZH = "原文字幕内容填充。" * 70
@@ -493,7 +494,7 @@ def test_length_plus_message_refusal_raises_once(llm_http_default_retries):
     assert len(captured) == 1
 
 
-def _zh_chapters_processor():
+def _chapters_processor():
     client = Mock()
     processor = ChaptersProcessor(
         client,
@@ -516,8 +517,36 @@ def _zh_segments():
     ]
 
 
+@pytest.mark.parametrize(
+    ("title", "status"),
+    [
+        pytest.param("2026", ChaptersStatus.GENERATED, id="no-signal"),
+        pytest.param("本章介绍项目的实施方案。", ChaptersStatus.FAILED, id="chinese"),
+    ],
+)
+def test_chapters_processor_english_checks_title_language(monkeypatch, title, status):
+    monkeypatch.setitem(load_config(), "language", "en")
+    processor, client = _chapters_processor()
+    client.call.return_value = Mock(structured_output={"chapters": [
+        {"title": "Project goals", "gist": "This chapter explains the goals.", "start_seg": 0},
+        {"title": title, "gist": "This chapter explains the implementation.", "start_seg": 1},
+    ]})
+    result = processor.process([
+        {"text": "Transcript segment one.", "start_time": 0, "end_time": 120},
+        {"text": "Transcript segment two.", "start_time": 120, "end_time": 240},
+    ], title="Video")
+    assert result.status is status
+    if status is ChaptersStatus.GENERATED:
+        assert result.chapters[1].title == title
+    else:
+        assert (
+            f"{CHAPTERS_LANGUAGE_MISMATCH}: expected=en detected=zh chapter=1 field=title"
+            in result.error
+        )
+
+
 def test_chapters_processor_zh_mixed_fails():
-    processor, client = _zh_chapters_processor()
+    processor, client = _chapters_processor()
     client.call.return_value = Mock(structured_output={"chapters": [
         {"title": "FastAPI 缓存", "gist": "本章介绍 FastAPI 请求处理链路。", "start_seg": 0},
         {
@@ -532,7 +561,7 @@ def test_chapters_processor_zh_mixed_fails():
 
 
 def test_chapters_processor_zh_fastapi_cache_title_passes():
-    processor, client = _zh_chapters_processor()
+    processor, client = _chapters_processor()
     client.call.return_value = Mock(structured_output={"chapters": [
         {"title": "FastAPI 缓存", "gist": "本章介绍 FastAPI 请求处理链路。", "start_seg": 0},
         {"title": "部署与观测", "gist": "说明生产环境的日志、指标与告警配置。", "start_seg": 1},
@@ -543,7 +572,7 @@ def test_chapters_processor_zh_fastapi_cache_title_passes():
 
 
 def test_chapters_processor_zh_gist_only_mismatch_fails():
-    processor, client = _zh_chapters_processor()
+    processor, client = _chapters_processor()
     client.call.return_value = Mock(structured_output={"chapters": [
         {
             "title": "项目背景",

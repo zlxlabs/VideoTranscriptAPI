@@ -106,8 +106,8 @@ class PlainTextProcessor:
                 },
             }
 
-        # 步骤0: 检测语言
-        detected_language = detect_language(text)
+        # Preserve the Chinese calibration prompt when the sample has no signal.
+        detected_language = detect_language(text) or "zh"
         logger.info(f"Detected language: {detected_language}")
 
         # 步骤1: 提取关键信息

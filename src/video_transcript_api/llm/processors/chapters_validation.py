@@ -21,10 +21,9 @@ def _contains_cjk(text: str) -> bool:
 
 
 def _field_matches_expected_language(
-    text: str, expected_language: str, *, field: str
+    text: str, detected: str, expected_language: str, *, field: str
 ) -> bool:
     """Match one title/gist; only short zh titles may embed Latin proper nouns."""
-    detected = detect_language(text)
     if detected == expected_language:
         return True
     # "FastAPI 缓存" falls below the detector CJK-ratio threshold.
@@ -174,11 +173,17 @@ def _validate_and_normalize_start_segs(
         for idx, chapter in enumerate(deduped):
             for field in ("title", "gist"):
                 text = chapter[field]
+                detected_language = detect_language(text)
+                if detected_language is None:
+                    logger.debug(
+                        f"[CHAPTERS] CHAPTERS-LANGUAGE-NO-SIGNAL: "
+                        f"skipping check chapter={idx} field={field}"
+                    )
+                    continue
                 if _field_matches_expected_language(
-                    text, expected_language, field=field
+                    text, detected_language, expected_language, field=field
                 ):
                     continue
-                detected_language = detect_language(text)
                 error = (
                     f"{CHAPTERS_LANGUAGE_MISMATCH}: "
                     f"expected={expected_language} detected={detected_language} "

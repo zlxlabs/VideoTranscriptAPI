@@ -308,7 +308,7 @@ class SummaryProcessor:
             )
             return SummaryResult(text=None, status=SummaryStatus.FAILED)
         expected_language = "en" if get_language() == "en" else "zh"
-        detected_language = detect_language(text)
+        detected_language = detect_language(text) or "zh"
         if detected_language != expected_language:
             logger.error(
                 "SUMMARY-LANGUAGE-MISMATCH: "

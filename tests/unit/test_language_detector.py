@@ -34,17 +34,9 @@ class TestDetectLanguage:
         )
         assert detect_language(text) == "en"
 
-    def test_empty_string(self):
-        """Empty string should default to 'zh'."""
-        assert detect_language("") == "zh"
-
-    def test_whitespace_only(self):
-        """Whitespace-only string should default to 'zh'."""
-        assert detect_language("   \n\t  ") == "zh"
-
-    def test_numbers_and_symbols_only(self):
-        """Text with only numbers/symbols should default to 'zh'."""
-        assert detect_language("12345 !@#$% 67890") == "zh"
+    @pytest.mark.parametrize("text", ["", "   \n\t  ", "2026", "---", "12345 !@#$% 67890"])
+    def test_no_language_signal(self, text):
+        assert detect_language(text) is None
 
     def test_long_english_text(self):
         """Long English text should be detected as 'en'."""

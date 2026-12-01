@@ -145,9 +145,9 @@ class SpeakerAwareProcessor:
             f"total length: {total_length}, skip_calibration={skip_calibration}"
         )
 
-        # 步骤0: 检测语言
+        # Preserve the Chinese calibration prompt when the sample has no signal.
         dialog_text_sample = " ".join(d.get("text", "") for d in base_dialogs[:50])
-        detected_language = detect_language(dialog_text_sample)
+        detected_language = detect_language(dialog_text_sample) or "zh"
         logger.info(f"Detected language: {detected_language}")
 
         # Only calibration and speaker-name inference need key info.

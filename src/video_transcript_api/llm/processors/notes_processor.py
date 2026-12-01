@@ -609,7 +609,7 @@ class NotesProcessor:
                 section for section in notes_sections if section is not None
             )
             expected_language = "en" if get_language() == "en" else "zh"
-            detected_language = detect_language(notes_text)
+            detected_language = detect_language(notes_text) or "zh"
             if detected_language != expected_language:
                 error = (
                     "NOTES-LANGUAGE-MISMATCH: "
