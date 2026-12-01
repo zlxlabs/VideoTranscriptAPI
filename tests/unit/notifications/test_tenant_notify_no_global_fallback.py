@@ -12,6 +12,7 @@ route payloads by URL.
 
 import sqlite3
 import threading
+from functools import partial
 
 import pytest
 from wecom_notifier import FeishuNotifier, WeComNotifier
@@ -38,7 +39,7 @@ TENANT_WECHAT = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=tenant-fak
 
 
 @pytest.fixture
-def http_boundary(monkeypatch):
+def http_boundary(monkeypatch, assert_webhook_posts):
     """Real router/channels/queues with a recording HTTP boundary.
 
     Global config declares both group webhooks; the tenant webhooks are
@@ -66,9 +67,9 @@ def http_boundary(monkeypatch):
             return Response({"errcode": 0, "errmsg": "ok"})
         return Response({"code": 0, "msg": "ok"})
 
-    def wait_for(count, timeout=5):
+    def wait_for_any(timeout):
         with condition:
-            return condition.wait_for(lambda: len(records) >= count, timeout=timeout)
+            return condition.wait_for(lambda: bool(records), timeout=timeout)
 
     monkeypatch.setattr(wecom_sender.requests, "post", post)
     monkeypatch.setattr(feishu_sender.requests, "post", post)
@@ -89,7 +90,10 @@ def http_boundary(monkeypatch):
     yield {
         "router": NotificationRouter(),
         "records": records,
-        "wait_for": wait_for,
+        "wait_for_any": wait_for_any,
+        "assert_posts": partial(
+            assert_webhook_posts, condition, records, wecom_notifier, feishu_notifier,
+        ),
         "config": config,
     }
 
@@ -150,7 +154,7 @@ def test_router_tenant_methods_with_empty_webhooks_request_no_global_url(
     for call in TENANT_METHODS:
         result = call(router, {})
         assert result == {}, result
-    assert http_boundary["wait_for"](1, timeout=0.3) is False
+    assert http_boundary["wait_for_any"](timeout=0.3) is False
     assert http_boundary["records"] == []
 
 
@@ -163,8 +167,7 @@ def test_router_tenant_methods_with_declared_feishu_request_only_that_url(
     for call in TENANT_METHODS:
         result = call(router, {"feishu": TENANT_FEISHU})
         assert result == {"feishu": True}, result
-    assert http_boundary["wait_for"](len(TENANT_METHODS))
-    assert set(http_boundary["records"]) == {TENANT_FEISHU}
+    http_boundary["assert_posts"]({TENANT_FEISHU: len(TENANT_METHODS)})
 
 
 def test_router_channels_initialized_without_global_webhooks(monkeypatch):
@@ -192,8 +195,7 @@ def test_user_feishu_target_reaches_http_boundary_without_global_feishu_config(
     result = router.send_rich("## body", webhooks={"feishu": TENANT_FEISHU})
 
     assert result == {"feishu": True}
-    assert http_boundary["wait_for"](1)
-    assert http_boundary["records"] == [TENANT_FEISHU]
+    http_boundary["assert_posts"]({TENANT_FEISHU: 1})
 
 
 # ---------------------------------------------------------------------------
@@ -210,7 +212,7 @@ def test_zero_target_terminal_notice_is_processed_once_across_replay_and_restart
         cm, router=http_boundary["router"],
     ) == 0
     assert cm.is_terminal_notification_pending(task_id) is False
-    assert http_boundary["wait_for"](1, timeout=0.3) is False
+    assert http_boundary["wait_for_any"](timeout=0.3) is False
 
     # More replay rounds and a simulated restart (fresh router) stay silent:
     # the row is gone from the eligible list, so no retry loop spins.
@@ -288,11 +290,7 @@ def test_asr_monitor_alert_requests_global_webhook_url(http_boundary, monkeypatc
     for _ in range(3):
         monitor._handle_check_result("CapsWriter", "ws://localhost:10001", False)
 
-    assert http_boundary["wait_for"](2)
-    assert GLOBAL_WECHAT in http_boundary["records"]
-    assert GLOBAL_FEISHU in http_boundary["records"]
-    assert TENANT_WECHAT not in http_boundary["records"]
-    assert TENANT_FEISHU not in http_boundary["records"]
+    http_boundary["assert_posts"]({GLOBAL_WECHAT: 1, GLOBAL_FEISHU: 1})
 
 
 # ---------------------------------------------------------------------------
@@ -319,8 +317,8 @@ def test_replay_ignores_later_user_configuration_changes(
     assert deliver_pending_terminal_notifications(
         cm, router=http_boundary["router"],
     ) == 1
-    assert http_boundary["wait_for"](2)
-    assert set(http_boundary["records"]) == {TENANT_FEISHU}
+    # Success sends the full status and a separate share receipt.
+    http_boundary["assert_posts"]({TENANT_FEISHU: 2})
     assert cm.is_terminal_notification_pending(task_id) is False
 
 
@@ -361,7 +359,8 @@ def test_legacy_user_replay_keeps_global_webhook_targets(
             cm, router=http_boundary["router"],
         )
 
-    deliver()
-    assert http_boundary["wait_for"](2)
-    assert set(http_boundary["records"]) == {GLOBAL_WECHAT, GLOBAL_FEISHU}
+    assert deliver() == 1
+    assert deliver() == 0
+    # Full status and short receipt are two distinct sends on each channel.
+    http_boundary["assert_posts"]({GLOBAL_WECHAT: 2, GLOBAL_FEISHU: 2})
     assert cm.is_terminal_notification_pending(task_id) is False
