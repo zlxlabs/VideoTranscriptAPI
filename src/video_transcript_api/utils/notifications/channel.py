@@ -12,6 +12,7 @@ from typing import Optional, Protocol, runtime_checkable
 from wecom_notifier import FeishuNotifier
 
 from ..logging import setup_logger, load_config
+from .wechat import WechatNotifier
 
 logger = setup_logger("notification_channel")
 
@@ -352,7 +353,6 @@ class WeComChannel:
     """WeChat Work notification channel — wraps existing WechatNotifier."""
 
     def __init__(self, webhook: str = None):
-        from .wechat import WechatNotifier
         self._notifier = WechatNotifier(webhook)
 
     @property
@@ -372,7 +372,6 @@ class WeComChannel:
         """Notifier bound to the declared tenant webhook (shared instance when
         it equals the global one, a fresh wrapper otherwise)."""
         if webhook and webhook != self._notifier.webhook:
-            from .wechat import WechatNotifier
             return WechatNotifier(webhook)
         return self._notifier
 
