@@ -1,0 +1,234 @@
+"""响应模型、URL/元数据归一化与鉴权入口（自 ``transcription.py`` 拆出）。
+
+职责边界：
+
+* :class:`TranscribeResponse` —— 转录类 API 的统一响应模型；
+* :func:`extract_filename_from_url` / :func:`generate_media_id_from_url` ——
+  URL 到文件名 / media_id 的确定性派生；
+* :func:`merge_metadata` / :func:`finalize_presentation_metadata` —— 元数据合并
+  与写边界处的展示字段定稿；
+* :func:`verify_token` —— 多用户 Bearer 令牌鉴权入口。
+
+门面访问约定：``logger`` 与 ``user_manager`` 是 ``transcription`` 门面上被测试
+monkeypatch 的属性，本模块一律在**函数体内**通过
+``from . import transcription as _facade`` 动态读取。
+"""
+
+import os
+from typing import Any, Dict, Optional
+
+from fastapi import Header, Request
+from pydantic import BaseModel, Field
+
+from ..context import ApiError
+
+
+class TranscribeResponse(BaseModel):
+    """转录响应数据模型"""
+
+    code: int = Field(200, description="状态码")
+    message: str = Field("success", description="状态信息")
+    data: Optional[Dict[str, Any]] = Field(None, description="响应数据")
+
+
+def extract_filename_from_url(url: str) -> str:
+    """
+    从URL中提取文件名
+
+    参数:
+        url: URL地址
+
+    返回:
+        str: 提取的文件名，如果无法提取则返回空字符串
+    """
+    try:
+        from urllib.parse import urlparse, unquote
+        parsed_url = urlparse(url)
+        path = unquote(parsed_url.path)
+        filename = os.path.basename(path)
+        # 移除扩展名
+        if filename:
+            return os.path.splitext(filename)[0]
+        return ""
+    except Exception:
+        return ""
+
+
+def generate_media_id_from_url(url: str) -> str:
+    """
+    从URL生成唯一的media_id
+
+    参数:
+        url: URL地址
+
+    返回:
+        str: 16位哈希字符串
+    """
+    import hashlib
+    return hashlib.md5(url.encode()).hexdigest()[:16]
+
+
+def merge_metadata(parsed_metadata: Optional[dict], metadata_override: Optional[dict], url: str) -> dict:
+    """
+    合并解析的元数据和用户提供的元数据覆盖
+
+    参数:
+        parsed_metadata: 从url解析的元数据（可能为None）
+        metadata_override: 用户提供的元数据覆盖（可能为None）
+        url: 平台链接（用于生成默认值）
+
+    返回:
+        dict: 合并后的完整元数据
+    """
+    from . import transcription as _facade
+
+    logger = _facade.logger
+
+    # 步骤1：元数据合并
+    if parsed_metadata is not None:
+        # 解析成功：metadata_override 作为补充
+        # 注意：过滤掉 metadata_override 中的 None 值和空字符串，避免覆盖解析出的有效值
+        filtered_override = {
+            k: v
+            for k, v in (metadata_override or {}).items()
+            if v is not None and (not isinstance(v, str) or v.strip())
+        }
+        final_metadata = {**parsed_metadata, **filtered_override}
+        logger.info("元数据解析成功，使用 metadata_override 作为补充")
+
+        # 字段名标准化：将 video_title 映射为 title（如果存在）
+        if 'video_title' in final_metadata and 'title' not in final_metadata:
+            final_metadata['title'] = final_metadata['video_title']
+            logger.debug("已将 video_title 映射为 title")
+    else:
+        # 解析失败或未提供：metadata_override 作为覆盖
+        final_metadata = metadata_override or {}
+        logger.info("元数据解析失败或未提供，使用 metadata_override 作为覆盖")
+
+    # 步骤2：填充默认值（如果仍然缺失或为空）
+    # 注意：不能用 setdefault，因为它不会覆盖空字符串或 None
+    if not (final_metadata.get('title') or '').strip():
+        final_metadata['title'] = extract_filename_from_url(url) or "Untitled"
+    final_metadata.setdefault('description', "")
+    if not (final_metadata.get('author') or '').strip():
+        final_metadata['author'] = "Unknown"
+    final_metadata.setdefault('platform', 'generic')
+    if not final_metadata.get('video_id'):
+        final_metadata['video_id'] = generate_media_id_from_url(url)
+
+    logger.info(
+        f"最终元数据: platform={final_metadata['platform']}, "
+        f"video_id={final_metadata['video_id']}, "
+        f"title={final_metadata['title'][:50]}, "
+        f"author={final_metadata['author']}"
+    )
+
+    return final_metadata
+
+
+def finalize_presentation_metadata(
+    *,
+    downloader: Optional[Any],
+    url: str,
+    metadata_override: Optional[dict],
+    title: str,
+    author: str,
+    description: str,
+) -> tuple[str, str, str]:
+    """Persist-boundary resolver for presentation fields.
+
+    1. Apply non-empty metadata_override fields.
+    2. If title or author still blank and downloader is not None, try
+       downloader.get_metadata(url) and fill blanks only.
+    3. If title still blank: extract_filename_from_url(url) or "Untitled".
+    4. If author still blank: "Unknown".
+    get_metadata exceptions are logged and swallowed.
+
+    Args:
+        downloader: Downloader instance for metadata retry, or None to skip.
+        url: Platform URL passed to get_metadata on retry.
+        metadata_override: User-provided metadata overrides.
+        title: Current presentation title candidate.
+        author: Current presentation author candidate.
+        description: Current presentation description candidate.
+
+    Returns:
+        Tuple of finalized (title, author, description).
+    """
+    from . import transcription as _facade
+
+    logger = _facade.logger
+
+    def _accepted_str(value: Any) -> str:
+        if isinstance(value, str):
+            stripped = value.strip()
+            if stripped:
+                return stripped
+        return ""
+
+    resolved_title = _accepted_str(title)
+    resolved_author = _accepted_str(author)
+    resolved_description = _accepted_str(description)
+
+    if metadata_override:
+        override_title = _accepted_str(metadata_override.get("title")) or _accepted_str(
+            metadata_override.get("video_title")
+        )
+        if override_title:
+            resolved_title = override_title
+        override_author = _accepted_str(metadata_override.get("author"))
+        if override_author:
+            resolved_author = override_author
+        if "description" in metadata_override:
+            resolved_description = _accepted_str(metadata_override.get("description"))
+
+    needs_retry = not resolved_title or not resolved_author
+    if needs_retry and downloader is not None:
+        try:
+            metadata_obj = downloader.get_metadata(url)
+            if not resolved_title:
+                resolved_title = _accepted_str(metadata_obj.title)
+            if not resolved_author:
+                resolved_author = _accepted_str(metadata_obj.author)
+            if not resolved_description:
+                resolved_description = _accepted_str(metadata_obj.description)
+        except Exception as exc:
+            logger.warning(f"[presentation metadata] get_metadata retry failed: {exc}")
+
+    if not resolved_title:
+        resolved_title = extract_filename_from_url(url) or "Untitled"
+    if not resolved_author:
+        resolved_author = "Unknown"
+
+    return resolved_title, resolved_author, resolved_description
+
+
+async def verify_token(authorization: str = Header(None), request: Request = None):
+    """
+    验证API令牌（支持多用户）
+    """
+    from . import transcription as _facade
+
+    logger = _facade.logger
+    user_manager = _facade.user_manager
+
+    if not authorization:
+        logger.warning("请求未提供Authorization头")
+        raise ApiError(401, "authorization_token_missing")
+
+    token_parts = authorization.split()
+    if len(token_parts) != 2 or token_parts[0].lower() != "bearer":
+        logger.warning("授权令牌格式错误")
+        raise ApiError(401, "authorization_token_malformed")
+
+    token = token_parts[1]
+    user_info = user_manager.validate_token(token)
+    if not user_info:
+        logger.warning("Authorization token rejected")
+        raise ApiError(401, "authorization_token_invalid")
+
+    logger.debug(f"用户认证成功: {user_info.get('user_id')}")
+    if request:
+        request.state.user_info = user_info
+    return user_info
+
