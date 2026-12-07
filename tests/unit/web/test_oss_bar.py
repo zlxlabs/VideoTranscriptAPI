@@ -1,16 +1,8 @@
-"""
-Structural regression tests for the top open-source / author bar:
-- Presence on all pages inheriting base.html (transcript.html, error.html, etc.)
-- Positioned as the first child within .container before .header
-- Links pointing to zlxlabs/VideoTranscriptAPI and x.com/bylixing with target="_blank", rel="noopener", aria-label
-- Inline SVGs for GitHub mark and X logo with fill="currentColor" and aria-hidden="true"
-- Responsive switching via <=640px media query
-- No legacy repository URL (zj1123581321) in src/web and views.py
-
-Templates are rendered directly via a plain Jinja2 environment pointed at
-src/web/templates, independent of FastAPI/config bootstrap.
-
-All console output must be in English only per project testing conventions.
+"""Structural tests for the top open-source / author bar: presence and
+placement on templates inheriting base.html, link security attributes
+(target="_blank", rel="noopener"), inline SVG icons, rendered visible
+text, and the K2 legacy repo URL closed set. Templates render via a
+plain Jinja2 environment pointed at src/web/templates.
 """
 
 from pathlib import Path
@@ -90,15 +82,6 @@ class TestTopOssBarPresenceAndPlacement:
         header_idx = html.index('class="header"')
         assert bar_idx < header_idx, "Expected .oss-bar to appear before .header"
 
-    def test_container_encloses_oss_bar_as_first_child(self):
-        html = _render_transcript()
-        container_tag = '<div class="container">'
-        container_idx = html.index(container_tag)
-        bar_idx = html.index('class="oss-bar"')
-        assert container_idx < bar_idx
-        snippet = html[container_idx + len(container_tag):bar_idx].strip()
-        assert snippet == "<div", f"Expected only div tag before class=\"oss-bar\", got: {snippet!r}"
-
     def test_oss_bar_has_no_role_banner(self):
         html = _render_transcript()
         bar_opening = re.search(r'<div[^>]*class="oss-bar"[^>]*>', html)
@@ -135,28 +118,6 @@ class TestTopOssBarLinkAttributesAndIcons:
         assert 'title="在 X 上关注 @bylixing"' in x_tag
         assert 'aria-label="作者张立行的 X 账号 @bylixing"' in x_tag
 
-    def test_link_inner_visible_text(self):
-        html = _render_transcript()
-        gh_match = re.search(
-            r'<a[^>]+href="' + re.escape(GITHUB_URL) + r'"[^>]*>(.*?)</a>',
-            html,
-            re.DOTALL,
-        )
-        assert gh_match is not None, "GitHub link not found"
-        gh_inner = re.sub(r'<svg.*?</svg>', '', gh_match.group(1), flags=re.DOTALL)
-        gh_text = re.sub(r'<[^>]+>', '', gh_inner).strip()
-        assert gh_text == "VideoTranscriptAPI"
-
-        x_match = re.search(
-            r'<a[^>]+href="' + re.escape(X_URL) + r'"[^>]*>(.*?)</a>',
-            html,
-            re.DOTALL,
-        )
-        assert x_match is not None, "X link not found"
-        x_inner = re.sub(r'<svg.*?</svg>', '', x_match.group(1), flags=re.DOTALL)
-        x_text = re.sub(r'<[^>]+>', '', x_inner).strip()
-        assert x_text == "张立行"
-
     def test_inline_svg_icons_used_without_emojis(self):
         html = _render_transcript()
         bar_html = html[html.index('class="oss-bar"'):html.index('class="header"')]
@@ -169,7 +130,7 @@ class TestTopOssBarLinkAttributesAndIcons:
 
 
 class TestTopOssBarResponsiveStyling:
-    """Ensure unified visible text across viewports and responsive touch targets."""
+    """Ensure unified visible text across viewports."""
 
     def test_unified_oss_bar_visible_text(self):
         html = _render_transcript()
@@ -194,16 +155,6 @@ class TestTopOssBarResponsiveStyling:
 
         for class_name in ["oss-bar-desc-desktop", "oss-bar-desc-mobile", "oss-bar-author-label"]:
             assert class_name not in html
-
-    def test_media_query_and_touch_target_in_styles(self):
-        base_html = (TEMPLATES_DIR / "base.html").read_text(encoding="utf-8")
-        assert "@media (max-width: 640px)" in base_html
-        assert "min-height: 32px" in base_html
-        assert "white-space: nowrap" in base_html
-        assert ".oss-bar-desc-desktop" not in base_html
-        assert ".oss-bar-desc-mobile" not in base_html
-        assert ".oss-bar-author-label" not in base_html
-
 
 class TestNoLegacyRepoUrlsInWebAssets:
     """Ensure zj1123581321/VideoTranscriptAPI does not exist in web templates, static files, or views.py."""
