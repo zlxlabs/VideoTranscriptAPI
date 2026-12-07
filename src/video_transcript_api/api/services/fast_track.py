@@ -7,11 +7,14 @@ import ``PrioritizedLLMQueue`` 时形成 ``context <-> services`` 循环。
 
 from __future__ import annotations
 
+import functools
 import heapq
 import itertools
 import queue
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
+from ..processing_options import normalize_processing_options
+from ...utils.llm_status import CalibrationStatus
 from ...utils.logging import setup_logger
 
 logger = setup_logger(__name__)
@@ -27,9 +30,12 @@ __all__ = [
     "PRIORITY_NORMAL",
     "PRIORITY_BACKFILL",
     "PrioritizedLLMQueue",
+    "fast_track_enabled",
     "is_fast_track_eligible",
     "build_backfill_llm_task",
     "enqueue_calibration_backfill",
+    "mark_pending_calibration_status",
+    "handle_calibration_backfill",
 ]
 
 
@@ -133,3 +139,130 @@ def enqueue_calibration_backfill(llm_queue: queue.Queue, backfill_task: dict) ->
         )
         return False
     return True
+
+
+def fast_track_enabled(config: Any) -> bool:
+    """快轨总开关的唯读口径：llm.async_calibration_backfill（缺省 False）。"""
+    llm_section = config.get("llm") if isinstance(config, dict) else None
+    return bool((llm_section or {}).get("async_calibration_backfill", False))
+
+
+def mark_pending_calibration_status(result_dict: dict) -> None:
+    """快轨主链路落盘前标记：本轮 calibration_status 置为 PENDING（原地改 stats）。
+
+    快轨轮 skip_calibration=True 时协调器输出 DISABLED；但快轨的语义不是
+    「用户关闭校对」，而是「校对延后到低优先级后台补校对」，落盘诚实状态
+    必须是 pending，否则与 DISABLED（用户主动关闭，根本没尝试）混淆。
+    """
+    result_dict.setdefault("stats", {})["calibration_status"] = (
+        CalibrationStatus.PENDING
+    )
+
+
+def handle_calibration_backfill(
+    llm_task: dict,
+    *,
+    expected_files_loc: Optional[str],
+    llm_coordinator: Any,
+    cache_manager: Any,
+    save_llm_results: Callable[..., Any],
+    prepare_llm_content: Callable[..., Any],
+    build_result_dict: Callable[..., dict],
+    resolve_timeline_segments: Callable[..., Any],
+    publish_inflight_result: Callable[..., Any],
+    publication_guard: Callable[..., Any],
+) -> None:
+    """后台静默补校对执行 helper（卡 2B 接线主体）。
+
+    由 ``llm_ops._handle_llm_task`` 在 ``task_lock(task_id)`` 内、分支判定
+    ``llm_task.get("calibration_backfill") is True`` 时调用。依赖全部显式
+    注入：本模块不 import ``api.context`` 或 ``api.services`` 的其他子模块
+    （零循环依赖）。
+
+    静默语义（卡 2B 锁定决策 3）：
+    - ``skip_calibration=False``（真实校对）、``skip_summary=True``（总结层
+      原样保留）、``skip_chapters = not recompute_chapters_on_backfill``
+      （多说话人 1:1 dialog ID 对齐不重算；无说话人 plain 源重算以对齐
+      新段落锚点）；
+    - 产物与 ``llm_status.json`` 经 ``save_llm_results`` 在媒体锁内原子
+      更新；任务终态已由快轨主链路 CAS 赢得 SUCCESS，本 helper 绝不写
+      终态、绝不调用通知；
+    - 任何异常记 ``FAST_TRACK_BACKFILL_FAILED``（含 task_id）后吞掉隔离：
+      绝不让异常上抛到 ``_handle_llm_task`` 的失败收口（那里会写 FAILED
+      并发失败通知），已落盘的 summary/chapters 完好不动。
+    """
+    task_id = llm_task.get("task_id")
+    try:
+        platform = llm_task.get("platform")
+        media_id = llm_task.get("media_id")
+        use_speaker_recognition = bool(
+            llm_task.get("use_speaker_recognition", False)
+        )
+        content = prepare_llm_content(
+            llm_task, llm_task["transcript"], use_speaker_recognition
+        )
+        plain_structured_active = (
+            not use_speaker_recognition and isinstance(content, list)
+        )
+        skip_chapters = not llm_task.get("recompute_chapters_on_backfill", False)
+        timeline_seed = None
+        timeline_kind = "none"
+        if not skip_chapters:
+            timeline_seed, timeline_kind = resolve_timeline_segments(
+                llm_task=llm_task,
+                platform=platform,
+                media_id=media_id,
+                use_speaker_recognition=use_speaker_recognition,
+            )
+        processing_options = normalize_processing_options(
+            llm_task.get("processing_options")
+        )
+        coordinator_result = llm_coordinator.process(
+            content=content,
+            title=llm_task.get("video_title", ""),
+            author=llm_task.get("author", ""),
+            description=llm_task.get("description", ""),
+            platform=platform or "",
+            media_id=media_id or "",
+            skip_summary=True,
+            skip_calibration=False,
+            infer_speaker_names=processing_options.get("infer_speaker_names", True),
+            contradiction_scan=False,
+            skip_chapters=skip_chapters,
+            timeline_segments=timeline_seed,
+            timeline_segments_kind=timeline_kind,
+            publication_guard=functools.partial(
+                publication_guard, cache_manager, task_id
+            ),
+            expected_files_loc=expected_files_loc,
+            use_speaker_recognition=use_speaker_recognition,
+        )
+        result_dict = {
+            **build_result_dict(coordinator_result),
+            "expected_files_loc": expected_files_loc,
+        }
+        effective_status = publish_inflight_result(
+            cache_manager,
+            task_id,
+            save_llm_results,
+            task_id=task_id,
+            platform=platform,
+            media_id=media_id,
+            use_speaker_recognition=use_speaker_recognition,
+            result_dict=result_dict,
+            calibrate_only=True,
+            summary_backfill=False,
+            processing_options=processing_options,
+            plain_structured_active=plain_structured_active,
+        )
+        logger.info(
+            "FAST_TRACK_BACKFILL_DONE task_id={} calibration_status={}",
+            task_id,
+            (effective_status or {}).get("calibration_status"),
+        )
+    except Exception as exc:
+        # 隔离（卡 2B 行为验收 3）：绝不上抛——_handle_llm_task 的外层
+        # except 会写 FAILED 终态并发失败通知，而本任务已是 SUCCESS。
+        logger.exception(
+            "FAST_TRACK_BACKFILL_FAILED task_id={} error={}", task_id, exc
+        )
