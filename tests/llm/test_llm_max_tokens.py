@@ -64,25 +64,15 @@ class TestMaxTokensPayload:
     _, kwargs = client.chat.call_args
     assert kwargs.get("max_tokens") == 6750
 
+  @pytest.mark.parametrize("options, expected", [({}, None), ({"max_tokens": 12000}, 12000)])
   @patch("video_transcript_api.llm.core.llm_client.call_llm_api")
-  def test_llm_client_forwards_max_tokens(self, mock_call):
+  def test_llm_client_max_tokens(self, mock_call, options, expected):
     from video_transcript_api.llm.core.llm_client import LLMClient
 
     mock_call.return_value = "text"
     client = LLMClient(api_key="k", base_url="http://test")
-    client.call(
-      model="m",
-      system_prompt="s",
-      user_prompt="u",
-      max_tokens=12000,
-    )
-    assert mock_call.call_args.kwargs.get("max_tokens") == 12000
-
-  @patch("video_transcript_api.llm.core.llm_client.call_llm_api")
-  def test_llm_client_none_max_tokens(self, mock_call):
-    from video_transcript_api.llm.core.llm_client import LLMClient
-
-    mock_call.return_value = "text"
-    client = LLMClient(api_key="k", base_url="http://test")
-    client.call(model="m", system_prompt="s", user_prompt="u")
-    assert mock_call.call_args.kwargs.get("max_tokens") is None
+    client.call(model="m", system_prompt="s", user_prompt="u", **options)
+    if expected is None:
+      assert mock_call.call_args.kwargs.get("max_tokens") is None
+    else:
+      assert mock_call.call_args.kwargs.get("max_tokens") == expected
