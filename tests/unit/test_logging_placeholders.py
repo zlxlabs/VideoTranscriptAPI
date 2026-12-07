@@ -10,7 +10,7 @@ strftime、``%`` 运算符不是日志方法，不进候选。
 少一条、改消息字面量、重复条目都红。3 项只依赖两处 stdlib ``logging`` 绑定；绑定契约用 AST 核对
 ``import logging [as alias]`` + ``别名.getLogger(...)``，两个名字全文件各只绑定一次且调用在绑定
 之后；``from loguru import logger as _log``、同文件任意二次绑定（含 ``global``/``nonlocal`` 下的
-赋值、match/case 捕获）都红。宽度/映射键、f-string、方法别名是已知边界。``git ls-files`` 失败或
+赋值、match/case 捕获、``del``）都红。宽度/映射键、f-string、方法别名是已知边界。``git ls-files`` 失败或
 空列表时 fail-loud，不退回小目录。
 """
 import ast, hashlib, os, re, subprocess
@@ -137,7 +137,7 @@ def _bound_names(node: ast.AST) -> list[tuple[str, ast.AST]]:
     if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
         return [(node.name, node)]
     targets: list[ast.expr] = []
-    if isinstance(node, ast.Assign):
+    if isinstance(node, (ast.Assign, ast.Delete)):  # del name rebinds; targets are the deleted names
         targets = list(node.targets)
     elif isinstance(node, (ast.AnnAssign, ast.AugAssign, ast.NamedExpr, ast.For, ast.AsyncFor)):
         targets = [node.target]
@@ -239,21 +239,20 @@ def test_loguru_alias_does_not_satisfy_the_stdlib_binding_contract():
         assert_stdlib_binding(source, BINDING_CONTRACTS[1])
 
 def test_rebound_whitelist_variable_fails_the_binding_contract():
-    """A second binding of the whitelisted name in the same function is a rebinding."""
+    """Assignment, match capture, and ``del`` of the whitelisted name are rebindings."""
     item = ALLOW[1]
-    source = (f"import logging as _logging\ndef summarize(task, exc):\n    _log = _logging.getLogger(__name__)\n"
-              f"    _log.info({item.message!r}, task, exc)\n    _log = setup_logger('rebound')\n")
+    base = "import logging as _logging\ndef summarize(task, exc):\n    _log = _logging.getLogger(__name__)\n"
+    rebound = f"{base}    _log.info({item.message!r}, task, exc)\n    _log = setup_logger('rebound')\n"
     # Only the binding layer can catch this: the fingerprint list still matches.
-    scanned = scan_texts({item.path: source}, (item,))
+    scanned = scan_texts({item.path: rebound}, (item,))
     assert scanned.violations == () and not scanned.missing and not scanned.duplicated
-    with pytest.raises(AssertionError, match="binding rebound"):
-        assert_stdlib_binding(source, BINDING_CONTRACTS[1])
-    # A match/case capture of the contract name is a binding too: a no-op guard would not raise.
-    with pytest.raises(AssertionError, match="binding rebound"):
-        assert_stdlib_binding(
-            "import logging as _logging\ndef summarize(task, exc):\n    _log = _logging.getLogger(__name__)\n    match task:\n        case _log:\n            pass\n",
-            BINDING_CONTRACTS[1],
-        )
+    for source in (
+        rebound,
+        base + "    match task:\n        case _log:\n            pass\n",
+        base + "    del _log\n",
+    ):
+        with pytest.raises(AssertionError, match="binding rebound"):
+            assert_stdlib_binding(source, BINDING_CONTRACTS[1])
 
 def test_edited_allow_message_is_a_violation():
     """Editing a whitelisted message in place drops the fingerprint: violation plus stale entry."""
@@ -284,10 +283,14 @@ def test_recognizer_fixtures():
         "get_logger().error('x %s', y)",         # receiver may be a call
         "logger.opt(depth=1).error('x %s', y)",  # opt() does not hide the method
         "logger.info('100%% %s', y)",            # %% does not hide a later conversion
+        "request.app.state.runtime.logger.error('x %s', y)",  # chained attribute receiver
+        "logger = setup_logger('n'); logger.info('x %s', y)",  # factory binding then call
     ]
     misses = [
         "logger.info('progress 100%%s done', y)",  # escaped %% hides the following letter
         "time.strftime('%Y-%m-%dT%H:%M:%S')",     # strftime is date formatting
+        "y.strftime('%y%m%d-%H%M%S')",            # instance strftime is not a log call
+        "datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')",  # chained strftime
         "text = 'x %s' % y",                      # percent operator is not a log call
         "logger.error('literal %s')",             # printf text without format args
         "logger.log('x %s', y)",                  # printf text in the level slot
