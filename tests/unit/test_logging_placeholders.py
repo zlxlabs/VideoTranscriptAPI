@@ -1,16 +1,17 @@
 """Printf 占位符门禁。
 
-``git ls-files -z -- *.py`` 列出的每个已跟踪 Python 文件里，同时满足四条的调用算候选：
-方法名是日志方法（trace/debug/info/success/warning/warn/error/exception/critical/fatal/log）；
-消息槽（普通方法第 1 个、``log`` 第 2 个位置参数）是字符串常量；常量含 printf 转换符
-（``%`` 紧跟转换字母，``%%`` 是字面百分号）；消息槽后还有至少一个位置参数。
-查到就报，不问接收者是不是 loguru。strftime、``%`` 运算符不是日志方法，不进候选。
+``git ls-files -z -- *.py`` 列出的每个已跟踪 Python 文件里，同时满足四条的调用算候选：方法名是日志
+方法（trace/debug/info/success/warning/warn/error/exception/critical/fatal/log）；消息槽（普通
+方法第 1 个、``log`` 第 2 个位置参数）是字符串常量；常量含 printf 转换符（``%`` 紧跟转换字母，
+``%%`` 对先剔除、是字面百分号）；消息槽后还有至少一个位置参数。查到就报，不问接收者是不是 loguru。
+strftime、``%`` 运算符不是日志方法，不进候选。
 
 唯一放行入口是 3 项 ``ALLOW``：按 ``(path, method, sha256(方法名+换行+消息))`` 精确匹配，多一条、
 少一条、改消息字面量、重复条目都红。3 项只依赖两处 stdlib ``logging`` 绑定；绑定契约用 AST 核对
-``import logging [as alias]`` + ``别名.getLogger(...)``，两个名字全文件各只绑定一次且调用在绑定之后；
-``from loguru import logger as _log``、同文件任意二次绑定（含 ``global``/``nonlocal`` 下的赋值）都红。
-宽度/映射键、f-string、方法别名是已知边界。``git ls-files`` 失败或空列表时 fail-loud，不退回小目录。
+``import logging [as alias]`` + ``别名.getLogger(...)``，两个名字全文件各只绑定一次且调用在绑定
+之后；``from loguru import logger as _log``、同文件任意二次绑定（含 ``global``/``nonlocal`` 下的
+赋值、match/case 捕获）都红。宽度/映射键、f-string、方法别名是已知边界。``git ls-files`` 失败或
+空列表时 fail-loud，不退回小目录。
 """
 import ast, hashlib, os, re, subprocess
 from pathlib import Path
@@ -19,8 +20,9 @@ from typing import NamedTuple
 import pytest
 
 _LOG_METHODS = frozenset("trace debug info success warning warn error exception critical fatal log".split())
-# 'a' is a CPython printf type; a log call passing A/C with format args is printf-style too.
-_HAS_PRINTF = re.compile(r"%(?!%)[diouxXeEfFgGcrsaAC]").search
+# printf conversion letters; 'a' is a CPython printf type, A/C are not but still printf-style.
+_PRINTF_TYPES = "diouxXeEfFgGcrsaAC"
+_PRINTF_RE = re.compile(r"%[" + _PRINTF_TYPES + "]")
 _REPO = Path(__file__).resolve().parents[2]
 
 class Allow(NamedTuple):
@@ -29,8 +31,7 @@ class Allow(NamedTuple):
     method: str
     message: str
 
-# Exact calls, not names; all three are stdlib logging.Logger whose own formatter understands
-# printf. Editing a message string breaks the fingerprint.
+# Exact calls, not names; all three are stdlib logging.Logger (its own formatter understands printf).
 ALLOW = (
     Allow("src/video_transcript_api/llm/__init__.py", "warning", "Unknown reasoning_effort %r, treating as None (provider default). Valid values: %s"),
     Allow("src/video_transcript_api/llm/llm.py", "info", "[LLM] %s: %s (%s) | thinking=%s(%s)"),
@@ -63,10 +64,8 @@ def call_fingerprint(method: str, message: str) -> str:
     return hashlib.sha256(f"{method}\n{message}".encode("utf-8")).hexdigest()
 
 def _git_env() -> dict[str, str]:
-    env = os.environ.copy()  # without GIT_DIR/GIT_WORK_TREE, so the cwd argument decides the tree
-    env.pop("GIT_DIR", None)
-    env.pop("GIT_WORK_TREE", None)
-    return env
+    # env without GIT_DIR/GIT_WORK_TREE, so the cwd argument decides the tree
+    return {k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_WORK_TREE")}
 
 def tracked_python_files(repo: Path) -> tuple[str, ...]:
     """Tracked *.py paths from git ls-files. Failure and empty output both raise."""
@@ -75,8 +74,7 @@ def tracked_python_files(repo: Path) -> tuple[str, ...]:
     except OSError as exc:
         raise AssertionError(f"git ls-files could not be started: {exc}") from exc
     if completed.returncode != 0:
-        detail = completed.stderr.decode("utf-8", "replace").strip()[:200]
-        raise AssertionError(f"git ls-files failed with exit {completed.returncode}: {detail}")
+        raise AssertionError(f"git ls-files failed with exit {completed.returncode}: {completed.stderr.decode('utf-8', 'replace').strip()[:200]}")
     rels = tuple(part.decode("utf-8") for part in completed.stdout.split(b"\0") if part)
     if not rels:
         raise AssertionError("git ls-files returned no tracked Python files")
@@ -90,7 +88,7 @@ def _candidate(node: ast.AST) -> tuple[str, str] | None:
     if len(node.args) < slot + 2 or not isinstance(node.args[slot], ast.Constant) or not isinstance(node.args[slot].value, str):
         return None
     message = node.args[slot].value
-    return (node.func.attr, message) if _HAS_PRINTF(message) else None
+    return (node.func.attr, message) if _PRINTF_RE.search(message.replace("%%", "")) else None
 
 def scan_texts(files: dict[str, str], allows: tuple[Allow, ...]) -> ScanResult:
     """Scan source text. Each allow entry must match exactly one candidate."""
@@ -102,8 +100,7 @@ def scan_texts(files: dict[str, str], allows: tuple[Allow, ...]) -> ScanResult:
     for path in sorted(files):
         for node in ast.walk(ast.parse(files[path])):
             hit = _candidate(node)
-            if hit is None:
-                continue
+            if hit is None: continue
             label = f"{path} {hit[0]} {call_fingerprint(*hit)}"
             if label in allowed:
                 seen[label] += 1
@@ -125,12 +122,14 @@ def _target_names(target: ast.expr) -> list[str]:
 
 def _bound_names(node: ast.AST) -> list[tuple[str, ast.AST]]:
     """(name, node) pairs one AST node binds. Shapes not listed here go unseen.
-
     ``global``/``nonlocal`` need no special case: any nested assignment still leaves a binding
     node, and the check below demands a single binding per name for the whole file.
     """
     if isinstance(node, (ast.Import, ast.ImportFrom)):
         return [((a.asname or a.name.split(".", 1)[0]), node) for a in node.names]
+    if isinstance(node, (ast.MatchAs, ast.MatchStar, ast.MatchMapping)):
+        captured = node.rest if isinstance(node, ast.MatchMapping) else node.name
+        return [(captured, node)] if captured else []
     if isinstance(node, ast.ExceptHandler):
         return [(node.name, node)] if node.name else []
     if isinstance(node, ast.arg):
@@ -169,7 +168,6 @@ def _allow_matches_call(node: ast.Call, allow: Allow) -> bool:
 
 def assert_stdlib_binding(source: str, contract: BindingContract) -> None:
     """Require each contract call to use one unrebound ``alias.getLogger`` assignment.
-
     A second binding of either contract name anywhere in the file is a rebinding, so
     ``from loguru import logger as _log`` or ``_log = setup_logger(...)`` both fail here.
     """
@@ -243,16 +241,19 @@ def test_loguru_alias_does_not_satisfy_the_stdlib_binding_contract():
 def test_rebound_whitelist_variable_fails_the_binding_contract():
     """A second binding of the whitelisted name in the same function is a rebinding."""
     item = ALLOW[1]
-    source = (
-        "import logging as _logging\ndef summarize(task, exc):\n"
-        f"    _log = _logging.getLogger(__name__)\n    _log.info({item.message!r}, task, exc)\n"
-        "    _log = setup_logger('rebound')\n"
-    )
+    source = (f"import logging as _logging\ndef summarize(task, exc):\n    _log = _logging.getLogger(__name__)\n"
+              f"    _log.info({item.message!r}, task, exc)\n    _log = setup_logger('rebound')\n")
     # Only the binding layer can catch this: the fingerprint list still matches.
     scanned = scan_texts({item.path: source}, (item,))
     assert scanned.violations == () and not scanned.missing and not scanned.duplicated
     with pytest.raises(AssertionError, match="binding rebound"):
         assert_stdlib_binding(source, BINDING_CONTRACTS[1])
+    # A match/case capture of the contract name is a binding too: a no-op guard would not raise.
+    with pytest.raises(AssertionError, match="binding rebound"):
+        assert_stdlib_binding(
+            "import logging as _logging\ndef summarize(task, exc):\n    _log = _logging.getLogger(__name__)\n    match task:\n        case _log:\n            pass\n",
+            BINDING_CONTRACTS[1],
+        )
 
 def test_edited_allow_message_is_a_violation():
     """Editing a whitelisted message in place drops the fingerprint: violation plus stale entry."""
@@ -267,10 +268,8 @@ def test_edited_allow_message_is_a_violation():
 def test_extra_call_and_stale_allow_entry_are_drift():
     """An unlisted call and an allow entry with no live call are separate failures."""
     item = ALLOW[1]
-    extra = (
-        "def f(task):\n"
-        f"    _log.info({item.message!r}, task, 'm', 'p', 'mode', 'src')\n    _log.info('unlisted %s', task)\n"
-    )
+    extra = (f"def f(task):\n    _log.info({item.message!r}, task, 'm', 'p', 'mode', 'src')\n"
+             "    _log.info('unlisted %s', task)\n")
     extra_result = scan_texts({item.path: extra}, (item,))
     assert extra_result.violations == (f"{item.path}:3",) and not extra_result.missing
     stale = "def f(task):\n    _log.warning('different %s', task)\n"
@@ -287,7 +286,7 @@ def test_recognizer_fixtures():
         "logger.info('100%% %s', y)",            # %% does not hide a later conversion
     ]
     misses = [
-        "logger.info('progress 100%% done', y)",  # escaped %% is literal
+        "logger.info('progress 100%%s done', y)",  # escaped %% hides the following letter
         "time.strftime('%Y-%m-%dT%H:%M:%S')",     # strftime is date formatting
         "text = 'x %s' % y",                      # percent operator is not a log call
         "logger.error('literal %s')",             # printf text without format args
@@ -296,6 +295,10 @@ def test_recognizer_fixtures():
     for snippet, expected in [(s, ("mod.py:2",)) for s in hits] + [(s, ()) for s in misses]:
         got = scan_texts({"mod.py": f"def f(y):\n    {snippet}\n"}, ()).violations
         assert got == expected, snippet
+    assert _PRINTF_TYPES == "diouxXeEfFgGcrsaAC"
+    for letter in _PRINTF_TYPES:
+        source = f"def f(y):\n    logger.error('v %{letter}', y)\n"
+        assert scan_texts({"mod.py": source}, ()).violations == ("mod.py:2",), letter
     rebound = (
         "import logging\nlogger = logging.getLogger('a')\nlogger.info('early %s', y)\n"
         "logger = setup_logger('b')\nlogger.info('late %s', y)\n"
@@ -306,9 +309,8 @@ def test_recognizer_fixtures():
 def test_tracked_file_under_any_directory_is_scanned(tmp_path, rel):
     """A tracked printf call under any directory is scanned. No directory list is consulted."""
     _init_tracked(tmp_path, rel, "def f(v):\n    logger.warning('probe %s', v)\n")
-    rels = tracked_python_files(tmp_path)
-    assert rels == (rel,)
-    assert scan_paths(tmp_path, rels, ()).violations == (f"{rel}:2",)
+    assert tracked_python_files(tmp_path) == (rel,)
+    assert scan_paths(tmp_path, (rel,), ()).violations == (f"{rel}:2",)
 
 def test_git_ls_files_failure_is_loud(tmp_path):
     """A directory that is not a git repo fails the scan. No narrower fallback."""
