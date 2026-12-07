@@ -900,9 +900,9 @@ class TestConfidenceGating(unittest.TestCase):
 
 
 class TestUnsampledSpeakerIdentityFallback(unittest.TestCase):
-    """Unsampled speakers keep their original label, not a placeholder."""
+    """Unsampled speakers get the localized placeholder label (v9)."""
 
-    def test_budget_excluded_speaker_keeps_original_label_not_placeholder(self):
+    def test_budget_excluded_speaker_gets_localized_placeholder(self):
         speakers = ["alpha", "beta", "gamma"]
         # 文本长度保持 100：two_speaker_budget 探测与排除行为不随本修复变化。
         texts = {"alpha": "x" * 96 + "我是张三", "beta": "x" * 96 + "我是李四"}
@@ -955,19 +955,19 @@ class TestUnsampledSpeakerIdentityFallback(unittest.TestCase):
 
         self.assertEqual(result["mapping"]["alpha"], "张三")
         self.assertEqual(result["mapping"]["beta"], "李四")
-        # The bug: gamma used to come out as "说话人3" (fabricated
-        # placeholder) instead of keeping its own original label.
-        self.assertEqual(result["mapping"]["gamma"], "gamma")
+        # v9：被预算排除的说话人不再保留原始英文标签 gamma，而是输出与
+        # 采样说话人同语言的本地化占位符说话人3，消除中英混杂。
+        self.assertEqual(result["mapping"]["gamma"], "说话人3")
         self.assertFalse(result["meta"]["gamma"]["applied"])
         self.assertFalse(result["meta"]["gamma"]["sampled"])
         self.assertIn("gamma", result["low_confidence"])
 
-    def test_speaker_with_no_valid_dialog_keeps_original_label_alongside_sampled_peers(self):
+    def test_speaker_with_no_valid_dialog_gets_localized_placeholder_alongside_sampled_peers(self):
         """Exclusion from sampling isn't only caused by the global budget --
         a speaker with no valid (non-empty) dialog text at all is excluded
         from sample_groups the same way, even while OTHER speakers in the
-        same call get sampled and sent to the LLM normally. That speaker
-        must also keep its original label, not a fabricated placeholder."""
+        same call get sampled and sent to the LLM normally. v9: that
+        speaker gets the localized placeholder, not its raw label."""
         inferencer = _make_inferencer(confidence_threshold=0.6)
         install_speaker_llm(
             inferencer,
@@ -986,7 +986,7 @@ class TestUnsampledSpeakerIdentityFallback(unittest.TestCase):
 
         self.assertEqual(result["mapping"]["alpha"], "张三")
         self.assertTrue(result["meta"]["alpha"]["sampled"])
-        self.assertEqual(result["mapping"]["beta"], "beta")
+        self.assertEqual(result["mapping"]["beta"], "说话人2")
         self.assertFalse(result["meta"]["beta"]["sampled"])
         self.assertFalse(result["meta"]["beta"]["applied"])
         self.assertIn("beta", result["low_confidence"])
@@ -1069,8 +1069,8 @@ class TestUnsampledSpeakerIdentityFallback(unittest.TestCase):
 class TestCacheCoverageValidation(unittest.TestCase):
     """Cached mapping must cover the current speaker set to be reused."""
 
-    def test_evidence_rules_version_bumped_to_8(self):
-        self.assertEqual(SPEAKER_EVIDENCE_RULES_VERSION, 8)
+    def test_evidence_rules_version_bumped_to_9(self):
+        self.assertEqual(SPEAKER_EVIDENCE_RULES_VERSION, 9)
 
     def test_cache_hit_when_covers_current_speakers(self):
         cache_manager = MagicMock()

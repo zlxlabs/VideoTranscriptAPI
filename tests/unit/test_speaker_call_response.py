@@ -178,9 +178,11 @@ class TestCallResponseEndToEnd(unittest.TestCase):
         self.assertEqual(result["mapping"]["Speaker2"], "说话人2")
         self.assertEqual(result["meta"]["Speaker2"]["rejection_reason"], "quote_missing")
 
-    def test_quota_boundary_third_call_rejected(self):
-        """旁证预算边界：每说话人至多 2 条，第 3 条呼叫句（段15）不入旁证区，
-        单独引用它必须作废。"""
+    def test_quota_overflow_call_verified_via_full_scan(self):
+        """旁证预算边界（v9 语义反转）：每说话人至多 2 条的配额只限制旁证区
+        渲染条数；超配额的第 3 条呼叫句（段15）虽不入旁证缓存，但它在完整
+        dialogs 上构成合格的呼叫-回应（段15 Speaker4 呼叫 → 段16 Speaker1
+        应答），全量严格回查命中 → 核对通过 → applied。"""
         _, result = _run_infer(
             candidates={
                 "Speaker1": [_candidate("江哥", "dialog_address", CALL_QUOTE_3)],
@@ -190,8 +192,12 @@ class TestCallResponseEndToEnd(unittest.TestCase):
             },
             confidence={"Speaker1": 0.9, "Speaker2": 0.5, "Speaker3": 0.5, "Speaker4": 0.5},
         )
-        self.assertEqual(result["mapping"]["Speaker1"], "说话人1")
-        self.assertEqual(result["meta"]["Speaker1"]["rejection_reason"], "quote_missing")
+        self.assertNotEqual(result["mapping"]["Speaker1"], "说话人1")
+        self.assertIn("江哥", result["mapping"]["Speaker1"])
+        self.assertTrue(result["meta"]["Speaker1"]["applied"])
+        verified = result["meta"]["Speaker1"]["verified_candidates"]
+        self.assertEqual(verified[0]["corroboration"]["full_scan"], True)
+        self.assertEqual(verified[0]["corroboration"]["segment_index"], 15)
 
     def test_low_confidence_still_applied(self):
         """confidence 已退出裁决：自报 0.1 但旁证引用核对通过 → applied。"""
@@ -444,3 +450,169 @@ class TestCorroborationVerify(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def _lawyer_dialogs():
+    """合成郭律师呼叫-回应时间轴。
+
+    目标 S3 在段0 先出场（首次出场前无他人发言，context_before 为空），
+    呼叫句因此不在 S3 的任何采样分区。前两条郭律师呼叫句占满旁证配额，
+    第三条（段 OVERFLOW_INDEX）只能走全量回查。
+    """
+    return [
+        {"speaker": "S3", "text": "大家好，我是连麦嘉宾。", "start_time": 0.0},
+        {"speaker": "S2", "text": "郭律师，开场您先讲。", "start_time": 1.0},
+        {"speaker": "S3", "text": "好的。", "start_time": 2.0},
+        {"speaker": "S2", "text": "郭律师，这个问题您怎么看？", "start_time": 3.0},
+        {"speaker": "S3", "text": "我的看法是……", "start_time": 4.0},
+        {"speaker": "S2", "text": "郭律师，最后总结一句吧。", "start_time": 5.0},
+        {"speaker": "S3", "text": "总结如下。", "start_time": 6.0},
+    ]
+
+
+class TestFullScanCallResponse(unittest.TestCase):
+    """v9 全量严格呼叫-回应回查：quote 未进采样区/旁证缓存时的兜底核对。"""
+
+    def test_new_chinese_honorifics_collected(self):
+        """郭律师/冯律/张导/王博等 v9 新增称呼后缀能触发旁证收集。"""
+        inferencer = _make_inferencer()
+        dialogs = [
+            {"speaker": "S3", "text": "大家好。", "start_time": 0.0},
+            {"speaker": "S1", "text": "冯律说得对，张导请讲，王博也准备一下。", "start_time": 1.0},
+            {"speaker": "S3", "text": "收到。", "start_time": 2.0},
+        ]
+        sample_groups = inferencer._extract_sample_dialogs(dialogs, ["S3"])
+        corroboration = inferencer._collect_call_response_evidence(dialogs, sample_groups)
+        texts = [entry["text"] for entry in corroboration.get("S3", [])]
+        self.assertTrue(any("冯律" in text for text in texts))
+        self.assertTrue(
+            any(
+                inferencer._MENTION_TOKEN_PATTERN.search(text)
+                for text in ("郭律师请讲", "张导辛苦", "王博发言", "律师先说", "导，继续")
+            )
+        )
+
+    def test_english_direct_address_and_welcome_collected(self):
+        """英文直呼（Sam,）与欢迎句式（Welcome）能触发旁证收集。"""
+        inferencer = _make_inferencer()
+        dialogs = [
+            {"speaker": "S1", "text": "Sam, welcome back to the show.", "start_time": 0.0},
+            {"speaker": "S2", "text": "Thanks, great to be here.", "start_time": 1.0},
+        ]
+        sample_groups = inferencer._extract_sample_dialogs(dialogs, ["S2"])
+        corroboration = inferencer._collect_call_response_evidence(dialogs, sample_groups)
+        self.assertIn("Sam, welcome back to the show.", [
+            entry["text"] for entry in corroboration.get("S2", [])
+        ])
+
+    def test_lawyer_address_applied_via_full_scan(self):
+        """验收 2 正例：第三条郭律师呼叫句超出旁证每说话人 2 条配额（不进
+        旁证缓存），也不在采样分区，全量严格回查命中 → applied。"""
+        dialogs = _lawyer_dialogs()
+        overflow_quote = "郭律师，最后总结一句吧。"
+        inferencer = _make_inferencer()
+        # 前提自证：quote 不在任何被采样说话人的片段里（他人段落）。
+        sample_groups = inferencer._extract_sample_dialogs(dialogs, ["S3"])
+        all_sampled = inferencer._format_sample_dialogs(sample_groups)
+        self.assertNotIn(overflow_quote, all_sampled)
+        # 前提自证：前两条郭律师呼叫句已占满旁证配额，第三条不在缓存。
+        corroboration = inferencer._collect_call_response_evidence(dialogs, sample_groups)
+        self.assertNotIn(overflow_quote, [
+            entry["text"] for entry in corroboration.get("S3", [])
+        ])
+        inferencer.llm_client.call = MagicMock(
+            side_effect=speaker_llm_side_effect(
+                _mock_llm(
+                    {
+                        "speaker_mapping": {"S3": "郭律师"},
+                        "confidence": {"S3": 0.9},
+                        "candidates": {
+                            "S3": [_candidate("郭律师", "dialog_address", overflow_quote)]
+                        },
+                        "reasoning": "mock",
+                    }
+                )
+            )
+        )
+        result = inferencer.infer(
+            speakers=["S3"], dialogs=dialogs, title="法律夜话", author="主持人"
+        )
+        self.assertEqual(result["mapping"]["S3"], "郭律师")
+        self.assertTrue(result["meta"]["S3"]["applied"])
+        verified = result["meta"]["S3"]["verified_candidates"]
+        self.assertEqual(verified[0]["corroboration"]["full_scan"], True)
+        self.assertEqual(verified[0]["corroboration"]["source_speaker"], "S2")
+        self.assertEqual(verified[0]["corroboration"]["segment_index"], 5)
+
+    def test_full_scan_rejects_when_first_responder_is_other_speaker(self):
+        """转述第三人：「王老师上期说得对」后他人接话（首个应答者不是目标）
+        → 目标说话人引用该句必须被拒（验收 2 反例）。"""
+        dialogs = [
+            {"speaker": "S3", "text": "大家好，我插一句。", "start_time": 0.0},
+            {"speaker": "S1", "text": "王老师上期说得对，我们接着聊。", "start_time": 1.0},
+            {"speaker": "S2", "text": "对，我也这么觉得。", "start_time": 2.0},
+        ]
+        _, result = self._infer(dialogs, "S3", "王老师")
+        self.assertEqual(result["mapping"]["S3"], "说话人3")
+        self.assertEqual(result["meta"]["S3"]["rejection_reason"], "quote_missing")
+
+    def test_full_scan_rejects_caller_self_answer(self):
+        """自答：P 之后首个发言段是 P 的说话人本人 → 对任何目标不成立。"""
+        dialogs = [
+            {"speaker": "S3", "text": "大家好。", "start_time": 0.0},
+            {"speaker": "S1", "text": "王老师，您觉得呢？我想想。", "start_time": 1.0},
+            {"speaker": "S1", "text": "算了，我自己说吧。", "start_time": 2.0},
+        ]
+        _, result = self._infer(dialogs, "S3", "王老师")
+        self.assertEqual(result["mapping"]["S3"], "说话人3")
+        self.assertEqual(result["meta"]["S3"]["rejection_reason"], "quote_missing")
+
+    def test_full_scan_rejects_response_outside_window(self):
+        """应答发生在窗口（3 段）之外 → 拒。"""
+        dialogs = [
+            {"speaker": "S3", "text": "大家好。", "start_time": 0.0},
+            {"speaker": "S1", "text": "王老师，先别急着说。", "start_time": 1.0},
+            {"speaker": "S2", "text": "先看数据。", "start_time": 2.0},
+            {"speaker": "S2", "text": "数据二。", "start_time": 3.0},
+            {"speaker": "S2", "text": "数据三。", "start_time": 4.0},
+            {"speaker": "S3", "text": "好，现在我说。", "start_time": 5.0},
+        ]
+        _, result = self._infer(dialogs, "S3", "王老师")
+        self.assertEqual(result["mapping"]["S3"], "说话人3")
+        self.assertEqual(result["meta"]["S3"]["rejection_reason"], "quote_missing")
+
+    def test_full_scan_unit_shape(self):
+        """单元级：命中返回带 full_scan 标注的元数据；目标本人段/无应答都 None。"""
+        from video_transcript_api.llm.core.speaker_naming_rules import (
+            verify_call_response_full_scan,
+        )
+
+        dialogs = _lawyer_dialogs()
+        quote = "郭律师，最后总结一句吧。"
+        hit = verify_call_response_full_scan(quote, dialogs, "S3")
+        self.assertEqual(hit, {"source_speaker": "S2", "segment_index": 5, "full_scan": True})
+        self.assertIsNone(verify_call_response_full_scan(quote, dialogs, "S2"))
+        self.assertIsNone(verify_call_response_full_scan(quote, dialogs, "S9"))
+        self.assertIsNone(verify_call_response_full_scan("不在任何段落", dialogs, "S3"))
+        self.assertIsNone(verify_call_response_full_scan(quote, [], "S3"))
+
+    def _infer(self, dialogs, target, name):
+        inferencer = _make_inferencer()
+        inferencer.llm_client.call = MagicMock(
+            side_effect=speaker_llm_side_effect(
+                _mock_llm(
+                    {
+                        "speaker_mapping": {target: name},
+                        "confidence": {target: 0.9},
+                        "candidates": {
+                            target: [_candidate(name, "dialog_address", dialogs[1]["text"])]
+                        },
+                        "reasoning": "mock",
+                    }
+                )
+            )
+        )
+        result = inferencer.infer(
+            speakers=[target, "S1", "S2"], dialogs=dialogs, title="法律夜话", author="主持人"
+        )
+        return inferencer, result

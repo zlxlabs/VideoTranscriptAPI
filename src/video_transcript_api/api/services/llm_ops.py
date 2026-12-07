@@ -1507,6 +1507,7 @@ def _refresh_speaker_names_in_existing_structured_artifact(
     existing_snapshot: Optional[dict],
     new_speaker_mapping: Any,
     speaker_inference_source: Optional[str] = None,
+    new_speaker_inference_meta: Any = None,
 ) -> None:
     """补层刷新：calibrate=False 但 infer_speaker_names=True 时，说话人姓名
     推断这一轮会产出全新的 speaker_mapping（并已经由 SpeakerInferencer.infer()
@@ -1656,6 +1657,10 @@ def _refresh_speaker_names_in_existing_structured_artifact(
         speaker_inference_source: SpeakerAwareProcessor.process() 透传的
             SpeakerInferencer.infer() 返回值里的 "source" 字段
             （"llm"/"cache_hit"/"identity_fallback"/None），见上方说明。
+        new_speaker_inference_meta: 本轮协调器产出的
+            structured_data["speaker_inference_meta"]（说话人推断 meta，
+            含 confidence_level/guess_name/basis）。非空 dict 时随刷新一并
+            写入产物，避免补层刷新后新名配旧 meta（v9）。
 
     Raises:
         OSError: 展示产物刷新真正尝试写入且失败
@@ -1766,6 +1771,8 @@ def _refresh_speaker_names_in_existing_structured_artifact(
         "dialogs": refreshed_dialogs,
         "speaker_mapping": new_speaker_mapping,
     }
+    if isinstance(new_speaker_inference_meta, dict) and new_speaker_inference_meta:
+        refreshed_structured["speaker_inference_meta"] = new_speaker_inference_meta
     # 刷新真正尝试写入且失败时的回滚语义（K5 修复 (c)，按来源区分，与上面
     # 三处"跳过不算失败"的 return 严格区分——这里是真正尝试写入、真正
     # 失败）统一走 _write_structured_artifact。
@@ -2510,6 +2517,7 @@ def _save_llm_results(
                 existing_snapshot=existing_snapshot,
                 new_speaker_mapping=result_dict["structured_data"].get("speaker_mapping"),
                 speaker_inference_source=stats.get("speaker_inference_source"),
+                new_speaker_inference_meta=result_dict["structured_data"].get("speaker_inference_meta"),
             )
 
         # ---- chapters 落盘（仅 GENERATED 写 llm_chapters.json；R4/R5）----

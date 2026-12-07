@@ -8,20 +8,28 @@ mapping 的语义不变，仍是导出文本、总结等下游环节的唯一事
 
 档位判据（确定性程序判据，不读 confidence 数值）：
 - high：现行规则已采用（applied），且采用依据含核对通过的 dialog_address。
-- medium：经两人「元数据+角色」通路采用（evidence_tier=duo_metadata_role）。
+- medium：经推测通路采用（v9 起共三条：evidence_tier = duo_metadata_role /
+  solo_host_metadata / duo_roster_exclusion）。
 - low：未采用，但模型给出了非占位的人名（核对不过、自我介绍复核不过等）。
-- none：模型没有给出人名（名字为空 / 等于原始标签 / 占位符「说话人N」）。
+- none：模型没有给出人名（名字为空 / 等于原始标签 / 占位符「说话人N」/
+  泛称黑名单词——泛称不算人名，v9 起同样落 none）。
 
 guess_name 与 basis 的取值域即卡面接口契约：quote 截断到 80 字符；none 档
-basis 四键全 null。档位计算只在 infer() 的真实 LLM 路径（证据裁决 + 两人
-通路之后）与 identity fallback 结果上执行；缓存命中路径不重算——规则版本
-升级后旧缓存自然失效。
+basis 四键全 null。medium 档的 guess_name 从实际采用的核对通过候选读取
+（不再从复合显示名字符串反解）。档位计算只在 infer() 的真实 LLM 路径
+（命名收尾管线之后）与 identity fallback 结果上执行；缓存命中路径不重算
+——规则版本升级后旧缓存自然失效。
 """
 
 import re
 from typing import Any, Dict, Optional, Tuple
 
 from .speaker_duo_inference import DUO_EVIDENCE_TIER
+from .speaker_naming_rules import (
+    DUO_ROSTER_EVIDENCE_TIER,
+    SOLO_HOST_EVIDENCE_TIER,
+    is_generic_honorific_name,
+)
 
 LEVEL_HIGH = "high"
 LEVEL_MEDIUM = "medium"
@@ -42,6 +50,9 @@ NONE_BASIS: Dict[str, None] = {
 _PLACEHOLDER_NAME_RE = re.compile(r"^(?:说话人|speaker)\s*\d+$", re.IGNORECASE)
 
 _QUOTE_MAX_CHARS = 80
+
+# medium 档三条推测通路的 tier 值集合
+_MEDIUM_EVIDENCE_TIERS = (DUO_EVIDENCE_TIER, SOLO_HOST_EVIDENCE_TIER, DUO_ROSTER_EVIDENCE_TIER)
 
 
 def _truncate_quote(text: Any) -> Optional[str]:
@@ -75,32 +86,43 @@ def _first_raw_candidate(entry: Dict) -> Optional[Dict]:
     return None
 
 
-def _medium_basis(entry: Dict) -> Tuple[Optional[str], Optional[str]]:
-    """两人通路所依据的那条核对通过候选（取法与 duo 通路的按角色取一致）。"""
-    static = [
-        item
-        for item in _verified(entry)
-        if item.get("evidence_type") in ("title_credit", "author_host")
-    ]
-    preferred = "author_host" if entry.get("role") == "host" else "title_credit"
-    chosen = next(
-        (item for item in static if item.get("evidence_type") == preferred),
-        static[0] if static else None,
-    )
+def _medium_guess_and_basis(entry: Dict) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+    """medium 通路实际采用的那条核对通过候选 → (guess_name, evidence_type, quote)。
+
+    按 tier 选池与优先级（取法与各通路的裁决一致）：
+    - duo_metadata_role：host 优先 author_host、guest 优先 title_credit；
+    - solo_host_metadata：静态候选（闸门已保证 casefold 去重后唯一）；
+    - duo_roster_exclusion：description_roster 候选（同上唯一）。
+    """
+    tier = entry.get("evidence_tier")
+    if tier == DUO_ROSTER_EVIDENCE_TIER:
+        pool = [item for item in _verified(entry) if item.get("evidence_type") == "description_roster"]
+        chosen = pool[0] if pool else None
+    else:
+        pool = [
+            item
+            for item in _verified(entry)
+            if item.get("evidence_type") in ("title_credit", "author_host")
+        ]
+        if tier == SOLO_HOST_EVIDENCE_TIER:
+            chosen = pool[0] if pool else None
+        else:
+            preferred = "author_host" if entry.get("role") == "host" else "title_credit"
+            chosen = next(
+                (item for item in pool if item.get("evidence_type") == preferred),
+                pool[0] if pool else None,
+            )
     if chosen is None:
-        return None, None
-    return chosen.get("evidence_type"), _truncate_quote(chosen.get("evidence_quote"))
+        return None, None, None
+    return chosen.get("name"), chosen.get("evidence_type"), _truncate_quote(chosen.get("evidence_quote"))
 
 
 def _classify(speaker: str, entry: Dict, display_name: Any) -> Tuple[str, Optional[str], Dict]:
     """单个 meta 条目的档位判定，返回 (level, guess_name, basis)。"""
     verified = _verified(entry)
     if entry.get("applied"):
-        if entry.get("evidence_tier") == DUO_EVIDENCE_TIER:
-            evidence_type, quote = _medium_basis(entry)
-            guess = None
-            if isinstance(display_name, str) and ":" in display_name:
-                guess = display_name.rsplit(":", 1)[-1].strip() or None
+        if entry.get("evidence_tier") in _MEDIUM_EVIDENCE_TIERS:
+            guess, evidence_type, quote = _medium_guess_and_basis(entry)
             basis = {
                 "evidence_type": evidence_type,
                 "quote": quote,
@@ -120,7 +142,7 @@ def _classify(speaker: str, entry: Dict, display_name: Any) -> Tuple[str, Option
                 "rejection_reason": None,
             }
             return LEVEL_HIGH, dialog.get("name"), basis
-    if _is_placeholder_name(speaker, entry.get("name")):
+    if _is_placeholder_name(speaker, entry.get("name")) or is_generic_honorific_name(entry.get("name")):
         return LEVEL_NONE, None, dict(NONE_BASIS)
     first = _first_raw_candidate(entry)
     basis = {

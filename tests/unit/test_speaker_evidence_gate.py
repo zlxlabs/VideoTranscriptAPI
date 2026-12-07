@@ -843,6 +843,117 @@ class TestCompositeNameDownstreamSurfaces(unittest.TestCase):
         self.assertEqual(normalized[0]["speaker_id"], "Speaker2")
 
 
+class TestV9GenericNamesAndDedup(unittest.TestCase):
+    """v9：泛称黑名单拦截 + 双证据同名去冗余。"""
+
+    def test_generic_honorific_dialog_name_rejected_end_to_end(self):
+        """泛称「老板」作 dialog_address 候选：核对侧拒绝，说话人保持占位符，
+        confidence_level 落 none（不进 low 档的 guess_name）。"""
+        dialogs = [
+            {"speaker": "Speaker1", "text": "大家好，开始今天的直播。", "start_time": 0.0},
+            {"speaker": "Speaker2", "text": "老板，你先说说今天的安排。", "start_time": 1.0},
+            {"speaker": "Speaker1", "text": "好，我先说安排。", "start_time": 2.0},
+        ]
+        inferencer = _make_inferencer()
+        install_speaker_llm(
+            inferencer,
+            _mock_llm(
+                {
+                    "speaker_mapping": {"Speaker1": "老板", "Speaker2": "听众"},
+                    "confidence": {"Speaker1": 0.9, "Speaker2": 0.9},
+                    "candidates": {
+                        "Speaker1": [
+                            _candidate("老板", "dialog_address", "老板，你先说说今天的安排。")
+                        ],
+                    },
+                    "reasoning": "mock",
+                }
+            ),
+        )
+        result = inferencer.infer(
+            speakers=["Speaker1", "Speaker2"], dialogs=dialogs, title="直播",
+        )
+        self.assertEqual(result["mapping"]["Speaker1"], "说话人1")
+        self.assertFalse(result["meta"]["Speaker1"]["applied"])
+        self.assertEqual(
+            result["meta"]["Speaker1"]["rejection_reason"], "generic_honorific_name"
+        )
+        self.assertEqual(result["meta"]["Speaker1"]["confidence_level"], "none")
+        self.assertIsNone(result["meta"]["Speaker1"]["guess_name"])
+
+    def test_surnamed_honorific_still_applies(self):
+        """带姓氏称呼（王老师）不在黑名单内，正常核对通过。"""
+        dialogs = [
+            {"speaker": "Speaker1", "text": "大家好。", "start_time": 0.0},
+            {"speaker": "Speaker2", "text": "王老师，请您点评一下。", "start_time": 1.0},
+            {"speaker": "Speaker1", "text": "好的，我来点评。", "start_time": 2.0},
+        ]
+        candidates = {
+            "Speaker1": [
+                _candidate("王老师", "dialog_address", "王老师，请您点评一下。"),
+            ],
+        }
+        _, result = _run_infer_with(
+            candidates, {"Speaker1": 0.9, "Speaker2": 0.9}, dialogs=dialogs,
+        )
+        self.assertEqual(result["mapping"]["Speaker1"], "王老师")
+        self.assertTrue(result["meta"]["Speaker1"]["applied"])
+        self.assertEqual(result["meta"]["Speaker1"]["confidence_level"], "high")
+
+    def test_generic_name_rejected_across_evidence_types_unit(self):
+        """单元级：泛称在全部证据类型下都被核对侧拦截（不只 dialog_address）。"""
+        for evidence_type, section in (
+            ("dialog_address", "老板，请讲"),
+            ("title_credit", "主播"),
+            ("author_host", "主播"),
+            ("description_roster", "朋友"),
+        ):
+            with self.subTest(evidence_type=evidence_type):
+                verified, rejected = _verify_in_context(
+                    [_candidate("老板" if evidence_type == "dialog_address" else "主播" if evidence_type != "description_roster" else "朋友", evidence_type, "老板，请讲" if evidence_type == "dialog_address" else "主播" if evidence_type != "description_roster" else "朋友")],
+                    {
+                        "dialog_address": "老板，请讲",
+                        "title_credit": "- 标题：主播",
+                        "author_host": "- 作者：主播",
+                        "description_roster": "- 描述：朋友",
+                    },
+                )
+                self.assertEqual(verified, [])
+                self.assertEqual(rejected, ["generic_honorific_name"])
+
+    def test_dual_evidence_same_name_outputs_clean_short_name(self):
+        """双证据同名（casefold 一致）：mapping 直接输出干净短名，不再拼接
+        编号与双来源标注串（v9 去冗余）。"""
+        candidates = {
+            "Speaker2": [
+                _candidate("青柠", "dialog_address", "今天是青柠姐的专场"),
+                _candidate("青柠", "title_credit", "青柠专场"),
+            ],
+        }
+        _, result = _run_infer_with(candidates, {"Speaker1": 0.0, "Speaker2": 0.0})
+        self.assertEqual(result["mapping"]["Speaker2"], "青柠")
+        self.assertTrue(result["meta"]["Speaker2"]["applied"])
+
+    def test_dual_evidence_same_name_casefold_only(self):
+        """同名判定按 casefold：John 与 JOHN 视为同一名字，输出干净短名。"""
+        dialogs = [
+            {"speaker": "Speaker1", "text": "开场。", "start_time": 0.0},
+            {"speaker": "Speaker2", "text": "John speaking here.", "start_time": 1.0},
+        ]
+        candidates = {
+            "Speaker2": [
+                _candidate("John", "dialog_address", "John speaking here."),
+                _candidate("JOHN", "title_credit", "JOHN"),
+            ],
+        }
+        _, result = _run_infer_with(
+            candidates, {"Speaker1": 0.0, "Speaker2": 0.0},
+            dialogs=dialogs, title="JOHN talk",
+        )
+        self.assertEqual(result["mapping"]["Speaker2"], "John")
+        self.assertNotIn("｜", result["mapping"]["Speaker2"])
+
+
 class TestPlatformSpeakerPriors(unittest.TestCase):
     """平台背景只进入提示词，不参与证据引用核对。"""
 

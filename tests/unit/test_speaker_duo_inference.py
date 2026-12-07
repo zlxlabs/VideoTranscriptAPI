@@ -544,6 +544,348 @@ class TestDuoAxes(unittest.TestCase):
         self.assertNotIn("evidence_tier", result["meta"]["Speaker1"])
 
 
+class TestSoloHostPathway(unittest.TestCase):
+    """v9 单主播主导通路（solo_host_metadata）：唯一主导 + host + 唯一静态候选。"""
+
+    def test_solo_host_adopted_as_medium(self):
+        """正例：S1 占比 ≥45% 且 ≥2x 第二名、role=host、唯一 author_host 候选
+        → 采用「说话人1｜作者关联推测:Ann」，medium 档。"""
+        dialogs = _dialogs({"Speaker1": 60, "Speaker2": 5, "Speaker3": 3})
+        candidates = {
+            "Speaker1": [_candidate("Ann", "author_host", "Ann")],
+            "Speaker2": [],
+            "Speaker3": [],
+        }
+        _, result = self._run(dialogs, candidates, roles={"Speaker1": "host"})
+        self.assertEqual(result["mapping"]["Speaker1"], "说话人1｜作者关联推测:Ann")
+        self.assertTrue(result["meta"]["Speaker1"]["applied"])
+        self.assertEqual(result["meta"]["Speaker1"]["evidence_tier"], "solo_host_metadata")
+        self.assertEqual(result["meta"]["Speaker1"]["role"], "host")
+        self.assertNotIn("rejection_reason", result["meta"]["Speaker1"])
+        entry = result["meta"]["Speaker1"]
+        self.assertEqual(entry["confidence_level"], "medium")
+        self.assertEqual(entry["guess_name"], "Ann")
+
+    def test_solo_host_title_credit_variant(self):
+        """title_credit 来源同样采用，marker 用「标题关联推测」。"""
+        dialogs = _dialogs({"Speaker1": 60, "Speaker2": 5, "Speaker3": 3})
+        candidates = {"Speaker1": [_candidate("清月", "title_credit", "清月")]}
+        _, result = self._run(
+            dialogs, candidates, roles={"Speaker1": "host"}, title="清月的深夜节目"
+        )
+        self.assertEqual(result["mapping"]["Speaker1"], "说话人1｜标题关联推测:清月")
+        self.assertEqual(result["meta"]["Speaker1"]["evidence_tier"], "solo_host_metadata")
+
+    def test_solo_host_closes_on_non_host_role(self):
+        """role != host：通路关闭。"""
+        dialogs = _dialogs({"Speaker1": 60, "Speaker2": 5, "Speaker3": 3})
+        candidates = {"Speaker1": [_candidate("Ann", "author_host", "Ann")]}
+        _, result = self._run(dialogs, candidates, roles={"Speaker1": "guest"})
+        self.assertEqual(result["mapping"]["Speaker1"], "说话人1")
+        self.assertNotIn("evidence_tier", result["meta"]["Speaker1"])
+
+    def test_solo_host_closes_on_missing_roles(self):
+        """LLM 未给 roles：通路关闭。"""
+        dialogs = _dialogs({"Speaker1": 60, "Speaker2": 5, "Speaker3": 3})
+        candidates = {"Speaker1": [_candidate("Ann", "author_host", "Ann")]}
+        _, result = self._run(dialogs, candidates, roles=None)
+        self.assertEqual(result["mapping"]["Speaker1"], "说话人1")
+
+    def test_solo_host_closes_when_share_not_dominant(self):
+        """占比不足（S1 30 条 vs S2 16 条：30 < 2*16）：通路关闭。"""
+        dialogs = _dialogs({"Speaker1": 30, "Speaker2": 16, "Speaker3": 2})
+        candidates = {"Speaker1": [_candidate("Ann", "author_host", "Ann")]}
+        _, result = self._run(dialogs, candidates, roles={"Speaker1": "host"})
+        self.assertEqual(result["mapping"]["Speaker1"], "说话人1")
+        self.assertNotIn("evidence_tier", result["meta"]["Speaker1"])
+
+    def test_solo_host_closes_on_multiple_candidates(self):
+        """静态候选名 casefold 去重后 ≠1：通路关闭。"""
+        dialogs = _dialogs({"Speaker1": 60, "Speaker2": 5, "Speaker3": 3})
+        candidates = {
+            "Speaker1": [
+                _candidate("Ann", "author_host", "Ann"),
+                _candidate("Anna", "title_credit", "Anna"),
+            ]
+        }
+        _, result = self._run(
+            dialogs, candidates, roles={"Speaker1": "host"}, title="Anna and Ann 节目"
+        )
+        self.assertEqual(result["mapping"]["Speaker1"], "说话人1")
+
+    def test_solo_host_closes_on_account_with_extra_mention(self):
+        """账号型标题名 + 标题里还有其他 @ 提及：通路关闭。"""
+        dialogs = _dialogs({"Speaker1": 60, "Speaker2": 5, "Speaker3": 3})
+        candidates = {"Speaker1": [_candidate("alice", "title_credit", "@alice")]}
+        _, result = self._run(
+            dialogs, candidates, roles={"Speaker1": "host"}, title="@alice and @bob talk"
+        )
+        self.assertEqual(result["mapping"]["Speaker1"], "说话人1")
+
+    def test_solo_host_closes_on_adopted_name_conflict(self):
+        """与另一已采用说话人撞名（casefold）：通路关闭。
+
+        少数派 Speaker2 先经全量回查被「Ann」对话称呼采用（high）；主导者
+        Speaker1 的 author_host 候选同名 → solo 通路关闭。
+        """
+        dialogs = [
+            {"speaker": "Speaker2", "text": "大家好，我是今天的嘉宾。", "start_time": 0.0},
+            {"speaker": "Speaker1", "text": "Ann，你来说说这个话题。", "start_time": 1.0},
+            {"speaker": "Speaker2", "text": "好的，我来说。", "start_time": 2.0},
+        ] + [
+            {"speaker": "Speaker1", "text": f"host continues {index}", "start_time": 3.0 + index}
+            for index in range(40)
+        ]
+        candidates = {
+            "Speaker1": [_candidate("Ann", "author_host", "Ann")],
+            "Speaker2": [_candidate("Ann", "dialog_address", "Ann，你来说说这个话题。")],
+        }
+        _, result = self._run(
+            dialogs, candidates, roles={"Speaker1": "host"},
+        )
+        self.assertEqual(result["mapping"]["Speaker2"], "Ann")
+        self.assertTrue(result["meta"]["Speaker2"]["applied"])
+        self.assertEqual(result["mapping"]["Speaker1"], "说话人1")
+        self.assertNotIn("evidence_tier", result["meta"]["Speaker1"])
+
+    def _run(self, dialogs, candidates, roles, title="清月的单人主持节目", speakers=None):
+        speakers = speakers or list(candidates)
+        inferencer = _make_inferencer()
+        _install_llm(inferencer, _structured_output(candidates, roles=roles))
+        result = inferencer.infer(
+            speakers=speakers, dialogs=dialogs, title=title, author="Ann"
+        )
+        return inferencer, result
+
+    def _levels(self, result, speaker):
+        entry = result["meta"][speaker]
+        return entry.get("confidence_level"), entry.get("guess_name")
+
+
+class TestDuoRosterExclusionPathway(unittest.TestCase):
+    """v9 双人简介名单排除法（duo_roster_exclusion）。"""
+
+    def _roster_dialogs(self):
+        """两个对等主要说话人；S1 将被对话称呼采用为 Ann。"""
+        dialogs = []
+        for index in range(10):
+            dialogs.append({"speaker": "S2", "text": f"S2 line {index}", "start_time": float(index)})
+        dialogs[-1]["text"] = "Ann welcome to the show"
+        dialogs += [
+            {"speaker": "S1", "text": f"S1 line {index}", "start_time": float(10 + index)}
+            for index in range(10)
+        ]
+        return dialogs
+
+    def test_roster_exclusion_adopted_as_medium(self):
+        """正例：S1 已 high 采用 Ann；简介名单核对通过的名字去重后恰好
+        {Ann, Bob}，Ann 锚定已采用者 → 剩余 Bob 归 S2，medium 档。"""
+        dialogs = self._roster_dialogs()
+        candidates = {
+            "S1": [
+                _candidate("Ann", "dialog_address", "Ann welcome to the show"),
+                _candidate("Ann", "description_roster", "Ann"),
+            ],
+            "S2": [_candidate("Bob", "description_roster", "Bob")],
+        }
+        inferencer = _make_inferencer()
+        _install_llm(
+            inferencer,
+            _structured_output(candidates, roles={"S1": "host", "S2": "guest"}),
+        )
+        result = inferencer.infer(
+            speakers=["S1", "S2"], dialogs=dialogs,
+            title="Ann and Bob talk", description="with Ann and Bob",
+        )
+        self.assertEqual(result["mapping"]["S1"], "Ann")
+        self.assertEqual(result["mapping"]["S2"], "说话人2｜简介关联推测:Bob")
+        self.assertTrue(result["meta"]["S2"]["applied"])
+        self.assertEqual(result["meta"]["S2"]["evidence_tier"], "duo_roster_exclusion")
+        level, guess, basis = (
+            result["meta"]["S2"].get("confidence_level"),
+            result["meta"]["S2"].get("guess_name"),
+            result["meta"]["S2"].get("basis"),
+        )
+        self.assertEqual(level, "medium")
+        self.assertEqual(guess, "Bob")
+        self.assertEqual(basis["evidence_type"], "description_roster")
+        self.assertIsNone(basis["role"])
+
+    def test_roster_closes_when_roster_names_not_two(self):
+        """全任务 roster 名去重后 ≠2：通路关闭。"""
+        dialogs = self._roster_dialogs()
+        candidates = {
+            "S1": [
+                _candidate("Ann", "dialog_address", "Ann welcome to the show"),
+                _candidate("Ann", "description_roster", "Ann"),
+            ],
+            "S2": [
+                _candidate("Bob", "description_roster", "Bob"),
+                _candidate("Cate", "description_roster", "Cate"),
+            ],
+        }
+        inferencer = _make_inferencer()
+        _install_llm(
+            inferencer,
+            _structured_output(candidates, roles={"S1": "host", "S2": "guest"}),
+        )
+        result = inferencer.infer(
+            speakers=["S1", "S2"], dialogs=dialogs,
+            title="Ann and Bob talk", description="with Ann, Bob and Cate",
+        )
+        self.assertEqual(result["mapping"]["S2"], "说话人2")
+        self.assertNotIn("evidence_tier", result["meta"]["S2"])
+
+    def test_roster_closes_when_anchor_does_not_match_adopted(self):
+        """roster 第二个名字来自第三人候选、锚不到已采用者：通路关闭。"""
+        dialogs = self._roster_dialogs() + [
+            {"speaker": "S3", "text": "S3 line", "start_time": 100.0},
+        ]
+        candidates = {
+            "S1": [_candidate("Ann", "dialog_address", "Ann welcome to the show")],
+            "S2": [_candidate("Bob", "description_roster", "Bob")],
+            "S3": [_candidate("Zoe", "description_roster", "Zoe")],
+        }
+        inferencer = _make_inferencer()
+        _install_llm(
+            inferencer,
+            _structured_output(candidates, roles={"S1": "host", "S2": "guest"}),
+        )
+        result = inferencer.infer(
+            speakers=["S1", "S2", "S3"], dialogs=dialogs,
+            title="Ann and Bob talk", description="with Zoe and Bob",
+        )
+        self.assertEqual(result["mapping"]["S2"], "说话人2")
+        self.assertNotIn("evidence_tier", result["meta"]["S2"])
+
+    def test_roster_closes_when_target_has_multiple_roster_names(self):
+        """未定名者名下 roster 候选去重后 ≠1：通路关闭。"""
+        dialogs = self._roster_dialogs()
+        candidates = {
+            "S1": [
+                _candidate("Ann", "dialog_address", "Ann welcome to the show"),
+                _candidate("Ann", "description_roster", "Ann"),
+            ],
+            "S2": [
+                _candidate("Bob", "description_roster", "Bob"),
+                _candidate("Bobby", "description_roster", "Bobby"),
+            ],
+        }
+        inferencer = _make_inferencer()
+        _install_llm(
+            inferencer,
+            _structured_output(candidates, roles={"S1": "host", "S2": "guest"}),
+        )
+        result = inferencer.infer(
+            speakers=["S1", "S2"], dialogs=dialogs,
+            title="Ann and Bob talk", description="with Ann, Bob and Bobby",
+        )
+        self.assertEqual(result["mapping"]["S2"], "说话人2")
+        self.assertNotIn("evidence_tier", result["meta"]["S2"])
+
+
+class TestNameConflictGuard(unittest.TestCase):
+    """v9 同视频撞名保护统一收口（所有通路结束后）。"""
+
+    def _same_name_dialogs(self):
+        """两个说话人的采样区里都有对彼此的「老王」称呼（各自 verified）。"""
+        return [
+            {"speaker": "Speaker1", "text": "老王，请你先说。", "start_time": 0.0},
+            {"speaker": "Speaker2", "text": "老王，谢谢邀请，我开始。", "start_time": 1.0},
+            {"speaker": "Speaker1", "text": "好，继续。", "start_time": 2.0},
+            {"speaker": "Speaker2", "text": "继续。", "start_time": 3.0},
+        ]
+
+    def test_same_tier_high_conflict_reverts_both(self):
+        """两个 high（dialog_address）同名：同级冲突双方回退占位符，
+        guess_name 保留 low 档推测名，meta 记 name_conflict_deduplicated。"""
+        dialogs = self._same_name_dialogs()
+        candidates = {
+            "Speaker1": [_candidate("老王", "dialog_address", "老王，谢谢邀请，我开始。")],
+            "Speaker2": [_candidate("老王", "dialog_address", "老王，请你先说。")],
+        }
+        inferencer = _make_inferencer()
+        _install_llm(
+            inferencer,
+            _structured_output(
+                candidates, mapping={"Speaker1": "老王", "Speaker2": "老王"}
+            ),
+        )
+        result = inferencer.infer(speakers=["Speaker1", "Speaker2"], dialogs=dialogs, title="t")
+        for speaker, number in (("Speaker1", 1), ("Speaker2", 2)):
+            entry = result["meta"][speaker]
+            self.assertEqual(result["mapping"][speaker], f"说话人{number}")
+            self.assertFalse(entry["applied"])
+            self.assertEqual(entry["rejection_reason"], "name_conflict_deduplicated")
+            self.assertEqual(entry["confidence_level"], "low")
+            self.assertEqual(entry["guess_name"], "老王")
+
+    def test_high_kept_medium_reverted(self):
+        """high 与 medium 同名：medium（solo_host 通路形态）回退，high 保留。
+
+        单元级直接构造 guard 输入：端到端上各推测通路内部已自带撞名检查
+        （先整条关闭），guard 是统一收口的最后一道防线。
+        """
+        from video_transcript_api.llm.core.speaker_naming_rules import (
+            apply_name_conflict_guard,
+        )
+
+        result = {
+            "mapping": {
+                "Speaker1": "Sam",
+                "Speaker2": "说话人2｜作者关联推测:sam",
+            },
+            "meta": {
+                "Speaker1": {
+                    "name": "Sam", "confidence": 0.9, "applied": True, "sampled": True,
+                    "candidates": [], "verified_candidates": [
+                        _candidate("Sam", "dialog_address", "Sam welcome"),
+                    ],
+                },
+                "Speaker2": {
+                    "name": "sam", "confidence": 0.3, "applied": True, "sampled": True,
+                    "evidence_tier": "solo_host_metadata", "role": "host",
+                    "candidates": [], "verified_candidates": [
+                        _candidate("sam", "author_host", "sam"),
+                    ],
+                },
+            },
+            "low_confidence": [],
+        }
+        guarded = apply_name_conflict_guard(result)
+        self.assertEqual(guarded["mapping"]["Speaker1"], "Sam")
+        self.assertTrue(guarded["meta"]["Speaker1"]["applied"])
+        self.assertEqual(guarded["mapping"]["Speaker2"], "说话人2")
+        self.assertFalse(guarded["meta"]["Speaker2"]["applied"])
+        self.assertEqual(
+            guarded["meta"]["Speaker2"]["rejection_reason"], "name_conflict_deduplicated"
+        )
+
+    def test_guard_is_order_independent(self):
+        """同级冲突回退与遍历顺序无关：说话人列表逆序输入结果对称一致。"""
+        dialogs = self._same_name_dialogs()
+        results = []
+        for speakers in (["Speaker1", "Speaker2"], ["Speaker2", "Speaker1"]):
+            inferencer = _make_inferencer()
+            candidates = {
+                "Speaker1": [_candidate("老王", "dialog_address", "老王，谢谢邀请，我开始。")],
+                "Speaker2": [_candidate("老王", "dialog_address", "老王，请你先说。")],
+            }
+            _install_llm(
+                inferencer,
+                _structured_output(
+                    candidates, mapping={"Speaker1": "老王", "Speaker2": "老王"}
+                ),
+            )
+            results.append(
+                inferencer.infer(speakers=speakers, dialogs=dialogs, title="t")["mapping"]
+            )
+        self.assertEqual(results[0]["Speaker1"], results[1]["Speaker1"])
+        self.assertEqual(results[0]["Speaker2"], results[1]["Speaker2"])
+        self.assertEqual(results[0]["Speaker1"], "说话人1")
+        self.assertEqual(results[0]["Speaker2"], "说话人2")
+
+
 class TestCollisonFixtureEndToEnd(unittest.TestCase):
     """真实夹具 + 只打桩 llm_client.call：从 infer() 入口到渲染产物。"""
 
