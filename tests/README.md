@@ -17,7 +17,7 @@ uv sync
 | `tests/llm/` | LLM 相关的本地测试。 |
 | `tests/transcript/` | 转录兼容性与转换测试。 |
 | `tests/deployment/` | 部署及健康检查相关测试。 |
-| `tests/platforms/` | 仅有 `__init__.py` 和演示脚本 `demo_bilibili_metadata.py`，目前没有自动测试。 |
+| `tests/platforms/` | 仅有 `__init__.py`，目前没有自动测试。 |
 | `tests/manual/` | 需要人工明确确认的网络、服务或真实凭据测试。 |
 | `tests/test_*.py` | 位于 `tests/` 根目录的补充测试。 |
 | `scripts/perf/concurrent_load.py` | 手工并发压测脚本，不属于 pytest 回归测试。 |
