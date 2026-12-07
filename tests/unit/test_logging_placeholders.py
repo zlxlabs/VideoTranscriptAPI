@@ -331,7 +331,7 @@ def test_git_missing_binary_and_empty_listing_are_loud(tmp_path, monkeypatch):
 
 def test_shutdown_unsafe_count_is_rendered_by_loguru():
     """The unsafe-shutdown template renders its count. The aclose path is covered in test_runtime_lifecycle."""
-    source = (_REPO / "src/video_transcript_api/api/context.py").read_text(encoding="utf-8")
+    source = (_REPO / "src/video_transcript_api/api/runtime_shutdown.py").read_text(encoding="utf-8")
     template = next(
         node.args[0].value for node in ast.walk(ast.parse(source))
         if isinstance(node, ast.Call) and node.args and isinstance(node.args[0], ast.Constant)
