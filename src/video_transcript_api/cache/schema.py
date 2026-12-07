@@ -285,95 +285,117 @@ class _SchemaMixin:
 
     def _rebuild_task_status_table(self, cursor):
         """重建 task_status 表（用于移除 UNIQUE 约束）"""
-        # 备份现有数据
-        cursor.execute("SELECT * FROM task_status")
-        existing_data = cursor.fetchall()
+        foreign_keys_enabled = bool(
+            cursor.execute("PRAGMA foreign_keys").fetchone()[0]
+        )
+        if foreign_keys_enabled:
+            # _migrate_database() 在调用这里之前只执行 SELECT，连接尚未开启
+            # 事务，因此可以在 DROP TABLE 前真正关闭外键约束。
+            cursor.execute("PRAGMA foreign_keys = OFF")
 
-        # 获取原表列数
-        cursor.execute("PRAGMA table_info(task_status)")
-        old_columns = cursor.fetchall()
-        old_column_count = len(old_columns)
+        try:
+            # 备份现有数据
+            cursor.execute("SELECT * FROM task_status")
+            existing_data = cursor.fetchall()
 
-        # 删除旧表
-        cursor.execute("DROP TABLE task_status")
+            # 获取原表列数
+            cursor.execute("PRAGMA table_info(task_status)")
+            old_columns = cursor.fetchall()
+            old_column_count = len(old_columns)
 
-        # 重新创建表：直接内联当前全部已知列（llm_config/download_url/
-        # error_message/calibration_status/summary_status），而不是只建出
-        # 迁移1当时存在的那几列再指望后续迁移补齐——见 _migrate_database()
-        # 里放弃提前 return 的注释，这里是同一个修复的另一半：两处任何一处
-        # 单独修都不足以根治"旧库升级丢新列"的问题。
-        cursor.execute('''
-            CREATE TABLE task_status (
-                task_id TEXT PRIMARY KEY,
-                view_token TEXT NOT NULL,
-                url TEXT NOT NULL,
-                download_url TEXT,
-                platform TEXT,
-                media_id TEXT,
-                use_speaker_recognition BOOLEAN DEFAULT 0,
-                status TEXT NOT NULL DEFAULT 'queued',
-                progress TEXT,
-                title TEXT,
-                author TEXT,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                completed_at TIMESTAMP,
-                cache_id INTEGER,
-                llm_config TEXT,
-                error_message TEXT,
-                calibration_status TEXT,
-                summary_status TEXT,
-                chapters_status TEXT,
-                processing_options TEXT,
-                submitted_by TEXT,
-                terminal_snapshot TEXT,
-                notify_targets TEXT,
-                FOREIGN KEY (cache_id) REFERENCES video_cache(id)
-            )
-        ''')
+            # 删除旧表
+            cursor.execute("DROP TABLE task_status")
 
-        # 重新创建索引
-        cursor.execute('CREATE INDEX IF NOT EXISTS idx_view_token ON task_status(view_token)')
-        cursor.execute('CREATE INDEX IF NOT EXISTS idx_task_status ON task_status(status)')
-
-        # 恢复数据（处理列数差异）
-        old_column_names = [col[1] for col in old_columns]
-        for row in existing_data:
-            row_data = list(row)
-            row_map = {name: row_data[idx] for idx, name in enumerate(old_column_names)}
-
-            new_row_data = [
-                row_map.get("task_id"),
-                row_map.get("view_token"),
-                row_map.get("url"),
-                row_map.get("download_url"),
-                row_map.get("platform"),
-                row_map.get("media_id"),
-                row_map.get("use_speaker_recognition"),
-                row_map.get("status"),
-                row_map.get("progress"),
-                row_map.get("title"),
-                row_map.get("author"),
-                row_map.get("created_at"),
-                row_map.get("completed_at"),
-                row_map.get("cache_id"),
-                row_map.get("llm_config"),
-                row_map.get("error_message"),
-                row_map.get("calibration_status"),
-                row_map.get("summary_status"),
-                row_map.get("chapters_status"),
-                row_map.get("processing_options"),
-                row_map.get("submitted_by"),
-                row_map.get("terminal_snapshot"),
-                row_map.get("notify_targets"),
-            ]
-
+            # 重新创建表：直接内联当前全部已知列（llm_config/download_url/
+            # error_message/calibration_status/summary_status），而不是只建出
+            # 迁移1当时存在的那几列再指望后续迁移补齐——见 _migrate_database()
+            # 里放弃提前 return 的注释，这里是同一个修复的另一半：两处任何一处
+            # 单独修都不足以根治"旧库升级丢新列"的问题。
             cursor.execute('''
-                INSERT INTO task_status
-                (task_id, view_token, url, download_url, platform, media_id, use_speaker_recognition,
-                 status, progress, title, author, created_at, completed_at, cache_id, llm_config,
-                 error_message, calibration_status, summary_status, chapters_status,
-                 processing_options, submitted_by, terminal_snapshot, notify_targets)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ''', new_row_data)
+                CREATE TABLE task_status (
+                    task_id TEXT PRIMARY KEY,
+                    view_token TEXT NOT NULL,
+                    url TEXT NOT NULL,
+                    download_url TEXT,
+                    platform TEXT,
+                    media_id TEXT,
+                    use_speaker_recognition BOOLEAN DEFAULT 0,
+                    status TEXT NOT NULL DEFAULT 'queued',
+                    progress TEXT,
+                    title TEXT,
+                    author TEXT,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    completed_at TIMESTAMP,
+                    cache_id INTEGER,
+                    llm_config TEXT,
+                    error_message TEXT,
+                    calibration_status TEXT,
+                    summary_status TEXT,
+                    chapters_status TEXT,
+                    processing_options TEXT,
+                    submitted_by TEXT,
+                    terminal_snapshot TEXT,
+                    notify_targets TEXT,
+                    FOREIGN KEY (cache_id) REFERENCES video_cache(id)
+                )
+            ''')
 
-        logger.info(f"数据库迁移完成，恢复了 {len(existing_data)} 条记录")
+            # 重新创建索引
+            cursor.execute('CREATE INDEX IF NOT EXISTS idx_view_token ON task_status(view_token)')
+            cursor.execute('CREATE INDEX IF NOT EXISTS idx_task_status ON task_status(status)')
+            cursor.execute('CREATE INDEX IF NOT EXISTS idx_task_platform_media ON task_status(platform, media_id)')
+
+            # 恢复数据（处理列数差异）
+            old_column_names = [col[1] for col in old_columns]
+            for row in existing_data:
+                row_data = list(row)
+                row_map = {name: row_data[idx] for idx, name in enumerate(old_column_names)}
+
+                new_row_data = [
+                    row_map.get("task_id"),
+                    row_map.get("view_token"),
+                    row_map.get("url"),
+                    row_map.get("download_url"),
+                    row_map.get("platform"),
+                    row_map.get("media_id"),
+                    row_map.get("use_speaker_recognition"),
+                    row_map.get("status"),
+                    row_map.get("progress"),
+                    row_map.get("title"),
+                    row_map.get("author"),
+                    row_map.get("created_at"),
+                    row_map.get("completed_at"),
+                    row_map.get("cache_id"),
+                    row_map.get("llm_config"),
+                    row_map.get("error_message"),
+                    row_map.get("calibration_status"),
+                    row_map.get("summary_status"),
+                    row_map.get("chapters_status"),
+                    row_map.get("processing_options"),
+                    row_map.get("submitted_by"),
+                    row_map.get("terminal_snapshot"),
+                    row_map.get("notify_targets"),
+                ]
+
+                cursor.execute('''
+                    INSERT INTO task_status
+                    (task_id, view_token, url, download_url, platform, media_id, use_speaker_recognition,
+                     status, progress, title, author, created_at, completed_at, cache_id, llm_config,
+                     error_message, calibration_status, summary_status, chapters_status,
+                     processing_options, submitted_by, terminal_snapshot, notify_targets)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ''', new_row_data)
+
+            logger.info(f"数据库迁移完成，恢复了 {len(existing_data)} 条记录")
+            if foreign_keys_enabled:
+                # INSERT 会开启隐式事务；先提交，下面的 PRAGMA=ON 才能在
+                # 事务外生效。后续迁移仍由外层 _get_cursor() 单独管理事务。
+                cursor.connection.commit()
+        except Exception:
+            if foreign_keys_enabled:
+                # 与成功路径对称，先结束事务，确保 finally 能恢复 PRAGMA。
+                cursor.connection.rollback()
+            raise
+        finally:
+            if foreign_keys_enabled:
+                cursor.execute("PRAGMA foreign_keys = ON")

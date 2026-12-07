@@ -261,6 +261,10 @@ class _TaskRecoveryMixin:
         Returns:
             int: 被标记为 failed 的任务数。
         """
+        # 门面是既有测试与调用方的 monkeypatch 兼容入口；局部导入避免
+        # cache_manager -> task_recovery -> cache_manager 的顶层循环导入。
+        from . import cache_manager as cache_manager_module
+
         # deadline 提前到 SELECT 之前计算 + 连接级 busy_timeout 收窄
         # （本地 codex review 第 12 轮 P2 发现 e）：deadline_seconds 此前
         # 只在下面的 Python 循环里被"尊重"——SELECT 和逐条 UPDATE 各自
@@ -366,7 +370,9 @@ class _TaskRecoveryMixin:
             return count
         finally:
             if busy_timeout_bounded:
-                self._apply_connection_busy_timeout_ms(_DEFAULT_SQLITE_BUSY_TIMEOUT_MS)
+                self._apply_connection_busy_timeout_ms(
+                    cache_manager_module._DEFAULT_SQLITE_BUSY_TIMEOUT_MS
+                )
 
     def recover_orphaned_tasks(self, restrict_to_task_ids: Optional[frozenset] = None) -> int:
         """启动恢复:将中断的非终态任务标记为 failed，并写入终态快照.
@@ -502,7 +508,7 @@ class _TaskRecoveryMixin:
 
     def reconcile_runtime_orphaned_tasks(
         self, *, exclude_task_ids: Optional[set] = None,
-        grace_period_seconds: float = RUNTIME_RECONCILE_GRACE_SECONDS,
+        grace_period_seconds: Optional[float] = None,
         now: Optional[datetime.datetime] = None,
     ) -> int:
         """运行期对账（本地 codex review 第 12 轮 P1 发现 c）：周期维护
@@ -536,7 +542,9 @@ class _TaskRecoveryMixin:
                 空集合（不排除任何行）——调用方原则上总应显式传入登记表
                 快照，None 只用作防御性默认值。
             grace_period_seconds: 宽限期（秒），只处理 created_at 早于
-                (now - grace_period_seconds) 的行，见上方
+                (now - grace_period_seconds) 的行；None 时在调用时读取
+                cache_manager.RUNTIME_RECONCILE_GRACE_SECONDS，保留既有
+                monkeypatch 兼容语义。默认值见上方
                 MAX_EXPECTED_TASK_DURATION_SECONDS/
                 RUNTIME_RECONCILE_GRACE_SECONDS 的取值依据。
             now: 计算 cutoff 的 UTC 时间基准（tz-aware），None 时内部自取
@@ -546,6 +554,12 @@ class _TaskRecoveryMixin:
         Returns:
             int: 被收敛为 failed 的任务数。
         """
+        from . import cache_manager as cache_manager_module
+
+        if grace_period_seconds is None:
+            grace_period_seconds = (
+                cache_manager_module.RUNTIME_RECONCILE_GRACE_SECONDS
+            )
         effective_now = (
             now if now is not None else datetime.datetime.now(datetime.timezone.utc)
         )
