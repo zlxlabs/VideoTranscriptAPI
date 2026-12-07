@@ -35,13 +35,13 @@ from ..prompts.localized import (
     is_english,
 )
 from .chapters_validation import (
+    CHAPTERS_LANGUAGE_MISMATCH,
     _RETRY_HINT_MAX_CHARS,
     _RETRY_HINT_TRUNCATE_TO,
     _RETRY_HINT_VALUE_MAX_CHARS,
     _RETRY_HINT_VALUE_TRUNCATE_TO,
     _truncate_repr_for_hint,
     _validate_and_normalize_start_segs,
-    observe_chapters_output_language,
 )
 
 logger = setup_logger(__name__)
@@ -1128,11 +1128,6 @@ class ChaptersProcessor:
 
         _warn_if_density_out_of_range(merged)
 
-        # 语言跑偏只观测不阻断：逐字段语言硬闸已移除（生产 4/4 误杀均在
-        # title），改为对合并后全部 gist 做一次全量观测，跑偏仅记 WARNING。
-        expected_language = "en" if is_english() else "zh"
-        observe_chapters_output_language(merged, expected_language=expected_language)
-
         # 步骤 7：构造最终 Chapter 列表——title 长度规范化（软处理，超长截断）
         # 必须放在合并与合并后数量校验之后：截断是有损操作，若提前做，两个
         # 最终截断结果相同但完整内容不同的长标题会被截成同一字符串，被步骤 5 的
@@ -1156,8 +1151,7 @@ class ChaptersProcessor:
 
         logger.info(
             f"[CHAPTERS] Generated {len(final_chapters)} chapters "
-            f"(from {len(normalized)} before merge) "
-            f"expected_language={expected_language}"
+            f"(from {len(normalized)} before merge)"
         )
         return ChaptersResult(
             chapters=final_chapters, status=ChaptersStatus.GENERATED,
@@ -1231,12 +1225,18 @@ class ChaptersProcessor:
             normalized, validation_error = _validate_and_normalize_start_segs(
                 raw_chapters,
                 survived_indices,
+                expected_language="en" if is_english() else "zh",
             )
 
             if normalized is not None:
                 if attempt > 0:
                     logger.info("[CHAPTERS] Semantic validation retry succeeded")
                 return normalized, raw_chapters, None
+
+            if validation_error and validation_error.startswith(
+                f"{CHAPTERS_LANGUAGE_MISMATCH}:"
+            ):
+                return None, raw_chapters, validation_error
 
             logger.warning(
                 f"[CHAPTERS] Semantic validation failed (attempt {attempt + 1}/"

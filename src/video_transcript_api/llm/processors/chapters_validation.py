@@ -1,4 +1,4 @@
-"""Structural validation and output-language observation for generated chapters."""
+"""Structural and language validation for generated chapters."""
 
 import bisect
 from typing import Any, Dict, List, Optional
@@ -12,7 +12,29 @@ _RETRY_HINT_VALUE_MAX_CHARS = 200
 _RETRY_HINT_VALUE_TRUNCATE_TO = 199
 _RETRY_HINT_MAX_CHARS = 1000
 _RETRY_HINT_TRUNCATE_TO = 999
-CHAPTERS_OUTPUT_LANGUAGE_WARNING = "CHAPTERS-OUTPUT-LANGUAGE-WARNING"
+CHAPTERS_LANGUAGE_MISMATCH = "CHAPTERS-LANGUAGE-MISMATCH"
+
+
+def _contains_cjk(text: str) -> bool:
+    """True when text contains a CJK Unified Ideograph (BMP block)."""
+    return any("\u4e00" <= char <= "\u9fff" for char in text)
+
+
+def _field_matches_expected_language(
+    text: str, detected: str, expected_language: str, *, field: str
+) -> bool:
+    """Match one title/gist; only short zh titles may embed Latin proper nouns."""
+    if detected == expected_language:
+        return True
+    # "FastAPI 缓存" falls below the detector CJK-ratio threshold.
+    if (
+        expected_language == "zh"
+        and field == "title"
+        and len(text) <= 16
+        and _contains_cjk(text)
+    ):
+        return True
+    return False
 
 
 def _truncate_repr_for_hint(
@@ -50,13 +72,13 @@ def _longest_increasing_subsequence(values: List[int]) -> int:
 def _validate_and_normalize_start_segs(
     raw_chapters: Any,
     survived_indices: List[int],
+    expected_language: Optional[str] = None,
 ) -> tuple[Optional[List[Dict[str, Any]]], Optional[str]]:
-    """Validate chapter fields, anchors, and ordering.
+    """Validate chapter fields, anchors, ordering, and (when requested) language.
 
-    Returns normalized chapters and no error on success; structural errors
-    retain the existing semantic retry behavior. Language drift is observed
-    separately by `observe_chapters_output_language` (warning only, never
-    blocking).
+    Returns normalized chapters and no error on success. A language mismatch
+    is terminal to the caller and is logged here; structural errors retain the
+    existing semantic retry behavior.
     """
     if not isinstance(raw_chapters, list) or not raw_chapters:
         return None, "chapters field is missing, not a list, or empty"
@@ -147,30 +169,27 @@ def _validate_and_normalize_start_segs(
         )
         deduped[0] = {**deduped[0], "start_seg": min_survived}
 
+    if expected_language is not None:
+        for idx, chapter in enumerate(deduped):
+            for field in ("title", "gist"):
+                text = chapter[field]
+                detected_language = detect_language(text)
+                if detected_language is None:
+                    logger.debug(
+                        f"[CHAPTERS] CHAPTERS-LANGUAGE-NO-SIGNAL: "
+                        f"skipping check chapter={idx} field={field}"
+                    )
+                    continue
+                if _field_matches_expected_language(
+                    text, detected_language, expected_language, field=field
+                ):
+                    continue
+                error = (
+                    f"{CHAPTERS_LANGUAGE_MISMATCH}: "
+                    f"expected={expected_language} detected={detected_language} "
+                    f"chapter={idx} field={field}"
+                )
+                logger.error(f"[CHAPTERS] {error}")
+                return None, error
+
     return deduped, None
-
-
-def observe_chapters_output_language(
-    chapters: List[Dict[str, Any]], *, expected_language: str
-) -> Optional[str]:
-    """观测整份章节输出的语言跑偏：只记 WARNING，不阻断交付。
-
-    标题天然混排英文专有名词/歌名，按字符占比判语言对短中英混排标题系统性
-    偏英文（生产 4/4 误杀全部落在 title 字段），逐字段语言硬闸因此移除；
-    改为交付前对全部 gist 拼接做一次全量观测（sample_size=None，不受 2000
-    字符采样截断），只看 gist 不看 title。检出语言与 expected_language 不
-    一致时记一条 WARNING；无语言信号（纯数字/符号）不告警。无论是否告警，
-    调用方均照常交付 GENERATED，且不触发任何额外 LLM 调用。
-
-    Returns:
-        检出语言（"zh"/"en"）；无语言信号时返回 None。
-    """
-    joined = " ".join(chapter.get("gist") or "" for chapter in chapters)
-    detected = detect_language(joined, sample_size=None)
-    if detected is not None and detected != expected_language:
-        logger.warning(
-            f"[CHAPTERS] {CHAPTERS_OUTPUT_LANGUAGE_WARNING}: "
-            f"expected={expected_language} detected={detected} "
-            f"chapters={len(chapters)}"
-        )
-    return detected
