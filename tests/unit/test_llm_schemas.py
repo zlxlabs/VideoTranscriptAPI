@@ -1,15 +1,13 @@
 """
-Unit tests for LLM schemas, prompt builders, and QualityValidator.
+Unit tests for LLM schemas and prompt builders.
 
 Covers:
 - JSON Schema structure validation (calibration, speaker_mapping, validation, unified_validation, key_info)
 - Prompt building functions (unified_validation, validation, calibrate, speaker_inference, key_info)
-- QualityValidator: validate_by_length, _check_threshold
 """
 
 import json
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -42,9 +40,6 @@ from src.video_transcript_api.llm.prompts import (
     build_unified_validation_user_prompt,
 )
 from src.video_transcript_api.llm.prompts.unified_validation_prompts import _sample_dialogs
-
-# QualityValidator
-from src.video_transcript_api.llm.core.quality_validator import QualityValidator
 
 
 # ============================================================
@@ -515,198 +510,6 @@ class TestSystemPromptConstants:
 
     def test_key_info_system_prompt_not_empty(self):
         assert len(KEY_INFO_SYSTEM_PROMPT) > 50
-
-
-# ============================================================
-# 15. QualityValidator
-# ============================================================
-
-class TestQualityValidator:
-    """Tests for QualityValidator logic (no actual LLM calls)."""
-
-    @pytest.fixture
-    def mock_llm_client(self):
-        return MagicMock()
-
-    @pytest.fixture
-    def validator(self, mock_llm_client):
-        return QualityValidator(
-            llm_client=mock_llm_client,
-            overall_score_threshold=8.0,
-            minimum_single_score=7.0,
-        )
-
-    # --- validate_by_length ---
-
-    def test_validate_by_length_passes(self, validator):
-        original = "a" * 100
-        calibrated = "b" * 85
-        result = validator.validate_by_length(original, calibrated, min_ratio=0.80)
-        assert result == calibrated
-
-    def test_validate_by_length_fails_returns_original(self, validator):
-        original = "a" * 100
-        calibrated = "b" * 50  # 50% < 80%
-        result = validator.validate_by_length(original, calibrated, min_ratio=0.80)
-        assert result == original
-
-    def test_validate_by_length_exact_boundary(self, validator):
-        original = "a" * 100
-        calibrated = "b" * 80  # exactly 80%
-        result = validator.validate_by_length(original, calibrated, min_ratio=0.80)
-        assert result == calibrated
-
-    def test_validate_by_length_empty_original(self, validator):
-        result = validator.validate_by_length("", "", min_ratio=0.80)
-        assert result == ""
-
-    # --- _check_threshold ---
-
-    def test_check_threshold_all_pass(self, validator):
-        scores = {
-            "format_correctness": 9.0,
-            "content_fidelity": 8.5,
-            "text_quality": 8.0,
-            "speaker_consistency": 9.5,
-            "time_consistency": 10.0,
-        }
-        assert validator._check_threshold(8.5, scores) is True
-
-    def test_check_threshold_overall_too_low(self, validator):
-        scores = {"dim1": 9.0, "dim2": 9.0}
-        assert validator._check_threshold(7.5, scores) is False
-
-    def test_check_threshold_single_score_too_low(self, validator):
-        scores = {
-            "format_correctness": 9.0,
-            "content_fidelity": 6.5,  # below 7.0
-        }
-        assert validator._check_threshold(8.5, scores) is False
-
-    def test_check_threshold_empty_scores(self, validator):
-        # No dimension scores to fail, overall passes
-        assert validator._check_threshold(9.0, {}) is True
-
-    def test_check_threshold_boundary_values(self, validator):
-        # Exactly at thresholds
-        scores = {"dim": 7.0}
-        assert validator._check_threshold(8.0, scores) is True
-
-    # --- validate_by_score ---
-
-    def test_validate_by_score_success(self, validator, mock_llm_client):
-        mock_result = MagicMock()
-        mock_result.structured_output = {
-            "overall_score": 9.0,
-            "scores": {
-                "format_correctness": 9.0,
-                "content_fidelity": 9.0,
-                "text_quality": 8.5,
-                "speaker_consistency": 10.0,
-                "time_consistency": 10.0,
-            },
-            "pass": True,
-            "issues": [],
-            "recommendation": "Good quality",
-        }
-        mock_llm_client.call.return_value = mock_result
-
-        original = [{"start_time": "00:00:01", "speaker": "A", "text": "hello"}]
-        calibrated = [{"start_time": "00:00:01", "speaker": "A", "text": "Hello"}]
-
-        result = validator.validate_by_score(original, calibrated)
-        assert result["passed"] is True
-        assert result["overall_score"] == 9.0
-
-    def test_validate_by_score_fails_by_llm(self, validator, mock_llm_client):
-        mock_result = MagicMock()
-        mock_result.structured_output = {
-            "overall_score": 9.0,
-            "scores": {"dim": 9.0},
-            "pass": False,  # LLM says fail
-            "issues": ["Content altered"],
-            "recommendation": "Revert",
-        }
-        mock_llm_client.call.return_value = mock_result
-
-        result = validator.validate_by_score([], [])
-        assert result["passed"] is False
-
-    def test_validate_by_score_fails_by_threshold(self, validator, mock_llm_client):
-        mock_result = MagicMock()
-        mock_result.structured_output = {
-            "overall_score": 7.0,  # below threshold
-            "scores": {"dim": 9.0},
-            "pass": True,
-            "issues": [],
-            "recommendation": "",
-        }
-        mock_llm_client.call.return_value = mock_result
-
-        result = validator.validate_by_score([], [])
-        assert result["passed"] is False
-
-    def test_validate_by_score_exception_handling(self, validator, mock_llm_client):
-        mock_llm_client.call.side_effect = RuntimeError("API error")
-
-        result = validator.validate_by_score([], [])
-        assert result["passed"] is False
-        assert result["overall_score"] == 0
-        assert any("API error" in issue for issue in result["issues"])
-
-    def test_validate_by_score_with_metadata(self, validator, mock_llm_client):
-        mock_result = MagicMock()
-        mock_result.structured_output = {
-            "overall_score": 9.0,
-            "scores": {"dim": 9.0},
-            "pass": True,
-            "issues": [],
-            "recommendation": "",
-        }
-        mock_llm_client.call.return_value = mock_result
-
-        metadata = {"title": "Test", "author": "Auth", "description": "Desc"}
-        result = validator.validate_by_score([], [], video_metadata=metadata)
-        assert result["passed"] is True
-
-    def test_validate_by_score_uses_selected_models(self, validator, mock_llm_client):
-        mock_result = MagicMock()
-        mock_result.structured_output = {
-            "overall_score": 9.0,
-            "scores": {},
-            "pass": True,
-            "issues": [],
-            "recommendation": "",
-        }
-        mock_llm_client.call.return_value = mock_result
-
-        selected = {
-            "validator_model": "gpt-4",
-            "validator_reasoning_effort": "high",
-        }
-        validator.validate_by_score([], [], selected_models=selected)
-
-        call_kwargs = mock_llm_client.call.call_args
-        assert call_kwargs.kwargs["model"] == "gpt-4"
-        assert call_kwargs.kwargs["reasoning_effort"] == "high"
-
-    # --- init defaults ---
-
-    def test_default_thresholds(self, mock_llm_client):
-        v = QualityValidator(llm_client=mock_llm_client)
-        assert v.overall_score_threshold == 8.0
-        assert v.minimum_single_score == 7.0
-        assert v.model == "claude-3-5-sonnet"
-        assert v.reasoning_effort is None
-
-    def test_custom_thresholds(self, mock_llm_client):
-        v = QualityValidator(
-            llm_client=mock_llm_client,
-            overall_score_threshold=6.0,
-            minimum_single_score=5.0,
-        )
-        assert v.overall_score_threshold == 6.0
-        assert v.minimum_single_score == 5.0
 
 
 # ============================================================
