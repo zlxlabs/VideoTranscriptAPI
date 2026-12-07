@@ -22,6 +22,7 @@ entirely. These tests lock down:
 All console output must be in English only (no emoji, no Chinese).
 """
 
+import pytest
 from unittest.mock import Mock
 
 from youtube_transcript_api._errors import IpBlocked, TranscriptsDisabled
@@ -136,24 +137,18 @@ def test_mixed_valid_and_broken_snippets_keep_all_text_in_segments():
     ]
 
 
-def test_ip_blocked_sentinel_preserved():
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [(IpBlocked, "IP_BLOCKED"), (TranscriptsDisabled, "TRANSCRIPTS_DISABLED")],
+)
+def test_transcript_error_sentinel_preserved(error, expected):
     downloader = _make_downloader()
     downloader.ytt_api = Mock()
-    downloader.ytt_api.list = Mock(side_effect=IpBlocked("video123"))
+    downloader.ytt_api.list = Mock(side_effect=error("video123"))
 
     result = downloader._fetch_youtube_transcript_result("video123")
 
-    assert result == "IP_BLOCKED"
-
-
-def test_transcripts_disabled_sentinel_preserved():
-    downloader = _make_downloader()
-    downloader.ytt_api = Mock()
-    downloader.ytt_api.list = Mock(side_effect=TranscriptsDisabled("video123"))
-
-    result = downloader._fetch_youtube_transcript_result("video123")
-
-    assert result == "TRANSCRIPTS_DISABLED"
+    assert result == expected
 
 
 def test_no_available_languages_returns_none():
