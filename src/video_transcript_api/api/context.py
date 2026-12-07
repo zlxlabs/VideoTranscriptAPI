@@ -310,12 +310,10 @@ def validate_config(config: Any) -> dict:
     # first time a real lifespan constructs LLMConfig; absent keys are fine
     # (from_dict's own `.get(key, {})` / `.get(key, 300.0)` defaults apply),
     # only present-but-wrong-typed values are rejected here.
-    if "total_timeout" in llm_section:
-        total_timeout = llm_section["total_timeout"]
-        if not isinstance(total_timeout, (int, float)) or isinstance(
-            total_timeout, bool
-        ):
-            raise ConfigError("llm.total_timeout must be a number")
+    if not isinstance(llm_section.get("async_calibration_backfill", False), bool):
+        raise ConfigError("llm.async_calibration_backfill must be a boolean")
+    if "total_timeout" in llm_section and (not isinstance((timeout := llm_section["total_timeout"]), (int, float)) or isinstance(timeout, bool)):
+        raise ConfigError("llm.total_timeout must be a number")
 
     for nested_key in (
         "segmentation",
@@ -1099,7 +1097,8 @@ class RuntimeContext:
         self.executor = concurrent.futures.ThreadPoolExecutor(
             max_workers=concurrency_config["max_workers"], thread_name_prefix="transcription"
         )
-        self.llm_queue = queue.Queue(maxsize=LLM_QUEUE_MAXSIZE)
+        from .services.fast_track import PrioritizedLLMQueue
+        self.llm_queue = PrioritizedLLMQueue(maxsize=LLM_QUEUE_MAXSIZE)
         self.llm_executor = concurrent.futures.ThreadPoolExecutor(
             max_workers=concurrency_config["llm_max_workers"], thread_name_prefix="llm"
         )
@@ -2034,7 +2033,8 @@ def get_llm_queue() -> queue.Queue:
         return runtime.llm_queue
     global _legacy_llm_queue
     if _legacy_llm_queue is None:
-        _legacy_llm_queue = queue.Queue(maxsize=LLM_QUEUE_MAXSIZE)
+        from .services.fast_track import PrioritizedLLMQueue
+        _legacy_llm_queue = PrioritizedLLMQueue(maxsize=LLM_QUEUE_MAXSIZE)
     return _legacy_llm_queue
 
 

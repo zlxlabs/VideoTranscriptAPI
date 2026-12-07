@@ -23,12 +23,15 @@ class CalibrationStatus(StrEnum):
     """校对状态: 描述一次校对任务里,内容多大程度上真正经过 LLM 校对成功。
 
     两条校对路径(纯文本按分段 segment、结构化按分块 chunk)统计口径不同,
-    但都收敛到这三个取值,方便下游(通知、落盘、前端警告条)统一消费。
+    但完成度都收敛到 FULL/PARTIAL/NONE,方便下游(通知、落盘、前端警告条)统一消费。
+    PENDING 与 SummaryStatus.PENDING / ChaptersStatus.PENDING 对称,表示校对阶段
+    尚未执行完成,不由 derive_calibration_status 派生。
     """
 
     FULL = "full"        # 全部内容成功由 LLM 校对，没有任何原文兜底
     PARTIAL = "partial"  # 部分内容降级为原文或低质量输出，部分正常
     NONE = "none"         # 全部内容降级为原文（LLM 校对完全失败）
+    PENDING = "pending"   # 校对阶段尚未执行完成（任务仍在处理中）
     DISABLED = "disabled"  # 用户通过 processing_options.calibrate=False 主动关闭校对
                             # （区别于 NONE：NONE 是"尝试了但失败"，DISABLED 是"根本没尝试"）
 
@@ -52,8 +55,8 @@ def derive_calibration_status(
             （结构化 chunk 口径的 partial / 纯文本 segment 口径的 low_quality）。
 
     Returns:
-        CalibrationStatus: 按锁定口径返回 FULL/PARTIAL/NONE（DISABLED 只能由
-        调用方在关闭校对的入口直接赋值，与本函数无关）。
+        CalibrationStatus: 按锁定口径返回 FULL/PARTIAL/NONE（DISABLED 与 PENDING 只能由
+        调用方直接赋值，与本函数无关）。
     """
     if total_units <= 0:
         # 没有任何校对单元，谈不上完成度。

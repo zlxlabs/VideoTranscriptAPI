@@ -323,6 +323,10 @@
         "total_timeout": 300,            // 单次 LLM 请求总超时（秒），含 fallback 链共享（需留足 fallback 时间） / Total timeout in seconds for one LLM request, shared across the fallback chain (leave enough room for the fallbacks)
         "min_summary_threshold": 500,    // 文本长度低于此值时跳过总结 / Summaries are skipped when the text is shorter than this
         "min_calibrate_ratio": 0.8,      // 校对后文本长度/原文长度的最小比例，低于则视为异常 / Minimum ratio of calibrated length to original length; below it the result counts as anomalous
+        // 快轨后台静默补校对。默认 false，保持「先校对再出总结」的既有行为；只接受布尔值。
+        // Fast-track silent calibration backfill. Default false keeps calibrate-before-summary.
+        // Only a JSON boolean is accepted; strings and numbers are rejected at startup.
+        "async_calibration_backfill": false,
 
         // ------------------------------------------------------
         // 总结篇幅预算（prompt / 后验硬顶共用同一曲线） / Summary length budget (the prompt and the post-hoc hard cap share one curve)
