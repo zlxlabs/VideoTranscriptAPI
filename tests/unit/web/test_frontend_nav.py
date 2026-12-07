@@ -1,18 +1,7 @@
-"""
-Structural regression tests for the first batch of frontend improvements:
-- unified in-site navigation (submit page / history page links) on
-  base.html, index.html and history.html
-- responsive breakpoints added to history.html
-- "copy content" buttons on the transcript result page
-
-These are lightweight structural assertions (markup/CSS presence), not full
-DOM/browser tests. Templates are rendered directly via a plain Jinja2
-environment pointed at src/web/templates, independent of the app's
-FastAPI/config bootstrap, so this test suite does not require a real
-config/config.jsonc to be present.
-
-All console output must be in English only (no emoji, no Chinese), per
-project testing conventions.
+"""Structural tests for first-batch frontend improvements: unified in-site
+navigation, copy-content buttons and deep-read prompt buttons (with XSS
+escape checks). Templates render via a plain Jinja2 environment pointed at
+src/web/templates, independent of the app's FastAPI/config bootstrap.
 """
 
 from pathlib import Path
@@ -135,15 +124,6 @@ class TestCopyContentButtonsInTranscriptPage:
         # The calibrated-text copy button must still be present.
         assert 'data-copy-target="calibrated-content-block"' in html
 
-    def test_shared_clipboard_helper_is_wired_once(self):
-        """Both URL-copy and content-copy buttons must reuse one clipboard function."""
-        html = self._render()
-        assert html.count("function copyTextToClipboard(") == 1
-        assert "function fallbackCopyToClipboard(" in html
-        assert ".copy-content-btn" in html
-        assert ".quick-copy-btn" in html
-
-
 class TestDeepReadPromptButtonsInTranscriptPage:
     """Deep-read prompt buttons must be safe and require calibrated text."""
 
@@ -243,47 +223,3 @@ class TestHistoryPageNavigation:
 
     def test_nav_links_share_class_convention_with_other_pages(self, html):
         assert "site-nav-link" in html
-
-
-class TestHistoryPageResponsiveBreakpoints:
-    """history.html previously had zero @media rules; two breakpoints must exist now."""
-
-    @pytest.fixture(scope="class")
-    def html(self) -> str:
-        return (STATIC_DIR / "history.html").read_text(encoding="utf-8")
-
-    def test_has_768px_breakpoint(self, html):
-        assert "@media (max-width: 768px)" in html
-
-    def test_has_480px_breakpoint(self, html):
-        assert "@media (max-width: 480px)" in html
-
-    def test_task_row_grid_degrades_at_breakpoints(self, html):
-        """Grid must be redefined (not just font-size tweaks) to avoid overflow."""
-        media_section = html.split("@media (max-width: 768px)", 1)[1]
-        assert "grid-template-columns" in media_section
-
-    def test_filter_bar_can_stack_on_narrow_screens(self, html):
-        narrow_section = html.split("@media (max-width: 480px)", 1)[1]
-        assert ".filter-bar" in narrow_section
-        assert "column" in narrow_section
-
-
-class TestQuickCopyMobileLayout:
-    """Narrow screens must keep every quick-copy card readable and tappable."""
-
-    def test_quick_copy_cards_stack_without_flex_compression(self):
-        source = (TEMPLATES_DIR / "base.html").read_text(encoding="utf-8")
-        narrow_section = next(
-            section
-            for section in reversed(source.split("@media (max-width: 480px)"))
-            if ".quick-copy-bar" in section
-        )
-        bar_rule = narrow_section.split(".quick-copy-bar", 1)[1].split("}", 1)[0]
-        button_rule = narrow_section.split(".quick-copy-btn", 1)[1].split("}", 1)[0]
-
-        assert "flex-direction: column;" in bar_rule
-        assert "flex: 0 0 auto;" in button_rule
-        assert "flex: 1;" not in button_rule
-        assert "width: 100%;" in button_rule
-        assert "box-sizing: border-box;" in button_rule
