@@ -145,6 +145,9 @@ class LLMConfig:
     # of LLMConfig (same reason as the notes fields above).
     share_card_model: Optional[str] = None
     share_card_reasoning_effort: Optional[str] = None
+    # Appended last so legacy positional LLMConfig(...) calls stay valid.
+    # Default false keeps calibrate-before-summary until fast-track opts in.
+    async_calibration_backfill: bool = False
 
     @classmethod
     def from_dict(cls, config_dict: dict) -> "LLMConfig":
@@ -197,6 +200,13 @@ class LLMConfig:
             fallback_to_original = calibration_config.get("fallback_to_original", True)
             structured_fallback_strategy = (
                 "formatted_original" if fallback_to_original else "best_quality"
+            )
+
+        async_calibration_backfill = llm_config.get("async_calibration_backfill", False)
+        if not isinstance(async_calibration_backfill, bool):
+            raise ValueError(
+                "llm.async_calibration_backfill must be a boolean, "
+                f"got {type(async_calibration_backfill).__name__}"
             )
 
         return cls(
@@ -351,6 +361,7 @@ class LLMConfig:
                     llm_config.get("summary_reasoning_effort"),
                 )
             ),
+            async_calibration_backfill=async_calibration_backfill,
         )
 
     def get_models(self) -> dict:
