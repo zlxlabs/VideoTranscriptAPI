@@ -18,8 +18,7 @@ from .llm_client import LLMClient
 from .cache_manager import CacheManager
 from .key_info_extractor import KeyInfo
 from .speaker_self_intro_verifier import apply_self_intro_review
-from .speaker_duo_inference import apply_duo_metadata_roles
-from .speaker_confidence_level import assign_confidence_levels
+from .speaker_naming_rules import build_corroboration_meta, finalize_speaker_naming, find_corroboration_cache_entry, is_generic_honorific_name, verify_call_response_full_scan
 from ..prompts import (
     SPEAKER_INFERENCE_SYSTEM_PROMPT,
     build_speaker_inference_user_prompt,
@@ -35,7 +34,8 @@ logger = setup_logger(__name__)
 
 # 证据裁决规则版本，纳入 input_fingerprint；升级后旧缓存失效重算。唯一定义处。
 # v2-v6 见历史（v6 = 自我介绍改独立 LLM 复核）；v7 = 两人访谈「元数据+角色」推测命名；v8 = @ 收窄到账号型、单边命名、提示词要求照抄原样。
-SPEAKER_EVIDENCE_RULES_VERSION = 8
+# v9 = 全量呼叫-回应回查、泛称黑名单、solo_host/duo_roster 两通路、撞名收口、双证据同名短名、未采样说话人本地化占位符。
+SPEAKER_EVIDENCE_RULES_VERSION = 9
 
 
 def build_speaker_risk_flags(
@@ -168,12 +168,14 @@ class SpeakerInferencer:
     # 疑似称呼 token 判据（启发式白名单，宽松过滤：多收无妨，核对侧
     # fail-closed）。不按元数据人名索引（codex 收紧要求：「Adrian Punk」与
     # 「胖哥」无字面对应）——旁证发现机制就是呼叫-回应模式本身，token
-    # 判据只负责排除「纯闲聊段落」：中文常见称呼后缀（X哥/X姐/X总/老师…）、
-    # 平台 @提及、昵称后缀（酱/桑/君/大大/神）。
+    # 判据只负责排除「纯闲聊段落」：中文称呼后缀（X哥/X总/老师…，v9 补齐
+    # X律师/X律/X博/X导/X主持）、平台 @提及、英文直呼与欢迎句式。
     _MENTION_TOKEN_PATTERN = re.compile(
-        r"[\u4e00-\u9fa5A-Za-z0-9_·]{1,12}(?:哥|姐|总|叔|姑|姨|爷|奶|酱|桑|君|大大|神)"
+        r"[\u4e00-\u9fa5A-Za-z0-9_·]{1,12}(?:哥|姐|总|叔|姑|姨|爷|奶|酱|桑|君|大大|神"
+        r"|律师|律|博|导|主持)"
         r"|(?:老师|老板|师傅|先生|女士|同学|兄弟|老铁|大夫|教授|博士|医生|经理)"
         r"|@[\w\u4e00-\u9fa5-]{1,20}"
+        r"|\b[A-Z][a-z]{1,15},|\b[wW]elcome\b"
     )
 
     @staticmethod
@@ -207,28 +209,14 @@ class SpeakerInferencer:
 
     @staticmethod
     def extract_speaker_labels(dialogs: List[Dict]) -> List[str]:
-        """从原始（未经 SpeakerAwareProcessor._coerce_dialogs 规范化的）
-        对话列表提取稳定的说话人标签集合，按首次出现顺序去重。
+        """从原始对话列表提取稳定的说话人标签集合，按首次出现顺序去重。
 
-        跳过空文本 dialog（本地 codex review 第 7 轮 H7）：判定口径
-        `resolve_dialog_text(...) in (None, "")` 与 _coerce_dialogs（写侧/
-        落盘路径，SpeakerAwareProcessor.process() 用 _coerce_dialogs 之后
-        的结果推导 speakers 列表）完全一致——否则同一份 dialogs 在读侧
-        （本方法，供 transcription.py 的分层缓存预检计算 input_fingerprint
-        用）与写侧算出的说话人集合会不一致：某个说话人只在空文本 dialog
-        里出现时，读侧此前会把它算进去、写侧因为空文本先被过滤掉不会，
-        两侧的 input_fingerprint 永久不同——同一份输入的预检天然判定为
-        "从未出现过"，本该命中缓存的请求每次都重新触发一轮说话人推断
-        LLM 调用，并用这轮结果覆写已经落盘的产物。
-
-        也是写侧（SpeakerAwareProcessor.process()）在拿到 _coerce_dialogs
-        结果后推导 speakers 列表的同一个实现：coerce 后的 dialog 只剩
-        "speaker"/"text" 两个规范字段且 text 已保证非空，本方法在这份
-        输入上的行为与直接从 coerced 列表取 "speaker" 字段完全等价，
-        统一成单一实现供两侧调用，不再各自维护一份可能悄悄漂移的逻辑。
-
-        Returns:
-            list[str]: 按首次出现顺序去重的说话人标签（已 str() 转换）。
+        判定口径（跳过空文本，本地 codex review 第 7 轮 H7）必须与写侧
+        _coerce_dialogs 一致：读侧（transcription.py 分层缓存预检算
+        input_fingerprint）与写侧（SpeakerAwareProcessor.process 推导
+        speakers）若对「只在空文本 dialog 里出现的说话人」判定不同，两侧
+        指纹永久不一致，缓存预检永远 miss、每轮重烧一次推断并覆写产物。
+        因此本方法是两侧共用的单一实现，不得各自维护一份会漂移的逻辑。
         """
         labels = []
         for item in dialogs:
@@ -544,12 +532,9 @@ class SpeakerInferencer:
                 quote_sections=quote_sections,
                 dialog_sections_by_speaker=dialog_sections_by_speaker,
                 corroboration_by_speaker=corroboration,
+                full_dialogs=dialogs,
             )
-            # 两人访谈「元数据+角色」推测通路（evidence_tier=duo_metadata_role）：结构前提全由
-            # 程序核对；之后按证据强弱补 confidence_level/guess_name/basis（卡面接口契约）。
-            inference_result = assign_confidence_levels(
-                apply_duo_metadata_roles(inference_result, dialogs, title, speakers, result.structured_output.get("roles"))
-            )
+            inference_result = finalize_speaker_naming(inference_result, dialogs, title, speakers, result.structured_output.get("roles"))
             # 本轮真实调用了 LLM 并成功产出新映射——见 infer() 顶部 docstring
             # "source" 一节，唯一允许下游"补层刷新"触碰既有展示产物的来源。
             inference_result["source"] = "llm"
@@ -709,42 +694,19 @@ class SpeakerInferencer:
         return set(ranked[: self._TOP_SPEAKER_QUOTA_SLOTS])
 
     def _apply_global_sample_budget(self, sample_groups: Dict[str, Dict]) -> Dict[str, Dict]:
-        """对采样总字符数施加全局上限，防止说话人数量异常多时 prompt 失控
+        """对采样总字符数施加全局上限，防止说话人数量异常多时 prompt 失控。
 
-        背景：diarization 切分错误可能产生几十甚至上千个虚假说话人标签，若
-        每人都累加到 max_chars_per_speaker 上限，总量会随说话人数线性膨胀，
-        导致 prompt 达到数十万字符（上下文超限或 token 成本失控）。
+        预算口径（ci-gate review 修复）：按 _render_speaker_segment 渲染出的
+        真实片段长度累加（与 _format_sample_dialogs 同一份渲染逻辑，避免
+        「模板改了、预算估算跟着漂移」）；片段间以 "\n\n" 拼接，故除第一个
+        保留的说话人外每多一个都计入 2 个分隔符长度，累加出的 total_chars
+        精确等于最终拼接字符串（rstrip 之前）的长度。
 
-        ci-gate review 指出：早期实现只累加 own_samples + context_before 的
-        裸文本长度作为"该说话人占用的预算"，但真正写入 prompt 的是
-        _format_sample_dialogs 的渲染结果，它还会给每个说话人加上分组头、
-        时间戳标注、小节标题、发言前缀、列表符号等结构性文本。当说话人数量
-        异常多且每人文本很短时，这部分固定渲染开销本身就能让实际 prompt
-        远超预算，而裸文本长度完全没算到这部分。
-
-        修复：预算判断改用 _render_speaker_segment 渲染出的真实片段长度
-        （与 _format_sample_dialogs 复用同一份渲染逻辑），而不是自行估算
-        渲染格式的开销——避免"模板改了、预算估算跟着漂移"的脆弱性。
-        _format_sample_dialogs 用 "\n\n" 拼接各说话人片段，因此除第一个
-        保留的说话人外，每多保留一个都要把这个分隔符的长度也计入预算，
-        这样累加出的 total_chars 精确等于最终拼接字符串（rstrip 之前）的
-        长度，不是近似值。
-
-        裁剪策略保持简单：按「说话人首次出现时间」顺序遍历（与
-        _format_sample_dialogs 的排序一致），逐个说话人累加其渲染片段的
-        真实字符数；一旦加入某说话人会超出全局预算，该说话人及之后（更晚
-        出场）的说话人全部停止采样——不做部分截断，也不做跨说话人的动态
-        再分配。
-
-        取舍：这意味着预算耗尽时最晚出场的说话人最先被裁掉，是刻意接受的
-        简单降级。被裁掉的说话人不在返回结果中，调用方（_extract_sample_dialogs
-        的既有兜底路径）会将其视为"无采样样本"，从 prompt 中剔除该说话人，
-        交由 LLM 依赖其余上下文推断或保留原始标签——复用 P1b 已有逻辑，
-        不新造一套裁剪后的展示方式。
-
-        复杂度：每个说话人的渲染片段只在本函数中计算一次（O(1) 增量，不
-        依赖其他说话人的片段），整体是 O(n)（n 为说话人总数），不会因为
-        说话人数量达到几百上千而出现 O(n²) 的重复渲染开销。
+        裁剪策略：按首次出现时间顺序遍历，一旦加入某说话人超预算，该说话人
+        及之后全部停止采样——不做部分截断或跨说话人再分配。预算耗尽时最晚
+        出场者最先被裁掉是刻意接受的降级；被裁掉的说话人由调用方按
+        「无采样样本」既有路径处理（复用 P1b 逻辑）。每个片段只计算一次，
+        整体 O(n)。
 
         Args:
             sample_groups: 裁剪前的按说话人采样结果（键为 speaker，值同
@@ -1212,6 +1174,8 @@ class SpeakerInferencer:
         corroboration_entries: Optional[List[Dict]] = None,
         *,
         dialog_sources: Dict[str, str],
+        full_dialogs: Optional[List[Dict]] = None,
+        target_speaker: str = "",
     ) -> Tuple[List[Dict], List[str], List[Dict]]:
         """核对引用与名字绑定；本人样本 dialog_address 放入 pending 待复核。"""
         verified: List[Dict] = []
@@ -1242,30 +1206,22 @@ class SpeakerInferencer:
             if len(stripped) < 2 or not any(ch.isalnum() for ch in stripped):
                 rejected.append("quote_missing")
                 continue
-            corroboration_entry = next(
-                (
-                    entry
-                    for entry in (corroboration_entries or [])
-                    if evidence_type == "dialog_address"
-                    and isinstance(entry, dict)
-                    and quote in (entry.get("text") or "")
-                ),
-                None,
-            )
-            corroboration_meta: Optional[Dict] = None
+            if is_generic_honorific_name(name):
+                rejected.append("generic_honorific_name")
+                continue
+            corroboration_entry = find_corroboration_cache_entry(evidence_type, quote, corroboration_entries)
             if evidence_type == "dialog_address":
                 section_hit = quote in context_before or quote in own_samples
             else:
                 section_hit = quote in sections.get(evidence_type, "")
+            corroboration_meta: Optional[Dict] = None
             if not section_hit:
-                if evidence_type != "dialog_address" or corroboration_entry is None:
+                corroboration_meta = build_corroboration_meta(corroboration_entry) or verify_call_response_full_scan(
+                    quote, full_dialogs, target_speaker
+                )
+                if corroboration_meta is None:
                     rejected.append("quote_missing")
                     continue
-                corroboration_meta = {
-                    "source_speaker": str(corroboration_entry.get("speaker", "")),
-                    "segment_index": corroboration_entry.get("index"),
-                    "quote_time": corroboration_entry.get("time"),
-                }
             bound_name = name.strip()
             if bound_name.casefold() not in quote.casefold():
                 rejected.append("name_not_in_quote")
@@ -1303,13 +1259,14 @@ class SpeakerInferencer:
     ) -> Tuple[Optional[str], Optional[str]]:
         """按确定性规则从核对通过的候选中裁决显示名。
 
-        规则（卡面锁定决策 3 + gate 修复轮第 3 轮语义显式化）：
-        - dialog_address + title_credit/author_host 双证据 → 带标注复合
+        规则（卡面锁定决策 3 + gate 修复轮第 3 轮语义显式化 + v9 双证据同名去冗余）：
+        - dialog_address + title_credit/author_host 双证据异名 → 带标注复合
           形式，三要素缺一不可：原始说话人编号（说话人N）、「推测」字样、
           两条来源名（对话称呼 + 标题/作者名），形如
           ``说话人2｜标题关联推测:魂蓝｜对话称:兰姐``。标题名与对话称呼
           是否同一人是模型推测，程序只能核实引用存在与分区归属，因此
           复合名必须就地自证推测属性——禁止输出裸的标题名/作者名。
+        - 双证据同名（casefold）→ 直接输出干净短名（两条来源互证同一名字）
         - 仅 dialog_address → 直接采用对话称呼原文（可证实事实，不标注）
         - 仅 title_credit/author_host → 拒绝（无对话佐证不得采用元数据名）
         - 仅 description_roster → 拒绝（名单≠发言人，永不独立生效）
@@ -1330,6 +1287,8 @@ class SpeakerInferencer:
             None,
         )
         if dialog and credit:
+            if dialog["name"].strip().casefold() == credit["name"].strip().casefold():
+                return dialog["name"], None
             fallback_label = SpeakerInferencer._build_fallback_label(speaker, speakers)
             marker = (
                 "标题关联推测"
@@ -1359,10 +1318,10 @@ class SpeakerInferencer:
         *,
         dialog_sections_by_speaker: Dict[str, Dict[str, str]],
         corroboration_by_speaker: Optional[Dict[str, List[Dict]]] = None,
+        full_dialogs: Optional[List[Dict]] = None,
     ) -> Dict:
         """按核对通过的证据裁决显示名；confidence 只记录到 meta。
-
-        本人样本 dialog_address 经 apply_self_intro_review 一次打包复核。
+        本人样本 dialog_address 经 apply_self_intro_review 打包复核；full_dialogs 供全量呼叫-回应回查（v9）。
         """
         mapping: Dict[str, str] = {}
         meta: Dict[str, Dict] = {}
@@ -1373,7 +1332,8 @@ class SpeakerInferencer:
             was_sampled = True if sampled is None else sampled.get(speaker, True)
 
             if not was_sampled:
-                mapping[speaker] = speaker
+                # v9：未采样说话人统一输出本地化占位符，不再保留原始英文标签。
+                mapping[speaker] = self._build_fallback_label(speaker, speakers)
                 low_confidence.append(speaker)
                 meta[speaker] = {
                     "name": speaker,
@@ -1402,6 +1362,7 @@ class SpeakerInferencer:
                 quote_sections,
                 corroboration_entries=(corroboration_by_speaker or {}).get(speaker),
                 dialog_sources=dialog_sources,
+                full_dialogs=full_dialogs, target_speaker=speaker,
             )
             prepared.append(
                 (speaker, confidence, candidates, verified, rejected, pending)
@@ -1416,15 +1377,12 @@ class SpeakerInferencer:
             inferred_name = raw_mapping.get(speaker, speaker)
 
             if display_name is None:
-                if not verified and rejected and all(
-                    r in ("quote_missing", "name_not_in_quote", "name_not_self_intro")
-                    for r in rejected
-                ):
-                    reason = next(
-                        r
-                        for r in ("quote_missing", "name_not_in_quote", "name_not_self_intro")
-                        if r in rejected
-                    )
+                reject_reasons = (
+                    "quote_missing", "name_not_in_quote", "name_not_self_intro",
+                    "generic_honorific_name",
+                )
+                if not verified and rejected and all(r in reject_reasons for r in rejected):
+                    reason = next(r for r in reject_reasons if r in rejected)
                 fallback_label = self._build_fallback_label(speaker, speakers)
                 mapping[speaker] = fallback_label
                 low_confidence.append(speaker)
@@ -1475,9 +1433,7 @@ class SpeakerInferencer:
 
     def _identity_fallback(self, speakers: List[str]) -> Dict:
         """无法推断时的兜底：所有说话人使用原始标签，标记为未采信。
-
-        meta 带 sampled=False；source 固定 identity_fallback，调用方不得拿它覆盖
-        既有好名字。档位字段由 assign_confidence_levels 补齐（无证据，全落 none）。
+        meta 带 sampled=False；source 固定 identity_fallback，调用方不得拿它覆盖既有好名字。档位字段由 assign_confidence_levels 补齐（无证据，全落 none）。
         """
         result = {
             "mapping": {speaker: speaker for speaker in speakers},
@@ -1493,6 +1449,7 @@ class SpeakerInferencer:
             "low_confidence": list(speakers),
             "source": "identity_fallback",
         }
+        from .speaker_confidence_level import assign_confidence_levels
         return assign_confidence_levels(result)
 
     # ------------------------------------------------------------------

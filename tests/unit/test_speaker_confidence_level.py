@@ -276,6 +276,90 @@ class TestAssignLevelsUnit(unittest.TestCase):
         self.assertIsNone(guess)
         self.assertIsNone(basis["rejection_reason"])
 
+    def test_generic_honorific_falls_to_none(self):
+        """泛称黑名单：模型给出「老板」这类泛称时归 none（guess_name=None，
+        不入 low 档）。"""
+        meta = {
+            "Speaker1": _entry(
+                name="老板",
+                candidates=[_candidate("老板", "title_credit", "老板")],
+                rejection_reason="generic_honorific_name",
+            )
+        }
+        result = self._assign(meta, {"Speaker1": "说话人1"})
+        level, guess, basis = _level_fields(result, "Speaker1")
+        self.assertEqual(level, "none")
+        self.assertIsNone(guess)
+        self.assertEqual(basis["rejection_reason"], None)
+
+    def test_solo_host_tier_is_medium_reading_candidate(self):
+        """solo_host_metadata 通路识别为 medium，guess_name 从实际采用的
+        核对候选读取（不再 rsplit 字符串）。"""
+        meta = {
+            "Speaker1": _entry(
+                applied=True,
+                name="王刚",
+                rejection_reason=None,
+                evidence_tier="solo_host_metadata",
+                role="host",
+                verified_candidates=[
+                    _candidate("王刚", "author_host", "王刚"),
+                ],
+            )
+        }
+        result = self._assign(meta, {"Speaker1": "说话人1｜作者关联推测:王刚"})
+        level, guess, basis = _level_fields(result, "Speaker1")
+        self.assertEqual(level, "medium")
+        self.assertEqual(guess, "王刚")
+        self.assertEqual(basis["evidence_type"], "author_host")
+        self.assertEqual(basis["quote"], "王刚")
+        self.assertEqual(basis["role"], "host")
+        self.assertIsNone(basis["rejection_reason"])
+
+    def test_duo_roster_tier_is_medium_reading_candidate(self):
+        """duo_roster_exclusion 通路识别为 medium，guess_name 从 roster 候选
+        读取，role 为 None（名单通路不判角色）。"""
+        meta = {
+            "Speaker2": _entry(
+                applied=True,
+                name="李四",
+                rejection_reason=None,
+                evidence_tier="duo_roster_exclusion",
+                verified_candidates=[
+                    _candidate("李四", "description_roster", "李四"),
+                ],
+            )
+        }
+        result = self._assign(meta, {"Speaker2": "说话人2｜简介关联推测:李四"})
+        level, guess, basis = _level_fields(result, "Speaker2")
+        self.assertEqual(level, "medium")
+        self.assertEqual(guess, "李四")
+        self.assertEqual(basis["evidence_type"], "description_roster")
+        self.assertEqual(basis["quote"], "李四")
+        self.assertIsNone(basis["role"])
+        self.assertIsNone(basis["rejection_reason"])
+
+    def test_medium_guess_prefers_candidate_over_display_string(self):
+        """guess_name 从候选读取：display_name 复合串里另有同名旧词也不干扰。"""
+        meta = {
+            "Speaker1": _entry(
+                applied=True,
+                name="sama",
+                rejection_reason=None,
+                evidence_tier="duo_metadata_role",
+                role="host",
+                verified_candidates=[
+                    _candidate("John Collison", "author_host", "John Collison"),
+                ],
+            )
+        }
+        result = self._assign(
+            meta, {"Speaker1": "说话人1｜作者关联推测:John Collison｜对话称:zzz"}
+        )
+        level, guess, basis = _level_fields(result, "Speaker1")
+        self.assertEqual(level, "medium")
+        self.assertEqual(guess, "John Collison")
+
     def test_levels_domain(self):
         self.assertEqual(CONFIDENCE_LEVELS, ("high", "medium", "low", "none"))
 
