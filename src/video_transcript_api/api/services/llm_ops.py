@@ -49,6 +49,10 @@ from ...utils.task_status import TaskStatus
 from .terminal_status import (
     deliver_terminal_notification, finalize_terminal_status_and_notify, load_task_targets,
 )
+from .fast_track import (
+    build_backfill_llm_task, enqueue_calibration_backfill, fast_track_enabled,
+    handle_calibration_backfill, is_fast_track_eligible, mark_pending_calibration_status,
+)
 from ...utils.llm_status import (
     CalibrationStatus,
     ChaptersStatus,
@@ -641,6 +645,16 @@ def _handle_llm_task(llm_task: dict):
                     expected_files_loc = require_cache_generation(
                         expected_files_loc, platform, media_id, caller="_handle_llm_task",
                     )
+                # 后台静默补校对分支（卡 2B）：快轨 CAS 赢得 SUCCESS 后投递的
+                # 低优任务在此收口；执行主体与异常隔离在 fast_track（零循环依赖）。
+                if llm_task.get("calibration_backfill") is True:
+                    handle_calibration_backfill(llm_task, expected_files_loc=expected_files_loc,
+                        llm_coordinator=llm_coordinator, cache_manager=cache_manager,
+                        save_llm_results=_save_llm_results, prepare_llm_content=_prepare_llm_content,
+                        build_result_dict=_build_result_dict,
+                        resolve_timeline_segments=_resolve_chapters_timeline_segments,
+                        publish_inflight_result=publish_inflight_result, publication_guard=inflight_result_guard)
+                    return
                 if raw_processing_options.get("notes") is True:
                     notes_attempted = True
                     _handle_notes_generation(
@@ -693,6 +707,14 @@ def _handle_llm_task(llm_task: dict):
                 # 是否为仅校对模式（重新校对场景）
                 calibrate_only = llm_task.get("calibrate_only", False)
 
+                # 快轨资格（卡 2B）：开关开 + 非补校对自身 + 要校对 + 要总结或
+                # 章节 + 身份齐全（详见 is_fast_track_eligible）。快轨轮跳过校对
+                # LLM 调用（保留说话人推断），落盘 PENDING，终态通知后投后台补校对。
+                fast_track = is_fast_track_eligible(enabled=fast_track_enabled(config),
+                    calibrate_only=calibrate_only, calibration_backfill=bool(llm_task.get("calibration_backfill")),
+                    calibrate_requested=calibrate_requested, summarize_requested=summarize_requested,
+                    chapters_requested=chapters_requested, platform=platform, media_id=media_id)
+
                 # 偏慢提醒（卡 2）接入大模型阶段：计时从本 worker 开始处理
                 # 起算，LLM 队列排队时间不计入。notes 生成分支已在上方
                 # return；recalibrate（calibrate_only）与 resummarize（无
@@ -741,10 +763,13 @@ def _handle_llm_task(llm_task: dict):
                 skip_summary_for_coordinator = (
                     (calibrate_only and not summary_backfill) or not summarize_requested
                 )
-                # 校对是否跳过：仅由本轮 processing_options.calibrate 决定。
+                # 校对是否跳过：仅由本轮 processing_options.calibrate 决定；
+                # 快轨轮（fast_track）同样跳过——校对延后到后台补校对，不是本轮做。
                 # recalibrate 路由显式写入规范化默认值（calibrate=True），
                 # 因此 recalibrate 永远真实执行校对，不受本开关影响。
-                skip_calibration_for_coordinator = not calibrate_requested
+                skip_calibration_for_coordinator = (
+                    not calibrate_requested or fast_track
+                )
 
                 # chapters 跳过判定（R6）：
                 # - calibrate_only（recalibrate）：路由（tasks.py）用
@@ -815,7 +840,9 @@ def _handle_llm_task(llm_task: dict):
                         skip_summary=skip_summary_for_coordinator,
                         skip_calibration=skip_calibration_for_coordinator,
                         infer_speaker_names=infer_speaker_names_requested,
-                        contradiction_scan=contradiction_scan_requested,
+                        contradiction_scan=(
+                            False if fast_track else contradiction_scan_requested
+                        ),
                         # 分层缓存"只补总结"场景：transcription.py 把 content 强制
                         # 降级为纯文本（transcription_data=None，避免重跑说话人
                         # 分块校对），协调器自身的说话人数自动推断因此必然判成单
@@ -835,6 +862,10 @@ def _handle_llm_task(llm_task: dict):
 
                 # 适配返回格式
                 result_dict = {**_build_result_dict(coordinator_result), "expected_files_loc": expected_files_loc}
+                # 快轨轮校对实际延后到后台补校对，落盘诚实状态必须是 PENDING
+                # （协调器 skip_calibration 时给 DISABLED，语义不符，原地改标）。
+                if fast_track:
+                    mark_pending_calibration_status(result_dict)
 
                 logger.info(f"LLM处理完成，开始保存结果和发送微信通知: {task_id}")
 
@@ -980,6 +1011,11 @@ def _handle_llm_task(llm_task: dict):
                         channel_name=notification_channel,
                         webhooks=notification_webhooks,
                     )
+                    # 完成通知已投出后再挂低优后台补校对；队列满只记
+                    # FAST_TRACK_BACKFILL_ENQUEUE_FULL，SUCCESS 终态与通知不受影响。
+                    if fast_track:
+                        enqueue_calibration_backfill(llm_task_queue, build_backfill_llm_task(
+                            llm_task, plain_structured_active=plain_structured_active))
                 else:
                     current_task = cache_manager.get_task_by_id(task_id)
                     current_status = current_task.get("status") if current_task else "unknown"
