@@ -1,7 +1,9 @@
 """协调器模块 - 场景路由和统一入口"""
 
+import contextvars
 import hashlib
 import json
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from typing import Dict, List, Optional, Any, Union
 from dataclasses import asdict
@@ -279,30 +281,67 @@ class LLMCoordinator:
         else:
             speaker_count = self._extract_speaker_count(content, calibration_result)
 
-        # 步骤 3: 总结生成（基于校对文本，可跳过）
-        # summary_status 为 None 表示"本轮未尝试生成"（仅 calibrate_only 重新校对场景，
-        # 不补跑 summary 时出现）；下游（llm_ops/cache_manager）据此保留上一轮的 summary_status，
-        # 不会用 None 误覆盖已有的 GENERATED/FAILED 等状态。
+        # 步骤 3/3.5/4: 总结(+分享卡片) 与 章节 梗概生成。两分支互相独立
+        # （chapters 只依赖时间轴锚点，不依赖 summary_text），都未被跳过时并行
+        # 执行；summary_status/chapters_status 为 None 表示"本轮未尝试"（仅
+        # 跳过场景），下游据此保留上一轮的状态，不误覆盖 GENERATED/FAILED 等。
         summary_text = None
         summary_status: Optional[SummaryStatus] = None
         summary_artifact_source = None
-        if skip_summary:
-            logger.info("Step 2/2: Summary generation SKIPPED (skip_summary=True)")
-        else:
+        share_card: Optional[Dict[str, Any]] = None
+        share_card_error: Optional[str] = None
+        chapters_list: List[Dict[str, Any]] = []
+        chapters_status: Optional[ChaptersStatus] = None
+        chapters_fingerprint: Optional[str] = None
+        chapters_segment_count: int = 0
+        chapters_error: Optional[str] = None
+        chapters_source_kind: Optional[str] = None
+
+        # 并行启动前在主线程备好两分支各自的只读输入（envelope 指纹、chapters
+        # 锚点解析），工作线程内不再读写共享可变状态。
+        branch_transcription_data = None
+        branch_summary_fingerprint = None
+        if not skip_summary:
+            branch_transcription_data = self._extract_transcription_data(content)
+            branch_summary_fingerprint = _artifact_input_fingerprint(
+                {
+                    "schema_version": "artifact-input-v1",
+                    "layer": "summary",
+                    "text": calibrated_text,
+                    "title": title,
+                    "author": author,
+                    "description": description,
+                    "speaker_count": speaker_count,
+                    "transcription_data": branch_transcription_data,
+                    "selected_models": selected_models,
+                }
+            )
+        branch_chapters_input = None
+        branch_chapters_source_kind = None
+        if not skip_chapters:
+            # notes_anchor_kind_truth: source.kind 必须是「实际喂给 chapters 的
+            # 锚点数据」的真实来源，而不是「入参长什么样」。调用方 llm_ops 按输入
+            # 梯度解析种子时已经知道它是缓存 dialogs 还是原始 segments，这里直接
+            # 采用调用方的事实；本轮 structured dialogs 覆盖种子时改写为 dialogs。
+            # 两者都是真实锚点，notes reader 才能据此精确复现（#227）。
+            branch_chapters_input = timeline_segments
+            branch_chapters_source_kind = (
+                (timeline_segments_kind or "segments") if timeline_segments else "none"
+            )
+            structured_for_chapters = calibration_result.get("structured_data")
+            if isinstance(structured_for_chapters, dict):
+                dialogs = structured_for_chapters.get("dialogs")
+                if isinstance(dialogs, list) and dialogs:
+                    branch_chapters_input = dialogs
+                    branch_chapters_source_kind = "dialogs"
+
+        def _summary_branch(transcription_data, source_fingerprint) -> None:
+            """Branch A: summary, then share card when GENERATED (mirrors the
+            former serial step 2/3.5 blocks; share card keeps its synchronous
+            same-round contract; helper-absorbed exceptions -> FAILED/error)."""
+            nonlocal summary_text, summary_status, summary_artifact_source
+            nonlocal share_card, share_card_error
             logger.info("Step 2/2: Summary generation")
-            summary_transcription_data = self._extract_transcription_data(content)
-            summary_envelope = {
-                "schema_version": "artifact-input-v1",
-                "layer": "summary",
-                "text": calibrated_text,
-                "title": title,
-                "author": author,
-                "description": description,
-                "speaker_count": speaker_count,
-                "transcription_data": summary_transcription_data,
-                "selected_models": selected_models,
-            }
-            summary_source_fingerprint = _artifact_input_fingerprint(summary_envelope)
             with set_context(stage="summary"):
                 summary_result = self._generate_summary_if_needed(
                     text=calibrated_text,
@@ -310,7 +349,7 @@ class LLMCoordinator:
                     author=author,
                     description=description,
                     speaker_count=speaker_count,
-                    transcription_data=summary_transcription_data,
+                    transcription_data=transcription_data,
                     selected_models=selected_models,
                 )
             summary_text = summary_result.text
@@ -323,58 +362,28 @@ class LLMCoordinator:
                 summary_generation_kind = "unknown"
             summary_artifact_source = {
                 "recipe_version": "summary-v1",
-                "source_fingerprint": summary_source_fingerprint,
+                "source_fingerprint": source_fingerprint,
                 "generation_kind": summary_generation_kind,
                 "requested_model": selected_models.get("summary_model", "unknown"),
             }
+            if summary_status == SummaryStatus.GENERATED and summary_text:
+                with set_context(stage="share_card"):
+                    share_card_result = self._generate_share_card_if_needed(
+                        summary_text=summary_text,
+                        title=title,
+                        author=author,
+                        platform=platform,
+                        selected_models=selected_models,
+                    )
+                share_card = share_card_result.card
+                share_card_error = share_card_result.error
 
-        # 步骤 3.5: 分享卡片文案生成（仅本轮总结 GENERATED 后；og 大图卡片，卡 A）。
-        # 失败隔离（设计不变式 2）：卡片失败不改变任务终态、不影响总结落盘，
-        # 失败原因随返回值带回，由 llm_ops 连同 task_id 记 error 日志。
-        share_card: Optional[Dict[str, Any]] = None
-        share_card_error: Optional[str] = None
-        if summary_status == SummaryStatus.GENERATED and summary_text:
-            with set_context(stage="share_card"):
-                share_card_result = self._generate_share_card_if_needed(
-                    summary_text=summary_text,
-                    title=title,
-                    author=author,
-                    platform=platform,
-                    selected_models=selected_models,
-                )
-            share_card = share_card_result.card
-            share_card_error = share_card_result.error
-
-        # 步骤 4: 章节梗概生成（可跳过；与 summary 对称的诚实状态）
-        # chapters_status 为 None 表示"本轮未尝试"，下游合并语义保留旧值。
-        # 输入梯度（本轮 dialogs > 调用方传入的 timeline_segments）：
-        # 本轮结构化校对 dialogs 质量最优；llm_ops 负责把缓存 dialogs / 原始
-        # segments 解析后经 timeline_segments 传入（保持 llm 包不读盘）。
-        chapters_list: List[Dict[str, Any]] = []
-        chapters_status: Optional[ChaptersStatus] = None
-        chapters_fingerprint: Optional[str] = None
-        chapters_segment_count: int = 0
-        chapters_error: Optional[str] = None
-        chapters_source_kind: Optional[str] = None
-        if skip_chapters:
-            logger.info("Step 3/3: Chapters generation SKIPPED (skip_chapters=True)")
-        else:
+        def _chapters_branch(chapters_input, source_kind) -> None:
+            """Branch B: chapters generation (former serial step 4 block);
+            exceptions stay contained inside _generate_chapters_if_needed."""
+            nonlocal chapters_list, chapters_status, chapters_fingerprint
+            nonlocal chapters_segment_count, chapters_error, chapters_source_kind
             logger.info("Step 3/3: Chapters generation")
-            chapters_input = timeline_segments
-            # notes_anchor_kind_truth: source.kind 必须是「实际喂给 chapters 的
-            # 锚点数据」的真实来源，而不是「入参长什么样」。调用方 llm_ops 按输入
-            # 梯度解析种子时已经知道它是缓存 dialogs 还是原始 segments，这里直接
-            # 采用调用方的事实；本轮 structured dialogs 覆盖种子时改写为 dialogs。
-            # 两者都是真实锚点，notes reader 才能据此精确复现（#227）。
-            chapters_source_kind = (
-                (timeline_segments_kind or "segments") if timeline_segments else "none"
-            )
-            structured_for_chapters = calibration_result.get("structured_data")
-            if isinstance(structured_for_chapters, dict):
-                dialogs = structured_for_chapters.get("dialogs")
-                if isinstance(dialogs, list) and dialogs:
-                    chapters_input = dialogs
-                    chapters_source_kind = "dialogs"
             with set_context(stage="chapters"):
                 chapters_result = self._generate_chapters_if_needed(
                     segments=chapters_input,
@@ -387,10 +396,39 @@ class LLMCoordinator:
             chapters_fingerprint = chapters_result.fingerprint
             chapters_segment_count = chapters_result.segment_count
             chapters_error = chapters_result.error
+            chapters_source_kind = source_kind
             if chapters_status == ChaptersStatus.GENERATED:
                 chapters_list = [asdict(ch) for ch in chapters_result.chapters]
-            else:
-                chapters_list = []
+
+        if skip_summary:
+            logger.info("Step 2/2: Summary generation SKIPPED (skip_summary=True)")
+        if skip_chapters:
+            logger.info("Step 3/3: Chapters generation SKIPPED (skip_chapters=True)")
+
+        if not skip_summary and not skip_chapters:
+            # 双分支并行：worker 线程不继承 contextvars（task_id/stage 审计
+            # 上下文），每分支各自 copy_context 显式传播（同 plain_text_processor
+            # .py）。with 退出前两个 future 均已收敛，分支内异常互不传播。
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                summary_future = executor.submit(
+                    contextvars.copy_context().run,
+                    _summary_branch,
+                    branch_transcription_data,
+                    branch_summary_fingerprint,
+                )
+                chapters_future = executor.submit(
+                    contextvars.copy_context().run,
+                    _chapters_branch,
+                    branch_chapters_input,
+                    branch_chapters_source_kind,
+                )
+                summary_future.result()
+                chapters_future.result()
+        elif not skip_summary:
+            # 单分支轮次：不开线程池，原地同步执行，行为与既有串行一致
+            _summary_branch(branch_transcription_data, branch_summary_fingerprint)
+        elif not skip_chapters:
+            _chapters_branch(branch_chapters_input, branch_chapters_source_kind)
 
         # 步骤 5: 合并结果
         # calibration_status/calibration_stats 统一提升到 stats 顶层：
