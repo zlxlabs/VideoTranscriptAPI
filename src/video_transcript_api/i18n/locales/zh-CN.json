@@ -534,6 +534,7 @@
   "web.transcript.cal_partial_typos": "部分内容可能包含错别字。",
   "web.transcript.calibration_disabled": "本任务未启用 AI 校对，以下为原始转录",
   "web.transcript.calibration_disabled_speakers": "（含说话人标注）",
+  "web.transcript.calibration_pending": "后台正在静默精校全文，完成后刷新即可查看精校版",
   "web.transcript.condensed": "内容高度浓缩，可能省略较多细节。",
   "web.transcript.condensed_suggest_generate": "建议生成详细笔记或阅读原文。",
   "web.transcript.condensed_suggest_notes": "建议阅读详细笔记或原文。",

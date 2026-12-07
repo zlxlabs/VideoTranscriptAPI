@@ -4,6 +4,8 @@ added by the per-task processing-depth feature:
 - summary_state == 'disabled'  -> "该任务未启用内容总结" in the summary section
 - stats.calibration_status == 'disabled' -> an info banner at the top of the
   calibrated-text section explaining the shown text is raw/uncalibrated
+- stats.calibration_status == 'pending' -> the same blue info banner, telling
+  the reader that silent background proofreading is still running
 
 Templates are rendered directly via a plain Jinja2 environment (same pattern
 as tests/unit/web/test_frontend_nav.py), independent of the FastAPI/config
@@ -99,6 +101,7 @@ class TestCalibrationDisabledBanner:
         )
         assert "本任务未启用 AI 校对" in html
         assert "以下为原始转录" in html
+        assert "后台正在静默精校全文" not in html
 
     def test_calibration_disabled_with_speaker_recognition_mentions_speaker_tags(self):
         html = _render(
@@ -140,6 +143,7 @@ class TestCalibrationDisabledBanner:
             },
         )
         assert "本任务未启用 AI 校对" not in html
+        assert "后台正在静默精校全文" not in html
 
     def test_calibration_none_status_still_shows_failure_warning(self):
         """Regression: 'none' (real failure) must keep showing the existing
@@ -155,3 +159,52 @@ class TestCalibrationDisabledBanner:
         )
         assert "校准失败" in html
         assert "本任务未启用 AI 校对" not in html
+        assert "后台正在静默精校全文" not in html
+
+
+_PENDING_BANNER = "后台正在静默精校全文，完成后刷新即可查看精校版"
+
+
+def _pending_stats() -> dict:
+    return {
+        "original_length": 100,
+        "calibrated_length": 100,
+        "summary_length": 0,
+        "calibration_status": "pending",
+    }
+
+
+class TestCalibrationPendingBanner:
+    def test_calibration_pending_shows_info_banner_not_failure_warning(self):
+        """Pending is an in-progress state: blue info banner, never the
+        none/partial failure warning, and never the disabled copy."""
+        html = _render(
+            calibrated_html="<p>Fast-track transcript text.</p>",
+            stats=_pending_stats(),
+        )
+        section_at = html.index('id="calibrated-section"')
+        banner_at = html.index(_PENDING_BANNER)
+        style_at = html.index("background:#eff6ff")
+        body_at = html.index("Fast-track transcript text.")
+        assert section_at < style_at < banner_at < body_at
+        assert "&#x2139;" in html[section_at:body_at]
+        assert "含说话人标注" not in html
+        assert "本任务未启用 AI 校对" not in html
+        assert "校准失败" not in html
+        assert "校准部分异常" not in html
+        assert "background:#fef2f2" not in html
+        assert "background:#fffbeb" not in html
+        assert "&#x26A0;" not in html
+
+    def test_calibration_pending_with_speaker_recognition_mentions_speaker_tags(self):
+        html = _render(
+            calibrated_html="<p>Speaker-labeled text.</p>",
+            use_speaker_recognition=True,
+            stats=_pending_stats(),
+        )
+        banner_at = html.index(_PENDING_BANNER)
+        speaker_at = html.index("含说话人标注")
+        body_at = html.index("Speaker-labeled text.")
+        assert banner_at < speaker_at < body_at
+        assert "校准失败" not in html
+        assert "校准部分异常" not in html

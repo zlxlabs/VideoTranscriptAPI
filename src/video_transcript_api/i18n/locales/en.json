@@ -534,6 +534,7 @@
   "web.transcript.cal_partial_typos": "Some text may contain recognition errors.",
   "web.transcript.calibration_disabled": "AI proofreading was not enabled; original transcript below",
   "web.transcript.calibration_disabled_speakers": " (with speaker labels)",
+  "web.transcript.calibration_pending": "The full transcript is being silently proofread in the background; refresh when it finishes to see the polished version",
   "web.transcript.condensed": "Highly condensed; many details may be omitted.",
   "web.transcript.condensed_suggest_generate": "Generate detailed notes or read the original text.",
   "web.transcript.condensed_suggest_notes": "Read the detailed notes or the original text.",
