@@ -16,8 +16,9 @@ from ...utils.logging import setup_logger
 
 logger = setup_logger(__name__)
 
-# 数字越小越先出队。None 停机哨兵必须能插到积压的后台任务前面。
-PRIORITY_SHUTDOWN = -1
+# 数字越小越先出队。停机哨兵优先级最低，排在已经入队的普通任务和
+# 后台补校对之后，与原 queue.Queue 的 FIFO 停机一致；硬停由 llm_stop_event 负责。
+PRIORITY_SHUTDOWN = 100
 PRIORITY_NORMAL = 0
 PRIORITY_BACKFILL = 10
 
@@ -37,7 +38,7 @@ class PrioritizedLLMQueue(queue.Queue):
 
     ``put`` / ``get`` 对外仍是原始对象（dict 或 None）。内部用
     ``(priority, sequence, item)`` 入堆：同优先级按单调序号 FIFO，
-    不会走到 ``dict < dict``。
+    不会走到 ``dict < dict``。None 使用最低优先级，不会越过已入队任务。
     """
 
     def _init(self, maxsize: int) -> None:

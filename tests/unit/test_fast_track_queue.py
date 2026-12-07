@@ -26,10 +26,10 @@ def test_calibration_status_pending_matches_sibling_stages():
 
 
 def test_priority_constants():
-    assert PRIORITY_SHUTDOWN == -1
+    assert PRIORITY_SHUTDOWN == 100
     assert PRIORITY_NORMAL == 0
     assert PRIORITY_BACKFILL == 10
-    assert PRIORITY_SHUTDOWN < PRIORITY_NORMAL < PRIORITY_BACKFILL
+    assert PRIORITY_NORMAL < PRIORITY_BACKFILL < PRIORITY_SHUTDOWN
 
 
 def test_mixed_priorities_are_fifo_within_the_same_band():
@@ -40,8 +40,8 @@ def test_mixed_priorities_are_fifo_within_the_same_band():
     work.put({"id": "d", "queue_priority": PRIORITY_BACKFILL})
     work.put(None)
     assert work.unfinished_tasks == 5
-    assert work.get() is None
     assert [work.get()["id"] for _ in range(4)] == ["a", "c", "b", "d"]
+    assert work.get() is None
     for _ in range(5):
         work.task_done()
     assert work.unfinished_tasks == 0
@@ -55,16 +55,23 @@ def test_same_priority_dicts_do_not_compare_against_each_other():
     assert [work.get_nowait()["i"] for _ in range(20)] == list(range(20))
 
 
-def test_shutdown_sentinel_jumps_ahead_of_queued_work():
+def test_shutdown_sentinel_follows_already_queued_work():
     work = PrioritizedLLMQueue()
     normal = {"id": "normal"}
-    backfill = {"id": "backfill", "queue_priority": 10}
-    work.put(normal)
+    backfill = {"id": "backfill", "queue_priority": PRIORITY_BACKFILL}
     work.put(backfill)
+    work.put(normal)
     work.put_nowait(None)
-    assert work.get_nowait() is None
     assert work.get_nowait() is normal
     assert work.get_nowait() is backfill
+    assert work.get_nowait() is None
+
+
+def test_shutdown_sentinel_on_empty_queue_is_immediate():
+    work = PrioritizedLLMQueue()
+    assert work.empty() is True
+    work.put_nowait(None)
+    assert work.get_nowait() is None
 
 
 def test_full_empty_and_task_done_match_queue_queue():

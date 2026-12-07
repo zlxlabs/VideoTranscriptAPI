@@ -6,8 +6,6 @@ Console output is ASCII English only.
 import os
 import subprocess
 import sys
-import threading
-import time
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -78,6 +76,11 @@ def test_context_and_fast_track_import_without_a_cycle():
 
 
 def test_runtime_start_stop_drains_priority_order_then_shutdown_sentinel(tmp_path):
+    """Only this thread calls get() on llm_queue.
+
+    close() enqueues the shutdown sentinel; the same thread drains it
+    afterwards. No background consumer shares the queue.
+    """
     from video_transcript_api.api.context import RuntimeContext
     from video_transcript_api.api.services.fast_track import (
         PRIORITY_BACKFILL,
@@ -86,34 +89,27 @@ def test_runtime_start_stop_drains_priority_order_then_shutdown_sentinel(tmp_pat
 
     runtime = RuntimeContext(_minimal_config(tmp_path))
     runtime.start()
-    assert isinstance(runtime.llm_queue, PrioritizedLLMQueue)
+    try:
+        assert isinstance(runtime.llm_queue, PrioritizedLLMQueue)
+        assert runtime.llm_thread is None
 
-    normal = {"task_id": "normal-1"}
-    backfill = {"task_id": "backfill-1", "queue_priority": PRIORITY_BACKFILL}
-    runtime.llm_queue.put_nowait(backfill)
-    runtime.llm_queue.put_nowait(normal)
+        runtime.llm_queue.put_nowait(
+            {"task_id": "backfill-1", "queue_priority": PRIORITY_BACKFILL}
+        )
+        runtime.llm_queue.put_nowait({"task_id": "normal-1"})
 
-    seen = []
+        first = runtime.llm_queue.get_nowait()
+        runtime.llm_queue.task_done()
+        second = runtime.llm_queue.get_nowait()
+        runtime.llm_queue.task_done()
+        assert first["task_id"] == "normal-1"
+        assert second["task_id"] == "backfill-1"
+        assert runtime.llm_queue.unfinished_tasks == 0
 
-    def consume():
-        while True:
-            item = runtime.llm_queue.get()
-            runtime.llm_queue.task_done()
-            seen.append(item)
-            if item is None:
-                return
-
-    thread = threading.Thread(target=consume, name="llm-sentinel-test", daemon=True)
-    runtime.llm_thread = thread
-    thread.start()
-
-    deadline = time.monotonic() + 5
-    while len(seen) < 2 and time.monotonic() < deadline:
-        time.sleep(0.01)
-    assert [item["task_id"] for item in seen] == ["normal-1", "backfill-1"]
-
-    assert runtime.close() is True
-    thread.join(timeout=5)
-    assert thread.is_alive() is False
-    assert seen[-1] is None
-    assert runtime.closed is True
+        assert runtime.close() is True
+        assert runtime.llm_queue.get_nowait() is None
+        runtime.llm_queue.task_done()
+        assert runtime.closed is True
+    finally:
+        if not runtime.closed:
+            runtime.close()
