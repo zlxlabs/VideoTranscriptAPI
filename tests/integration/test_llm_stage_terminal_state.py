@@ -750,6 +750,7 @@ class TestLlmQueuePumpCapacityGate:
                 "belongs to the worker's own finally block (_handle_llm_task), "
                 "not the pump"
             )
+            assert self._wait_until(lambda: len(runtime.tracked_futures) == 1)
             assert runtime.tracked_futures[0][1:] == ("llm", task_id)
         finally:
             stop_event.set()
