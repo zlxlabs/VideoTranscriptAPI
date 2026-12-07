@@ -17,21 +17,20 @@ from unittest.mock import MagicMock, patch
 
 
 from video_transcript_api.downloaders import create_downloader
-from video_transcript_api.downloaders.douyin import DouyinDownloader
 from video_transcript_api.downloaders.bilibili import BilibiliDownloader
-from video_transcript_api.downloaders.xiaohongshu import XiaohongshuDownloader
 from video_transcript_api.downloaders.youtube import YoutubeDownloader
 from video_transcript_api.downloaders.xiaoyuzhou import USER_AGENT, XiaoyuzhouDownloader
 from video_transcript_api.downloaders.generic import GenericDownloader
+from video_transcript_api.downloaders.media_resolver import MediaResolverDownloader
 
 
 class TestDownloaderFactory(unittest.TestCase):
     """Test downloader factory routing."""
 
     def test_create_downloader_douyin(self):
-        """Douyin URL should create DouyinDownloader."""
+        """Douyin URL should create MediaResolverDownloader."""
         downloader = create_downloader("https://v.douyin.com/sample")
-        self.assertIsInstance(downloader, DouyinDownloader)
+        self.assertIsInstance(downloader, MediaResolverDownloader)
 
     def test_create_downloader_bilibili(self):
         """Bilibili URL should create BilibiliDownloader."""
@@ -39,9 +38,9 @@ class TestDownloaderFactory(unittest.TestCase):
         self.assertIsInstance(downloader, BilibiliDownloader)
 
     def test_create_downloader_xiaohongshu(self):
-        """Xiaohongshu URL should create XiaohongshuDownloader."""
+        """Xiaohongshu URL should create MediaResolverDownloader."""
         downloader = create_downloader("https://www.xiaohongshu.com/explore/12345")
-        self.assertIsInstance(downloader, XiaohongshuDownloader)
+        self.assertIsInstance(downloader, MediaResolverDownloader)
 
     def test_create_downloader_youtube(self):
         """YouTube URL should create YoutubeDownloader."""

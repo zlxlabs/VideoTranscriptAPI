@@ -3,24 +3,26 @@ Downloader factory unit tests.
 
 Covers:
 - create_downloader returns correct downloader type for each platform URL
+- Douyin / Xiaohongshu / WeChat Channels / X(Twitter) always route to MediaResolverDownloader
+- MediaResolverDownloader is only constructed when its platform matches
 - Unknown URLs fall back to GenericDownloader
 - Various URL formats (with/without www, https/http, path params)
 
 All console output must be in English only (no emoji, no Chinese).
 """
 
+from unittest.mock import MagicMock, patch
+
 import pytest
 
-from video_transcript_api.downloaders import factory
 from video_transcript_api.downloaders.factory import create_downloader
 from video_transcript_api.downloaders.youtube import YoutubeDownloader
 from video_transcript_api.downloaders.bilibili import BilibiliDownloader
-from video_transcript_api.downloaders.douyin import DouyinDownloader
-from video_transcript_api.downloaders.xiaohongshu import XiaohongshuDownloader
 from video_transcript_api.downloaders.xiaoyuzhou import XiaoyuzhouDownloader
 from video_transcript_api.downloaders.apple_podcast import ApplePodcastDownloader
 from video_transcript_api.downloaders.generic import GenericDownloader
 from video_transcript_api.downloaders.media_resolver import MediaResolverDownloader
+from video_transcript_api.utils.logging import load_config
 
 
 # ---------------------------------------------------------------------------
@@ -70,46 +72,116 @@ class TestBilibiliRouting:
 
 
 # ---------------------------------------------------------------------------
-# Douyin
+# Douyin / Xiaohongshu / WeChat Channels / X(Twitter) -> MediaResolver
 # ---------------------------------------------------------------------------
 
-class TestDouyinRouting:
-    """Factory should return DouyinDownloader for Douyin URLs."""
+class TestMediaResolverPlatformRouting:
+    """These platforms always route to MediaResolverDownloader (no config flag)."""
 
     @pytest.mark.parametrize("url", [
+        # Douyin
         "https://www.douyin.com/video/1234567890",
         "http://www.douyin.com/video/1234567890",
         "https://douyin.com/video/1234567890",
         "https://v.douyin.com/abc123/",
         "http://v.douyin.com/abc123/",
-    ])
-    def test_douyin_urls(self, url):
-        downloader = create_downloader(url)
-        assert isinstance(downloader, DouyinDownloader), (
-            f"Expected DouyinDownloader for {url}, got {type(downloader).__name__}"
-        )
-
-
-# ---------------------------------------------------------------------------
-# Xiaohongshu
-# ---------------------------------------------------------------------------
-
-class TestXiaohongshuRouting:
-    """Factory should return XiaohongshuDownloader for Xiaohongshu URLs."""
-
-    @pytest.mark.parametrize("url", [
+        # Xiaohongshu
         "https://www.xiaohongshu.com/explore/abc123",
         "http://www.xiaohongshu.com/explore/abc123",
         "https://xiaohongshu.com/explore/abc123",
         "https://xhslink.com/abc123",
         "http://xhslink.com/abc123",
         "https://xhslink.cn/o/abc123",
+        # WeChat Channels
+        "https://weixin.qq.com/sph/AOzokRxWHz",
+        # X (Twitter) status and Space
+        "https://x.com/someuser/status/1234567890",
+        "https://twitter.com/someuser/status/1234567890?s=20",
+        "https://x.com/i/spaces/1AKEmvYqbrOKL",
+        "https://x.com/i/spaces/1AKEmvYqbrOKL/peek?s=20",
     ])
-    def test_xiaohongshu_urls(self, url):
+    def test_resolver_platform_urls(self, url):
         downloader = create_downloader(url)
-        assert isinstance(downloader, XiaohongshuDownloader), (
-            f"Expected XiaohongshuDownloader for {url}, got {type(downloader).__name__}"
+        assert isinstance(downloader, MediaResolverDownloader), (
+            f"Expected MediaResolverDownloader for {url}, got {type(downloader).__name__}"
         )
+
+    def test_stale_use_media_resolver_false_is_ignored(self, monkeypatch):
+        """A legacy config with downloaders.use_media_resolver=false must not restore direct routing."""
+        real_config = load_config()
+
+        def _stale_config(*args, **kwargs):
+            config = dict(real_config)
+            downloaders_cfg = dict(config.get("downloaders", {}))
+            downloaders_cfg["use_media_resolver"] = False
+            config["downloaders"] = downloaders_cfg
+            return config
+
+        monkeypatch.setattr(
+            "video_transcript_api.downloaders.base.load_config", _stale_config
+        )
+
+        for url in (
+            "https://www.douyin.com/video/7123",
+            "https://www.xiaohongshu.com/explore/abc",
+            "https://weixin.qq.com/sph/AOzokRxWHz",
+            "https://x.com/someuser/status/1234567890",
+        ):
+            downloader = create_downloader(url)
+            assert isinstance(downloader, MediaResolverDownloader), (
+                f"stale flag false: expected MediaResolverDownloader for {url}, "
+                f"got {type(downloader).__name__}"
+            )
+
+
+# ---------------------------------------------------------------------------
+# Missing media_resolver config section
+# ---------------------------------------------------------------------------
+
+class TestMissingMediaResolverConfig:
+    """A deployment without a media_resolver config section must keep serving other platforms."""
+
+    def test_other_platforms_survive_and_resolver_platforms_fail_fast(self):
+        """MediaResolverDownloader must not be constructed for unrelated platforms.
+
+        With no media_resolver section, Bilibili / Youtube / Xiaoyuzhou / Apple
+        Podcast / Generic must still be created, while Douyin and Xiaohongshu
+        URLs must fail fast at construction time.
+        """
+        with patch(
+            "video_transcript_api.downloaders.base.load_config",
+            return_value={"tikhub": {}},
+        ), patch(
+            "video_transcript_api.downloaders.base.get_temp_manager",
+            return_value=MagicMock(),
+        ):
+            assert isinstance(
+                create_downloader("https://www.bilibili.com/video/BV1xx411c7XW"),
+                BilibiliDownloader,
+            )
+            assert isinstance(
+                create_downloader("https://www.youtube.com/watch?v=abc123"),
+                YoutubeDownloader,
+            )
+            assert isinstance(
+                create_downloader("https://www.xiaoyuzhoufm.com/episode/abc123"),
+                XiaoyuzhouDownloader,
+            )
+            assert isinstance(
+                create_downloader(
+                    "https://podcasts.apple.com/us/podcast/show/id123456?i=987654"
+                ),
+                ApplePodcastDownloader,
+            )
+            assert isinstance(
+                create_downloader("https://www.example.com/video/123"),
+                GenericDownloader,
+            )
+
+            with pytest.raises(ValueError, match="media_resolver.base_url"):
+                create_downloader("https://www.douyin.com/video/7123")
+            with pytest.raises(ValueError, match="media_resolver.base_url"):
+                create_downloader("https://www.xiaohongshu.com/explore/abc")
 
 
 # ---------------------------------------------------------------------------
@@ -155,47 +227,8 @@ class TestApplePodcastRouting:
 # Unknown / Generic fallback
 # ---------------------------------------------------------------------------
 
-class TestMediaResolverRouting:
-    """Factory flag routing (#2-A): both on/off paths must be regression-tested."""
-
-    @pytest.fixture
-    def resolver_on(self, monkeypatch):
-        monkeypatch.setattr(factory, "_use_media_resolver", lambda: True)
-
-    @pytest.fixture
-    def resolver_off(self, monkeypatch):
-        monkeypatch.setattr(factory, "_use_media_resolver", lambda: False)
-
-    @pytest.mark.parametrize("url", [
-        "https://www.douyin.com/video/7123",
-        "https://v.douyin.com/abc/",
-        "https://www.xiaohongshu.com/explore/abc",
-        "https://xhslink.com/abc",
-        "https://xhslink.cn/o/abc",
-        "https://weixin.qq.com/sph/AOzokRxWHz",
-        "https://x.com/someuser/status/1234567890",
-        "https://twitter.com/someuser/status/1234567890?s=20",
-        "https://x.com/i/spaces/1AKEmvYqbrOKL",
-        "https://x.com/i/spaces/1AKEmvYqbrOKL/peek?s=20",
-    ])
-    def test_flag_on_routes_to_resolver(self, resolver_on, url):
-        downloader = create_downloader(url)
-        assert isinstance(downloader, MediaResolverDownloader), (
-            f"flag on: expected MediaResolverDownloader for {url}, got {type(downloader).__name__}"
-        )
-
-    @pytest.mark.parametrize("url,expected", [
-        ("https://www.douyin.com/video/7123", DouyinDownloader),
-        ("https://www.xiaohongshu.com/explore/abc", XiaohongshuDownloader),
-        ("https://weixin.qq.com/sph/AOzokRxWHz", GenericDownloader),
-        ("https://x.com/someuser/status/1234567890", GenericDownloader),
-        ("https://twitter.com/someuser/status/1234567890?s=20", GenericDownloader),
-    ])
-    def test_flag_off_routes_to_legacy(self, resolver_off, url, expected):
-        downloader = create_downloader(url)
-        assert isinstance(downloader, expected), (
-            f"flag off: expected {expected.__name__} for {url}, got {type(downloader).__name__}"
-        )
+class TestOtherPlatformsUnaffected:
+    """MediaResolverDownloader ranking first must not steal other platforms' URLs."""
 
     @pytest.mark.parametrize("url,expected", [
         ("https://www.bilibili.com/video/BV1xx411c7XW", BilibiliDownloader),
@@ -203,10 +236,10 @@ class TestMediaResolverRouting:
         ("https://www.xiaoyuzhoufm.com/episode/abc123", XiaoyuzhouDownloader),
         ("https://podcasts.apple.com/us/podcast/show/id123456?i=987654", ApplePodcastDownloader),
     ])
-    def test_flag_on_other_platforms_unaffected(self, resolver_on, url, expected):
+    def test_other_platforms_unaffected(self, url, expected):
         downloader = create_downloader(url)
         assert isinstance(downloader, expected), (
-            f"flag on: expected {expected.__name__} for {url}, got {type(downloader).__name__}"
+            f"Expected {expected.__name__} for {url}, got {type(downloader).__name__}"
         )
 
 
