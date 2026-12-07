@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from io import StringIO
 from unittest.mock import MagicMock, Mock, patch
 
 import httpx
@@ -14,8 +15,12 @@ from video_transcript_api.llm.core.llm_client import LLMClient
 from video_transcript_api.llm.llm import LLMTruncatedError, call_llm_api, set_default_config
 from video_transcript_api.llm.processors.chapters_processor import ChaptersProcessor
 from video_transcript_api.llm.processors.chapters_validation import (
-    CHAPTERS_LANGUAGE_MISMATCH,
+    CHAPTERS_OUTPUT_LANGUAGE_WARNING,
     _validate_and_normalize_start_segs,
+    observe_chapters_output_language,
+)
+from video_transcript_api.llm.processors.chapters_validation import (
+    logger as chapters_validation_logger,
 )
 from video_transcript_api.llm.processors.notes_processor import (
     NotesProcessor,
@@ -263,12 +268,12 @@ def test_chapters_all_english_pass():
         {"title": "Project goals", "gist": "This chapter explains the project goals in English.", "start_seg": 0},
         {"title": "Implementation plan", "gist": "This chapter describes the proposed approach and next steps.", "start_seg": 1},
     ]
-    normalized, error = _validate_and_normalize_start_segs(raw, [0, 1], expected_language="en")
+    normalized, error = _validate_and_normalize_start_segs(raw, [0, 1])
     assert error is None
     assert [item["title"] for item in normalized] == ["Project goals", "Implementation plan"]
 
 
-def test_one_chinese_chapter_fails_english():
+def test_chinese_chapter_not_rejected_by_validator():
     raw = [
         {"title": "Project goals", "gist": "This chapter explains the project goals in English.", "start_seg": 0},
         {
@@ -277,9 +282,10 @@ def test_one_chinese_chapter_fails_english():
             "start_seg": 1,
         },
     ]
-    normalized, error = _validate_and_normalize_start_segs(raw, [0, 1], expected_language="en")
-    assert normalized is None
-    assert CHAPTERS_LANGUAGE_MISMATCH in error
+    normalized, error = _validate_and_normalize_start_segs(raw, [0, 1])
+    assert error is None
+    assert normalized is not None
+    assert normalized[1]["title"] == "项目背景与目标"
 
 
 def test_chinese_title_with_english_proper_noun_passes():
@@ -287,12 +293,12 @@ def test_chinese_title_with_english_proper_noun_passes():
         {"title": "FastAPI 缓存", "gist": "本章介绍 FastAPI 请求处理链路与中间件注册方式。", "start_seg": 0},
         {"title": "部署与观测", "gist": "说明生产环境的日志、指标与告警配置。", "start_seg": 1},
     ]
-    normalized, error = _validate_and_normalize_start_segs(raw, [0, 1], expected_language="zh")
+    normalized, error = _validate_and_normalize_start_segs(raw, [0, 1])
     assert error is None
     assert normalized[0]["title"] == "FastAPI 缓存"
 
 
-def test_english_gist_with_one_cjk_term_fails_zh():
+def test_single_cjk_term_in_english_gist_not_rejected():
     raw = [
         {
             "title": "部署与观测",
@@ -301,17 +307,16 @@ def test_english_gist_with_one_cjk_term_fails_zh():
         },
         {"title": "方案设计", "gist": "本章说明实施方案与阶段安排。", "start_seg": 1},
     ]
-    normalized, error = _validate_and_normalize_start_segs(raw, [0, 1], expected_language="zh")
-    assert normalized is None
-    assert CHAPTERS_LANGUAGE_MISMATCH in error
-    assert "field=gist" in error
+    normalized, error = _validate_and_normalize_start_segs(raw, [0, 1])
+    assert error is None
+    assert normalized is not None
 
 
-def test_only_gist_language_mismatch_fails_en():
+def test_full_english_gist_observed_as_drift_in_zh():
     raw = [
         {
-            "title": "Project goals",
-            "gist": "本章节介绍项目启动的背景，并说明团队希望解决的核心问题。",
+            "title": "项目背景",
+            "gist": "This chapter explains the project goals in English.",
             "start_seg": 0,
         },
         {
@@ -320,9 +325,11 @@ def test_only_gist_language_mismatch_fails_en():
             "start_seg": 1,
         },
     ]
-    normalized, error = _validate_and_normalize_start_segs(raw, [0, 1], expected_language="en")
-    assert normalized is None
-    assert "field=gist" in error
+    normalized, error = _validate_and_normalize_start_segs(raw, [0, 1])
+    assert error is None  # validator no longer rejects on language
+    assert (
+        observe_chapters_output_language(normalized, expected_language="zh") == "en"
+    )
 
 
 def test_chapters_truncated_is_not_generated():
@@ -518,46 +525,59 @@ def _zh_segments():
 
 
 @pytest.mark.parametrize(
-    ("title", "status"),
-    [
-        pytest.param("2026", ChaptersStatus.GENERATED, id="no-signal"),
-        pytest.param("本章介绍项目的实施方案。", ChaptersStatus.FAILED, id="chinese"),
-    ],
+    "title",
+    ["2026", "本章介绍项目的实施方案。"],
+    ids=["no-signal", "chinese"],
 )
-def test_chapters_processor_english_checks_title_language(monkeypatch, title, status):
+def test_chapters_processor_en_delivers_despite_foreign_title(monkeypatch, title):
     monkeypatch.setitem(load_config(), "language", "en")
     processor, client = _chapters_processor()
     client.call.return_value = Mock(structured_output={"chapters": [
         {"title": "Project goals", "gist": "This chapter explains the goals.", "start_seg": 0},
         {"title": title, "gist": "This chapter explains the implementation.", "start_seg": 1},
     ]})
-    result = processor.process([
+    result, warnings = _process_capturing_warnings(processor, [
         {"text": "Transcript segment one.", "start_time": 0, "end_time": 120},
         {"text": "Transcript segment two.", "start_time": 120, "end_time": 240},
     ], title="Video")
-    assert result.status is status
-    if status is ChaptersStatus.GENERATED:
-        assert result.chapters[1].title == title
-    else:
-        assert (
-            f"{CHAPTERS_LANGUAGE_MISMATCH}: expected=en detected=zh chapter=1 field=title"
-            in result.error
-        )
+    assert result.status is ChaptersStatus.GENERATED
+    assert result.chapters[1].title == title
+    assert warnings == []
 
 
-def test_chapters_processor_zh_mixed_fails():
+def _process_capturing_warnings(processor, segments, title):
+    captured = StringIO()
+    sink_id = chapters_validation_logger.add(captured, format="{level.name} {message}")
+    try:
+        result = processor.process(segments, title=title)
+    finally:
+        chapters_validation_logger.remove(sink_id)
+    warnings = [
+        line
+        for line in captured.getvalue().splitlines()
+        if CHAPTERS_OUTPUT_LANGUAGE_WARNING in line
+    ]
+    return result, warnings
+
+
+def test_chapters_processor_zh_full_english_gist_warns_and_delivers():
     processor, client = _chapters_processor()
     client.call.return_value = Mock(structured_output={"chapters": [
-        {"title": "FastAPI 缓存", "gist": "本章介绍 FastAPI 请求处理链路。", "start_seg": 0},
+        {"title": "项目背景", "gist": "This chapter explains the project goals.", "start_seg": 0},
         {
-            "title": "Project goals",
-            "gist": "This chapter explains the project goals in English.",
+            "title": "Implementation plan",
+            "gist": "This chapter describes the approach and steps.",
             "start_seg": 1,
         },
     ]})
-    result = processor.process(_zh_segments(), title="视频")
-    assert result.status is ChaptersStatus.FAILED
-    assert CHAPTERS_LANGUAGE_MISMATCH in (result.error or "")
+    result, warnings = _process_capturing_warnings(processor, _zh_segments(), title="视频")
+    assert result.status is ChaptersStatus.GENERATED
+    assert result.error is None
+    assert len(warnings) == 1
+    assert (
+        f"{CHAPTERS_OUTPUT_LANGUAGE_WARNING}: expected=zh detected=en chapters=2"
+        in warnings[0]
+    )
 
 
 def test_chapters_processor_zh_fastapi_cache_title_passes():
@@ -571,7 +591,7 @@ def test_chapters_processor_zh_fastapi_cache_title_passes():
     assert result.chapters[0].title == "FastAPI 缓存"
 
 
-def test_chapters_processor_zh_gist_only_mismatch_fails():
+def test_chapters_processor_zh_mixed_gist_delivers_without_warning():
     processor, client = _chapters_processor()
     client.call.return_value = Mock(structured_output={"chapters": [
         {
@@ -579,8 +599,13 @@ def test_chapters_processor_zh_gist_only_mismatch_fails():
             "gist": "This chapter explains the project goals in English.",
             "start_seg": 0,
         },
-        {"title": "方案设计", "gist": "本章说明实施方案与阶段安排。", "start_seg": 1},
+        {
+            "title": "方案设计",
+            "gist": "本章详细说明实施方案、阶段安排与验收标准，覆盖全部里程碑。",
+            "start_seg": 1,
+        },
     ]})
-    result = processor.process(_zh_segments(), title="视频")
-    assert result.status is ChaptersStatus.FAILED
-    assert "field=gist" in (result.error or "")
+    result, warnings = _process_capturing_warnings(processor, _zh_segments(), title="视频")
+    assert result.status is ChaptersStatus.GENERATED
+    assert result.error is None
+    assert warnings == []

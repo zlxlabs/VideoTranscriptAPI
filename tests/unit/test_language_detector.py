@@ -75,3 +75,13 @@ class TestDetectLanguage:
         text = english_part + chinese_part
         # Only first 2000 chars are sampled, which is English
         assert detect_language(text) == "en"
+
+    def test_sample_size_none_scans_full_text(self):
+        """sample_size=None must include content beyond the 2000-char mark."""
+        english_part = "word " * 400  # exactly 2000 chars, fills the default sample
+        chinese_part = "总结" * 500     # entirely beyond the 2000-char mark
+        text = english_part + chinese_part
+        # Default sampling sees only the English prefix.
+        assert detect_language(text) == "en"
+        # Full scan folds in the Chinese tail and flips the verdict.
+        assert detect_language(text, sample_size=None) == "zh"
