@@ -4,11 +4,14 @@ Downloader factory unit tests.
 Covers:
 - create_downloader returns correct downloader type for each platform URL
 - Douyin / Xiaohongshu / WeChat Channels / X(Twitter) always route to MediaResolverDownloader
+- MediaResolverDownloader is only constructed when its platform matches
 - Unknown URLs fall back to GenericDownloader
 - Various URL formats (with/without www, https/http, path params)
 
 All console output must be in English only (no emoji, no Chinese).
 """
+
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -129,6 +132,56 @@ class TestMediaResolverPlatformRouting:
                 f"stale flag false: expected MediaResolverDownloader for {url}, "
                 f"got {type(downloader).__name__}"
             )
+
+
+# ---------------------------------------------------------------------------
+# Missing media_resolver config section
+# ---------------------------------------------------------------------------
+
+class TestMissingMediaResolverConfig:
+    """A deployment without a media_resolver config section must keep serving other platforms."""
+
+    def test_other_platforms_survive_and_resolver_platforms_fail_fast(self):
+        """MediaResolverDownloader must not be constructed for unrelated platforms.
+
+        With no media_resolver section, Bilibili / Youtube / Xiaoyuzhou / Apple
+        Podcast / Generic must still be created, while Douyin and Xiaohongshu
+        URLs must fail fast at construction time.
+        """
+        with patch(
+            "video_transcript_api.downloaders.base.load_config",
+            return_value={"tikhub": {}},
+        ), patch(
+            "video_transcript_api.downloaders.base.get_temp_manager",
+            return_value=MagicMock(),
+        ):
+            assert isinstance(
+                create_downloader("https://www.bilibili.com/video/BV1xx411c7XW"),
+                BilibiliDownloader,
+            )
+            assert isinstance(
+                create_downloader("https://www.youtube.com/watch?v=abc123"),
+                YoutubeDownloader,
+            )
+            assert isinstance(
+                create_downloader("https://www.xiaoyuzhoufm.com/episode/abc123"),
+                XiaoyuzhouDownloader,
+            )
+            assert isinstance(
+                create_downloader(
+                    "https://podcasts.apple.com/us/podcast/show/id123456?i=987654"
+                ),
+                ApplePodcastDownloader,
+            )
+            assert isinstance(
+                create_downloader("https://www.example.com/video/123"),
+                GenericDownloader,
+            )
+
+            with pytest.raises(ValueError, match="media_resolver.base_url"):
+                create_downloader("https://www.douyin.com/video/7123")
+            with pytest.raises(ValueError, match="media_resolver.base_url"):
+                create_downloader("https://www.xiaohongshu.com/explore/abc")
 
 
 # ---------------------------------------------------------------------------

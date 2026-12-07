@@ -252,7 +252,7 @@ class TestDownloaderFactory:
         """YouTube URL should create YoutubeDownloader."""
         from video_transcript_api.downloaders import create_downloader
 
-        with patch("video_transcript_api.downloaders.base.load_config", return_value={"tikhub": {}, "media_resolver": {"base_url": "https://resolver.invalid", "api_key": "test-key"}}):
+        with patch("video_transcript_api.downloaders.base.load_config", return_value={"tikhub": {}}):
             with patch("video_transcript_api.downloaders.base.get_temp_manager", return_value=MagicMock()):
                 downloader = create_downloader("https://www.youtube.com/watch?v=abc123")
 
@@ -263,7 +263,7 @@ class TestDownloaderFactory:
         """Bilibili URL should create BilibiliDownloader."""
         from video_transcript_api.downloaders import create_downloader
 
-        with patch("video_transcript_api.downloaders.base.load_config", return_value={"tikhub": {}, "media_resolver": {"base_url": "https://resolver.invalid", "api_key": "test-key"}}):
+        with patch("video_transcript_api.downloaders.base.load_config", return_value={"tikhub": {}}):
             with patch("video_transcript_api.downloaders.base.get_temp_manager", return_value=MagicMock()):
                 downloader = create_downloader("https://www.bilibili.com/video/BV123abc")
 
@@ -273,7 +273,7 @@ class TestDownloaderFactory:
         """Unknown URL should create GenericDownloader."""
         from video_transcript_api.downloaders import create_downloader
 
-        with patch("video_transcript_api.downloaders.base.load_config", return_value={"tikhub": {}, "media_resolver": {"base_url": "https://resolver.invalid", "api_key": "test-key"}}):
+        with patch("video_transcript_api.downloaders.base.load_config", return_value={"tikhub": {}}):
             with patch("video_transcript_api.downloaders.base.get_temp_manager", return_value=MagicMock()):
                 downloader = create_downloader("https://random-site.com/media.mp3")
 
