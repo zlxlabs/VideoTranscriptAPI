@@ -121,6 +121,100 @@ test('share page warns about potentially inaccurate speaker separation', async (
   await expect(warnings).toHaveText('本集说话人区分可能不准');
 });
 
+const ROSTER_VIEW = 'browser-speaker-roster-view';
+
+test('speaker roster renders ordered pills with share, badges and long-tail collapse', async ({ page }) => {
+  await page.goto(`/view/${ROSTER_VIEW}`);
+  const roster = page.locator('.speaker-roster');
+  await expect(roster).toBeVisible();
+  await expect(roster).toHaveAttribute('data-copy-exclude', 'true');
+
+  const pills = roster.locator('.roster-pill[data-speaker-key]');
+  await expect(pills).toHaveCount(8);
+  await expect(pills.first()).toContainText('小俊');
+  await expect(pills.first()).toContainText('29%');
+  await expect(pills.nth(1)).toContainText('Alexender Maximilian Bartholomew Fitzgerald III');
+  await expect(roster.locator('.speaker-level-badge[data-speaker-level="medium"]')).toContainText('推测');
+  await expect(roster.locator('.speaker-override-status[data-override-status="suspect"]')).toContainText('待核实');
+  await expect(roster.locator('.roster-more')).toHaveText('其余 2 位 · 14%');
+  await expect(roster.locator('[data-roster-all]')).toContainText('全部');
+
+  // DOM contract: chapter jump anchors and segment metadata survive the redesign.
+  await expect(page.locator('.dialog-item')).toHaveCount(14);
+  await expect(page.locator('#dlg-0[data-speaker-key="Speaker1"][data-start-time="00:00:01"]')).toHaveCount(1);
+  await expect(page.locator('#calibrated-content-block .speaker-risk-warning[data-speaker-risk="names_unresolved"]')).toHaveCount(1);
+
+  // Tiered short names inside the body: dual-evidence alias shows the short
+  // dialog name, the full inference chain only lives in the hover title.
+  const highTag = page.locator('.dialog-item#dlg-0 .speaker-tag');
+  await expect(highTag).toContainText('小俊');
+  await expect(highTag).not.toContainText('作者关联推测');
+  await expect(highTag).toHaveAttribute('title', /说话人1｜作者关联推测:张小珺｜对话称:小俊/);
+  await expect(highTag).not.toHaveAttribute('data-speaker-level');
+  await expect(page.locator('#dlg-1 .speaker-tag')).toContainText('Alexender Maximilian Bartholomew Fitzgerald III');
+  await expect(page.locator('#dlg-1 .speaker-tag')).toHaveAttribute('data-confidence-level', 'medium');
+  const lowTag = page.locator('#dlg-3 .speaker-tag');
+  await expect(lowTag).toContainText('Sam Altman');
+  await expect(lowTag).toHaveAttribute('data-confidence-level', 'low');
+});
+
+test('speaker roster click and keyboard highlight segments, copy excludes roster text', async ({ page }) => {
+  await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+  await page.goto(`/view/${ROSTER_VIEW}`);
+
+  const pill = page.locator('.roster-pill[data-speaker-key="Speaker1"]');
+  await pill.click();
+  await expect(page.locator('.dialog-item.is-speaker-highlighted')).toHaveCount(4);
+  await expect(page.locator('.dialog-item.is-speaker-dimmed')).toHaveCount(10);
+  await expect(pill).toHaveAttribute('aria-pressed', 'true');
+
+  // Clicking the same pill again restores the full transcript.
+  await pill.click();
+  await expect(page.locator('.dialog-item.is-speaker-highlighted')).toHaveCount(0);
+  await expect(page.locator('.dialog-item.is-speaker-dimmed')).toHaveCount(0);
+
+  // Keyboard activation works too, and "All" clears the highlight.
+  await pill.focus();
+  await page.keyboard.press('Enter');
+  await expect(page.locator('.dialog-item.is-speaker-highlighted')).toHaveCount(4);
+  await page.locator('.roster-pill[data-roster-all]').click();
+  await expect(page.locator('.dialog-item.is-speaker-highlighted')).toHaveCount(0);
+  await expect(pill).toHaveAttribute('aria-pressed', 'false');
+
+  // Copying the body keeps every segment but never roster control text.
+  await page.locator('#calibrated-section .copy-content-btn').click();
+  const copied = await page.evaluate(() => navigator.clipboard.readText());
+  expect(copied).toContain('欢迎收听本期节目');
+  expect(copied).toContain('下一期也想听到更多旅途见闻');
+  expect(copied).toContain('一位拥有超长名称的播客主播用来验证窄屏换行的中文名字示例');
+  expect(copied).not.toContain('本集说话人');
+  expect(copied).not.toContain('其余 2 位');
+  expect(copied).not.toContain('29%');
+});
+
+test('names_unresolved uses a softer info style than the segmentation warning', async ({ page }) => {
+  await page.goto(`/view/${ROSTER_VIEW}`);
+  const infoBg = await page
+    .locator('.speaker-risk-warning[data-speaker-risk="names_unresolved"]')
+    .evaluate((el) => getComputedStyle(el).backgroundColor);
+  await page.goto(`/view/${ROSTER_VIEW}?speaker-risk=semantic_contradiction_detected`);
+  const warnBg = await page
+    .locator('.speaker-risk-warning[data-speaker-risk="segmentation"]')
+    .evaluate((el) => getComputedStyle(el).backgroundColor);
+  expect(infoBg).not.toBe(warnBg);
+});
+
+test('speaker roster page survives theme toggle with highlight intact', async ({ page }) => {
+  await page.goto(`/view/${ROSTER_VIEW}`);
+  await expect(page.locator('.speaker-roster')).toBeVisible();
+  await page.locator('#theme-toggle').click();
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
+  await expect(page.locator('.speaker-roster')).toBeVisible();
+  await page.locator('.roster-pill[data-speaker-key="Speaker1"]').click();
+  await expect(page.locator('.dialog-item.is-speaker-highlighted')).toHaveCount(4);
+  await expect(page.locator('.dialog-item.is-speaker-dimmed')).toHaveCount(10);
+});
+
 test('home page smoke: production landing content and entry links render', async ({ page }) => {
   await page.goto('/');
   await expect(page.getByRole('heading', { name: 'VideoTranscriptAPI' })).toBeVisible();

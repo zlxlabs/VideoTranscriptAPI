@@ -157,6 +157,24 @@ for (const viewport of viewports) {
     );
   });
 
+  test(`speaker roster transcript keeps long names inside cards at ${viewport.name}`, async ({ page }) => {
+    await page.setViewportSize({ width: viewport.width, height: viewport.height });
+    await page.goto('/view/browser-speaker-roster-view');
+    await expect(page.locator('.speaker-roster')).toBeVisible();
+    await expect(page.locator('.dialog-item')).toHaveCount(14);
+    await expectNoHorizontalOverflow(page);
+    // The long dual-evidence alias pill, long Chinese display name and the
+    // roster controls must all wrap instead of overflowing their cards.
+    const rosterBox = await page.locator('.speaker-roster').boundingBox();
+    expect(rosterBox).not.toBeNull();
+    for (const pill of await page.locator('.speaker-roster .roster-pill').all()) {
+      const box = await pill.boundingBox();
+      expect(box).not.toBeNull();
+      expect(box!.x + box!.width).toBeLessThanOrEqual((rosterBox!.x + rosterBox!.width) + 0.5);
+    }
+    await expectControlsInsideCards(page, '.section', 'button, a.btn', '.section button');
+  });
+
   test(`processing and error pages do not scroll horizontally at ${viewport.name}`, async ({ page }) => {
     await page.setViewportSize({ width: viewport.width, height: viewport.height });
     for (const path of ['/view/processing', '/view/failed']) {
