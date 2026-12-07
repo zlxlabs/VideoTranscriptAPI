@@ -58,8 +58,7 @@ uv sync
 cp config/config.example.jsonc config/config.jsonc
 # 编辑 config.jsonc，填写 api.auth_token、tikhub.api_key 等
 # 语言：顶层 language 取 "zh-CN"（默认）或 "en"，控制 Web 界面文案与总结/详细笔记/章节的输出语言；企业微信/飞书通知暂不随之切换
-# 可选：抖音/小红书改走 MediaResolverAPI 集中解析（微信视频号与 X 依赖该开关开启），设
-#   downloaders.use_media_resolver=true 并配置 media_resolver 段
+# 配置 media_resolver 段，启用抖音/小红书/微信视频号/X 的 MediaResolverAPI 解析
 #   （使用指南：docs/guides/media_resolver.md）
 
 # 启动
