@@ -5,7 +5,7 @@
 ## 这是什么
 
 [MediaResolverAPI](https://github.com/zlxlabs/MediaResolverAPI) 是一个独立的「短视频 URL → 无水印直链 + 元数据」解析服务，
-内置 TikHub 多端点降级 + Cobalt 兜底。本项目可选地把**抖音 / 小红书 / 微信视频号 / X(Twitter) 的解析**外包给它，从而：
+内置 TikHub 多端点降级 + Cobalt 兜底。本项目将**抖音 / 小红书 / 微信视频号 / X(Twitter) 的解析**交给它，从而：
 
 - 把易碎的 TikHub 解析逻辑集中到专用服务，本仓库退化为「下载 + 转录 + LLM」；
 - 抖音改为下载**完整 mp4 再由 CapsWriter 提取音轨**（而非旧版直接抓 `music.play_url` 的 mp3）——
@@ -13,26 +13,19 @@
 - 支持微信视频号（`https://weixin.qq.com/sph/<sph_code>`）链接转录：resolver 只负责解析并下发解密文件头 + 微信 CDN 直链（`GET /api/stream/wechat_channels/{sph_code}/direct`），由本服务直连 CDN 按 Range 拼接成完整 mp4（不经 resolver 流式中转，避免跨机房 DERP 慢速）；
 - 支持 X（Twitter，`x.com` 与 `twitter.com`）音视频链接转录：resolver 解析第三方无水印直链并下发 MP4，本服务直接下载并由 CapsWriter 提取音轨转录；本服务为 ASR 场景自动选取 resolver 返回的最低码率 variants 档（省流量、提速），无需配置。
 
-> ⚠️ **行为变更**：开启后抖音下载体积由 mp3 增大为 mp4。长视频可能撞 `storage.max_download_size_mb`
+> ⚠️ **行为变更**：抖音下载体积由 mp3 增大为 mp4。长视频可能撞 `storage.max_download_size_mb`
 > 上限，或 CapsWriter 一次性入内存的限制。短视频无影响。
 
-## 何时启用
+## 适用场景
 
-| 你的情况 | 建议 |
-|---------|------|
-| 抖音/小红书解析经常失败、想集中维护解析逻辑 | ✅ 启用 |
-| 需要转录微信视频号或 X(Twitter) 链接 | ✅ 启用（视频号与 X 均依赖 MediaResolverAPI） |
-| 已部署 MediaResolverAPI 服务并有 API Key | ✅ 启用 |
-| 只转录 B 站/YouTube/小宇宙 | 无需启用（默认 off，不影响） |
-| 没有 MediaResolverAPI 服务 | 保持 off，继续用内置 TikHub 直连（视频号与 X 不可用） |
-
-默认 **关闭**。开关打开前请确认 MediaResolverAPI 服务可达。
+抖音、小红书、微信视频号和 X(Twitter) 均依赖可访问的 MediaResolverAPI 服务；
+只转录 B 站、YouTube 或小宇宙时无需配置该服务。
 
 ## 前置条件
 
 1. 一个可访问的 MediaResolverAPI 服务（自建或他人提供），拿到 `base_url` 与 `X-API-Key`。
 2. 微信视频号转录前提：
-   - 必须设置 `downloaders.use_media_resolver: true`（无原生下载器兜底）；
+   - 配置 `media_resolver` 并确保服务可达；
    - 若配置了 `security.download_url_allowlist` 安全下载白名单，MediaResolverAPI 服务域名/IP 须在允许列表中；
    - 视频号 `video_url` 仍指向 resolver 的流式端点路径（`/api/stream/wechat_channels/{sph_code}`），下载器识别后改调 `/direct` 拿到解密头与 CDN 直链，再由本机 Range 续传拼接；只有调 `/direct` 时携带 `X-API-Key`，请求微信 CDN 时不携带；
    - CDN 直链含时效 token，慢读可能被 CDN 掐断，下载器会重新调 `/direct` 换链并从已下载偏移续传（最多 5 次）。
@@ -45,16 +38,11 @@
 
 ## 配置
 
-编辑 `config/config.jsonc`，新增/修改两段：
+编辑 `config/config.jsonc`，新增/修改配置段：
 
 ```jsonc
 {
-  // 下载器路由开关
-  "downloaders": {
-    "use_media_resolver": true          // 设 true 才启用；默认 false
-  },
-
-  // MediaResolverAPI 连接配置（仅 use_media_resolver=true 时生效）
+  // MediaResolverAPI 连接配置
   "media_resolver": {
     "base_url": "http://host.docker.internal:8000",  // 服务地址；Docker 内不能用 localhost
     "api_key": "your-x-api-key",         // X-API-Key 鉴权
@@ -66,12 +54,11 @@
 
 > **Docker 注意**：容器内访问宿主机服务用 `host.docker.internal`，不要写 `localhost` / `127.0.0.1`。
 
-配置改完无需改代码——`factory` 会在 `use_media_resolver=true` 时自动把抖音/小红书/视频号/X(Twitter)路由到
-`MediaResolverDownloader`，并跳过旧的 `DouyinDownloader` / `XiaohongshuDownloader`。
+工厂统一将抖音/小红书/视频号/X(Twitter)路由到 `MediaResolverDownloader`。
 
 ## 使用
 
-开关打开后，正常提交抖音/小红书/视频号/X(Twitter)链接即可，无需任何额外参数：
+配置服务后，正常提交抖音/小红书/视频号/X(Twitter)链接即可，无需任何额外参数：
 
 ```bash
 curl -X POST http://localhost:8000/api/transcribe \
@@ -132,10 +119,9 @@ curl -X POST http://localhost:8000/api/transcribe \
 MediaResolverAPI 返回的视频直链在下载前会经过 **SSRF 校验**（`utils/url_validator.validate_url_safe`），
 阻止指向内网/云元数据端点（如 `169.254.169.254`）的恶意直链。校验不通过会终止下载并提示用户。
 
-## 回退
+## 平台依赖
 
-若启用后遇到问题，把 `downloaders.use_media_resolver` 改回 `false` 即可立即回到内置 TikHub 直连下载器，
-无需回滚代码（旧下载器在迁移期保留；视频号链接在未启用时将回退至通用下载器）。
+抖音/小红书/视频号/X 统一由 MediaResolverAPI 提供解析支持，没有内置直连下载器回退路径。
 
 ## 故障排查
 
@@ -146,7 +132,7 @@ MediaResolverAPI 返回的视频直链在下载前会经过 **SSRF 校验**（`u
 | 视频号下载失败（401） | 确认 `/direct` 请求发往 resolver 域名并携带了 `X-API-Key` |
 | 视频号下载失败（502） | resolver 拉微信元数据/CDN 失败，稍后重试 |
 | resolver 返回的 `video_url`（流式端点）的 netloc 须与 `media_resolver.base_url` 一致，否则 X-API-Key 不会携带且可能触发 SSRF 拦截 | 核对 `media_resolver.base_url` 与解析结果里的主机名（含端口）是否完全一致（小写比较） |
-| 抖音下载撞大小上限 | 调高 `storage.max_download_size_mb`，或对长视频暂时关闭开关 |
+| 抖音下载撞大小上限 | 调高 `storage.max_download_size_mb` |
 | X Space 一直 202，最后报「回放仍在准备」 | 解析服务还在后台物化（队列满/长场次会慢）；重试即可，已物化完成的文件在服务端保留 72 小时 |
 | X Space 报「回放不可用」 | X 只保留回放约 30 天；确认该场次开了回放且未过期 |
 | 想确认走了哪个下载器 | 看日志 `为URL创建下载器: ..., 类型: MediaResolverDownloader` |

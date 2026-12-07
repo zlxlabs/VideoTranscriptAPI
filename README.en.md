@@ -57,9 +57,8 @@ cp config/config.example.jsonc config/config.jsonc
 # Edit config.jsonc and fill in api.auth_token, tikhub.api_key and the like
 # Language: top-level language is "zh-CN" (default) or "en"; it controls Web UI text and
 #   summary/detailed-notes/chapters output. WeCom and Feishu notifications do not switch.
-# Optional: route Douyin/Xiaohongshu through MediaResolverAPI (WeChat Channels and X
-#   require this switch to be on). Set downloaders.use_media_resolver=true and
-#   configure the media_resolver section
+# Configure the media_resolver section for Douyin, Xiaohongshu, WeChat Channels,
+#   and X parsing via MediaResolverAPI
 #   (usage guide: docs/guides/media_resolver.md)
 
 # Start

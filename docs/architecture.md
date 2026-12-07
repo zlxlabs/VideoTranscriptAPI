@@ -46,24 +46,24 @@ FastAPI lifespan 为每个应用实例创建并绑定独立的 `RuntimeContext`�
 |------|---------|---------|
 | **YouTube** | YoutubeDownloader | 原生字幕、远程 API 服务器、yt-dlp 下载、实例级缓存优化 |
 | **Bilibili** | BilibiliDownloader | TikHub API、BBDown 工具支持 |
-| **抖音** | DouyinDownloader | TikHub API 获取无水印流 |
-| **小红书** | XiaohongshuDownloader | TikHub v3 接口 |
+| **抖音** | MediaResolverDownloader | MediaResolverAPI 解析无水印流 |
+| **小红书** | MediaResolverDownloader | MediaResolverAPI 解析视频 |
 | **微信视频号** | MediaResolverDownloader | resolver 下发解密文件头 + CDN 直链 Range 拼接 |
 | **X(Twitter)** | MediaResolverDownloader | 自动选取最低码率 variants 档（ASR 省流量提速） |
 | **小宇宙播客** | XiaoyuzhouDownloader | 网页爬虫解析 |
 | **Apple Podcast** | ApplePodcastDownloader | 网页解析获取音频直链 |
 | **通用链接** | GenericDownloader | 直接流式下载、断点续传（SSRF 校验 + 重定向逐跳校验） |
 
-注：`downloaders.use_media_resolver=true` 时抖音/小红书同样改走 `MediaResolverDownloader`。解析服务是 [MediaResolverAPI](https://github.com/zlxlabs/MediaResolverAPI)，接入说明见 [docs/guides/media_resolver.md](guides/media_resolver.md)。
+抖音、小红书、微信视频号和 X(Twitter) 统一走 `MediaResolverDownloader`。解析服务是 [MediaResolverAPI](https://github.com/zlxlabs/MediaResolverAPI)，接入说明见 [docs/guides/media_resolver.md](guides/media_resolver.md)。
 
 **工厂模式实现**：
 
 ```python
 def create_downloader(url):
     platform_downloaders = [
-        DouyinDownloader(), BilibiliDownloader(),
-        XiaohongshuDownloader(), YoutubeDownloader(),
-        XiaoyuzhouDownloader()
+        MediaResolverDownloader(), BilibiliDownloader(),
+        YoutubeDownloader(), XiaoyuzhouDownloader(),
+        ApplePodcastDownloader()
     ]
     for downloader in platform_downloaders:
         if downloader.can_handle(url):
@@ -107,9 +107,10 @@ src/video_transcript_api/llm/
 │   ├── llm_client.py           # LLM 客户端薄封装（重试/翻译/降级由 llm-compat 处理）
 │   ├── key_info_extractor.py   # 关键信息提取器
 │   ├── speaker_inferencer.py   # 说话人推断器
-│   ├── quality_validator.py    # 质量验证器
 │   ├── cache_manager.py        # 缓存管理器
 │   └── errors.py               # 错误分类模块
+├── validators/
+│   └── unified_quality_validator.py # 统一质量验证器
 ├── processors/                 # 独立的处理器
 │   ├── plain_text_processor.py    # 无说话人文本处理器
 │   ├── speaker_aware_processor.py # 有说话人文本处理器
@@ -146,7 +147,7 @@ LLMCoordinator.process(content, title, ...)
 1. **提取关键信息** — 从视频元数据提取人名、术语、品牌（KeyInfoExtractor）
 2. **说话人推断**（仅对话流）— 按说话人采样发言样本 + 首次出场上下文，结合关键信息推断真实姓名，置信度低于阈值时降级为"说话人N"占位符（SpeakerInferencer，详见下方"说话人推断"）
 3. **智能分段 + 分段校对** — 并发处理，质量验证（TextSegmenter / DialogSegmenter）
-4. **质量验证** — 长度检查 + 可选 LLM 打分（QualityValidator）
+4. **质量验证** — 长度检查 + 可选 LLM 打分（UnifiedQualityValidator）
 
 ### 说话人推断
 
@@ -187,7 +188,7 @@ LLMCoordinator.process(content, title, ...)
 | 可靠调用 | `LLMClient` | 薄封装（重试/翻译/降级由 llm-compat SyncLLMClient 内部处理） |
 | 信息辅助 | `KeyInfoExtractor` | 从视频元数据提取关键信息，作为 Prompt 上下文 |
 | 角色还原 | `SpeakerInferencer` | 将 `spk_0` 映射为真实姓名 |
-| 质量防线 | `QualityValidator` | LLM 打分或长度比例验证 |
+| 质量防线 | `UnifiedQualityValidator` | LLM 打分或长度比例验证 |
 | 总结生成 | `SummaryProcessor` | 基于校对文本生成总结，支持单/多说话人模式 |
 
 ### 配置参数
