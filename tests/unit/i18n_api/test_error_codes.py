@@ -642,13 +642,13 @@ def test_task_status_error_matches_inline_and_outbox_notification(
 def test_localized_task_status_failure_calls_do_not_override_notification_error():
     production_files = {
         "llm_ops.py": "llm_executor_submit_failed",
-        "context.py": "llm_submit_status_recovered",
+        "runtime_shutdown.py": "llm_submit_status_recovered",
     }
     services_dir = PROJECT_ROOT / "src" / "video_transcript_api" / "api" / "services"
     for filename, error_code in production_files.items():
         path = (
             PROJECT_ROOT / "src" / "video_transcript_api" / "api" / filename
-            if filename == "context.py"
+            if filename == "runtime_shutdown.py"
             else services_dir / filename
         )
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
