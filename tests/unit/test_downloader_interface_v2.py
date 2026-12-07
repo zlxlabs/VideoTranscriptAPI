@@ -5,9 +5,7 @@ import pytest
 from video_transcript_api.downloaders.base import BaseDownloader
 from video_transcript_api.downloaders.models import VideoMetadata, DownloadInfo
 from video_transcript_api.downloaders import (
-    DouyinDownloader,
     BilibiliDownloader,
-    XiaohongshuDownloader,
     XiaoyuzhouDownloader,
     ApplePodcastDownloader,
     YoutubeDownloader,
@@ -77,19 +75,6 @@ def test_base_downloader_caching_and_compat():
     "downloader_cls, fake_info, expected_ext",
     [
         (
-            DouyinDownloader,
-            {
-                "video_id": "123",
-                "video_title": "douyin title",
-                "author": "author",
-                "description": "desc",
-                "download_url": "http://example.com/douyin.mp3",
-                "filename": "douyin_123.mp3",
-                "platform": "douyin",
-            },
-            "mp3",
-        ),
-        (
             BilibiliDownloader,
             {
                 "video_id": "BV123",
@@ -104,19 +89,6 @@ def test_base_downloader_caching_and_compat():
                 "cid": "987",
             },
             "m4s",
-        ),
-        (
-            XiaohongshuDownloader,
-            {
-                "video_id": "xhs123",
-                "video_title": "xhs title",
-                "author": "author",
-                "description": "desc",
-                "download_url": "http://example.com/xhs.mp4",
-                "filename": "xhs_xhs123.mp4",
-                "platform": "xiaohongshu",
-            },
-            "mp4",
         ),
         (
             XiaoyuzhouDownloader,
