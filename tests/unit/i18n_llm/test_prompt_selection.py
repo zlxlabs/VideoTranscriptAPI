@@ -83,6 +83,13 @@ def test_chinese_prompt_module_matches_base_except_speaker_evidence_definitions(
             "- `author_host`：作者署名即主持人身份。与 `title_credit` 同规则。",
             "- `author_host`：发布账号的署名。署名不等于出镜者或主持人，转载、搬运、剪辑账号尤其如此；name 必须取自作者字段原文（允许只取其中的人名部分，例如「金明WilliamJoy」取「金明」）。仅凭作者名定名属于推测，采用时会以「作者关联推测」标注。",
         ),
+        # vta-261207-chapters-lang-observe（scope seq=1）：中文 CHAPTERS_SYSTEM_PROMPT
+        # 首句补齐简体中文输出语言约束（与 en.py Output language 段对称），
+        # 消除中文章节因标题含英文专名被语言硬闸误杀的问题（硬闸已移除）。
+        (
+            "并为每章撰写标题与梗概。",
+            "并为每章撰写标题与梗概。所有章节的标题概括措辞与梗概一律使用简体中文撰写，即使转录文本包含其他语言；人名、产品名、作品名、歌名等专有名词以及必要的引文可保留原文。",
+        ),
     )
     for old, new in changes:
         assert baseline.count(old.encode()) == 1
