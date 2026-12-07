@@ -340,11 +340,26 @@
 .speaker-risk-warning {
     margin: 0 0 14px;
     padding: 10px 14px;
-    border: 1px solid #f59e0b;
+    border: 1px solid rgba(245, 158, 11, 0.45);
     border-radius: 8px;
     background: #fffbeb;
     color: #92400e;
     font-weight: 600;
+}
+[data-theme="dark"] .speaker-risk-warning {
+    background: rgba(245, 158, 11, 0.12);
+    color: #fbbf24;
+}
+/* names_unresolved 降噪：浅色信息样式，不与 segmentation 主告警抢视觉 */
+.speaker-risk-warning[data-speaker-risk="names_unresolved"] {
+    border-color: rgba(59, 130, 246, 0.35);
+    background: #eff6ff;
+    color: #1e40af;
+    font-weight: 500;
+}
+[data-theme="dark"] .speaker-risk-warning[data-speaker-risk="names_unresolved"] {
+    background: rgba(59, 130, 246, 0.12);
+    color: #93c5fd;
 }
 .speaker-status-badge,
 .speaker-override-status {
@@ -356,9 +371,87 @@
     font-weight: 600;
     vertical-align: middle;
 }
-.speaker-pending, .speaker-override-suspect, .speaker-level-badge[data-speaker-level="low"] { background: #fef3c7; color: #92400e; }
-.speaker-override-confirmed, .speaker-level-badge[data-speaker-level="high"] { background: #d1fae5; color: #065f46; }
-.speaker-level-badge[data-speaker-level="medium"] { background: #dbeafe; color: #1e40af; }
+.speaker-pending { background: #fef3c7; color: #92400e; }
+.speaker-override-confirmed { background: #d1fae5; color: #065f46; }
+.speaker-override-suspect {
+    background: rgba(245, 158, 11, 0.14);
+    color: #92400e;
+    border: 1px solid rgba(245, 158, 11, 0.35);
+    font-weight: 500;
+}
+.speaker-level-badge[data-speaker-level="medium"] { background: rgba(59, 130, 246, 0.14); color: #1d4ed8; }
+[data-theme="dark"] .speaker-pending { background: rgba(245, 158, 11, 0.14); color: #fbbf24; }
+[data-theme="dark"] .speaker-override-confirmed { background: rgba(16, 185, 129, 0.16); color: #6ee7b7; }
+[data-theme="dark"] .speaker-override-suspect {
+    background: rgba(245, 158, 11, 0.14);
+    color: #fbbf24;
+    border-color: rgba(245, 158, 11, 0.4);
+}
+[data-theme="dark"] .speaker-level-badge[data-speaker-level="medium"] { background: rgba(59, 130, 246, 0.16); color: #93c5fd; }
+
+/* 本集说话人总览条（Speaker Roster）：首版只做点击高亮，不做隐藏筛选。 */
+.speaker-roster {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin: 0 0 16px;
+    padding: 10px 12px;
+    border: 1px solid var(--border-primary);
+    border-radius: 10px;
+    background: var(--bg-secondary);
+}
+.speaker-roster-title {
+    font-size: 0.82rem;
+    font-weight: 600;
+    color: var(--text-secondary);
+    margin-right: 2px;
+}
+.roster-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    max-width: 100%;
+    min-width: 0;
+    min-height: 32px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    border: 1px solid var(--border-primary);
+    background: var(--bg-primary);
+    color: var(--text-primary);
+    font-size: 0.85rem;
+    line-height: 1.4;
+    cursor: pointer;
+    transition: background 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease;
+}
+.roster-pill:hover { background: var(--bg-tertiary); }
+.roster-pill:focus-visible {
+    outline: 3px solid var(--text-primary);
+    outline-offset: 2px;
+}
+.roster-pill[aria-pressed="true"] {
+    border-color: var(--speaker-color, #3B82F6);
+    box-shadow: inset 0 0 0 1px var(--speaker-color, #3B82F6);
+    font-weight: 600;
+}
+.roster-dot {
+    width: 9px;
+    height: 9px;
+    flex-shrink: 0;
+    border-radius: 50%;
+    background: var(--speaker-color, #3B82F6);
+}
+.roster-name { min-width: 0; overflow-wrap: anywhere; }
+.roster-share {
+    color: var(--text-secondary);
+    font-size: 0.75em;
+    font-variant-numeric: tabular-nums;
+}
+.roster-more {
+    color: var(--text-secondary);
+    font-size: 0.8rem;
+    padding: 4px 6px;
+}
 
 /* Summary compression guidance is informational, not a quality failure. */
 .summary-condensation-hint {
@@ -1150,6 +1243,44 @@
         if (event.key === 'Escape' || event.key === 'Esc') {
             closeOwnerMenu();
         }
+    });
+})();
+</script>
+<script>
+/* Speaker roster: click to highlight one speaker's segments, click again or
+   "All" to restore. Highlight only - no filtering, so copy and chapter jumps
+   keep working. */
+(function installSpeakerRoster() {
+    'use strict';
+
+    var roster = document.querySelector('.speaker-roster');
+    if (!roster) return;
+    var items = Array.prototype.slice.call(
+        document.querySelectorAll('.dialog-item[data-speaker-key]')
+    );
+
+    function clearHighlight() {
+        items.forEach(function(item) {
+            item.classList.remove('is-speaker-highlighted', 'is-speaker-dimmed');
+        });
+        roster.querySelectorAll('.roster-pill[aria-pressed="true"]').forEach(function(pill) {
+            pill.setAttribute('aria-pressed', 'false');
+        });
+    }
+
+    roster.addEventListener('click', function(event) {
+        var pill = event.target.closest('.roster-pill');
+        if (!pill) return;
+        var wasActive = pill.getAttribute('aria-pressed') === 'true';
+        clearHighlight();
+        if (wasActive || pill.hasAttribute('data-roster-all')) return;
+        var key = pill.getAttribute('data-speaker-key');
+        pill.setAttribute('aria-pressed', 'true');
+        items.forEach(function(item) {
+            var matches = item.getAttribute('data-speaker-key') === key;
+            item.classList.toggle('is-speaker-highlighted', matches);
+            item.classList.toggle('is-speaker-dimmed', !matches);
+        });
     });
 })();
 </script>

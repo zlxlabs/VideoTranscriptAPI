@@ -5,6 +5,7 @@ import os
 from typing import List, Dict, Optional, Any
 from ..logging import setup_logger
 from ...i18n import t
+from . import speaker_roster
 from .speaker_level_badge import render_speaker_tag
 
 logger = setup_logger("dialog_renderer")
@@ -244,17 +245,17 @@ class DialogRenderer:
             if not dialogs:
                 return self._render_normal_text(text)
 
-            # 获取说话人列表和颜色映射
-            speakers = list(
-                dict.fromkeys([d["speaker"] for d in dialogs])
-            )  # 保持顺序的去重
+            # 按发言段数的主角优先配色（无 speaker_id，降级按展示名）
+            colors = speaker_roster.assign_speaker_colors(
+                dialogs, [d["speaker"] for d in dialogs]
+            )
 
             html_parts = ['<div class="dialog-container">']
 
             for dialog in dialogs:
                 speaker = dialog["speaker"]
                 content = dialog.get("text", dialog.get("content", ""))
-                color = self.get_speaker_color(speaker, speakers)
+                color = colors.get(speaker, self.SPEAKER_COLORS[0])
 
                 # 安全转义：防止 XSS
                 safe_speaker = html.escape(speaker)
@@ -271,8 +272,9 @@ class DialogRenderer:
                     content_html = f"<p>{content_html}</p>"
 
                 html_parts.append(f"""
-                <div class="dialog-item">
-                    <div class="speaker-tag" style="background-color: {color};">
+                <div class="dialog-item" data-speaker-key="{safe_speaker}" style="--speaker-color: {color};">
+                    <div class="speaker-tag">
+                        <span class="speaker-dot" aria-hidden="true"></span>
                         {safe_speaker}
                     </div>
                     <div class="dialog-content">
@@ -430,9 +432,9 @@ class DialogRenderer:
             if not speaker_meta:
                 speaker_meta = structured_data.get("speaker_inference", {})
 
-            # Plain structured artifacts may omit speakers; only named speakers need colors.
-            speakers = list(
-                dict.fromkeys(d.get("speaker") for d in dialogs if d.get("speaker"))
+            # Per-dialog display/key/color prepared once; roster built here too.
+            contexts, roster_html = speaker_roster.prepare_render_context(
+                dialogs, segment_overrides, speaker_meta, self.SPEAKER_COLORS[0]
             )
 
             # 内嵌章节头：只收 jump_ok 且 start_seg 合法的章节，按 start_seg 索引。
@@ -452,7 +454,9 @@ class DialogRenderer:
                     if seg is not None:
                         chapter_anchors[seg] = ch
 
-            html_parts = ['<div class="dialog-container">']
+            html_parts = [
+                part for part in (roster_html, '<div class="dialog-container">') if part
+            ]
             risk_flags = set(speaker_risk_flags)
             segmentation_warning = bool(
                 risk_flags - {"low_confidence_cluster_dropped", "low_average_mapping_confidence"}
@@ -467,20 +471,12 @@ class DialogRenderer:
                     )
             # Keep dlg ids aligned with raw indexes consumed by chapter anchors.
             for dlg_index, dialog in enumerate(dialogs):
-                speaker = dialog.get("speaker") or ""
                 segment_id = dialog.get("segment_id")
                 override = segment_overrides.get(segment_id) if segment_id else None
                 if not isinstance(override, dict):
                     override = None
-                display_speaker = (
-                    override.get("name") if override and override.get("name") else speaker
-                )
+                display_speaker, speaker_key, color, safe_key = contexts[dlg_index]
                 content = dialog.get("text", dialog.get("content", ""))
-                color = (
-                    self.get_speaker_color(display_speaker, speakers)
-                    if display_speaker
-                    else self.SPEAKER_COLORS[0]
-                )
 
                 # 安全转义：防止 XSS
                 safe_content = html.escape(
@@ -514,7 +510,10 @@ class DialogRenderer:
                     content_html = f"<p>{content_html}</p>"
 
                 # DOM ids follow raw indexes; segment IDs remain metadata for chapter jumps.
-                item_attrs = f'id="dlg-{dlg_index}" class="dialog-item"'
+                item_attrs = (
+                    f'id="dlg-{dlg_index}" class="dialog-item"'
+                    f'{speaker_roster.dialog_highlight_attrs(speaker_key, safe_key, color)}'
+                )
                 if segment_id:
                     safe_segment_id = html.escape(str(segment_id), quote=True)
                     item_attrs += f' data-segment-id="{safe_segment_id}"'

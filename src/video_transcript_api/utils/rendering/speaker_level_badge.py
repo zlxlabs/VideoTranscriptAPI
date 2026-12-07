@@ -70,8 +70,10 @@ def _confidence_level_label(confidence: Any, unconfirmed: bool) -> str:
     return t("render.confidence.ai")
 
 
-def _basis_title(details: Dict, level: str, display_speaker: Any) -> str:
-    title_parts = [str(display_speaker)] if level == "medium" else []
+def _basis_title(
+    details: Dict, level: str, display_speaker: Any, prefix: Optional[str] = None
+) -> str:
+    title_parts = [str(prefix)] if prefix else []
     basis = details.get("basis")
     if isinstance(basis, dict):
         evidence_type = basis.get("evidence_type")
@@ -102,35 +104,64 @@ def _basis_title(details: Dict, level: str, display_speaker: Any) -> str:
     return t("render.speaker.basis.separator").join(title_parts)
 
 
+def resolve_speaker_identity(
+    details: Dict, display_speaker: Any, override: Optional[Dict]
+) -> Dict[str, str]:
+    """分层短名：返回 {label, level, title}（均未转义）。
+
+    - high：主显核对通过的对话称呼短名（guess_name），完整推断串与
+      关联来源依据收进悬停 title；正文不挂确认徽章。
+    - medium：主显 guess_name 短名（推测徽章由调用方渲染）。
+    - low / none：主显原始占位名（说话人N），low 的「可能是 X」提示由
+      调用方以弱化副标渲染。
+    - override：人工名字最优先，档位记 override。
+    """
+    display_str = str(display_speaker)
+    if bool(override and override.get("name")):
+        return {
+            "label": display_str,
+            "level": "override",
+            "title": _basis_title(details, "override", display_speaker),
+        }
+    level = details.get("confidence_level") if isinstance(details, dict) else None
+    guess_name = details.get("guess_name") if isinstance(details, dict) else None
+    guess = guess_name.strip() if isinstance(guess_name, str) else ""
+    if level == "high" and guess and not _PLACEHOLDER_SPEAKER_RE.match(guess):
+        label = guess
+    elif level == "medium" and guess:
+        label = guess
+    else:
+        label = display_str
+    prefix = display_str if label != display_str else None
+    title = _basis_title(details, level, display_speaker, prefix=prefix)
+    return {"label": label, "level": level, "title": title}
+
+
+def speaker_identity_for_meta(
+    speaker_meta: Any,
+    dialog: Dict,
+    display_speaker: Any,
+    override: Optional[Dict],
+) -> Optional[Dict]:
+    """总览条入口：legacy/空 meta 返回 None，调用方回退展示名。"""
+    details = _speaker_meta_entry(speaker_meta, dialog, display_speaker)
+    if details is None:
+        return None
+    return resolve_speaker_identity(details, display_speaker, override)
+
+
 def _render_level_tag(
     details: Dict,
     display_speaker: Any,
     color: str,
     override: Optional[Dict],
-    level: str,
 ) -> str:
-    safe_display = html.escape(str(display_speaker), quote=True)
-    has_override_name = bool(override and override.get("name"))
-    guess_name = details.get("guess_name")
-    safe_guess = (
-        "" if guess_name is None else html.escape(str(guess_name), quote=True)
-    )
-    if has_override_name:
-        label = safe_display
-    elif level == "medium":
-        label = safe_guess
-    elif level == "low":
-        label = (
-            f"{safe_display} · "
-            f"{t('render.speaker.level.possibly', name=safe_guess)}"
-        )
-    else:
-        label = safe_display
-
-    title_level = "override" if has_override_name else level
-    title = _basis_title(details, title_level, display_speaker)
-    confidence_level = "override" if has_override_name else level
+    identity = resolve_speaker_identity(details, display_speaker, override)
+    safe_label = html.escape(identity["label"], quote=True)
+    safe_color = html.escape(str(color), quote=True)
+    title = identity["title"]
     title_attr = f' title="{html.escape(title, quote=True)}"' if title else ""
+    confidence_level = identity["level"]
     basis = details.get("basis")
     rejection_reason = basis.get("rejection_reason") if isinstance(basis, dict) else None
     rejection_attr = (
@@ -152,24 +183,32 @@ def _render_level_tag(
             f'data-override-status="{override_status}">{status_text}</span>'
         )
 
+    guess_hint = ""
     level_badge = ""
-    if not has_override_name and level in {"high", "medium", "low"} and override_status != "confirmed":
-        level_badge = (
-            '<span class="speaker-status-badge speaker-level-badge" '
-            f'data-speaker-level="{level}">{t(f"render.speaker.level.{level}")}</span>'
-        )
-    pending_badge = ""
-    if level == "none" and not has_override_name:
-        pending_badge = (
-            '<span class="speaker-status-badge speaker-pending" '
-            'data-speaker-status="pending">'
-            + t("render.speaker.pending")
-            + "</span>"
-        )
+    if override_status != "confirmed":
+        if confidence_level == "medium":
+            level_badge = (
+                '<span class="speaker-status-badge speaker-level-badge" '
+                'data-speaker-level="medium">'
+                + t("render.speaker.level.medium")
+                + "</span>"
+            )
+        elif confidence_level == "low":
+            guess_name = details.get("guess_name")
+            if isinstance(guess_name, str) and guess_name.strip():
+                guess_hint = (
+                    '<span class="speaker-guess-hint" data-speaker-guess="true">'
+                    + html.escape(
+                        t("render.speaker.level.possibly", name=guess_name.strip()),
+                        quote=True,
+                    )
+                    + "</span>"
+                )
 
-    return f'''<div class="speaker-tag"{title_attr} data-confidence-level="{confidence_level}"{rejection_attr} style="background-color: {color};">
-                            {label}
-                            {level_badge}{pending_badge}{override_badge}
+    return f'''<div class="speaker-tag"{title_attr} data-confidence-level="{confidence_level}"{rejection_attr} style="--speaker-color: {safe_color};">
+                            <span class="speaker-dot" aria-hidden="true"></span>
+                            {safe_label}
+                            {guess_hint}{level_badge}{override_badge}
                         </div>'''
 
 
@@ -184,7 +223,7 @@ def render_speaker_tag(
     details = _speaker_meta_entry(speaker_meta, dialog, display_speaker)
     level = details.get("confidence_level") if isinstance(details, dict) else None
     if isinstance(level, str) and level in _SPEAKER_LEVELS:
-        return _render_level_tag(details, display_speaker, color, override, level)
+        return _render_level_tag(details, display_speaker, color, override)
 
     unconfirmed = _is_unconfirmed_speaker(display_speaker, details)
     pending_badge = ""

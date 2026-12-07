@@ -52,6 +52,7 @@ TEMPLATE_DIR = ROOT / "src" / "web" / "templates"
 FIXTURE_TOKEN = "browser-fixture-token"
 VIEW_TOKEN = "browser-fixture-view"
 VIEW_TOKEN_WITH_CARD = "browser-fixture-view-og"
+SPEAKER_ROSTER_VIEW_TOKEN = "browser-speaker-roster-view"
 UPLOAD_VIEW_TOKEN = "upload_browser_fixture_view_1"
 UPLOAD_ID = "browser-fixture-upload-1"
 LAYOUT_UPLOAD_ID = "browser-layout-overflow-upload"
@@ -98,6 +99,76 @@ def _fixture_calibrated_html(risk_flag: str, ui_language: str) -> str:
         "speaker_risk_flags": [risk_flag],
     }
     with tempfile.TemporaryDirectory(prefix="vta-browser-render-") as cache_dir:
+        (Path(cache_dir) / "llm_processed.json").write_text(
+            json.dumps(payload, ensure_ascii=False), encoding="utf-8"
+        )
+        with ui_language_scope(ui_language):
+            return DialogRenderer()._render_from_structured_data(cache_dir)
+
+
+def _fixture_multi_speaker_html(risk_flag: str, ui_language: str) -> str:
+    """Multi-speaker fixture: 10 speakers covering all four confidence tiers,
+    a dual-evidence alias, a long English and a long Chinese name, override
+    confirmed/suspect marks, and long-tail speakers beyond the main palette."""
+    alias = "说话人1｜作者关联推测:张小珺｜对话称:小俊"
+    long_name = "Alexender Maximilian Bartholomew Fitzgerald III"
+    long_speaker = "说话人2｜作者关联推测:" + long_name
+    long_body = (
+        "这一段正文特意写得比较长，用来验证校对正文在窄屏视口下的换行表现，"
+        "确保长句不会撑出横向滚动条，同时时间戳与说话人胶囊仍然安全换行。"
+    ) * 2
+    dialogs = [
+        {"segment_id": "seg_m1", "speaker": alias, "speaker_id": "Speaker1", "text": "欢迎收听本期节目，今天我们聊一聊行走四方的故事。", "start_time": "00:00:01"},
+        {"segment_id": "seg_m2", "speaker": long_speaker, "speaker_id": "Speaker2", "text": "谢谢邀请，这一期我想从上一次旅行说起。", "start_time": "00:00:12"},
+        {"segment_id": "seg_m3", "speaker": alias, "speaker_id": "Speaker1", "text": "上一次旅行确实收获很大，路上遇到很多有意思的人。", "start_time": "00:01:05"},
+        {"segment_id": "seg_m4", "speaker": "说话人3", "speaker_id": "Speaker3", "text": "我补充一句，那家小馆子的老板娘特别热情。", "start_time": "00:02:10"},
+        {"segment_id": "seg_m5", "speaker": alias, "speaker_id": "Speaker1", "text": "是的，后来我们还成了朋友，经常互通近况。", "start_time": "00:03:00"},
+        {"segment_id": "seg_m6", "speaker": "说话人4", "speaker_id": "Speaker4", "text": "听起来真温馨，下次也要一起去看看。", "start_time": "00:03:40"},
+        {"segment_id": "seg_m7", "speaker": alias, "speaker_id": "Speaker1", "text": long_body, "start_time": "00:04:20"},
+        {"segment_id": "seg_m8", "speaker": long_speaker, "speaker_id": "Speaker2", "text": "我也可以帮忙整理一份清单分享给大家。", "start_time": "00:05:02"},
+        {"segment_id": "seg_m9", "speaker": "说话人5", "speaker_id": "Speaker5", "text": "期待期待，我先去准备行囊了。", "start_time": "00:05:30"},
+        {"segment_id": "seg_m10", "speaker": "一位拥有超长名称的播客主播用来验证窄屏换行的中文名字示例", "speaker_id": "Speaker6", "text": "大家好，我是本期代班主持，感谢大家收听。", "start_time": "00:06:11"},
+        {"segment_id": "seg_m11", "speaker": "赵六", "speaker_id": "Speaker7", "text": "代班主持辛苦了，声音很好听。", "start_time": "00:06:45"},
+        {"segment_id": "seg_m12", "speaker": "说话人8", "speaker_id": "Speaker8", "text": "是的，这一期信息量很大。", "start_time": "00:07:03"},
+        {"segment_id": "seg_m13", "speaker": "说话人9", "speaker_id": "Speaker9", "text": "已经收藏了这期节目。", "start_time": "00:07:40"},
+        {"segment_id": "seg_m14", "speaker": "说话人10", "speaker_id": "Speaker10", "text": "下一期也想听到更多旅途见闻。", "start_time": "00:08:02"},
+    ]
+    payload = {
+        "dialogs": dialogs,
+        "segment_overrides": {
+            "seg_m10": {
+                "name": "一位拥有超长名称的播客主播用来验证窄屏换行的中文名字示例",
+                "status": "confirmed",
+            },
+            "seg_m11": {"name": "赵六", "status": "suspect"},
+        },
+        "speaker_risk_flags": [risk_flag] if risk_flag else [],
+        "speaker_inference_meta": {
+            "Speaker1": {
+                "confidence_level": "high",
+                "guess_name": "小俊",
+                "basis": {"evidence_type": "dialog_address", "quote": "小俊", "role": None, "rejection_reason": None},
+            },
+            "Speaker2": {
+                "confidence_level": "medium",
+                "guess_name": long_name,
+                "basis": {"evidence_type": "author_host", "quote": "Alexender M. B. Fitzgerald", "role": "guest"},
+            },
+            "Speaker3": {
+                "confidence_level": "low",
+                "guess_name": "Sam Altman",
+                "basis": {"evidence_type": "title_credit", "quote": "@sama", "role": "guest", "rejection_reason": "name_not_verified"},
+            },
+            "Speaker4": {"confidence_level": "none"},
+            "Speaker5": {"confidence_level": "none"},
+            "Speaker6": {"confidence_level": "none"},
+            "Speaker7": {"confidence_level": "none"},
+            "Speaker8": {"confidence_level": "none"},
+            "Speaker9": {"confidence_level": "none"},
+            "Speaker10": {"confidence_level": "none"},
+        },
+    }
+    with tempfile.TemporaryDirectory(prefix="vta-browser-roster-") as cache_dir:
         (Path(cache_dir) / "llm_processed.json").write_text(
             json.dumps(payload, ensure_ascii=False), encoding="utf-8"
         )
@@ -659,9 +730,16 @@ class BrowserFixtureHandler(BaseHTTPRequestHandler):
                 else _fixture_summary_html()
             ),
             "summary_state": "generated",
-            "calibrated_html": _fixture_calibrated_html(
-                parse_qs(query_string).get("speaker-risk", ["low_confidence_cluster_dropped"])[0],
-                ui_language,
+            "calibrated_html": (
+                _fixture_multi_speaker_html(
+                    parse_qs(query_string).get("speaker-risk", ["low_confidence_cluster_dropped"])[0],
+                    ui_language,
+                )
+                if view_token == SPEAKER_ROSTER_VIEW_TOKEN
+                else _fixture_calibrated_html(
+                    parse_qs(query_string).get("speaker-risk", ["low_confidence_cluster_dropped"])[0],
+                    ui_language,
+                )
             ),
             "calibrated_text": _fixture_transcript(),
             "stats": {"original_length": len(_fixture_transcript()), "calibrated_length": len(_fixture_transcript()), "summary_length": 13},

@@ -123,9 +123,10 @@ def test_dialog_rendering_styles():
     assert '知白' in html
     assert '少楠' in html
     
-    # 检查颜色样式
-    assert 'background-color:' in html
+    # 检查颜色样式（主角优先配色通过 CSS 变量下发）
+    assert '--speaker-color:' in html
     assert '#' in html  # 十六进制颜色
+    assert 'data-speaker-key=' in html
     
     # 检查内容分段效果
     assert '<p>' in html or '<br>' in html  # 应该有段落或换行
@@ -148,7 +149,7 @@ def test_speaker_tag_centering():
     assert '少楠' in html
     
     # 检查HTML结构的完整性
-    assert html.count('<div class="dialog-item">') == 2  # 两个说话人
+    assert html.count('<div class="dialog-item" data-speaker-key=') == 2  # 两个说话人
     assert html.count('<div class="speaker-tag"') == 2
     assert html.count('<div class="dialog-content">') == 2
     
@@ -245,7 +246,7 @@ if __name__ == "__main__":
         print("- speaker-tag (说话人标签)")
     if 'dialog-content' in html_output:
         print("- dialog-content (对话内容)")
-    if 'background-color:' in html_output:
+    if '--speaker-color:' in html_output:
         print("- 颜色样式 (说话人区分)")
     
     print(f"生成HTML长度: {len(html_output)} 字符")
