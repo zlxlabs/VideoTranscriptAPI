@@ -291,6 +291,48 @@ class TestViewStageProgress:
             "brand_new_stage" in item for item in display["completed_items"]
         )
 
+    def test_transient_stages_merge_into_one_preparing_item(self):
+        progress = {
+            "stage": "transcription",
+            "stage_state": "done",
+            "stages": [
+                {"stage": "url_parse", "state": "done", "elapsed_ms": 2.12},
+                {"stage": "cache_check", "state": "done", "elapsed_ms": 1.75},
+                {"stage": "metadata", "state": "done", "elapsed_ms": 129.87},
+                {
+                    "stage": "transcription",
+                    "state": "done",
+                    "elapsed_ms": 146475.48,
+                },
+            ],
+        }
+
+        display = build_stage_progress_display(progress)
+        assert display is not None
+        assert len(display["completed_items"]) == 2
+        assert "准备" in display["completed_items"][0]
+        assert "转录" in display["completed_items"][1]
+
+        single_stage = dict(progress, stages=[progress["stages"][0]])
+        single_display = build_stage_progress_display(single_stage)
+        assert single_display is not None
+        assert len(single_display["completed_items"]) == 1
+        assert "准备" in single_display["completed_items"][0]
+
+        summed_stage = dict(
+            progress,
+            stages=[
+                {"stage": "url_parse", "state": "done", "elapsed_ms": 600},
+                {"stage": "cache_check", "state": "done", "elapsed_ms": 600},
+                {"stage": "metadata", "state": "done", "elapsed_ms": 600},
+            ],
+        )
+        summed_display = build_stage_progress_display(summed_stage)
+        assert summed_display is not None
+        assert len(summed_display["completed_items"]) == 1
+        assert "准备" in summed_display["completed_items"][0]
+        assert "2 秒" in summed_display["completed_items"][0]
+
     def test_view_data_without_progress_has_no_stage_display(self, cm):
         task = cm.create_task(url="https://example.com/view-plain")
         view_data = ViewTokenResolver(cm).get_view_data_by_token(task["view_token"])

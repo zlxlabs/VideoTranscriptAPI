@@ -33,6 +33,10 @@
             --bg-tertiary: #475569;
             --border-primary: #475569;
             --header-text: #f8fafc;
+            --loading-bg: #0c4a6e;
+            --loading-border: #0ea5e9;
+            --error-bg: #7f1d1d;
+            --error-border: #dc2626;
         }
 
         /* 浅色主题 */
@@ -46,6 +50,10 @@
             --bg-tertiary: #f3f4f6;
             --border-primary: #e5e7eb;
             --header-text: #ffffff;
+            --loading-bg: #f0f9ff;
+            --loading-border: #06b6d4;
+            --error-bg: #fef2f2;
+            --error-border: #ef4444;
         }
 
         body {
@@ -343,16 +351,18 @@
         
         /* 状态样式 */
         .status-processing {
-            background: #e7f3ff;
-            border-left: 4px solid #2196f3;
+            background: var(--loading-bg);
+            border-left: 4px solid var(--loading-border);
+            color: var(--text-primary);
             padding: 16px;
             margin: 16px 0;
             border-radius: 4px;
         }
         
         .status-error {
-            background: #ffebee;
-            border-left: 4px solid #f44336;
+            background: var(--error-bg);
+            border-left: 4px solid var(--error-border);
+            color: var(--text-primary);
             padding: 16px;
             margin: 16px 0;
             border-radius: 4px;
