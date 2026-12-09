@@ -5,13 +5,27 @@
 {% block extra_css %}
 <style>
     .spinner {
-        border: 4px solid #f3f3f3;
-        border-top: 4px solid #3498db;
+        border: 4px solid var(--border-primary);
+        border-top-color: var(--loading-border);
         border-radius: 50%;
         width: 40px;
         height: 40px;
         animation: spin 1s linear infinite;
         margin: 20px auto;
+    }
+
+    .processing-muted {
+        color: var(--text-secondary);
+    }
+
+    .processing-refresh {
+        background: var(--bg-secondary);
+        color: var(--text-primary);
+        border: 1px solid var(--border-primary);
+        padding: 10px 20px;
+        border-radius: 4px;
+        cursor: pointer;
+        font-size: 1rem;
     }
     
     @keyframes spin {
@@ -26,18 +40,18 @@
         <div class="status-processing">
             <div class="spinner"></div>
             <h2 style="text-align: center; margin: 20px 0;">{{ t('web.processing.heading') }}</h2>
-            <p style="text-align: center; color: #666;">
+            <p class="processing-muted" style="text-align: center;">
                 {{ t('web.processing.message') }}
             </p>
             {% if stage_progress %}
             <div class="stage-progress" style="text-align: center; margin: 16px auto; max-width: 480px;">
                 <p style="font-weight: 600; margin: 8px 0;">{{ stage_progress.current_line }}</p>
                 {% if stage_progress.notes_line %}
-                <p style="color: #666; margin: 4px 0;">{{ stage_progress.notes_line }}</p>
+                <p class="processing-muted" style="margin: 4px 0;">{{ stage_progress.notes_line }}</p>
                 {% endif %}
                 {% if stage_progress.completed_items %}
-                <p style="color: #666; margin: 12px 0 4px 0;">{{ stage_progress.completed_header }}</p>
-                <ul style="list-style: none; padding: 0; margin: 0; color: #666;">
+                <p class="processing-muted" style="margin: 12px 0 4px 0;">{{ stage_progress.completed_header }}</p>
+                <ul class="processing-muted" style="list-style: none; padding: 0; margin: 0;">
                     {% for item in stage_progress.completed_items %}
                     <li style="margin: 2px 0;">{{ item }}</li>
                     {% endfor %}
@@ -46,24 +60,16 @@
             </div>
             {% endif %}
             <p style="text-align: center; margin-top: 20px;">
-                <button onclick="window.location.reload()" style="
-                    background: #2196f3;
-                    color: white;
-                    border: none;
-                    padding: 10px 20px;
-                    border-radius: 4px;
-                    cursor: pointer;
-                    font-size: 1rem;
-                ">{{ t('web.processing.refresh') }}</button>
+                <button class="processing-refresh" onclick="window.location.reload()">{{ t('web.processing.refresh') }}</button>
             </p>
         </div>
         
         {% if created_at_display %}
-        <p style="color: #666; text-align: center; margin-top: 20px;">
+        <p class="processing-muted" style="text-align: center; margin-top: 20px;">
             {{ t('web.processing.created_at', time=created_at_display) }}
         </p>
         {% elif created_at %}
-        <p style="color: #666; text-align: center; margin-top: 20px;">
+        <p class="processing-muted" style="text-align: center; margin-top: 20px;">
             {{ t('web.processing.created_at', time=created_at) }}
         </p>
         {% endif %}

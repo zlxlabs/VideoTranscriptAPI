@@ -119,17 +119,39 @@ def build_stage_progress_display(
     completed_items = []
     stages = progress.get("stages")
     if isinstance(stages, list):
+        transient_elapsed_ms = None
+        for record in stages:
+            if (
+                not isinstance(record, dict)
+                or record.get("stage") not in _TRANSIENT_STAGES
+            ):
+                continue
+            elapsed_ms = record.get("elapsed_ms")
+            if not isinstance(elapsed_ms, (int, float)) or isinstance(
+                elapsed_ms, bool
+            ):
+                continue
+            transient_elapsed_ms = (transient_elapsed_ms or 0) + elapsed_ms
+
+        preparing_added = False
         for record in stages:
             if not isinstance(record, dict):
                 continue
             record_stage = record.get("stage")
             if not isinstance(record_stage, str) or not record_stage:
                 continue
+            if record_stage in _TRANSIENT_STAGES:
+                if preparing_added:
+                    continue
+                preparing_added = True
+                elapsed_ms = transient_elapsed_ms
+            else:
+                elapsed_ms = record.get("elapsed_ms")
             completed_items.append(
                 t(
                     "web.processing.progress.completed_item",
                     stage=_stage_display_name(record_stage),
-                    elapsed=_format_elapsed_text(record.get("elapsed_ms")),
+                    elapsed=_format_elapsed_text(elapsed_ms),
                 )
             )
 
