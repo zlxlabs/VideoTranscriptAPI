@@ -258,17 +258,23 @@ async def transcribe_video(
         remote_ip=request.client.host if request.client else None,
     )
 
-    # 提前解析 URL，提取 platform+media_id 用于同源视频去重
+    # 提前解析 URL，提取 platform+media_id 用于同源视频去重。
+    # 短链在此受理边界一次性展开（URLParser 是唯一写端）：已知短链域名展开
+    # 失败时不落库、不入队、不生成 view_token，直接 fail-fast 返回明确错误
+    # （issue #463——旧行为是把短码当 video_id 放行，下游再展开一次）。
     parsed_platform = None
     parsed_media_id = None
     preparsed_url = None
     url_parse_attempted = True
     try:
-        from ...utils.url_parser import URLParser
+        from ...utils.url_parser import ShortURLResolveError, URLParser
         preparsed_url = URLParser().parse(url)
         parsed_platform = preparsed_url.platform
         parsed_media_id = preparsed_url.video_id
         logger.info(f"URL预解析成功: platform={parsed_platform}, media_id={parsed_media_id}")
+    except ShortURLResolveError as exc:
+        logger.error(f"短链展开失败，拒绝任务: url={url}, 错误: {exc}")
+        raise ApiError(422, "short_url_resolve_failed", error=str(exc))
     except Exception as e:
         logger.warning(f"URL预解析失败，降级到精确URL匹配: {e}")
 

@@ -370,6 +370,33 @@ class TestTranscribeEndpoint:
         )
         assert mock_audit_logger.log_api_call.call_count >= 2
 
+    def test_short_url_resolve_failure_fails_fast_without_persisting(
+        self, client, mock_cache_manager, mock_task_queue
+    ):
+        """A known short link that cannot be expanded is rejected at admission.
+
+        Issue #463: the old behaviour enqueued the short code as a video_id and
+        let show the worker expand it again. The admission boundary must now
+        refuse before try_register/create_task: no task row, no view_token, no
+        queue entry.
+        """
+        from video_transcript_api.utils.url_parser import ShortURLResolveError
+
+        with patch(
+            "video_transcript_api.utils.url_parser.URLParser.parse",
+            side_effect=ShortURLResolveError("hop 1 failed"),
+        ):
+            response = client.post(
+                "/api/transcribe", json={"url": "https://b23.tv/broken"}
+            )
+
+        assert response.status_code == 422
+        body = response.json()
+        assert body["error_code"] == "short_url_resolve_failed"
+        assert "hop 1 failed" in body["detail"]
+        mock_cache_manager.create_task.assert_not_called()
+        assert mock_task_queue.empty()
+
     def test_transcribe_enqueues_preparsed_short_url_for_worker(
         self, client, mock_task_queue
     ):

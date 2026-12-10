@@ -69,7 +69,8 @@ def _run_standard_download_and_asr(
     if local_media_path is not None:
         original_downloader = None
     elif not download_url:
-        original_downloader = metadata_downloader or _facade.create_downloader(url)
+        # 下载器一律用规范 URL 创建（短链已在受理边界展开，issue #463）
+        original_downloader = metadata_downloader or _facade.create_downloader(parse_url)
     else:
         _facade.logger.info("已提供 download_url，使用解析的元数据，跳过传统下载器的 get_video_info")
         is_from_generic = (platform == 'generic')
@@ -104,7 +105,7 @@ def _run_standard_download_and_asr(
         if yt_downloader is not None:
             _facade.logger.info(f"不需要说话人识别，尝试获取YouTube平台字幕: {url}")
             # 权威入口：保留 segments 时间戳；无字幕时返回 None
-            subtitle_result = yt_downloader.get_subtitle_result(url)
+            subtitle_result = yt_downloader.get_subtitle_result(parse_url)
             if subtitle_result and (
                 subtitle_result.text.strip() or subtitle_result.segments
             ):
@@ -257,12 +258,12 @@ def _run_standard_download_and_asr(
                 download_info_url = download_info_obj.download_url if download_info_obj else None
                 filename = download_info_obj.filename if download_info_obj else None
 
-                original_downloader = download_downloader or _facade.create_downloader(url)
+                original_downloader = download_downloader or _facade.create_downloader(parse_url)
                 actual_downloader = original_downloader
                 if hasattr(original_downloader, "download_video_with_priority") and (
-                    "youtube.com" in url or "youtu.be" in url
+                    "youtube.com" in parse_url or "youtu.be" in parse_url
                 ):
-                    _facade.logger.info(f"YouTube视频，使用优先级下载（yt-dlp优先）: {url}")
+                    _facade.logger.info(f"YouTube视频，使用优先级下载（yt-dlp优先）: {parse_url}")
                     legacy_video_info = {
                         "video_id": video_id,
                         "video_title": video_title,
@@ -274,7 +275,7 @@ def _run_standard_download_and_asr(
                     }
                     with tracker.track("download"):
                         local_file = original_downloader.download_video_with_priority(
-                            url, legacy_video_info
+                            parse_url, legacy_video_info
                         )
                 elif download_info_url and filename:
                     with tracker.track("download"):

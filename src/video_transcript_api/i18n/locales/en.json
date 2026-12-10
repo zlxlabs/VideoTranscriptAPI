@@ -45,6 +45,7 @@
   "error.resummary_transcript_missing": "No transcript is available for summary regeneration",
   "error.service_busy": "Service busy or lock unavailable, retry shortly",
   "error.service_unavailable": "The service is temporarily unavailable. Please try again later.",
+  "error.short_url_resolve_failed": "The short link could not be resolved to a known platform video URL: {error}",
   "error.summary_already_exists": "A summary already exists",
   "error.summary_fetch_failed": "Failed to retrieve the summary: {error}",
   "error.summary_ratio_failed": "Failed to retrieve summary ratio statistics: {error}",

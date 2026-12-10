@@ -587,7 +587,8 @@ def process_transcription(
             elif metadata_downloader:
                 download_downloader = metadata_downloader
             else:
-                download_downloader = create_downloader(url)
+                # 规范化 URL（短链已在受理边界展开）：下游不得拿原始 url 重建下载器
+                download_downloader = create_downloader(parse_url)
 
             def _finalize_presentation_fields(
                 title: str,

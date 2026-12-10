@@ -3,21 +3,39 @@ URL 解析器模块
 
 提供统一的 URL 解析功能，用于提取平台信息和视频 ID，
 支持多种平台和短链接自动解析。
+
+短链展开的唯一受理边界就是本模块（issue #463）：其它任何位置（下载器、
+worker）都不再自己发短链请求，也不再把短码当 video_id 放行。
 """
 
 import re
 import hashlib
-import requests
 from dataclasses import dataclass
 from typing import Optional
+from urllib.parse import urljoin, urlparse
+
+import requests
+import urllib3
+
 from .logging import setup_logger
+from .url_validator import URLValidationError, validate_url_safe
 
 # 创建日志记录器
 logger = setup_logger("url_parser")
 
+
+class ShortURLResolveError(Exception):
+    """已知短链域名在受理边界内无法展开出规范 ``(platform, video_id)``。
+
+    URLParser 是短链展开的唯一受理边界：已知短链域名（b23.tv /
+    v.douyin.com / xhslink.com / xhslink.cn）展开失败、跳数超限、目标未通过
+    SSRF 校验，或跳转后仍提取不到规范视频 ID 时抛出本异常。调用方必须
+    fail-fast 拒绝该请求，绝不生成假 video_id、不落库、不入队。
+    """
+
+
 # Short-link expansion User-Agent (single source of truth).
-# Xiaohongshu returns a login wall without a mobile UA; downloaders/base.py
-# reuses this constant so both expansion paths send the same header.
+# Xiaohongshu returns a login wall without a mobile UA.
 SHORT_URL_USER_AGENT = (
     "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) "
     "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 "
@@ -29,6 +47,62 @@ SHORT_URL_USER_AGENT = (
 # while other short domains split traffic by UA (e.g. v.douyin.com under a
 # mobile UA resolves to www.iesdouyin.com, which the resolver rejects).
 _SHORT_URL_UA_DOMAINS = ("xhslink.com", "xhslink.cn")
+
+
+# 单次受理允许的最大跳数：已知短链通常 1~2 跳即落到规范页，超过即视为异常。
+MAX_SHORT_URL_HOPS = 5
+
+# 平台自有域名：短链跳转目标只有**主机名**属于对应平台时，才能认定它
+# 真的是规范视频身份。平台路径（如 ``/video/BV...``）本身不可信——任何
+# 外部主机都可以在自己的路径或查询串里写一段长得像平台链接的文本
+# （gate finding correctness.short_redirect_untrusted_host）。
+_PLATFORM_HOST_SUFFIXES = {
+    'youtube': ('youtube.com', 'youtu.be'),
+    'bilibili': ('bilibili.com', 'b23.tv'),
+    'douyin': ('douyin.com', 'iesdouyin.com'),
+    'xiaohongshu': ('xiaohongshu.com', 'xhslink.com', 'xhslink.cn'),
+    'xiaoyuzhou': ('xiaoyuzhoufm.com',),
+    'apple_podcast': ('podcasts.apple.com',),
+    'wechat_channels': ('weixin.qq.com',),
+    'twitter': ('twitter.com', 'x.com'),
+    'twitter_space': ('twitter.com', 'x.com'),
+}
+
+
+def _host_owned_by_platform(host: str, platform: str) -> bool:
+    """主机名是否属于该平台自有域名（按标签边界后缀匹配）。"""
+    return any(
+        host == suffix or host.endswith("." + suffix)
+        for suffix in _PLATFORM_HOST_SUFFIXES.get(platform, ())
+    )
+
+
+def _hostname(url: str) -> str:
+    """返回 URL 的主机名（小写、不含端口）；无法解析时返回空串。"""
+    return (urlparse(url).hostname or "").lower()
+
+
+def _build_short_url_session() -> requests.Session:
+    """构造短链展开专用 Session：只对幂等 HEAD/GET 做有界瞬时错误重试。
+
+    生产事故（issue #463）中的偶发 ``SSLEOFError`` 是落地页 TLS 抖动，展开
+    本身幂等，因此在这里吸收 2 次瞬时错误。不跟随重定向（``redirect=0``）、
+    也不对任何状态码重试：每一次跳转都必须由 ``_resolve_short_url`` 逐跳显式
+    校验后才继续。下游任何位置都不再加兜底重试。
+    """
+    retry = urllib3.Retry(
+        total=2,
+        connect=2,
+        read=1,
+        backoff_factor=0.3,
+        allowed_methods=frozenset({"HEAD", "GET"}),
+        redirect=0,
+    )
+    session = requests.Session()
+    adapter = requests.adapters.HTTPAdapter(max_retries=retry)
+    session.mount("http://", adapter)
+    session.mount("https://", adapter)
+    return session
 
 
 def short_url_headers(url: str) -> Optional[dict]:
@@ -74,7 +148,7 @@ class URLParser:
     功能：
     1. 识别视频平台（YouTube、Bilibili、抖音等）
     2. 提取视频 ID（唯一标识）
-    3. 解析短链接（HTTP HEAD 请求获取长链接）
+    3. 解析短链（已知短链域名逐跳展开，是短链展开的唯一受理边界）
     4. 规范化 URL 格式
 
     使用示例：
@@ -92,14 +166,17 @@ class URLParser:
             r'youtube\.com/live/([a-zA-Z0-9_-]+)',  # Live
             r'youtube\.com/embed/([a-zA-Z0-9_-]+)',  # Embed
         ],
+        # 注意：短链域名（b23.tv / v.douyin.com / xhslink.*）不在这里出正则。
+        # 把短码当 ID 正是 issue #463 的根因：短码与真实视频 ID 同名同形，
+        # 一旦匹配就再也发现不了「没展开成功」。短链一律由 _resolve_short_url
+        # 逐跳展开成规范长链后，再用这里的正则提取 ID。
         'bilibili': [
             r'bilibili\.com/video/(BV[a-zA-Z0-9]+)',  # BV号
             r'bilibili\.com/video/(av\d+)',  # AV号
-            r'b23\.tv/(\w+)',  # 短链接（需要解析）
         ],
         'douyin': [
             r'douyin\.com/(?:video|note)/(\d+)',  # 标准链接
-            r'v\.douyin\.com/(\w+)',  # 短链接（需要解析）
+            r'iesdouyin\.com/share/video/(\d+)',  # 短链展开后的移动端分享落地页
         ],
         'xiaoyuzhou': [
             r'xiaoyuzhoufm\.com/episode/([a-z0-9]+)',  # 小宇宙播客
@@ -110,7 +187,6 @@ class URLParser:
         ],
         'xiaohongshu': [
             r'xiaohongshu\.com/(?:explore|discovery/item|items)/(\w+)',  # 主域名
-            r'xhslink\.com/(\w+)',  # 短链接（需要解析）
         ],
         'wechat_channels': [
             r'weixin\.qq\.com/sph/([A-Za-z0-9_-]+)',  # 微信视频号
@@ -126,10 +202,10 @@ class URLParser:
         ],
     }
 
-    # 短链接域名映射
+    # 需要网络逐跳展开的短链域名映射。youtu.be 故意不在这里：它的视频 ID
+    # 就在路径里，纯字符串解析即可，不需要也不允许发任何 HTTP 请求。
     SHORT_URL_DOMAINS = {
         'b23.tv': 'bilibili',
-        'youtu.be': 'youtube',
         'v.douyin.com': 'douyin',
         'xhslink.com': 'xiaohongshu',
         'xhslink.cn': 'xiaohongshu',
@@ -140,20 +216,21 @@ class URLParser:
         解析 URL，提取平台和视频 ID
 
         策略：
-        1. 检测是否为短链接域名
-        2. 如果是短链接，先用 HTTP HEAD 解析成长链接
+        1. 检测是否为需要网络展开的短链域名
+        2. 短链逐跳展开，一旦能提取出规范 (platform, video_id) 立即停止
         3. 使用正则表达式提取 platform 和 video_id
         4. 返回 ParsedURL 对象
 
         Args:
             url: 要解析的 URL
-            timeout: 短链接解析超时时间（秒），默认 10 秒
+            timeout: 短链每一跳的超时时间（秒），默认 10 秒
 
         Returns:
             ParsedURL: 解析结果
 
         Raises:
             ValueError: URL 格式无效
+            ShortURLResolveError: 已知短链域名无法展开出规范视频 ID
         """
         if not url or not isinstance(url, str):
             raise ValueError("URL must be a non-empty string")
@@ -161,15 +238,12 @@ class URLParser:
         original_url = url.strip()
         logger.info(f"开始解析 URL: {original_url}")
 
-        # 步骤1: 检测并解析短链接
+        # 步骤1: 已知短链域名逐跳展开到规范身份（youtu.be 不在此列：纯字符串解析）
         is_short_url = self._is_short_url(original_url)
-        if is_short_url:
-            logger.info(f"检测到短链接，尝试解析: {original_url}")
+        if _hostname(original_url) in self.SHORT_URL_DOMAINS:
+            logger.info(f"检测到需网络展开的短链: {original_url}")
             normalized_url = self._resolve_short_url(original_url, timeout)
-            if normalized_url != original_url:
-                logger.info(f"短链接解析成功: {normalized_url}")
-            else:
-                logger.warning(f"短链接解析失败，使用原始 URL: {original_url}")
+            logger.info(f"短链展开成功: {original_url} -> {normalized_url}")
         else:
             normalized_url = original_url
 
@@ -201,61 +275,132 @@ class URLParser:
         Returns:
             bool: 是否为短链接
         """
-        for domain in self.SHORT_URL_DOMAINS:
-            if domain in url:
-                return True
-        return False
+        host = _hostname(url)
+        # youtu.be 是字符串可解析的短链形式：仍是短链，但不发网络请求。
+        return host in self.SHORT_URL_DOMAINS or host == "youtu.be"
 
     def _resolve_short_url(self, url: str, timeout: int = 10) -> str:
-        """
-        解析短链接（HTTP HEAD 请求）
+        """手动逐跳展开已知短链，返回能提取出规范视频 ID 的 URL。
 
-        SSRF 防护：解析后会验证目标 URL 不指向私有地址。
+        与旧实现的区别（issue #463）：不跟随重定向（``allow_redirects=False``），
+        每一跳自己拿 ``Location``、``urljoin`` 补全相对地址、校验 scheme 仅限
+        http/https，并在**发起该跳请求之前**对该跳目标执行 ``validate_url_safe``
+        事前 SSRF 校验。某一跳的目标只有在“主机名属于该平台自有域名”且能提取
+        出规范 ``(platform, video_id)`` 时才算命中，此时立即返回，绝不再请求落地页。
 
         Args:
-            url: 短链接 URL
-            timeout: 请求超时时间（秒）
+            url: 短链 URL
+            timeout: 每一跳的请求超时时间（秒）
 
         Returns:
-            str: 解析后的长链接，失败则返回原始 URL
+            str: 已能提取出规范视频 ID 的 URL
+
+        Raises:
+            ShortURLResolveError: 跳数超限、目标未通过 SSRF 校验、无 Location，
+                或所有跳都取不到规范视频 ID
         """
+        current = url
+        session = _build_short_url_session()
         try:
-            logger.debug(f"发送 HTTP HEAD 请求解析短链接: {url}")
-            response = requests.head(url, allow_redirects=True, timeout=timeout, headers=short_url_headers(url))
-            resolved_url = response.url
-
-            # 某些短链接服务（如 xhslink.com）不支持 HEAD，返回 404
-            # 回退到 GET + stream 模式，只读取 headers 不下载 body
-            if response.status_code == 404 or (resolved_url == url and response.status_code != 200):
-                logger.debug(f"HEAD 请求未跳转 (status={response.status_code})，回退到 GET: {url}")
-                response = requests.get(url, allow_redirects=True, timeout=timeout, stream=True, headers=short_url_headers(url))
-                resolved_url = response.url
-                response.close()
-
-            if resolved_url and resolved_url != url:
-                # SSRF 防护：验证解析后的 URL 安全性
+            for hop in range(1, MAX_SHORT_URL_HOPS + 1):
                 try:
-                    from .url_validator import validate_url_safe
-                    validate_url_safe(resolved_url)
-                except Exception as e:
-                    logger.warning(f"Short URL resolved to unsafe target: {resolved_url}, reason: {e}")
-                    return url
+                    validate_url_safe(current)
+                except URLValidationError as exc:
+                    raise ShortURLResolveError(
+                        f"短链第 {hop} 跳目标未通过 SSRF 校验: {current} ({exc})"
+                    ) from exc
 
-                logger.debug(f"短链接解析成功: {url} -> {resolved_url}")
-                return resolved_url
-            else:
-                logger.warning(f"短链接解析未发生跳转: {url}")
-                return url
+                try:
+                    location = self._fetch_redirect_location(session, current, timeout)
+                except requests.RequestException as exc:
+                    # 瞬时错误已由 Session 上的 Retry 吸收过（total=2）；走到这里
+                    # 就是重试预算耗尽，按受理边界的错误契约 fail-fast。
+                    raise ShortURLResolveError(
+                        f"短链第 {hop} 跳请求失败（重试已耗尽）: {current} ({exc})"
+                    ) from exc
+                target = urljoin(current, location)
+                if urlparse(target).scheme.lower() not in ("http", "https"):
+                    raise ShortURLResolveError(
+                        f"短链第 {hop} 跳目标协议不受支持: {target}"
+                    )
 
-        except requests.exceptions.Timeout:
-            logger.warning(f"短链接解析超时 ({timeout}s): {url}")
-            return url
-        except requests.exceptions.RequestException as e:
-            logger.warning(f"短链接解析失败: {url}, 错误: {e}")
-            return url
-        except Exception as e:
-            logger.error(f"短链接解析发生未知错误: {url}, 错误: {e}")
-            return url
+                platform, video_id = self._extract_platform_and_id(target)
+                if (
+                    platform != 'generic'
+                    and video_id
+                    and _host_owned_by_platform(_hostname(target), platform)
+                ):
+                    logger.info(
+                        f"短链第 {hop} 跳已提取规范身份: {current} -> {target} "
+                        f"(platform={platform}, video_id={video_id})"
+                    )
+                    return target
+
+                if platform != 'generic' and video_id:
+                    # 路径/查询串里长得像平台链接不算数：非平台自有主机上提取到
+                    # 的匹配不能当作真实视频身份，否则会把任务交给错误的视频。
+                    logger.warning(
+                        f"短链第 {hop} 跳落在非平台自有域名 "
+                        f"{_hostname(target)}，不采信其平台路径: {target}"
+                    )
+
+                logger.info(f"短链第 {hop} 跳未提取到规范视频 ID，继续展开: {target}")
+                current = target
+
+            raise ShortURLResolveError(
+                f"短链展开超过 {MAX_SHORT_URL_HOPS} 跳仍未提取到规范视频 ID: {url}"
+            )
+        finally:
+            session.close()
+
+    def _fetch_redirect_location(
+        self, session: requests.Session, url: str, timeout: int
+    ) -> str:
+        """发一次不跟随重定向的请求，返回原始 ``Location`` 值。
+
+        xhslink.* 直接走 ``GET + stream=True``（小红书对 HEAD 回登录墙，且需要
+        移动端 UA）；其余短链先 HEAD，若 HEAD 不被支持（404/405）且没有
+        ``Location``，在同跳回退一次 ``GET + stream=True`` 并立即 ``close()``。
+        相对 ``Location`` 原样返回，由调用方 ``urljoin`` 并重新校验。
+        """
+        headers = short_url_headers(url)
+        if _hostname(url) in _SHORT_URL_UA_DOMAINS:
+            location = self._get_location(session, url, timeout, headers)
+            if location:
+                return location
+            raise ShortURLResolveError(f"短链未返回跳转地址（GET）: {url}")
+
+        response = session.head(
+            url, allow_redirects=False, timeout=timeout, headers=headers
+        )
+        location = response.headers.get("Location")
+        if location:
+            return location
+
+        if response.status_code in (404, 405):
+            logger.debug(
+                f"HEAD 未返回跳转 (status={response.status_code})，同跳回退 GET: {url}"
+            )
+            location = self._get_location(session, url, timeout, headers)
+            if location:
+                return location
+
+        raise ShortURLResolveError(
+            f"短链未返回跳转地址（HEAD status={response.status_code}）: {url}"
+        )
+
+    @staticmethod
+    def _get_location(
+        session: requests.Session, url: str, timeout: int, headers: Optional[dict]
+    ) -> Optional[str]:
+        """GET + stream=True + 不跟随重定向，只读 ``Location`` 后立即关闭响应。"""
+        response = session.get(
+            url, allow_redirects=False, stream=True, timeout=timeout, headers=headers
+        )
+        try:
+            return response.headers.get("Location")
+        finally:
+            response.close()
 
     def _extract_platform_and_id(self, url: str) -> tuple[str, str]:
         """
@@ -315,7 +460,7 @@ class URLParser:
             str: 平台名称，无法识别时返回 'generic'
         """
         for platform, patterns in self.PATTERNS.items():
-            # 跳过短链接模式（避免误判）
+            # 注意：PATTERNS 不再包含短链域名，短链平台靠下方的域名关键字识别
             for pattern in patterns:
                 if re.search(pattern, url, re.IGNORECASE):
                     return platform

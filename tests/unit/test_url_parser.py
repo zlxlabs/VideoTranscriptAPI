@@ -3,14 +3,85 @@ Unit tests for URLParser module
 
 Test coverage:
 - URL parsing for all platforms (YouTube, Bilibili, Douyin, Xiaohongshu, Xiaoyuzhou)
-- Short URL resolution
+- Short URL resolution (single boundary, hop-by-hop, SSRF pre-check)
 - Generic URL handling
 - Error handling
 """
 
+import ipaddress
+import ssl
+from contextlib import contextmanager
+from urllib.parse import urlparse
+
 import pytest
-from unittest.mock import patch, Mock
-from src.video_transcript_api.utils.url_parser import URLParser, ParsedURL, parse_url, extract_platform
+from unittest.mock import Mock, patch
+
+import urllib3
+
+from video_transcript_api.utils.url_parser import (
+    MAX_SHORT_URL_HOPS,
+    URLParser,
+    ParsedURL,
+    ShortURLResolveError,
+    parse_url,
+    extract_platform,
+)
+
+
+def _redirect(location=None, status_code=302):
+    """Minimal stand-in for a requests response carrying only headers/status."""
+    response = Mock()
+    response.headers = {"Location": location} if location else {}
+    response.status_code = status_code
+    return response
+
+
+class _FakeSession:
+    """Short-link Session double: records every request, never touches network."""
+
+    def __init__(self, head_responses=(), get_responses=()):
+        self.head = Mock(side_effect=list(head_responses))
+        self.get = Mock(side_effect=list(get_responses))
+        self.closed = False
+
+    def close(self):
+        self.closed = True
+
+    def requested_urls(self):
+        return [
+            call.args[0]
+            for call in list(self.head.call_args_list) + list(self.get.call_args_list)
+        ]
+
+
+def _offline_validate(url):
+    """Delegate literal-IP hosts to the real SSRF validator (zero DNS lookups).
+
+    Short-link hosts are not resolved here: these tests cover the expansion
+    boundary, not the validator's DNS logic (see test_url_validator).
+    """
+    from video_transcript_api.utils.url_validator import validate_url_safe
+
+    host = (urlparse(url).hostname or "").lower()
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        return url
+    return validate_url_safe(url)
+
+
+@contextmanager
+def _expansion(head_responses=(), get_responses=(), validate=None):
+    """Patch the dedicated Session and the pre-request SSRF check."""
+    session = _FakeSession(head_responses, get_responses)
+    validator = Mock(side_effect=validate or _offline_validate)
+    with patch(
+        "video_transcript_api.utils.url_parser._build_short_url_session",
+        return_value=session,
+    ), patch(
+        "video_transcript_api.utils.url_parser.validate_url_safe", validator
+    ):
+        yield session, validator
 
 
 class TestURLParserBasic:
@@ -27,19 +98,18 @@ class TestURLParserBasic:
         assert result.original_url == "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
 
     def test_youtube_short_url(self):
-        """Test YouTube short URL (youtu.be)"""
+        """youtu.be ids are parsed from the URL string; no HTTP request is made."""
         parser = URLParser()
-        # Mock the HTTP HEAD request
-        with patch('requests.head') as mock_head:
-            mock_response = Mock()
-            mock_response.url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
-            mock_head.return_value = mock_response
-
+        with patch(
+            "video_transcript_api.utils.url_parser._build_short_url_session",
+            side_effect=AssertionError("youtu.be must not trigger any HTTP request"),
+        ):
             result = parser.parse("https://youtu.be/dQw4w9WgXcQ")
 
-            assert result.platform == "youtube"
-            assert result.video_id == "dQw4w9WgXcQ"
-            assert result.is_short_url
+        assert result.platform == "youtube"
+        assert result.video_id == "dQw4w9WgXcQ"
+        assert result.is_short_url
+        assert result.normalized_url == "https://youtu.be/dQw4w9WgXcQ"
 
     def test_youtube_shorts_url(self):
         """Test YouTube Shorts URL"""
@@ -89,18 +159,24 @@ class TestURLParserBasic:
         assert first_page.video_id != second_page.video_id
 
     def test_bilibili_short_url(self):
-        """Test Bilibili short URL (b23.tv)"""
+        """b23.tv stops at the first hop that yields a canonical BV id."""
         parser = URLParser()
-        with patch('requests.head') as mock_head:
-            mock_response = Mock()
-            mock_response.url = "https://www.bilibili.com/video/BV1xx411c7mD"
-            mock_head.return_value = mock_response
+        with _expansion(
+            head_responses=[
+                _redirect("https://www.bilibili.com/video/BV1yJCjz2EKY?p=1")
+            ]
+        ) as (session, _validator):
+            result = parser.parse("https://b23.tv/MyUUpKI")
 
-            result = parser.parse("https://b23.tv/abc123")
-
-            assert result.platform == "bilibili"
-            assert result.video_id == "BV1xx411c7mD"
-            assert result.is_short_url
+        assert result.platform == "bilibili"
+        assert result.video_id == "BV1yJCjz2EKY"
+        assert result.is_short_url
+        assert session.head.call_count == 1
+        assert session.get.call_count == 0
+        assert session.head.call_args.args[0] == "https://b23.tv/MyUUpKI"
+        assert session.head.call_args.kwargs["allow_redirects"] is False
+        # The landing page is never contacted: canonical id came from Location.
+        assert all("bilibili.com" not in url for url in session.requested_urls())
 
     def test_douyin_url(self):
         """Test Douyin URL"""
@@ -286,47 +362,188 @@ class TestURLParserBasic:
 
 
 class TestURLParserShortURL:
-    """Test short URL resolution"""
+    """Known short domains are expanded hop by hop inside URLParser only."""
 
-    def test_short_url_resolution_success(self):
-        """Test successful short URL resolution"""
+    def test_hop_stops_as_soon_as_canonical_id_is_visible(self):
+        """First Location already carries BV id: no second hop, no landing page hit."""
         parser = URLParser()
-        with patch('requests.head') as mock_head:
-            mock_response = Mock()
-            mock_response.url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
-            mock_head.return_value = mock_response
+        watch_url = "https://www.bilibili.com/video/BV1yJCjz2EKY?p=1"
+        with _expansion(head_responses=[_redirect(watch_url)]) as (session, _v):
+            result = parser.parse("https://b23.tv/MyUUpKI")
 
-            result = parser.parse("https://youtu.be/short123")
+        assert (result.platform, result.video_id) == ("bilibili", "BV1yJCjz2EKY")
+        assert result.normalized_url == watch_url
+        assert session.requested_urls() == ["https://b23.tv/MyUUpKI"]
+        assert session.closed is True
 
-            assert result.is_short_url
-            assert mock_head.called
-            assert mock_head.call_args[0][0] == "https://youtu.be/short123"
-
-    def test_short_url_resolution_timeout(self):
-        """Test short URL resolution with timeout"""
+    def test_two_hops_with_intermediate_short_link(self):
+        """An intermediate hop without a canonical id is followed once more."""
         parser = URLParser()
-        with patch('requests.head') as mock_head:
-            import requests
-            mock_head.side_effect = requests.exceptions.Timeout("Timeout")
+        with _expansion(
+            head_responses=[
+                _redirect("https://b23.tv/second-hop"),
+                _redirect("https://www.bilibili.com/video/BV1AoEg6SEW4?p=2"),
+            ]
+        ) as (session, _validator):
+            result = parser.parse("https://b23.tv/first-hop")
 
-            # Should fall back to original URL
-            result = parser.parse("https://youtu.be/short123")
+        assert (result.platform, result.video_id) == ("bilibili", "BV1AoEg6SEW4_p2")
+        assert session.requested_urls() == [
+            "https://b23.tv/first-hop",
+            "https://b23.tv/second-hop",
+        ]
 
-            assert result.is_short_url
-            # Should use original URL since resolution failed
-            assert result.normalized_url == "https://youtu.be/short123"
-
-    def test_short_url_resolution_network_error(self):
-        """Test short URL resolution with network error"""
+    def test_relative_location_is_joined_against_current_hop(self):
+        """A protocol-relative Location is urljoin'ed against the producing hop."""
         parser = URLParser()
-        with patch('requests.head') as mock_head:
-            import requests
-            mock_head.side_effect = requests.exceptions.RequestException("Network error")
+        with _expansion(
+            head_responses=[_redirect("//www.bilibili.com/video/BV1xx411c7mD")]
+        ) as (session, _validator):
+            result = parser.parse("https://b23.tv/abc123")
 
-            result = parser.parse("https://youtu.be/short123")
+        assert result.video_id == "BV1xx411c7mD"
+        assert result.normalized_url == "https://www.bilibili.com/video/BV1xx411c7mD"
+        assert session.head.call_count == 1
 
-            assert result.is_short_url
-            assert result.normalized_url == "https://youtu.be/short123"
+    def test_private_ip_location_is_rejected_before_any_request(self):
+        """SSRF pre-check runs before the request for the hop target is sent."""
+        parser = URLParser()
+        with _expansion(
+            head_responses=[_redirect("http://127.0.0.1/x")]
+        ) as (session, validator):
+            with pytest.raises(ShortURLResolveError, match="SSRF"):
+                parser.parse("https://b23.tv/MyUUpKI")
+
+        # Only the original short link was contacted; 127.0.0.1 never was.
+        assert session.requested_urls() == ["https://b23.tv/MyUUpKI"]
+        checked = [call.args[0] for call in validator.call_args_list]
+        assert "http://127.0.0.1/x" in checked
+
+    def test_hop_limit_stops_expansion(self):
+        """A redirect loop longer than the hop budget fails instead of spinning."""
+        parser = URLParser()
+        loop = [_redirect("https://b23.tv/loop")] * (MAX_SHORT_URL_HOPS + 1)
+        with _expansion(head_responses=loop) as (session, _validator):
+            with pytest.raises(ShortURLResolveError, match="跳"):
+                parser.parse("https://b23.tv/MyUUpKI")
+
+        assert session.head.call_count == MAX_SHORT_URL_HOPS
+
+    def test_non_http_location_is_rejected(self):
+        """A Location pointing outside http/https never reaches a request."""
+        parser = URLParser()
+        with _expansion(head_responses=[_redirect("file:///etc/passwd")]) as (
+            session,
+            _validator,
+        ):
+            with pytest.raises(ShortURLResolveError, match="协议"):
+                parser.parse("https://b23.tv/MyUUpKI")
+
+        assert session.head.call_count == 1
+
+    def test_hop_without_location_raises(self):
+        """A hop that answers without Location cannot be expanded."""
+        parser = URLParser()
+        with _expansion(head_responses=[_redirect(None, status_code=200)]):
+            with pytest.raises(ShortURLResolveError, match="跳转地址"):
+                parser.parse("https://b23.tv/MyUUpKI")
+
+    def test_head_unsupported_falls_back_to_get_within_same_hop(self):
+        """404 on HEAD without Location retries the same hop once with GET."""
+        parser = URLParser()
+        with _expansion(
+            head_responses=[_redirect(None, status_code=404)],
+            get_responses=[_redirect("https://www.bilibili.com/video/BV1xx411c7mD")],
+        ) as (session, _validator):
+            result = parser.parse("https://b23.tv/abc123")
+
+        assert result.video_id == "BV1xx411c7mD"
+        assert session.head.call_count == 1
+        assert session.get.call_count == 1
+        assert session.get.call_args.kwargs["stream"] is True
+        assert session.get.call_args.kwargs["allow_redirects"] is False
+
+    def test_transport_failure_after_retries_raises(self):
+        """Retry budget already lives on the Session; exhaustion is a hard error."""
+        import requests
+
+        parser = URLParser()
+        with _expansion(
+            head_responses=[requests.exceptions.ConnectionError("SSL EOF")]
+        ):
+            with pytest.raises(ShortURLResolveError, match="重试已耗尽"):
+                parser.parse("https://b23.tv/MyUUpKI")
+
+    def test_dedicated_session_retries_ssl_eof_within_budget(self):
+        """The dedicated Session retries SSLEOFError twice and not POST."""
+        from video_transcript_api.utils.url_parser import _build_short_url_session
+
+        session = _build_short_url_session()
+        try:
+            retry = session.get_adapter("https://b23.tv/x").max_retries
+        finally:
+            session.close()
+
+        assert (retry.total, retry.connect, retry.read) == (2, 2, 1)
+        assert retry.backoff_factor == 0.3
+        assert retry.redirect == 0
+        assert retry.allowed_methods == frozenset({"HEAD", "GET"})
+
+        error = ssl.SSLEOFError(8, "EOF occurred in violation of protocol")
+        first = retry.increment(method="HEAD", url="/x", error=error)
+        second = first.increment(method="HEAD", url="/x", error=error)
+        with pytest.raises(urllib3.exceptions.MaxRetryError):
+            second.increment(method="HEAD", url="/x", error=error)
+
+    def test_untrusted_host_with_platform_path_is_not_accepted(self):
+        """A platform-looking path on a foreign host is not a canonical identity.
+
+        Gate finding correctness.short_redirect_untrusted_host: matching the
+        platform regex against the whole URL text lets any host smuggle
+        `/video/BV...` in its path or query and be mistaken for the real video.
+        """
+        parser = URLParser()
+        spoof = (
+            "https://evil.example/watch/video/BV1xx411c7mD"
+            "?next=https://www.bilibili.com/video/BV1xx411c7mD"
+        )
+        with _expansion(
+            head_responses=[_redirect(spoof), _redirect(None, status_code=200)]
+        ) as (session, _validator):
+            with pytest.raises(ShortURLResolveError):
+                parser.parse("https://b23.tv/MyUUpKI")
+
+        # The spoof host was followed (SSRF-checked), but never trusted as identity.
+        assert session.requested_urls() == ["https://b23.tv/MyUUpKI", spoof]
+
+    def test_platform_owned_host_still_accepted(self):
+        """Legitimate platform subdomains keep resolving (suffix match, not equality)."""
+        parser = URLParser()
+        with _expansion(
+            head_responses=[
+                _redirect("https://m.bilibili.com/video/BV1xx411c7mD?p=3")
+            ]
+        ):
+            result = parser.parse("https://b23.tv/MyUUpKI")
+
+        assert (result.platform, result.video_id) == ("bilibili", "BV1xx411c7mD_p3")
+
+    def test_unknown_platform_landing_page_raises(self):
+        """A known short link that lands on an unrecognisable page fails loudly."""
+        parser = URLParser()
+        with _expansion(
+            head_responses=[
+                _redirect("https://example.com/no-video-id"),
+                _redirect(None, status_code=200),
+            ]
+        ) as (session, _validator):
+            with pytest.raises(ShortURLResolveError):
+                parser.parse("https://b23.tv/MyUUpKI")
+
+        assert session.requested_urls() == [
+            "https://b23.tv/MyUUpKI",
+            "https://example.com/no-video-id",
+        ]
 
 
 class TestURLParserErrorHandling:
@@ -444,77 +661,80 @@ XHSLINK_CN_LONG = (
 
 
 class TestXhslinkCn:
-    """xhslink.cn short links resolve to xiaohongshu notes."""
+    """xhslink.cn / xhslink.com use GET + mobile UA directly (one hop)."""
 
     def test_is_short_url(self):
         assert URLParser()._is_short_url(XHSLINK_CN_SHORT) is True
 
     def test_parse_production_fixture(self):
         parser = URLParser()
-        head_resp = Mock()
-        head_resp.status_code = 404
-        head_resp.url = XHSLINK_CN_SHORT
-        get_resp = Mock()
-        get_resp.url = XHSLINK_CN_LONG
-        with patch("requests.head", return_value=head_resp) as mock_head, \
-             patch("requests.get", return_value=get_resp) as mock_get:
+        with _expansion(get_responses=[_redirect(XHSLINK_CN_LONG)]) as (session, _v):
             result = parser.parse(XHSLINK_CN_SHORT)
-            assert mock_head.called
-            assert mock_get.called
+
         assert result.platform == "xiaohongshu"
         assert result.video_id == "6aafeb9a000000002b0275ff"
         assert result.is_short_url is True
+        # xhslink never sends HEAD: Xiaohongshu answers HEAD with a login wall.
+        assert session.head.call_count == 0
+        assert session.get.call_count == 1
+        assert session.get.call_args.args[0] == XHSLINK_CN_SHORT
+        assert session.get.call_args.kwargs["stream"] is True
+        assert session.get.call_args.kwargs["allow_redirects"] is False
 
     def test_expansion_sends_user_agent(self):
-        from src.video_transcript_api.utils.url_parser import SHORT_URL_USER_AGENT
+        from video_transcript_api.utils.url_parser import SHORT_URL_USER_AGENT
+
         parser = URLParser()
-        head_resp = Mock()
-        head_resp.status_code = 404
-        head_resp.url = XHSLINK_CN_SHORT
-        get_resp = Mock()
-        get_resp.url = XHSLINK_CN_LONG
-        with patch("requests.head", return_value=head_resp) as mock_head, \
-             patch("requests.get", return_value=get_resp) as mock_get:
+        with _expansion(get_responses=[_redirect(XHSLINK_CN_LONG)]) as (session, _v):
             parser.parse(XHSLINK_CN_SHORT)
-        for mock_call in (mock_head, mock_get):
-            headers = mock_call.call_args.kwargs.get("headers") or {}
-            assert headers.get("User-Agent") == SHORT_URL_USER_AGENT
+
+        headers = session.get.call_args.kwargs.get("headers") or {}
+        assert headers.get("User-Agent") == SHORT_URL_USER_AGENT
 
     def test_xhslink_com_expansion_sends_user_agent(self):
-        from src.video_transcript_api.utils.url_parser import SHORT_URL_USER_AGENT
-        parser = URLParser()
-        head_resp = Mock()
-        head_resp.status_code = 404
-        head_resp.url = "https://xhslink.com/o/2SDXgXldd0a"
-        get_resp = Mock()
-        get_resp.url = XHSLINK_CN_LONG
-        with patch("requests.head", return_value=head_resp) as mock_head, \
-             patch("requests.get", return_value=get_resp) as mock_get:
-            parser.parse("https://xhslink.com/o/2SDXgXldd0a")
-        for mock_call in (mock_head, mock_get):
-            headers = mock_call.call_args.kwargs.get("headers") or {}
-            assert headers.get("User-Agent") == SHORT_URL_USER_AGENT
+        from video_transcript_api.utils.url_parser import SHORT_URL_USER_AGENT
 
-    def test_douyin_expansion_sends_no_user_agent(self):
-        """v.douyin.com must expand without UA (mobile UA resolves to iesdouyin)."""
         parser = URLParser()
-        short = "https://v.douyin.com/iRNBho6u/"
-        long = "https://www.douyin.com/video/7298145681699622182"
-        head_resp = Mock()
-        head_resp.status_code = 404
-        head_resp.url = short
-        get_resp = Mock()
-        get_resp.url = long
-        with patch("requests.head", return_value=head_resp) as mock_head, \
-             patch("requests.get", return_value=get_resp) as mock_get:
+        short = "https://xhslink.com/o/2SDXgXldd0a"
+        with _expansion(get_responses=[_redirect(XHSLINK_CN_LONG)]) as (session, _v):
             result = parser.parse(short)
-        for mock_call in (mock_head, mock_get):
-            assert mock_call.call_args.kwargs.get("headers") is None
-        assert result.platform == "douyin"
-        assert result.video_id == "7298145681699622182"
+
+        headers = session.get.call_args.kwargs.get("headers") or {}
+        assert headers.get("User-Agent") == SHORT_URL_USER_AGENT
+        assert result.platform == "xiaohongshu"
 
     def test_extract_platform(self):
         assert extract_platform(XHSLINK_CN_SHORT) == "xiaohongshu"
+
+
+class TestDouyinShortUrl:
+    """v.douyin.com expands without UA and lands on iesdouyin share pages."""
+
+    SHORT = "https://v.douyin.com/iRNBho6u/"
+    # Production shape: mobile share landing page under iesdouyin.com.
+    LANDING = (
+        "https://www.iesdouyin.com/share/video/7298145681699622182/"
+        "?region=CN&mid=7298145736566127401"
+    )
+
+    def test_expansion_sends_no_user_agent(self):
+        """v.douyin.com must expand without UA (mobile UA splits traffic)."""
+        parser = URLParser()
+        with _expansion(head_responses=[_redirect(self.LANDING)]) as (session, _v):
+            result = parser.parse(self.SHORT)
+
+        assert session.head.call_args.kwargs.get("headers") is None
+        assert session.get.call_count == 0
+        assert result.platform == "douyin"
+        assert result.video_id == "7298145681699622182"
+
+    def test_iesdouyin_share_page_is_recognised(self):
+        parser = URLParser()
+        result = parser.parse(self.LANDING)
+
+        assert result.platform == "douyin"
+        assert result.video_id == "7298145681699622182"
+        assert result.is_short_url is False
 
 
 if __name__ == "__main__":
