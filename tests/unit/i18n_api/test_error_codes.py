@@ -126,6 +126,7 @@ _DYNAMIC_BASE_DETAILS = [
     ("查询失败: probe-error", "audit_query_failed"),
     ("获取摘要失败: probe-error", "summary_fetch_failed"),
     ("获取用户配置失败: probe-error", "user_profile_failed"),
+    ("短链地址无法解析为已知平台的视频地址: probe-error", "short_url_resolve_failed"),
 ]
 
 

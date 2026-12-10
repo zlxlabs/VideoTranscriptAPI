@@ -77,11 +77,8 @@ class BilibiliDownloader(BaseDownloader):
         返回:
             str: 视频身份；P1 保留 BV 号，后续分 P 使用 BV_pN
         返回的身份同时作为每分 P 的实例缓存键。
+        纯函数、无 I/O：短链必须已由 URLParser 展开（issue #463）。
         """
-        # 解析短链接
-        if "b23.tv" in url:
-            url = self.resolve_short_url(url)
-
         match = re.search(r"BV(\w+)", url)
         if match:
             bv_id = f"BV{match.group(1)}"
@@ -260,8 +257,7 @@ class BilibiliDownloader(BaseDownloader):
         返回:
             dict: 包含视频信息的字典
         """
-        resolved_url = self.resolve_short_url(url) if "b23.tv" in url else url
-        video_id = self._extract_video_id(resolved_url)
+        video_id = self._extract_video_id(url)
         bv_id = re.sub(r"_p\d+$", "", video_id)
         canonical_url = f"https://www.bilibili.com/video/{bv_id}"
         logger.info(f"使用BBDown下载Bilibili视频: video_id={video_id}, url={canonical_url}")
@@ -287,7 +283,7 @@ class BilibiliDownloader(BaseDownloader):
         timeout = float(bbdown_config.get("timeout", 300))
         if timeout <= 0:
             raise ValueError("BBDown超时预算必须大于0秒")
-        page_num = self._extract_page_number(resolved_url)
+        page_num = self._extract_page_number(url)
         download_args = [
             bbdown_path,
             canonical_url,

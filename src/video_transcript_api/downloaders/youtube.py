@@ -207,10 +207,8 @@ class YoutubeDownloader(BaseDownloader):
         返回:
             str: 视频ID
         """
-        # 解析短链接
-        if "youtu.be" in url:
-            url = self.resolve_short_url(url)
-
+        # 纯函数、无 I/O：短链展开只发生在 URLParser 受理边界（issue #463），
+        # youtu.be 的 ID 就在路径里，直接字符串提取。
         # 从URL中提取视频ID
         if "youtube.com/watch" in url:
             # 形如 https://www.youtube.com/watch?v=VIDEO_ID

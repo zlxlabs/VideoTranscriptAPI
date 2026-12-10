@@ -45,6 +45,7 @@
   "error.resummary_transcript_missing": "缓存中没有转录数据，无法重新生成总结",
   "error.service_busy": "service busy or lock unavailable, retry shortly",
   "error.service_unavailable": "服务暂时不可用，请稍后重试",
+  "error.short_url_resolve_failed": "短链地址无法解析为已知平台的视频地址: {error}",
   "error.summary_already_exists": "总结已存在，无需重新生成",
   "error.summary_fetch_failed": "获取摘要失败: {error}",
   "error.summary_ratio_failed": "获取总结比例统计失败: {error}",

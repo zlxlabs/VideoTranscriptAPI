@@ -157,11 +157,10 @@ def _run_with_fakes(
         return downloader._get_video_info_bbdown(url), popen
 
 
-def test_b23_input_uses_canonical_bv_url_and_skip_flags(supervisor):
-    """短链只在本地解析一次，BBDown 接收 BV 长链及跳过无关资源的参数。"""
+def test_canonical_input_uses_canonical_bv_url_and_skip_flags(supervisor):
+    """BBDown 只接收已展开的 BV 长链（短链展开已上提到 URLParser）及跳过无关资源的参数。"""
     clock = FakeClock()
     process = FakeProcess([0], stdout=b"done\n")
-    supervisor.resolve_short_url = lambda _: CANONICAL_URL + "?p=2"
     supervisor._validate_media_file = lambda _: True
 
     def write_media(_):
@@ -169,7 +168,9 @@ def test_b23_input_uses_canonical_bv_url_and_skip_flags(supervisor):
         (attempt_dir / "[BV1AoEg6SEW4]title.m4a").write_bytes(b"media")
 
     process.on_poll = lambda count: write_media(count) if count == 1 else None
-    result, popen = _run_with_fakes(supervisor, [process], clock, "https://b23.tv/abc")
+    result, popen = _run_with_fakes(
+        supervisor, [process], clock, CANONICAL_URL + "?p=2"
+    )
 
     args = popen.call_args.args[0]
     assert CANONICAL_URL in args
@@ -178,6 +179,16 @@ def test_b23_input_uses_canonical_bv_url_and_skip_flags(supervisor):
     assert {"--skip-subtitle", "--skip-cover", "--skip-ai"} <= set(args)
     assert result["video_id"] == f"{BV_ID}_p2"
     assert Path(result["local_file"]).exists()
+
+
+def test_unexpanded_b23_input_is_rejected(supervisor):
+    """下载器不再自行展开短链：未展开的 b23 输入必须在本地直接报错。"""
+    clock = FakeClock()
+    process = FakeProcess([0], stdout=b"done\n")
+    supervisor._validate_media_file = lambda _: True
+
+    with pytest.raises(ValueError, match="Bilibili"):
+        _run_with_fakes(supervisor, [process], clock, "https://b23.tv/abc")
 
 
 def test_preflight_failure_retries_and_returns_second_valid_file(supervisor):
