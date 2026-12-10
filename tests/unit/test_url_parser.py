@@ -495,6 +495,39 @@ class TestURLParserShortURL:
         with pytest.raises(urllib3.exceptions.MaxRetryError):
             second.increment(method="HEAD", url="/x", error=error)
 
+    def test_untrusted_host_with_platform_path_is_not_accepted(self):
+        """A platform-looking path on a foreign host is not a canonical identity.
+
+        Gate finding correctness.short_redirect_untrusted_host: matching the
+        platform regex against the whole URL text lets any host smuggle
+        `/video/BV...` in its path or query and be mistaken for the real video.
+        """
+        parser = URLParser()
+        spoof = (
+            "https://evil.example/watch/video/BV1xx411c7mD"
+            "?next=https://www.bilibili.com/video/BV1xx411c7mD"
+        )
+        with _expansion(
+            head_responses=[_redirect(spoof), _redirect(None, status_code=200)]
+        ) as (session, _validator):
+            with pytest.raises(ShortURLResolveError):
+                parser.parse("https://b23.tv/MyUUpKI")
+
+        # The spoof host was followed (SSRF-checked), but never trusted as identity.
+        assert session.requested_urls() == ["https://b23.tv/MyUUpKI", spoof]
+
+    def test_platform_owned_host_still_accepted(self):
+        """Legitimate platform subdomains keep resolving (suffix match, not equality)."""
+        parser = URLParser()
+        with _expansion(
+            head_responses=[
+                _redirect("https://m.bilibili.com/video/BV1xx411c7mD?p=3")
+            ]
+        ):
+            result = parser.parse("https://b23.tv/MyUUpKI")
+
+        assert (result.platform, result.video_id) == ("bilibili", "BV1xx411c7mD_p3")
+
     def test_unknown_platform_landing_page_raises(self):
         """A known short link that lands on an unrecognisable page fails loudly."""
         parser = URLParser()

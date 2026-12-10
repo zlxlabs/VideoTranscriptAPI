@@ -52,6 +52,30 @@ _SHORT_URL_UA_DOMAINS = ("xhslink.com", "xhslink.cn")
 # 单次受理允许的最大跳数：已知短链通常 1~2 跳即落到规范页，超过即视为异常。
 MAX_SHORT_URL_HOPS = 5
 
+# 平台自有域名：短链跳转目标只有**主机名**属于对应平台时，才能认定它
+# 真的是规范视频身份。平台路径（如 ``/video/BV...``）本身不可信——任何
+# 外部主机都可以在自己的路径或查询串里写一段长得像平台链接的文本
+# （gate finding correctness.short_redirect_untrusted_host）。
+_PLATFORM_HOST_SUFFIXES = {
+    'youtube': ('youtube.com', 'youtu.be'),
+    'bilibili': ('bilibili.com', 'b23.tv'),
+    'douyin': ('douyin.com', 'iesdouyin.com'),
+    'xiaohongshu': ('xiaohongshu.com', 'xhslink.com', 'xhslink.cn'),
+    'xiaoyuzhou': ('xiaoyuzhoufm.com',),
+    'apple_podcast': ('podcasts.apple.com',),
+    'wechat_channels': ('weixin.qq.com',),
+    'twitter': ('twitter.com', 'x.com'),
+    'twitter_space': ('twitter.com', 'x.com'),
+}
+
+
+def _host_owned_by_platform(host: str, platform: str) -> bool:
+    """主机名是否属于该平台自有域名（按标签边界后缀匹配）。"""
+    return any(
+        host == suffix or host.endswith("." + suffix)
+        for suffix in _PLATFORM_HOST_SUFFIXES.get(platform, ())
+    )
+
 
 def _hostname(url: str) -> str:
     """返回 URL 的主机名（小写、不含端口）；无法解析时返回空串。"""
@@ -261,8 +285,8 @@ class URLParser:
         与旧实现的区别（issue #463）：不跟随重定向（``allow_redirects=False``），
         每一跳自己拿 ``Location``、``urljoin`` 补全相对地址、校验 scheme 仅限
         http/https，并在**发起该跳请求之前**对该跳目标执行 ``validate_url_safe``
-        事前 SSRF 校验。一旦某一跳的目标能提取出规范 ``(platform, video_id)``
-        立即返回，绝不再请求落地页。
+        事前 SSRF 校验。某一跳的目标只有在“主机名属于该平台自有域名”且能提取
+        出规范 ``(platform, video_id)`` 时才算命中，此时立即返回，绝不再请求落地页。
 
         Args:
             url: 短链 URL
@@ -301,12 +325,24 @@ class URLParser:
                     )
 
                 platform, video_id = self._extract_platform_and_id(target)
-                if platform != 'generic' and video_id:
+                if (
+                    platform != 'generic'
+                    and video_id
+                    and _host_owned_by_platform(_hostname(target), platform)
+                ):
                     logger.info(
                         f"短链第 {hop} 跳已提取规范身份: {current} -> {target} "
                         f"(platform={platform}, video_id={video_id})"
                     )
                     return target
+
+                if platform != 'generic' and video_id:
+                    # 路径/查询串里长得像平台链接不算数：非平台自有主机上提取到
+                    # 的匹配不能当作真实视频身份，否则会把任务交给错误的视频。
+                    logger.warning(
+                        f"短链第 {hop} 跳落在非平台自有域名 "
+                        f"{_hostname(target)}，不采信其平台路径: {target}"
+                    )
 
                 logger.info(f"短链第 {hop} 跳未提取到规范视频 ID，继续展开: {target}")
                 current = target
