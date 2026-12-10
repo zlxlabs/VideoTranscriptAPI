@@ -54,6 +54,7 @@ HTTP 状态来自生产代码中的 `ApiError(status, error_code)` 调用。`dyn
 | `resummary_transcript_missing` | 400 | 缓存中没有转录数据，无法重新生成总结 | No transcript is available for summary regeneration |
 | `service_busy` | 503 | service busy or lock unavailable, retry shortly | Service busy or lock unavailable, retry shortly |
 | `service_unavailable` | 503 | 服务暂时不可用，请稍后重试 | The service is temporarily unavailable. Please try again later. |
+| `short_url_resolve_failed` | 422 | 短链地址无法解析为已知平台的视频地址: {error} | The short link could not be resolved to a known platform video URL: {error} |
 | `summary_already_exists` | 400 | 总结已存在，无需重新生成 | A summary already exists |
 | `summary_fetch_failed` | 500 | 获取摘要失败: {error} | Failed to retrieve the summary: {error} |
 | `summary_ratio_failed` | 500 | 获取总结比例统计失败: {error} | Failed to retrieve summary ratio statistics: {error} |
