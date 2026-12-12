@@ -15,24 +15,7 @@ from fastapi.responses import JSONResponse, Response
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from ..i18n import t
-from ..utils.asr_monitor import resolve_asr_endpoint
-from ..utils.logging import load_config, setup_logger
-
-logger = setup_logger("config_validation")
-
-# ASR 死配置的迁移诊断标记（issue #457）。
-ASR_CONFIG_KEY_REMOVED = "asr-config-key-removed"
-
-# 已删除且不再有任何真实消费者的键 -> 迁移提示。两个键都只有"被读取"的假
-# 消费者：
-#   connection_timeout：两个客户端都不传给 SDK（SDK 用自己的连接超时），唯一
-#       读取方是容量预检脚本；
-#   enable_hot_words：读进 Config 后再没有被使用，锁定版 SDK 也没有这个开关。
-# 合法值只警告并剔除，不阻断启动：既有部署（含仓内容量预检脚本）仍写着它。
-_REMOVED_ASR_KEYS = {
-    "connection_timeout": "no client forwards it to the SDK; remove it",
-    "enable_hot_words": "the locked SDK has no hot-word switch; remove it",
-}
+from ..utils.logging import load_config
 
 
 class ConfigError(ValueError):
@@ -291,19 +274,16 @@ def validate_config(config: Any) -> dict:
             "server_url",
             {
                 "enabled", "server_url", "max_retries", "retry_delay",
-                "file_seg_duration", "file_seg_overlap",
-                # 已删除的死键：仍列入 allowed，只为了给出迁移诊断而不是笼统的
-                # "not a supported field"，具体见 _REMOVED_ASR_KEYS。
-                "connection_timeout", "enable_hot_words",
+                "connection_timeout", "file_seg_duration", "file_seg_overlap",
+                "enable_hot_words",
             },
         ),
         "funasr_spk_server": (
             "server_url",
             {
-                "enabled", "server_url", "auth_token", "max_retries", "retry_delay",
-                "poll_interval", "poll_recv_timeout",
+                "enabled", "server_url", "max_retries", "retry_delay",
+                "connection_timeout", "poll_interval", "poll_recv_timeout",
                 "total_timeout", "first_delay_fallback", "send_terms",
-                "connection_timeout",
             },
         ),
     }
@@ -319,7 +299,7 @@ def validate_config(config: Any) -> dict:
             _require_non_empty(section, credential, f"{section_name}.{credential}")
         if not section:
             continue
-        for string_field in (credential, "alternate_api_key", "auth_token"):
+        for string_field in (credential, "alternate_api_key"):
             if string_field in section and not isinstance(section[string_field], str):
                 raise ConfigError(f"{section_name}.{string_field} must be a string")
         for field in ("max_retries",):
@@ -353,25 +333,6 @@ def validate_config(config: Any) -> dict:
         for field in ("enable_hot_words", "send_terms"):
             if field in section and not isinstance(section[field], bool):
                 raise ConfigError(f"{section_name}.{field} must be a boolean")
-        # 类型校验全跑完才处理已删除键：非法类型仍报具体字段，合法的旧配置
-        # 拿到一条迁移诊断后被剔除（不会留在生效配置里继续骗人）。
-        for removed_key in tuple(section):
-            hint = _REMOVED_ASR_KEYS.get(removed_key)
-            if hint is None:
-                continue
-            logger.warning(
-                f"{ASR_CONFIG_KEY_REMOVED} key={section_name}.{removed_key} {hint}"
-            )
-            section.pop(removed_key)
-        if "server_url" in section:
-            # 启动期唯一解析（#430）：生效配置里从此只存规范化 URL，客户端与
-            # 监控都直接用它，不再各自解释一遍。
-            try:
-                section["server_url"] = resolve_asr_endpoint(
-                    section_name, section["server_url"]
-                )
-            except ValueError as exc:
-                raise ConfigError(str(exc)) from exc
 
     risk_control = config.get("risk_control")
     if risk_control is not None and not isinstance(risk_control, dict):

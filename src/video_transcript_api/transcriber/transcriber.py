@@ -5,13 +5,8 @@ import shutil
 import time
 from pathlib import Path
 from ..errors import EmptyTranscriptError
-from ..utils.asr_monitor import (
-    ASR_ENDPOINT_DISABLED,
-    asr_endpoint_enabled,
-    resolve_asr_endpoint,
-)
 from ..utils.logging import setup_logger, load_config, ensure_dir
-from .capswriter_client import CapsWriterClient, Config as ClientConfig
+from .capswriter_client import DEFAULT_SERVER_PORT, CapsWriterClient, Config as ClientConfig
 
 logger = setup_logger("transcriber")
 
@@ -50,24 +45,27 @@ class Transcriber:
     def _setup_client_config(self):
         """
         设置CapsWriter客户端的配置
-
-        端点由 :func:`resolve_asr_endpoint` 唯一解析（issue #430）：这里不再按
-        冒号切分、也不重拼 ``ws://``，SDK 拿到的就是监控会用的那个 URL。
-        ``enabled: false`` 的段是真开关：不构造客户端、不连任何端点（issue #457）。
         """
         try:
-            section = self.config.get("capswriter") or {}
-            if not asr_endpoint_enabled(section):
-                logger.warning(f"{ASR_ENDPOINT_DISABLED} section=capswriter client=skipped")
-                raise ValueError(
-                    f"{ASR_ENDPOINT_DISABLED}: capswriter.enabled is false, "
-                    "the endpoint must not be used"
-                )
+            # 从项目配置中获取CapsWriter服务器信息
+            server_url = self.config.get("capswriter", {}).get(
+                "server_url", "ws://localhost"
+            )
 
-            server_url = resolve_asr_endpoint("capswriter", section.get("server_url"))
+            # 解析服务器地址和端口
+            if server_url.startswith("ws://"):
+                server_url = server_url[5:]
+
+            if ":" in server_url:
+                server_addr, server_port = server_url.split(":")
+                server_port = int(server_port)
+            else:
+                server_addr = server_url
+                server_port = DEFAULT_SERVER_PORT
 
             # 更新客户端配置
-            ClientConfig.server_url = server_url
+            ClientConfig.server_addr = server_addr
+            ClientConfig.server_port = server_port
 
             # 设置输出格式 - 只生成txt文件
             ClientConfig.generate_txt = True  # 生成标准文本
@@ -76,13 +74,14 @@ class Transcriber:
 
             # 创建CapsWriter客户端实例
             self.capswriter_client = CapsWriterClient(
-                server_url=server_url,
+                server_addr=server_addr,
+                server_port=server_port,
                 output_dir=self.output_dir,
                 max_retries=self.max_retries,
                 retry_delay=self.retry_delay,
             )
 
-            logger.info(f"已配置CapsWriter客户端，服务器: {server_url}")
+            logger.info(f"已配置CapsWriter客户端，服务器: {server_addr}:{server_port}")
         except Exception as e:
             logger.exception(f"设置CapsWriter客户端配置失败: {str(e)}")
             raise

@@ -2,16 +2,12 @@
 
 后台定时检查 CapsWriter/FunASR 服务状态，连续失败时发送企微告警，
 恢复后发送恢复通知。内置防抖机制（告警后 30 分钟内不重复告警）。
-
-同时是 ASR 端点的唯一解析点（见 :func:`resolve_asr_endpoint`，issue #430）：
-监控与两个客户端都从这里拿到同一个规范化 URL，不再各自解释一遍配置。
 """
 
 import asyncio
 import time
 import threading
 from typing import Dict, Optional
-from urllib.parse import urlsplit
 
 import websockets
 
@@ -23,98 +19,6 @@ logger = setup_logger("asr_monitor")
 DEFAULT_CHECK_INTERVAL = 300  # 5 分钟
 DEFAULT_FAILURE_THRESHOLD = 3  # 连续 N 次失败触发告警
 DEFAULT_DEBOUNCE_SECONDS = 1800  # 30 分钟防抖
-
-# ============================================================================
-# ASR 端点唯一解析（issue #430）
-# ============================================================================
-#
-# 同一个 server_url 曾被三处各自解释：transcriber 按冒号切分、CapsWriter 客户端
-# 用 addr/port 重拼 ws://、监控直接用原值。三方可以解析出不同的对端（无端口写法
-# 在监控侧会连到 80），TLS、路径、IPv6 写法则要到真正连接时才炸 ValueError。
-#
-# 这里改为唯一解析点：调用方只拿到一个规范化 URL 字符串，不做第二次解释，也因此
-# 不支持的写法在两处同时失败（启动校验与直接构造），而不是只有其中一方连错。
-
-ASR_ENDPOINT_INVALID = "asr-endpoint-invalid"
-ASR_ENDPOINT_DISABLED = "asr-endpoint-disabled"
-
-#: section -> (缺省写法, 缺省端口)。与两个客户端历史上内建的默认值一致。
-_ASR_SECTION_DEFAULTS = {
-    "capswriter": ("ws://localhost", 6016),
-    "funasr_spk_server": ("ws://localhost", 8767),
-}
-
-_SUPPORTED_WEBSOCKET_SCHEMES = ("ws", "wss")
-
-
-def asr_endpoint_enabled(section: dict) -> bool:
-    """``enabled`` 段开关的唯一判定者：缺省即启用。
-
-    该键此前只影响「凭据是否必填」，监控与客户端都不看它——配置里写
-    ``enabled: false`` 依旧会连、会告警。现在它是真开关：关掉即不使用该端点。
-    """
-    return section.get("enabled") is not False
-
-
-def _endpoint_error(section: str, raw: str, reason: str) -> ValueError:
-    """构造带 ``asr-endpoint-invalid`` 的拒绝路径：先留 warning 再上抛。"""
-    shown = "<redacted>" if "@" in raw else raw
-    logger.warning(
-        f"{ASR_ENDPOINT_INVALID} section={section} url={shown} reason={reason}"
-    )
-    return ValueError(
-        f"{ASR_ENDPOINT_INVALID}: {section}.server_url {shown} reason={reason}"
-    )
-
-
-def resolve_asr_endpoint(section: str, raw_url: Optional[str] = None) -> str:
-    """把 ``<section>.server_url`` 解析成唯一有效的 WebSocket URL。
-
-    支持的写法：``ws``/``wss`` + 主机（IPv6 用方括号）+ 可选端口 + 可选路径。
-    缺省端口按段取 :data:`_ASR_SECTION_DEFAULTS`；缺省写法同理。其余写法
-    （http/https、缺 scheme、未加括号的 IPv6、带凭据/查询/片段、非法端口）
-    在此直接拒绝并留下 ``asr-endpoint-invalid`` warning，绝不留到真正连接时
-    才抛 ValueError，也绝不静默回退到别的地址。
-
-    幂等：规范化后的 URL 再传进来得到同一个值，所以「启动期解析 + 消费处
-    复核」不会产生第二套判定。
-
-    Args:
-        section: 配置段名（``capswriter`` / ``funasr_spk_server``）
-        raw_url: 配置里的原始值；缺省或空串时用该段的内建默认写法
-
-    Returns:
-        str: 规范化 URL，例如 ``wss://asr.example:6016/asr``
-    """
-    default_url, default_port = _ASR_SECTION_DEFAULTS[section]
-    raw = raw_url if raw_url else default_url
-    if not isinstance(raw, str) or raw != raw.strip():
-        raise _endpoint_error(section, str(raw), "whitespace_or_non_string")
-    try:
-        parsed = urlsplit(raw)
-    except ValueError:
-        # urlsplit 自己在畸形 IPv6 上抛 ValueError（如 ws://fd00::8:6016）。
-        raise _endpoint_error(section, raw, "unparsable") from None
-    if parsed.scheme not in _SUPPORTED_WEBSOCKET_SCHEMES:
-        raise _endpoint_error(section, raw, "unsupported_scheme")
-    if parsed.username is not None or parsed.password is not None:
-        raise _endpoint_error(section, raw, "userinfo_not_supported")
-    if parsed.query or parsed.fragment:
-        raise _endpoint_error(section, raw, "query_or_fragment_not_supported")
-    host = parsed.hostname
-    if not host:
-        raise _endpoint_error(section, raw, "missing_host")
-    try:
-        port = parsed.port
-    except ValueError:
-        raise _endpoint_error(section, raw, "invalid_port") from None
-    if port is None:
-        port = default_port
-    if not 1 <= port <= 65535:
-        raise _endpoint_error(section, raw, "port_out_of_range")
-    # IPv6 字面量必须带方括号，否则 URL 里的冒号既可当分隔符也可当地址一部分。
-    host_part = f"[{host}]" if ":" in host else host
-    return f"{parsed.scheme}://{host_part}:{port}{parsed.path.rstrip('/')}"
 
 
 class ASRMonitor:
@@ -355,9 +259,6 @@ class ASRMonitor:
 def start_asr_monitor(config: dict) -> Optional[ASRMonitor]:
     """从配置启动 ASR 监控器
 
-    只监控真正会被使用的端点：``enabled: false`` 的段直接跳过，URL 走
-    :func:`resolve_asr_endpoint`，与客户端拿到的是同一个值（issue #430）。
-
     Args:
         config: 应用配置字典
 
@@ -366,21 +267,13 @@ def start_asr_monitor(config: dict) -> Optional[ASRMonitor]:
     """
     services = {}
 
-    for section_name, service_name in (
-        ("capswriter", "CapsWriter"),
-        ("funasr_spk_server", "FunASR"),
-    ):
-        section = config.get(section_name) or {}
-        if not section:
-            continue
-        if not asr_endpoint_enabled(section):
-            logger.warning(
-                f"{ASR_ENDPOINT_DISABLED} section={section_name} monitor=skipped"
-            )
-            continue
-        services[service_name] = resolve_asr_endpoint(
-            section_name, section.get("server_url")
-        )
+    capswriter_url = config.get("capswriter", {}).get("server_url")
+    if capswriter_url:
+        services["CapsWriter"] = capswriter_url
+
+    funasr_url = config.get("funasr_spk_server", {}).get("server_url")
+    if funasr_url:
+        services["FunASR"] = funasr_url
 
     if not services:
         logger.info("no ASR services configured, monitor not started")
