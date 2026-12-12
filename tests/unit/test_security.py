@@ -32,8 +32,9 @@ class TestXSSPrevention:
         )
 
         result = render_markdown_to_html("<script>alert('xss')</script> hello")
-        assert "<script>" not in result
-        assert "alert(" not in result
+        assert "<script" not in result.lower()
+        assert "&lt;script&gt;" in result
+        assert "hello" in result
 
     def test_markdown_renderer_strips_onerror(self):
         """Event handler attributes must be removed."""
@@ -42,7 +43,8 @@ class TestXSSPrevention:
         )
 
         result = render_markdown_to_html('<img src=x onerror="alert(1)">')
-        assert "onerror" not in result
+        assert "<img" not in result.lower()
+        assert "&lt;img" in result
 
     def test_markdown_renderer_strips_iframe(self):
         """Iframe tags must be removed."""

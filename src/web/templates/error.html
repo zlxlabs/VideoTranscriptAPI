@@ -12,7 +12,7 @@
             <div style="margin-top: 20px;">
                 <h3>{{ t('web.error.actions_heading') }}</h3>
                 <ul class="action-list">
-                    <li>📎 <a href="{{ url }}" target="_blank" rel="noopener">{{ t('web.error.view_original') }}</a></li>
+                    <li>📎 {{ render_source_link_html(url, t('web.error.view_original'), extra_attributes='target="_blank" rel="noopener"') | safe }}</li>
                     <li>{{ t('web.error.refresh_retry') }}</li>
                     <li>{{ t('web.error.retry_submit') }}</li>
                 </ul>

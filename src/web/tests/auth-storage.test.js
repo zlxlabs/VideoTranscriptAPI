@@ -55,6 +55,24 @@ function uninstallDom() {
 beforeEach(installDom);
 afterEach(uninstallDom);
 
+describe('source link protocol allowlist', () => {
+  it('builds an anchor only for http and https sources', () => {
+    globalThis.document = dom.window.document;
+    const anchor = authStorage.renderSourceLink('https://example.com/watch?v=1', 'Open source');
+    expect(anchor.tagName).toBe('A');
+    expect(anchor.getAttribute('href')).toBe('https://example.com/watch?v=1');
+    expect(anchor.textContent).toBe('Open source');
+
+    const plain = authStorage.renderSourceLink('javascript:void(0)', 'Open source');
+    expect(plain.tagName).toBe('SPAN');
+    expect(plain.getAttribute('href')).toBeNull();
+    expect(plain.textContent).toBe('javascript:void(0)');
+    expect(authStorage.isHttpSourceUrl('data:text/plain,hello')).toBe(false);
+    expect(authStorage.isHttpSourceUrl('file:///tmp/local-media')).toBe(false);
+    expect(authStorage.renderSourceLink('', 'Open source')).toBeNull();
+  });
+});
+
 describe('auth token encoding', () => {
   it('round-trips Base64 + reverse with the required suffix', () => {
     const encoded = authStorage.encodeAuthToken('token-中文');

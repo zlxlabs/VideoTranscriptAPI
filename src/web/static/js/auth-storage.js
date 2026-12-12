@@ -194,6 +194,41 @@
     }
 
     /**
+     * Source links are clickable only for absolute http and https values.
+     * Every other source stays plain text. Mirrors render_source_link_html.
+     */
+    function isHttpSourceUrl(sourceUrl) {
+        if (typeof sourceUrl !== 'string' || !sourceUrl) return false;
+        let parsed;
+        try {
+            parsed = new URL(sourceUrl);
+        } catch (_error) {
+            return false;
+        }
+        return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+    }
+
+    function renderSourceLink(sourceUrl, label) {
+        const text = label == null ? '' : String(label);
+        if (!sourceUrl) return null;
+        const source = String(sourceUrl);
+        const documentRef = root && root.document;
+        if (!documentRef || typeof documentRef.createElement !== 'function') return null;
+        if (isHttpSourceUrl(source)) {
+            const anchor = documentRef.createElement('a');
+            anchor.href = source;
+            anchor.rel = 'noopener';
+            anchor.target = '_blank';
+            anchor.textContent = text;
+            return anchor;
+        }
+        const plain = documentRef.createElement('span');
+        plain.className = 'source-link-text';
+        plain.textContent = source;
+        return plain;
+    }
+
+    /**
      * Read a token using canonical > api_key > persistent alias > session alias.
      * Once migration v1 is sealed, aliases are never consulted again.
      */
@@ -380,6 +415,8 @@
         AUTH_STORAGE_KEYS,
         encodeAuthToken,
         decodeAuthToken,
+        isHttpSourceUrl,
+        renderSourceLink,
         readAuthToken,
         writeAuthToken,
         migrateAuthToken,

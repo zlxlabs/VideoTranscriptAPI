@@ -332,7 +332,8 @@ def render_markdown_to_html(markdown_text: str) -> str:
         ], extension_configs={
             'pymdownx.emoji': {
                 'emoji_index': pymdownx.emoji.gemoji,
-                'emoji_generator': pymdownx.emoji.to_svg,
+                # Unicode text, not a remote image. Remote img is not allowlisted.
+                'emoji_generator': pymdownx.emoji.to_alt,
             },
             'codehilite': {
                 'css_class': 'highlight',
@@ -340,7 +341,10 @@ def render_markdown_to_html(markdown_text: str) -> str:
             },
             'tables': {}  # 确保表格扩展正确配置
         })
-        
+        # Angle brackets outside code fences are text, not raw HTML.
+        md.preprocessors.deregister('html_block')
+        md.inlinePatterns.deregister('html')
+
         raw_html = md.convert(markdown_text)
 
         # HTML 净化：移除危险标签（script, iframe, object 等），保留安全的格式标签
@@ -353,22 +357,27 @@ def render_markdown_to_html(markdown_text: str) -> str:
                 "table", "thead", "tbody", "tr", "th", "td",
                 "blockquote", "pre", "code",
                 "strong", "em", "b", "i", "u", "s", "del", "sub", "sup",
-                "a", "img", "span", "div",
+                "a", "span", "div",
                 "details", "summary",
                 "dl", "dt", "dd",
-                "svg", "path",  # emoji SVG
             },
             attributes={
-                "*": {"class", "id"},
+                "h1": {"class", "id"},
+                "h2": {"class", "id"},
+                "h3": {"class", "id"},
+                "h4": {"class", "id"},
+                "h5": {"class", "id"},
+                "h6": {"class", "id"},
                 "a": {"href", "title", "target"},
-                "img": {"src", "alt", "title", "width", "height"},
+                "span": {"class"},
+                "div": {"class"},
+                "code": {"class"},
+                "pre": {"class"},
                 "td": {"colspan", "rowspan", "align"},
                 "th": {"colspan", "rowspan", "align"},
-                "svg": {"viewBox", "xmlns", "width", "height"},
-                "path": {"d", "fill"},
             },
             link_rel="noopener noreferrer",
-            url_schemes={"http", "https", "mailto"},
+            url_schemes={"http", "https"},
         )
         return clean_html
 

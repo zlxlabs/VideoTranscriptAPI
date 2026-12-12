@@ -151,6 +151,21 @@ test('public reading page displays transcript and opens a working text export', 
   await htmlExport.click();
   await expect(page.getByRole('heading', { name: '浏览器回归示例' })).toBeVisible();
   await expect(page.locator('body')).toContainText('隔离浏览器夹具中的正文，验证公开阅读与导出。');
+  const sourceLink = page.getByRole('link', { name: '原始链接' });
+  await expect(sourceLink).toHaveAttribute('href', 'https://www.youtube.com/watch?v=fixture');
+  const csp = await page.evaluate(() => {
+    const meta = document.querySelector('meta[http-equiv="Content-Security-Policy"]');
+    return meta ? meta.getAttribute('content') : '';
+  });
+  const headerCsp = (await page.request.get(page.url())).headers()['content-security-policy'] || '';
+  expect(headerCsp || csp).toContain("default-src 'self'");
+  const dialogs: string[] = [];
+  page.on('dialog', (dialog) => {
+    dialogs.push(dialog.message());
+    void dialog.dismiss();
+  });
+  await sourceLink.click();
+  expect(dialogs).toEqual([]);
 });
 
 test('share page identifies unresolved speaker names without warning of bad separation', async ({ page }) => {

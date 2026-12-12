@@ -44,6 +44,7 @@ from ...i18n import (
 )
 from ...utils.rendering.home_page import render_home_html
 from ...utils.rendering.i18n_jinja import install_i18n
+from ...utils.rendering.source_link_renderer import render_source_link_html
 from ...utils.timeutil import format_datetime_for_display
 from ...utils.llm_status import (
     CalibrationStatus,
@@ -57,6 +58,27 @@ cache_manager = lazy_resource(get_cache_manager)
 templates = get_templates()
 install_i18n(templates.env)
 templates.env.globals["a7s_head_snippet"] = render_a7s_head_snippet
+
+# View pages keep scripts and styles on this origin. Remote images and
+# objects stay off; inline style and the theme bootstrap script are local.
+VIEW_CONTENT_SECURITY_POLICY = (
+    "default-src 'self'; "
+    "script-src 'self' 'unsafe-inline'; "
+    "style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data:; "
+    "font-src 'self' data:; "
+    "connect-src 'self'; "
+    "object-src 'none'; "
+    "base-uri 'self'; "
+    "form-action 'self'; "
+    "frame-ancestors 'none'"
+)
+
+
+def _with_view_csp(response: Response) -> Response:
+    """Attach the view-page Content-Security-Policy without replacing other headers."""
+    response.headers["Content-Security-Policy"] = VIEW_CONTENT_SECURITY_POLICY
+    return response
 static_dir = get_static_dir()
 
 
@@ -348,7 +370,9 @@ def _build_page_html(
     safe_title = html_module.escape(title)
     safe_platform = html_module.escape(platform)
     safe_content_type = html_module.escape(content_type_cn)
-    safe_source_url = html_module.escape(source_url)
+    source_link_html = render_source_link_html(
+        source_url, t("web.export.source_link")
+    )
 
     page_title = f"{safe_title} - {safe_content_type}"
     og_desc = html_module.escape(
@@ -448,7 +472,7 @@ def _build_page_html(
         <div class="meta">
             <span>{safe_content_type}</span>
             {f' · <span>{safe_platform}</span>' if platform != 'unknown' else ''}
-            {f' · <a href="{safe_source_url}" rel="noopener">{t("web.export.source_link")}</a>' if source_url else ''}
+            {f' · {source_link_html}' if source_link_html else ''}
         </div>
         <div class="content">
             {body_html}
@@ -548,14 +572,14 @@ def handle_page_export(
     # 构建 HTTP 自定义响应头
     custom_headers = _build_metadata_headers(view_data, export_type)
 
-    return HTMLResponse(
+    return _with_view_csp(HTMLResponse(
         content=page_html,
         headers={
             "Cache-Control": "public, max-age=3600",
             "X-Robots-Tag": "noindex",
             **custom_headers,
         },
-    )
+    ))
 
 
 def sanitize_filename(filename: str) -> str:
@@ -1413,6 +1437,8 @@ async def view_transcript(
         response = await _render_view_transcript(view_token, request, raw, page, ui_language)
     if lang is not None:
         response.headers["Cache-Control"] = "private, no-store"
+    if isinstance(response, HTMLResponse):
+        _with_view_csp(response)
     return response
 
 

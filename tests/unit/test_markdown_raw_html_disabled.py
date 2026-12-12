@@ -1,0 +1,89 @@
+"""Regression: angle-bracket text must survive Markdown rendering.
+
+Code-like fragments outside fenced code must stay visible after the
+Markdown-to-HTML boundary. Raw HTML pass-through is disabled; the
+sanitizer remains the last boundary.
+
+All console output must be in English only (no emoji, no Chinese).
+"""
+
+from bs4 import BeautifulSoup
+
+from video_transcript_api.utils.rendering.markdown_renderer import (
+    render_markdown_to_html,
+)
+
+
+def _visible_text(markdown_text: str) -> str:
+    return BeautifulSoup(
+        render_markdown_to_html(markdown_text), "html.parser"
+    ).get_text()
+
+
+def test_generic_angle_brackets_stay_visible():
+    rendered = _visible_text("vector<int> and Map<String,Integer> stay")
+    assert "vector<int>" in rendered
+    assert "Map<String,Integer>" in rendered
+
+
+def test_include_directive_stays_visible():
+    rendered = _visible_text("see #include <stdio.h> remains after the hash")
+    assert "#include <stdio.h>" in rendered
+    assert "remains after the hash" in rendered
+
+
+def test_unbalanced_angle_brackets_stay_visible():
+    rendered = _visible_text("a<b and c>d")
+    assert "a<b and c>d" in rendered
+
+
+def test_fenced_code_keeps_angle_brackets():
+    source = "```\nvector<int> x;\n```"
+    rendered = _visible_text(source)
+    assert "vector<int> x;" in rendered
+
+
+def test_table_cell_keeps_angle_brackets():
+    source = "| name | kind |\n| --- | --- |\n| vector<int> | value |"
+    html = render_markdown_to_html(source)
+    soup = BeautifulSoup(html, "html.parser")
+    assert soup.find("table") is not None
+    assert "vector<int>" in soup.get_text()
+
+
+def test_heading_list_and_emphasis_still_render():
+    source = "## Section\n\n- **item** one\n- item two"
+    html = render_markdown_to_html(source)
+    soup = BeautifulSoup(html, "html.parser")
+    assert soup.find("h2") is not None
+    assert soup.find("ul") is not None
+    assert soup.find("strong") is not None
+    assert "item one" in soup.get_text()
+
+
+def test_emoji_shortcode_stays_visible_without_remote_image():
+    html = render_markdown_to_html("mood :smile: today")
+    soup = BeautifulSoup(html, "html.parser")
+    assert soup.find("img") is None
+    assert ":smile:" not in soup.get_text()
+    assert "mood" in soup.get_text()
+    assert "today" in soup.get_text()
+
+
+def test_raw_markup_is_not_executed_as_html():
+    html = render_markdown_to_html(
+        '<script>alert(1)</script> <img src="https://cdn.example/a.png"> tail'
+    )
+    lowered = html.lower()
+    assert "<script" not in lowered
+    assert "<img" not in lowered
+    assert "tail" in BeautifulSoup(html, "html.parser").get_text()
+
+
+def test_heading_keeps_id_and_body_does_not():
+    html = render_markdown_to_html("## Named heading\n\nplain paragraph")
+    soup = BeautifulSoup(html, "html.parser")
+    heading = soup.find("h2")
+    paragraph = soup.find("p")
+    assert heading is not None and heading.get("id")
+    assert paragraph is not None and not paragraph.get("id")
