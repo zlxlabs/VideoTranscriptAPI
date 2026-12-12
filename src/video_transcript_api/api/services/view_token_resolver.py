@@ -268,8 +268,12 @@ class ViewTokenResolver:
         """Honor llm.structured_calibration_for_plain for plain_structured artifacts."""
         if self._plain_structured_enabled is not None:
             return self._plain_structured_enabled
-        llm_cfg = (get_config() or {}).get("llm") or {}
-        return bool(llm_cfg.get("structured_calibration_for_plain", True))
+        try:
+            llm_cfg = (get_config() or {}).get("llm") or {}
+            return bool(llm_cfg.get("structured_calibration_for_plain", True))
+        except Exception as exc:
+            logger.warning(f"Failed to read llm.structured_calibration_for_plain: {exc}")
+            return False
 
     def _structured_transcript(
         self, cache_data: Dict[str, Any]
@@ -316,16 +320,16 @@ class ViewTokenResolver:
     def _select_transcript_source(
         self, cache_data: Dict[str, Any]
     ) -> tuple[Optional[str], Optional[str], Optional[Dict[str, Any]]]:
-        """Select the single canonical body source: structured > calibrated > original."""
+        """Select calibrated text when no generation link proves structured freshness."""
+        calibrated = self._first_usable_text(cache_data.get("llm_calibrated"))
+        if calibrated is not None:
+            return "calibrated", calibrated, None
+
         structured_text, structured_payload = self._structured_transcript(
             cache_data
         )
         if structured_text is not None:
             return "structured", structured_text, structured_payload
-
-        calibrated = self._first_usable_text(cache_data.get("llm_calibrated"))
-        if calibrated is not None:
-            return "calibrated", calibrated, None
 
         original = self._first_usable_text(cache_data.get("transcript_data"))
         if original is not None:
