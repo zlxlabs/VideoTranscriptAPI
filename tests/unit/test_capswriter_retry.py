@@ -31,6 +31,18 @@ from video_transcript_api.transcriber.capswriter_client import CapsWriterClient
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 
+@pytest.mark.parametrize("option", ["--server", "--port"])
+def test_legacy_cli_options_provide_migration_message(monkeypatch, capsys, option):
+    import sys
+    from video_transcript_api.transcriber import capswriter_client
+
+    monkeypatch.setattr(capswriter_client.Config, "load_from_project_config", lambda: None)
+    monkeypatch.setattr(capswriter_client, "load_config", lambda: {})
+    monkeypatch.setattr(sys, "argv", ["capswriter", "audio.wav", option, "1234"])
+    assert capswriter_client.main() != 0
+    assert "migrate to --server-url" in capsys.readouterr().out
+
+
 def _healthy_health_check(url):
     return 200, json.dumps({"protocol_version": 2, "encodings": ["flac"]})
 

@@ -58,7 +58,8 @@ def asr_endpoint_enabled(section: dict) -> bool:
 
 def _endpoint_error(section: str, raw: str, reason: str) -> ValueError:
     """构造带 ``asr-endpoint-invalid`` 的拒绝路径：先留 warning 再上抛。"""
-    shown = "<redacted>" if "@" in raw else raw
+    # Unparseable input may contain credentials anywhere; never echo it.
+    shown = "<redacted>"
     logger.warning(
         f"{ASR_ENDPOINT_INVALID} section={section} url={shown} reason={reason}"
     )
@@ -72,7 +73,7 @@ def resolve_asr_endpoint(section: str, raw_url: Optional[str] = None) -> str:
 
     支持的写法：``ws``/``wss`` + 主机（IPv6 用方括号）+ 可选端口 + 可选路径。
     缺省端口按段取 :data:`_ASR_SECTION_DEFAULTS`；缺省写法同理。其余写法
-    （http/https、缺 scheme、未加括号的 IPv6、带凭据/查询/片段、非法端口）
+    （http/https、缺 scheme、未加括号的 IPv6、带凭据/片段、非法端口）
     在此直接拒绝并留下 ``asr-endpoint-invalid`` warning，绝不留到真正连接时
     才抛 ValueError，也绝不静默回退到别的地址。
 
@@ -99,8 +100,8 @@ def resolve_asr_endpoint(section: str, raw_url: Optional[str] = None) -> str:
         raise _endpoint_error(section, raw, "unsupported_scheme")
     if parsed.username is not None or parsed.password is not None:
         raise _endpoint_error(section, raw, "userinfo_not_supported")
-    if parsed.query or parsed.fragment:
-        raise _endpoint_error(section, raw, "query_or_fragment_not_supported")
+    if parsed.fragment:
+        raise _endpoint_error(section, raw, "fragment_not_supported")
     host = parsed.hostname
     if not host:
         raise _endpoint_error(section, raw, "missing_host")
@@ -114,7 +115,8 @@ def resolve_asr_endpoint(section: str, raw_url: Optional[str] = None) -> str:
         raise _endpoint_error(section, raw, "port_out_of_range")
     # IPv6 字面量必须带方括号，否则 URL 里的冒号既可当分隔符也可当地址一部分。
     host_part = f"[{host}]" if ":" in host else host
-    return f"{parsed.scheme}://{host_part}:{port}{parsed.path.rstrip('/')}"
+    query = f"?{parsed.query}" if "?" in raw else ""
+    return f"{parsed.scheme}://{host_part}:{port}{parsed.path}{query}"
 
 
 class ASRMonitor:

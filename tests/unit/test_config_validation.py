@@ -108,7 +108,10 @@ def test_validate_config_rejects_non_bool(tmp_path, bad):
     [
         ("capswriter", "ws://asr.local:7000", "ws://asr.local:7000"),
         ("capswriter", "ws://asr.local", "ws://asr.local:6016"),
-        ("capswriter", "wss://asr.example/asr/", "wss://asr.example:6016/asr"),
+        ("capswriter", "wss://asr.example/asr/", "wss://asr.example:6016/asr/"),
+        ("capswriter", "ws://h:6016/", "ws://h:6016/"),
+        ("capswriter", "ws://h:6016/asr/", "ws://h:6016/asr/"),
+        ("capswriter", "ws://h/asr/?key=value", "ws://h:6016/asr/?key=value"),
         # IPv6 literals are bracketed in the canonical form.
         ("capswriter", "ws://[fd00::8]", "ws://[fd00::8]:6016"),
         ("funasr_spk_server", "ws://asr.local", "ws://asr.local:8767"),
@@ -134,7 +137,6 @@ def test_validate_config_canonicalises_asr_endpoint(tmp_path, section, raw, expe
         "ws://fd00::8:6016",
         "ws://asr.local:notaport",
         "ws://user:pass@asr.local:6016",
-        "ws://asr.local:6016/asr?token=abc",
         "ws://asr.local:6016/asr#frag",
     ],
 )
@@ -147,6 +149,18 @@ def test_validate_config_rejects_unsupported_endpoint_at_startup(tmp_path, raw):
             validate_config(config)
 
     assert any(ENDPOINT_INVALID_MARKER in line for line in warnings)
+
+
+def test_invalid_endpoint_does_not_expose_query_or_userinfo(tmp_path):
+    config = _minimal_config(tmp_path)
+    config["capswriter"] = {"server_url": "http://user:secret@host/path?token=querysecret"}
+    with _captured_warnings() as warnings:
+        with pytest.raises(ConfigError) as exc:
+            validate_config(config)
+    text = str(exc.value) + " ".join(warnings)
+    assert "secret" not in text
+    assert "user" not in text
+    assert "token" not in text
 
 
 @pytest.mark.parametrize(

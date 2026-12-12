@@ -1038,6 +1038,8 @@ def main():
 
     parser = argparse.ArgumentParser(description="CapsWriter语音转文字客户端 - 精简版")
     parser.add_argument("file", help="要转录的音视频文件路径")
+    parser.add_argument("--server", help="已弃用：请使用 --server-url")
+    parser.add_argument("--port", help="已弃用：请使用 --server-url")
     parser.add_argument(
         "--server-url", help="WebSocket 服务地址", default=Config.server_url
     )
@@ -1061,6 +1063,9 @@ def main():
     parser.add_argument("--quiet", action="store_true", help="静默模式")
 
     args = parser.parse_args()
+    if args.server is not None or args.port is not None:
+        print("--server and --port have been removed; migrate to --server-url.")
+        return 2
 
     # 设置输出格式
     if args.format == "txt":
