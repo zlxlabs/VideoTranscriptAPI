@@ -104,7 +104,7 @@ def calibration_input_fingerprints(cache_data, processing_options) -> list[str]:
     ]
 
 
-def calibration_input_matches_published(cache_data, processing_options) -> bool:
+def calibration_input_matches_published(cache_data, processing_options, *, round_fingerprint=None) -> bool:
     """已发布的校对稿是否对应当前这份输入（唯一口径，两个消费者）。
 
     消费者：
@@ -122,6 +122,8 @@ def calibration_input_matches_published(cache_data, processing_options) -> bool:
     stored = _stored_calibration_fingerprint(cache_data)
     if stored is None:
         return True
+    if round_fingerprint is not None:
+        return stored == round_fingerprint
     return stored in calibration_input_fingerprints(cache_data, processing_options)
 
 

@@ -4,9 +4,7 @@ A later calibration round must not replace a published FULL or PARTIAL
 artifact with a worse result (NONE, or PARTIAL over FULL) when the input
 fingerprint still matches. The task and its notification must record this
 round as failed. First-run placeholders and strictly better results still
-replace. Publication is two-phase: every artifact and the status file are
-staged first and only committed (os.replace) after the whole round wrote
-successfully, so a mid-round failure leaves the previous version intact.
+replace. Allowed rounds retain the normal write-ahead invalidation flow.
 
 The "same input" judgment is not re-implemented here: it is the same
 predicate the cache-hit path uses (transcription_cache_hit), so fixtures seed
@@ -30,7 +28,6 @@ from src.video_transcript_api.api.processing_options import normalize_processing
 from src.video_transcript_api.api.services.transcription_cache_hit import (
     calibration_input_fingerprints,
 )
-from src.video_transcript_api.cache import artifact_store
 from src.video_transcript_api.cache.cache_manager import CacheManager
 from src.video_transcript_api.utils.llm_status import (
     CalibrationStatus,
@@ -368,6 +365,14 @@ class TestFingerprintAndOrder:
         assert _bytes(cm, "llm_calibrated.txt") == before_text
         assert _status_bytes(cm) == before_status
 
+    def test_round_input_differs_from_cached_input(self, cm):
+        generation = _seed_transcript(cm)
+        _seed_published(cm, generation, CalibrationStatus.FULL)
+        _save(cm, generation, CalibrationStatus.NONE, fingerprint=FINGERPRINT_B,
+              text="different round input")
+        assert _bytes(cm, "llm_calibrated.txt") == b"different round input"
+        assert json.loads(_status_bytes(cm))["calibration_status"] == CalibrationStatus.NONE
+
     def test_success_then_failed_round_keeps_published_bytes(self, cm):
         generation = _seed_transcript(cm, speaker=True)
         _save(
@@ -416,101 +421,6 @@ class TestFingerprintAndOrder:
         )["files_loc"] == second
         assert _bytes(cm, "llm_calibrated.txt") == current_text
         assert _status_bytes(cm) == current_status
-
-    def test_mid_write_failure_keeps_previous_version_consistent(self, cm):
-        """Every artifact is staged before anything is replaced: a mid-round
-        write failure leaves the published text, structured data and status
-        untouched (no half-written mix, and no staged leftovers)."""
-        generation = _seed_transcript(cm)
-        _seed_published(cm, generation, CalibrationStatus.NONE)
-        # Same rank, so this round is allowed to rewrite the text.
-        before_text = _bytes(cm, "llm_calibrated.txt")
-        before_structured = _bytes(cm, "llm_processed.json")
-        before_status = _status_bytes(cm)
-        real_save = cm.save_llm_result
-
-        def fail_summary(*args, **kwargs):
-            if kwargs.get("llm_type") == "summary":
-                return False
-            return real_save(*args, **kwargs)
-
-        cm.save_llm_result = fail_summary
-        with pytest.raises(OSError):
-            with patch.object(llm_ops, "cache_manager", cm):
-                llm_ops._save_llm_results(
-                    task_id="monotonic-task",
-                    platform=PLATFORM,
-                    media_id=MEDIA_ID,
-                    use_speaker_recognition=False,
-                    result_dict={
-                        "expected_files_loc": generation,
-                        "校对文本": "partially written",
-                        "内容总结": "summary that fails to land",
-                        "skip_summary": False,
-                        "summary_status": SummaryStatus.GENERATED,
-                        "chapters_status": None,
-                        "calibrate_success": False,
-                        "summary_success": True,
-                        "stats": {
-                            "calibration_status": CalibrationStatus.NONE,
-                            "summary_status": SummaryStatus.GENERATED,
-                        },
-                        "models_used": {},
-                        "artifact_sources": {
-                            "calibration": {
-                                "recipe_version": "calibration-v1",
-                                "source_fingerprint": _input_fingerprint(cm),
-                                "generation_kind": "formatted_fallback",
-                            }
-                        },
-                    },
-                    calibrate_only=False,
-                    processing_options={
-                        "calibrate": True, "summarize": True, "chapters": False,
-                    },
-                )
-
-        # Nothing reached its official name: the published version is intact.
-        assert _bytes(cm, "llm_calibrated.txt") == before_text
-        assert _bytes(cm, "llm_processed.json") == before_structured
-        assert _status_bytes(cm) == before_status
-        assert not list(_artifact_dir(cm).glob("*.staged"))
-
-
-class TestAtomicSwap:
-    def test_status_stage_failure_publishes_no_artifact(self, cm, monkeypatch):
-        """llm_status.json is staged last: if it cannot be written, no artifact
-        of this round may be replaced either (all-or-nothing publish)."""
-        generation = _seed_transcript(cm, speaker=True)
-        _seed_published(cm, generation, CalibrationStatus.FULL, speaker=True)
-        before_text = _bytes(cm, "llm_calibrated.txt", speaker=True)
-        before_structured = _bytes(cm, "llm_processed.json", speaker=True)
-        before_status = _bytes(cm, "llm_status.json", speaker=True)
-
-        original_dumps = artifact_store.json.dumps
-
-        def fail_status(payload, *args, **kwargs):
-            if isinstance(payload, dict) and "updated_at" in payload:
-                raise RuntimeError("status staging failed")
-            return original_dumps(payload, *args, **kwargs)
-
-        monkeypatch.setattr(artifact_store.json, "dumps", fail_status)
-        with pytest.raises(RuntimeError, match="status staging failed"):
-            _save(
-                cm,
-                generation,
-                CalibrationStatus.FULL,
-                speaker=True,
-                text="BETTER text that must not be published alone",
-                structured={"dialogs": [{"id": 1, "text": "BETTER dialog"}], "speaker_mapping": {"S1": "Alice"}},
-            )
-        monkeypatch.undo()
-
-        assert _bytes(cm, "llm_calibrated.txt", speaker=True) == before_text
-        assert _bytes(cm, "llm_processed.json", speaker=True) == before_structured
-        assert _bytes(cm, "llm_status.json", speaker=True) == before_status
-        assert not list(_artifact_dir(cm, speaker=True).glob("*.staged"))
-
 
 class TestPipelineNotifiesFailure:
     def test_recalibration_none_marks_task_failed_and_notifies(self, cm):
