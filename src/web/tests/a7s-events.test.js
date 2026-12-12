@@ -130,40 +130,40 @@ describe('A7s business events', () => {
     ['rejected', false, false],
     ['missing', false, false],
     ]) {
-    dom = new JSDOM(`<!doctype html><button class="quick-copy-btn" data-path="/view/secret?raw=calibrated"><span class="quick-copy-action">copy</span></button><button class="share-summary-btn">share</button>`,
-      { url: 'https://vta.test/view/secret', runScripts: 'outside-only' });
-    const w = dom.window;
-    w.a7s = vi.fn();
-    w.document.execCommand = vi.fn(() => fallback);
-    if (clipboard !== 'missing') {
-      Object.defineProperty(w.navigator, 'clipboard', { value: { writeText: vi.fn(() => clipboard === 'success' ? Promise.resolve() : Promise.reject(new Error('denied'))) } });
-    }
-    const start = transcript.indexOf('<script>', transcript.indexOf('{% block extra_js %}')) + 8;
-    w.eval(transcript.slice(start, transcript.indexOf('</script>', start)));
-    const base = read('src/web/templates/base.html');
-    const marker = base.indexOf('<!-- 通用剪贴板复制脚本');
-    const baseStart = base.indexOf('<script>', marker) + 8;
-    w.eval(base.slice(baseStart, base.indexOf('</script>', baseStart)));
-    w.document.dispatchEvent(new w.Event('DOMContentLoaded'));
-    const share = w.document.querySelector('.share-summary-btn');
-    const shareDone = vi.fn();
-    share.addEventListener('click', () => w.copyTextToClipboard('private summary', shareDone));
-    w.document.querySelector('.quick-copy-btn').click();
-    share.click();
-    await Promise.resolve();
-    await Promise.resolve();
-    if (success) {
-      expect(w.a7s).toHaveBeenCalledWith('content_copied', { target: 'raw_url' });
-      expect(w.a7s).toHaveBeenCalledWith('summary_shared', { method: 'copy' });
-      expect(shareDone).toHaveBeenCalledOnce();
-    } else {
-      expect(w.a7s).not.toHaveBeenCalled();
-      expect(shareDone).not.toHaveBeenCalled();
-      expect(w.document.querySelector('.quick-copy-btn').classList.contains('copied')).toBe(false);
-    }
-    expect(w.document.execCommand).toHaveBeenCalledTimes(clipboard === 'success' ? 0 : 2);
-    expect(JSON.stringify(w.a7s.mock.calls)).not.toMatch(/secret|private/);
-    w.close();
+      dom = new JSDOM(`<!doctype html><button class="quick-copy-btn" data-path="/view/secret?raw=calibrated"><span class="quick-copy-action">copy</span></button><button class="share-summary-btn">share</button>`,
+        { url: 'https://vta.test/view/secret', runScripts: 'outside-only' });
+      const w = dom.window;
+      w.a7s = vi.fn();
+      w.document.execCommand = vi.fn(() => fallback);
+      if (clipboard !== 'missing') {
+        Object.defineProperty(w.navigator, 'clipboard', { value: { writeText: vi.fn(() => clipboard === 'success' ? Promise.resolve() : Promise.reject(new Error('denied'))) } });
+      }
+      const start = transcript.indexOf('<script>', transcript.indexOf('{% block extra_js %}')) + 8;
+      w.eval(transcript.slice(start, transcript.indexOf('</script>', start)));
+      const base = read('src/web/templates/base.html');
+      const marker = base.indexOf('<!-- 通用剪贴板复制脚本');
+      const baseStart = base.indexOf('<script>', marker) + 8;
+      w.eval(base.slice(baseStart, base.indexOf('</script>', baseStart)));
+      w.document.dispatchEvent(new w.Event('DOMContentLoaded'));
+      const share = w.document.querySelector('.share-summary-btn');
+      const shareDone = vi.fn();
+      share.addEventListener('click', () => w.copyTextToClipboard('private summary', shareDone));
+      w.document.querySelector('.quick-copy-btn').click();
+      share.click();
+      await Promise.resolve();
+      await Promise.resolve();
+      if (success) {
+        expect(w.a7s).toHaveBeenCalledWith('content_copied', { target: 'raw_url' });
+        expect(w.a7s).toHaveBeenCalledWith('summary_shared', { method: 'copy' });
+        expect(shareDone).toHaveBeenCalledOnce();
+      } else {
+        expect(w.a7s).not.toHaveBeenCalled();
+        expect(shareDone).not.toHaveBeenCalled();
+        expect(w.document.querySelector('.quick-copy-btn').classList.contains('copied')).toBe(false);
+      }
+      expect(w.document.execCommand).toHaveBeenCalledTimes(clipboard === 'success' ? 0 : 2);
+      expect(JSON.stringify(w.a7s.mock.calls)).not.toMatch(/secret|private/);
+      w.close();
     }
   });
 
