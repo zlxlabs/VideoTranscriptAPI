@@ -468,7 +468,9 @@ class TestRecalibrateChaptersSkipGate:
         if old_status is not None:
             llm_status["chapters_status"] = old_status
         mock_cm.get_cache.return_value = {
-            # no file_path -> _should_backfill_summary deterministically False
+            # no summary status in the snapshot -> the summary layer is
+            # judged "redo" (llm_status.artifact_layer_validity); the
+            # chapters gate below is independent of that decision
             "llm_status": llm_status,
             "llm_processed": {
                 "dialogs": [

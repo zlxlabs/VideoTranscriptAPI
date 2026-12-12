@@ -32,6 +32,7 @@ from src.video_transcript_api.utils.llm_status import (
     SummaryStatus,
 )
 from src.video_transcript_api.api.services import llm_ops
+from src.video_transcript_api.api.processing_options import normalize_processing_options
 
 
 @pytest.fixture
@@ -258,3 +259,174 @@ class TestResummarizeOnlyTouchesSummaryLayer:
         assert "notes_status" not in status
         assert "notes" not in status["artifact_provenance"]["layers"]
         assert status["chapters_status"] == ChaptersStatus.GENERATED
+
+
+def _recalibrate_task(generation):
+    """Mirrors the llm_task built by routes/tasks.py::recalibrate: calibrate_only
+    with the normalized default processing_options, transcript taken from the
+    cached transcript_data."""
+    return {
+        "task_id": None,
+        "expected_files_loc": generation,
+        "url": "https://example.com/v1",
+        "display_url": "https://example.com/v1",
+        "platform": "youtube",
+        "media_id": "vid1",
+        "video_title": "Demo",
+        "author": "Alice",
+        "description": "",
+        "transcript": "raw transcript text",
+        "use_speaker_recognition": False,
+        "transcription_data": None,
+        "is_generic": False,
+        "wechat_webhook": None,
+        "notification_webhooks": {},
+        "calibrate_only": True,
+        "processing_options": normalize_processing_options(None),
+    }
+
+
+def _seed_recalibrate_cache(cm, *, summary_text=None, summary_status=None):
+    """Seed a cache whose calibration layer is only the locally formatted
+    disabled placeholder (a prior calibrate=False run) plus an optional
+    summary layer with optional honest status."""
+    generation = cm.save_cache(
+        platform="youtube",
+        url="https://example.com/v1",
+        media_id="vid1",
+        use_speaker_recognition=False,
+        transcript_data="raw transcript text",
+        transcript_type="capswriter",
+        title="Demo",
+        author="Alice",
+    )["files_loc"]
+    cm.save_llm_result(
+        platform="youtube", media_id="vid1", use_speaker_recognition=False,
+        expected_files_loc=generation, llm_type="calibrated",
+        content="locally formatted placeholder text",
+    )
+    if summary_text is not None:
+        cm.save_llm_result(
+            platform="youtube", media_id="vid1", use_speaker_recognition=False,
+            expected_files_loc=generation, llm_type="summary",
+            content=summary_text,
+        )
+    if summary_status is not None:
+        cm.save_llm_status(
+            platform="youtube", media_id="vid1", use_speaker_recognition=False,
+            expected_files_loc=generation,
+            calibration_status=CalibrationStatus.DISABLED,
+            summary_status=summary_status,
+        )
+    return generation
+
+
+def _recording_coordinator(calls):
+    """Coordinator double that records the skip_summary flag it receives and
+    answers the way the real coordinator does: a skipped summary layer yields
+    no text and no status, otherwise a real generated summary."""
+    coordinator = MagicMock()
+
+    def _process(**kwargs):
+        calls.append(kwargs)
+        summary_text = None
+        summary_status = None
+        if not kwargs.get("skip_summary"):
+            summary_text = "a fresh summary from this round"
+            summary_status = SummaryStatus.GENERATED
+        return {
+            "calibrated_text": "REAL calibrated text from this round",
+            "summary_text": summary_text,
+            "stats": {
+                "calibration_status": CalibrationStatus.FULL,
+                "calibration_stats": {
+                    "total_segments": 1, "calibrated_segments": 1,
+                    "fallback_segments": 0, "low_quality_segments": 0,
+                },
+                "summary_status": summary_status,
+            },
+            "models_used": {},
+        }
+
+    coordinator.process.side_effect = _process
+    return coordinator
+
+
+def _run_recalibrate(cm, task, coordinator):
+    task_id = cm.create_task(
+        url="https://example.com/v1", platform="youtube", media_id="vid1",
+    )["task_id"]
+    cm.update_task_status(task_id, TaskStatus.CALIBRATING)
+    task["task_id"] = task_id
+    ctxs = _patches(cm, coordinator)
+    for ctx in ctxs:
+        ctx.start()
+    try:
+        llm_ops._handle_llm_task(task)
+    finally:
+        for ctx in ctxs:
+            ctx.stop()
+    return task_id
+
+
+class TestRecalibrateRespectsSummaryLayerState:
+    """#442: recalibrate decides the summary layer from the honest status of
+    the current media/variant, never from whether llm_summary.txt exists."""
+
+    def test_disabled_summary_without_file_is_not_reopened(self, cm):
+        generation = _seed_recalibrate_cache(
+            cm, summary_status=SummaryStatus.DISABLED
+        )
+        calls = []
+        _run_recalibrate(cm, _recalibrate_task(generation), _recording_coordinator(calls))
+
+        # The user switched the summary layer off: this round only calibrates.
+        assert calls[0]["skip_summary"] is True
+        cache_data = cm.get_cache("youtube", "vid1", use_speaker_recognition=False)
+        assert cache_data["llm_status"]["summary_status"] == SummaryStatus.DISABLED
+        assert cache_data["llm_status"]["calibration_status"] == CalibrationStatus.FULL
+        assert not os.path.exists(
+            os.path.join(cache_data["file_path"], "llm_summary.txt")
+        )
+
+        # Contrast in the same scenario: a summary that really was generated
+        # is left untouched by the next recalibrate round.
+        cm.save_llm_result(
+            platform="youtube", media_id="vid1", use_speaker_recognition=False,
+            expected_files_loc=generation, llm_type="summary",
+            content="EXISTING valid summary text",
+        )
+        cm.save_llm_status(
+            platform="youtube", media_id="vid1", use_speaker_recognition=False,
+            expected_files_loc=generation,
+            calibration_status=CalibrationStatus.FULL,
+            summary_status=SummaryStatus.GENERATED,
+        )
+        calls.clear()
+        _run_recalibrate(cm, _recalibrate_task(generation), _recording_coordinator(calls))
+
+        assert calls[0]["skip_summary"] is True
+        cache_data = cm.get_cache("youtube", "vid1", use_speaker_recognition=False)
+        assert cache_data["llm_summary"] == "EXISTING valid summary text"
+        assert cache_data["llm_status"]["summary_status"] == SummaryStatus.GENERATED
+
+    def test_legacy_summary_file_without_status_is_redone_once(self, cm):
+        generation = _seed_recalibrate_cache(
+            cm, summary_text="STALE legacy summary text"
+        )
+        calls = []
+        _run_recalibrate(cm, _recalibrate_task(generation), _recording_coordinator(calls))
+
+        # A legacy cache has no llm_status.json, so the summary layer carries
+        # no trusted terminal state at all -- the leftover file alone no
+        # longer counts as finished, the round backfills it exactly once and
+        # the honest status gets written.
+        assert calls[0]["skip_summary"] is False
+        cache_data = cm.get_cache("youtube", "vid1", use_speaker_recognition=False)
+        assert cache_data["llm_summary"] == "a fresh summary from this round"
+        assert cache_data["llm_status"]["summary_status"] == SummaryStatus.GENERATED
+
+        # Once the state exists the same request leaves the summary alone.
+        calls.clear()
+        _run_recalibrate(cm, _recalibrate_task(generation), _recording_coordinator(calls))
+        assert calls[0]["skip_summary"] is True

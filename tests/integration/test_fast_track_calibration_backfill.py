@@ -48,8 +48,13 @@ from src.video_transcript_api.api.services.fast_track import (
     is_fast_track_eligible,
     mark_pending_calibration_status,
 )
+from src.video_transcript_api.api.processing_options import normalize_processing_options
 from src.video_transcript_api.cache.cache_manager import CacheManager
 from src.video_transcript_api.llm.coordinator import LLMCoordinator
+from src.video_transcript_api.utils.llm_status import (
+    LayerValidity,
+    artifact_layer_validity,
+)
 from src.video_transcript_api.utils.task_status import TaskStatus
 
 PLATFORM = "youtube"
@@ -700,3 +705,71 @@ class TestSwitchOffMatchesTrunk:
         assert llm_queue.qsize() == 0
         assert llm_queue.unfinished_tasks == 0
         assert len(router.calls) == 1
+
+
+class TestExplicitCalibrationRepairsLostPendingPlaceholder:
+    """#417: every way the background calibration can be lost (enqueue
+    rejected, backfill crashed, queue died with the process) leaves the same
+    persisted shape -- calibration_status=pending with nobody left to finish
+    it. An explicit calibration request must really calibrate, and the
+    already-finished fast-track task must keep its single notification.
+    """
+
+    def test_repair_round_calibrates_and_keeps_original_notification(
+        self, cm, tmp_path
+    ):
+        _seed_multi_speaker_cache(cm)
+        task_id = _create_running_task(cm)
+        coordinator = _make_coordinator(tmp_path, cm)
+        _CURRENT_COORDINATOR["value"] = coordinator
+        seen = []
+        _install_llm_double(coordinator, seen)
+        router = NotificationSpy()
+        # Full queue: the fast-track round cannot hand the calibration to the
+        # background queue, so the pending placeholder is all that is left.
+        llm_queue = PrioritizedLLMQueue(maxsize=1)
+        llm_queue.put_nowait({"task_id": "occupant"})
+
+        snapshot = cm.get_cache(
+            PLATFORM, MEDIA_ID,
+            use_speaker_recognition=True, exact_variant=True,
+        )
+        main_task = _make_multi_speaker_task(task_id, snapshot["files_loc"])
+        _run_phase(cm, llm_queue, main_task, router=router,
+                   config_llm={"async_calibration_backfill": True},
+                   already_queued=True)
+
+        assert cm.get_task_by_id(task_id)["status"] == "success"
+        assert len(router.calls) == 1
+        assert "calibrate_chunk" not in seen
+        assert _read_llm_status(cm)["calibration_status"] == "pending"
+
+        # Free the queue slot and run the explicit calibration round for the
+        # same media/variant (recalibrate shape: calibrate_only + defaults).
+        llm_queue.get_nowait()
+        repair_id = _create_running_task(cm)
+        repair_task = _make_multi_speaker_task(repair_id, snapshot["files_loc"])
+        repair_task["calibrate_only"] = True
+        repair_task["processing_options"] = normalize_processing_options(None)
+        _run_phase(cm, llm_queue, repair_task, router=router,
+                   config_llm={"async_calibration_backfill": True})
+
+        # The calibration really ran this time and published a trusted result.
+        assert "calibrate_chunk" in seen
+        assert _read_llm_status(cm)["calibration_status"] == "full"
+        repaired_cache = cm.get_cache(
+            PLATFORM, MEDIA_ID,
+            use_speaker_recognition=True, exact_variant=True,
+        )
+        assert artifact_layer_validity(
+            repaired_cache,
+            layer="calibration",
+            artifact_present="llm_calibrated" in repaired_cache,
+        ) is LayerValidity.SATISFIED
+
+        # One notification per task, and the finished fast-track task is left
+        # alone: no repeated terminal notification, no unsent duplicate.
+        assert len(router.calls) == 2
+        assert cm.get_task_by_id(task_id)["status"] == "success"
+        assert cm.list_unattempted_terminal_notifications(limit=20) == []
+        assert llm_queue.unfinished_tasks == 0
