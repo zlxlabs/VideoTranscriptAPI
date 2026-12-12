@@ -4,15 +4,13 @@
 负责：
 1. 从配置的URL列表下载敏感词库
 2. 合并所有词库并去重
-3. 仅在全部来源成功后原子发布快照（内存与磁盘同时换）
-4. 部分来源失败或写盘失败时保留上一份完整快照
+3. 保存到本地缓存
+4. 下载失败时使用本地缓存
 """
 
 import os
-import tempfile
-
 import requests
-from typing import Optional, Set
+from typing import Set, List
 from ..utils.logging import setup_logger
 
 logger = setup_logger("sensitive_words_manager")
@@ -36,35 +34,34 @@ class SensitiveWordsManager:
         os.makedirs(os.path.dirname(self.cache_file), exist_ok=True)
 
     def load_words(self) -> Set[str]:
-        """加载敏感词库（服务启动时调用）。
-
-        全部必需来源都成功时才发布新快照：先原子写入缓存，成功后再替换内存。
-        任一来源失败或写盘失败时保留上一份完整快照，并记录
-        wordlist-refresh-incomplete。
-
-        合法空词表：每个来源都成功且合并结果为空。这是一次完整发布，
-        会用空快照替换上一份；因没有任何词可执行，风控不会报告为已启用。
-        没有配置 URL 时不发布新快照，只读取已有缓存。
+        """
+        加载敏感词库（服务启动时调用）
 
         Returns:
-            当前生效的敏感词集合。不完整刷新且没有上一份快照时为空集。
+            敏感词集合
         """
         logger.info("Starting to load sensitive words from URLs...")
 
-        if not self.urls:
-            self._retain_previous_snapshot(refresh_failed=False)
-            return self.sensitive_words
+        # 尝试从URL下载
+        words_from_urls = self._download_from_urls()
 
-        refreshed = self._download_from_urls()
-        if refreshed is None or not self._save_to_cache(refreshed):
-            self._retain_previous_snapshot(refresh_failed=True)
-            return self.sensitive_words
+        if words_from_urls:
+            # 下载成功，保存到缓存
+            self.sensitive_words = words_from_urls
+            self._save_to_cache(self.sensitive_words)
+            logger.info(f"Successfully loaded {len(self.sensitive_words)} sensitive words from URLs")
+        else:
+            # 下载失败，尝试从缓存加载
+            logger.warning("Failed to download from URLs, trying to load from cache...")
+            cache_words = self._load_from_cache()
 
-        self.sensitive_words = refreshed
-        logger.info(
-            "Published complete sensitive word snapshot "
-            f"count={len(self.sensitive_words)} path={self.cache_file}"
-        )
+            if cache_words:
+                self.sensitive_words = cache_words
+                logger.info(f"Successfully loaded {len(self.sensitive_words)} sensitive words from cache")
+            else:
+                logger.error("No sensitive words loaded! Risk control will be disabled.")
+                self.sensitive_words = set()
+
         return self.sensitive_words
 
     def get_words(self) -> Set[str]:
@@ -76,35 +73,42 @@ class SensitiveWordsManager:
         """
         return self.sensitive_words
 
-    def _download_from_urls(self) -> Optional[Set[str]]:
-        """从全部 URL 下载敏感词。
+    def _download_from_urls(self) -> Set[str]:
+        """
+        从URL列表下载敏感词库
 
         Returns:
-            全部来源都成功时返回合并后的词集（可以为空）。
-            任一来源失败时返回 None，不交出残缺词表。
+            合并后的敏感词集合，失败返回空集合
         """
-        all_words: Set[str] = set()
+        all_words = set()
+        success_count = 0
 
         for url in self.urls:
             try:
                 logger.info(f"Downloading sensitive words from: {url}")
                 response = requests.get(url, timeout=30)
                 response.raise_for_status()
-            except requests.exceptions.RequestException as exc:
-                logger.warning(
-                    "wordlist-refresh-incomplete source fetch failed "
-                    f"url={url} error={exc}"
-                )
-                return None
 
-            words = self._parse_words(response.text)
-            all_words.update(words)
-            logger.info(f"Successfully downloaded {len(words)} words from {url}")
+                # 解析文本内容，每行一个敏感词
+                content = response.text
+                words = self._parse_words(content)
 
-        logger.info(
-            "Fetched complete sensitive word snapshot "
-            f"sources={len(self.urls)} words={len(all_words)}"
-        )
+                all_words.update(words)
+                success_count += 1
+                logger.info(f"Successfully downloaded {len(words)} words from {url}")
+
+            except requests.exceptions.Timeout:
+                logger.error(f"Timeout while downloading from {url}")
+            except requests.exceptions.RequestException as e:
+                logger.error(f"Failed to download from {url}: {e}")
+            except Exception as e:
+                logger.exception(f"Unexpected error while downloading from {url}: {e}")
+
+        if success_count == 0:
+            logger.error("Failed to download from all URLs")
+            return set()
+
+        logger.info(f"Successfully downloaded from {success_count}/{len(self.urls)} URLs, total {len(all_words)} unique words")
         return all_words
 
     def _parse_words(self, content: str) -> Set[str]:
@@ -128,82 +132,26 @@ class SensitiveWordsManager:
         return words
 
     def _save_to_cache(self, words: Set[str]) -> bool:
-        """把完整词表原子写入缓存。
-
-        先写同目录临时文件，写完后用 os.replace 替换正式文件。
-        写入或替换失败时删掉临时文件，正式文件保持不变。
+        """
+        保存敏感词库到本地缓存
 
         Args:
             words: 敏感词集合
 
         Returns:
-            是否已经替换正式缓存文件
+            是否成功
         """
-        directory = os.path.dirname(self.cache_file) or "."
-        temporary_path = None
         try:
-            os.makedirs(directory, exist_ok=True)
-            descriptor, temporary_path = tempfile.mkstemp(
-                prefix=".wordlist-",
-                suffix=".tmp",
-                dir=directory,
-            )
-            with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-                for word in sorted(words):
-                    handle.write(word + "\n")
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(temporary_path, self.cache_file)
-            temporary_path = None
-        except OSError as exc:
-            logger.warning(
-                "wordlist-refresh-incomplete cache save failed "
-                f"path={self.cache_file} error={exc}"
-            )
-            if temporary_path is not None and os.path.exists(temporary_path):
-                os.unlink(temporary_path)
+            with open(self.cache_file, 'w', encoding='utf-8') as f:
+                for word in sorted(words):  # 排序后保存，便于查看
+                    f.write(word + '\n')
+
+            logger.info(f"Successfully saved {len(words)} words to cache: {self.cache_file}")
+            return True
+
+        except Exception as e:
+            logger.exception(f"Failed to save cache to {self.cache_file}: {e}")
             return False
-
-        logger.info(
-            f"Successfully saved {len(words)} words to cache: {self.cache_file}"
-        )
-        return True
-
-    def _retain_previous_snapshot(self, refresh_failed: bool) -> None:
-        """刷新未发布时保留已经生效的完整快照。"""
-        if self.sensitive_words:
-            if refresh_failed:
-                logger.warning(
-                    "wordlist-refresh-incomplete retained previous snapshot "
-                    f"count={len(self.sensitive_words)} path={self.cache_file}"
-                )
-            return
-
-        cached = self._load_from_cache()
-        if cached:
-            self.sensitive_words = cached
-            if refresh_failed:
-                logger.warning(
-                    "wordlist-refresh-incomplete retained cache snapshot "
-                    f"count={len(cached)} path={self.cache_file}"
-                )
-            else:
-                logger.info(
-                    "Loaded sensitive words from cache "
-                    f"count={len(cached)} path={self.cache_file}"
-                )
-            return
-
-        self.sensitive_words = set()
-        if refresh_failed:
-            logger.warning(
-                "wordlist-refresh-incomplete no complete snapshot "
-                f"path={self.cache_file}"
-            )
-            return
-        logger.warning(
-            f"No sensitive word snapshot available path={self.cache_file}"
-        )
 
     def _load_from_cache(self) -> Set[str]:
         """
