@@ -131,11 +131,31 @@ def test_illegal_youtube_id_never_becomes_a_filename(tmp_path):
         ("https://www.youtube.com/live/dQw4w9WgXcQ", "dQw4w9WgXcQ"),
         ("https://youtu.be/dQw4w9WgXcQ", "dQw4w9WgXcQ"),
         ("https://www.youtube.com/embed/dQw4w9WgXcQ", "dQw4w9WgXcQ"),
+        # A single empty trailing path segment carries no identity of its own.
+        ("https://youtu.be/dQw4w9WgXcQ/", "dQw4w9WgXcQ"),
+        ("https://www.youtube.com/shorts/dQw4w9WgXcQ/", "dQw4w9WgXcQ"),
     ],
 )
 def test_legal_youtube_ids_still_extract(url, expected):
     """Legal watch/shorts/live/youtu.be/embed ids keep extracting."""
     assert YoutubeDownloader().extract_video_id(url) == expected
+
+
+@pytest.mark.parametrize("url", [
+    "https://youtu.be/dQw4w9WgXcQ/extra",
+    "https://youtu.be/dQw4w9WgXcQ/../../x",
+    "https://youtu.be/dQw4w9WgXcQextra",
+    "https://www.youtube.com/shorts/dQw4w9WgXcQ/extra",
+    "https://www.youtube.com/shorts/dQw4w9WgXcQ/../../x",
+    "https://www.youtube.com/live/dQw4w9WgXcQ/extra/",
+    "https://www.youtube.com/embed/dQw4w9WgXcQ/x",
+    "https://www.youtube.com/watchfoo?v=dQw4w9WgXcQ",
+])
+def test_youtube_path_suffix_is_rejected_not_truncated(url):
+    """A path suffix after the id is refused, never laundered into a legal id."""
+    downloader = YoutubeDownloader()
+    with pytest.raises(ValueError):
+        downloader.extract_video_id(url)
 
 
 @pytest.mark.parametrize("url", [

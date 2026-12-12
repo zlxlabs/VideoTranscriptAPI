@@ -23,6 +23,19 @@ logger = setup_logger("youtube_downloader")
 
 # YouTube 视频 ID 只接受 11 位字母、数字、下划线、连字符，全匹配。
 _YOUTUBE_VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
+
+
+def _single_path_segment(remainder: str):
+    """URL 路径里 ID 的严格取值：只允许一个空的尾部段（结尾斜杠）。
+
+    ID 之后跟任何其它路径段或字符都必须原样返回给全匹配判非法，绝不在这里
+    截断成一个合法 ID——否则 ``/shorts/<id>/../../x`` 会被清洗成 ``<id>``，
+    受理的目标地址与提取出的 ID 就不一致了。
+    """
+    if remainder.endswith("/"):
+        remainder = remainder[:-1]
+    return remainder or None
+
 # 创建调试目录
 DEBUG_DIR = create_debug_dir()
 
@@ -227,16 +240,16 @@ class YoutubeDownloader(BaseDownloader):
         candidate = None
         if _host_matches_suffix(host, "youtube.com"):
             path = parsed.path or ""
-            if path.startswith("/watch"):
+            if path.rstrip("/") == "/watch":
                 values = parse_qs(parsed.query).get("v") or []
                 candidate = values[0] if values else None
             else:
                 for prefix in ("/shorts/", "/live/", "/embed/"):
                     if path.startswith(prefix):
-                        candidate = path[len(prefix):].split("/", 1)[0]
+                        candidate = _single_path_segment(path[len(prefix):])
                         break
         elif _host_matches_suffix(host, "youtu.be"):
-            candidate = (parsed.path or "").lstrip("/").split("/", 1)[0]
+            candidate = _single_path_segment((parsed.path or "").lstrip("/"))
 
         if candidate and _YOUTUBE_VIDEO_ID_RE.fullmatch(candidate):
             return candidate

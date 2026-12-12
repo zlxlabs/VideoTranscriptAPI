@@ -304,16 +304,20 @@ class TestConditionalDownloadHeaders:
 
         captured_headers = []
 
-        def fake_get(url, headers=None, stream=True, timeout=60):
-            captured_headers.append((url, headers))
+        def fake_request(method, url, **kwargs):
+            captured_headers.append((url, kwargs.get("headers")))
             mock_resp = Mock()
             mock_resp.raise_for_status.return_value = None
             mock_resp.headers = {"Content-Length": str(len(b"fake_mp4_bytes"))}
             mock_resp.iter_content.return_value = [b"fake_mp4_bytes"]
             return mock_resp
 
-        import requests
-        monkeypatch.setattr(requests, "get", fake_get)
+        # The download path sends every request through the managed outbound
+        # entry, so the stub sits there; real sockets stay closed.
+        monkeypatch.setattr(
+            "video_transcript_api.utils.outbound_request_policy.managed_request",
+            fake_request,
+        )
         out = dl.download_file(di.download_url, di.filename)
         assert out is not None
         assert len(captured_headers) == 1
@@ -331,9 +335,9 @@ class TestConditionalDownloadHeaders:
         captured_headers = []
         attempt = {"count": 0}
 
-        def fake_get(url, headers=None, stream=True, timeout=60):
+        def fake_request(method, url, **kwargs):
             attempt["count"] += 1
-            captured_headers.append((url, headers))
+            captured_headers.append((url, kwargs.get("headers")))
             if "stale" in url:
                 import requests
                 raise requests.exceptions.HTTPError("403 Forbidden")
@@ -343,8 +347,10 @@ class TestConditionalDownloadHeaders:
             mock_resp.iter_content.return_value = [b"fake_mp4_bytes"]
             return mock_resp
 
-        import requests
-        monkeypatch.setattr(requests, "get", fake_get)
+        monkeypatch.setattr(
+            "video_transcript_api.utils.outbound_request_policy.managed_request",
+            fake_request,
+        )
         out = dl.download_file(di.download_url, di.filename, max_retries=1)
         assert out is not None
         assert len(captured_headers) >= 2
