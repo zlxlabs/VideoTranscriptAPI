@@ -364,6 +364,31 @@ class ViewTokenResolver:
             "llm_config": upload.get("root_llm_config"),
         }
 
+    def _issued_request_url(self, view_token: str) -> str:
+        """Return the request address recorded when this token was issued.
+
+        ``create_task`` writes this row in the same transaction that issues a
+        new view_token, and dedup reuse of an existing token never rewrites
+        it. Later submissions for the same media only add rows to
+        ``task_status``, so the share source is read from the issuance record
+        instead of being inferred from whichever task row happens to be the
+        oldest survivor. Retention cleanup deletes expired task rows only, so
+        losing the issuing row cannot move the source onto a sibling.
+
+        A token without a record yields an empty address; a sibling address
+        is not a fallback.
+        """
+        with self._cache_manager._get_cursor() as cursor:
+            cursor.execute(
+                "SELECT issued_url FROM view_token_issued_source "
+                "WHERE view_token = ?",
+                (view_token,),
+            )
+            row = cursor.fetchone()
+        if row is None:
+            return ""
+        return row["issued_url"] or ""
+
     def get_view_data_by_token(self, view_token: str) -> Optional[Dict[str, Any]]:
         """Return the view-page data associated with a view token."""
         if not view_token:
@@ -377,7 +402,15 @@ class ViewTokenResolver:
             if not task_info:
                 return None
 
-            display_url = task_info.get("url") or task_info.get("download_url") or ""
+            # Upload tokens are not stored on task_status.view_token; the
+            # root row resolved above is already that upload's own address.
+            # Link tokens are shared with later dedup rows, so no task row is
+            # authoritative for the source: it comes from the issuance record
+            # written when the token was first handed out.
+            if view_token.startswith("upload_"):
+                display_url = task_info.get("url") or ""
+            else:
+                display_url = self._issued_request_url(view_token)
 
             if task_info["status"] in ["queued", "processing", "calibrating"]:
                 # 终态任务不展示残留 progress（阶段是从属元数据）；非终态
