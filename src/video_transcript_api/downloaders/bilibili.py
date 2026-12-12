@@ -14,10 +14,6 @@ import requests
 from .base import BaseDownloader, get_temp_manager
 from .models import VideoMetadata, DownloadInfo
 from ..utils.logging import setup_logger
-from ..utils.outbound_request_policy import (
-    DownloadSizeLimitExceeded,
-    check_written_bytes,
-)
 from ..utils import create_debug_dir
 
 logger = setup_logger("bilibili_downloader")
@@ -355,16 +351,6 @@ class BilibiliDownloader(BaseDownloader):
                         previous_files = current_files
                         activity[0] = now
 
-                    # 子进程的真实写入边界：BBDown 落盘文件按同一字节上限判定
-                    try:
-                        for size, _mtime in current_files.values():
-                            check_written_bytes(
-                                "bbdown", size, self.max_download_bytes
-                            )
-                    except DownloadSizeLimitExceeded:
-                        stage = "size_limit_exceeded"
-                        break
-
                     has_download_progress = any(size > 0 for size, _ in current_files.values())
                     idle_limit = (
                         _BBDOWN_DOWNLOAD_IDLE_SECONDS if has_download_progress
@@ -384,12 +370,7 @@ class BilibiliDownloader(BaseDownloader):
                     time.sleep(min(_BBDOWN_POLL_SECONDS, deadline - now))
 
                 returncode = process.poll()
-                if stage in {
-                    "preflight_stalled",
-                    "download_stalled",
-                    "total_budget_exhausted",
-                    "size_limit_exceeded",
-                }:
+                if stage in {"preflight_stalled", "download_stalled", "total_budget_exhausted"}:
                     pass
                 elif returncode != 0:
                     stage = f"process_exit_{returncode}"
@@ -399,29 +380,20 @@ class BilibiliDownloader(BaseDownloader):
                         stage = "media_missing"
                     else:
                         latest_file = max(media_files, key=os.path.getmtime)
-                        final_size = os.path.getsize(latest_file)
-                        try:
-                            # 进程退出后的最终发布可能晚于监视快照，成功前再查一次。
-                            check_written_bytes(
-                                "bbdown", final_size, self.max_download_bytes
-                            )
-                        except DownloadSizeLimitExceeded:
-                            stage = "size_limit_exceeded"
+                        if os.path.getsize(latest_file) <= 0:
+                            stage = "media_empty"
+                        elif not self._validate_media_file(latest_file):
+                            stage = "media_invalid"
                         else:
-                            if final_size <= 0:
-                                stage = "media_empty"
-                            elif not self._validate_media_file(latest_file):
-                                stage = "media_invalid"
-                            else:
-                                result = self._build_bbdown_result(latest_file, video_id)
-                                attempt_succeeded = True
-                                shutil.rmtree(temp_dir, ignore_errors=True)
-                                self._untrack_bbdown_temp_dir(temp_dir)
-                                logger.info(
-                                    f"成功使用BBDown下载Bilibili视频: ID={bv_id}, "
-                                    f"标题={result['video_title']}"
-                                )
-                                return result
+                            result = self._build_bbdown_result(latest_file, video_id)
+                            attempt_succeeded = True
+                            shutil.rmtree(temp_dir, ignore_errors=True)
+                            self._untrack_bbdown_temp_dir(temp_dir)
+                            logger.info(
+                                f"成功使用BBDown下载Bilibili视频: ID={bv_id}, "
+                                f"标题={result['video_title']}"
+                            )
+                            return result
             except Exception as exc:
                 stage = f"launch_or_monitor_error:{type(exc).__name__}"
                 output_tail.append(str(exc)[-_BBDOWN_OUTPUT_TAIL_LINE_CHARS:])
@@ -435,9 +407,6 @@ class BilibiliDownloader(BaseDownloader):
                 shutil.rmtree(temp_dir, ignore_errors=True)
                 self._untrack_bbdown_temp_dir(temp_dir)
 
-            if stage == "size_limit_exceeded":
-                # 体积上限是永久性终止条件：再下几次只会重复超限
-                break
             if attempt < _BBDOWN_MAX_ATTEMPTS and deadline - time.monotonic() > 0:
                 time.sleep(min(_BBDOWN_RETRY_BACKOFF_SECONDS, deadline - time.monotonic()))
 
