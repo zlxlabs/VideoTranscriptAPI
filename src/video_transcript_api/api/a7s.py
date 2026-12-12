@@ -309,11 +309,23 @@ def register_a7s(app: FastAPI) -> None:
                 declared_length = 0
             if declared_length > A7S_EVENT_MAX_BODY_BYTES:
                 return Response(status_code=413)
-            body = bytearray()
-            async for chunk in request.stream():
-                if len(body) + len(chunk) > A7S_EVENT_MAX_BODY_BYTES:
-                    return Response(status_code=413)
-                body.extend(chunk)
+            async def _read_event_body() -> bytes | None:
+                body = bytearray()
+                async for chunk in request.stream():
+                    if len(body) + len(chunk) > A7S_EVENT_MAX_BODY_BYTES:
+                        return None
+                    body.extend(chunk)
+                return bytes(body)
+
+            try:
+                body = await asyncio.wait_for(
+                    _read_event_body(), timeout=A7S_PROXY_TIMEOUT_SECONDS
+                )
+            except asyncio.TimeoutError:
+                _resolve_logger(request).warning("A7S-EVENT-BODY-TIMEOUT")
+                return Response(status_code=408)
+            if body is None:
+                return Response(status_code=413)
             forward_headers: dict[str, str] = {"Accept-Encoding": "identity"}
             user_agent = request.headers.get("user-agent")
             if user_agent:
@@ -332,7 +344,7 @@ def register_a7s(app: FastAPI) -> None:
             async def forward_event() -> tuple[int, str | None, bytes | None]:
                 async with httpx.AsyncClient(timeout=A7S_PROXY_TIMEOUT_SECONDS) as client:
                     async with client.stream(
-                        "POST", A7S_EVENT_URL, content=bytes(body), headers=forward_headers
+                        "POST", A7S_EVENT_URL, content=body, headers=forward_headers
                     ) as upstream:
                         response_body = await _read_bounded_response(
                             upstream, A7S_EVENT_MAX_RESPONSE_BYTES

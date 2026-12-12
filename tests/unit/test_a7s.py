@@ -708,6 +708,39 @@ class TestA7sProxyRoutes:
 
         asyncio.run(scenario())
 
+    def test_event_body_timeout_releases_slot(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("A7S_SITE_KEY", "s_test_site")
+        monkeypatch.setattr(a7s, "A7S_EVENT_MAX_CONCURRENCY", 1)
+        monkeypatch.setattr(a7s, "A7S_PROXY_TIMEOUT_SECONDS", 0.05)
+        calls = []
+        _patch_upstream_transport(
+            monkeypatch,
+            lambda req: (calls.append(req), httpx.Response(202, stream=httpx.ByteStream(b"")))[1],
+        )
+        config = _minimal_config(tmp_path)
+        app = create_app(config_loader=lambda: config, start_background=False)
+
+        async def scenario():
+            async def slow_body():
+                yield b"partial"
+                await asyncio.Event().wait()
+
+            async with app.router.lifespan_context(app):
+                with _capture_warning_logs() as logs:
+                    async with httpx.AsyncClient(
+                        transport=httpx.ASGITransport(app=app), base_url="http://test"
+                    ) as client:
+                        response = await asyncio.wait_for(
+                            client.post("/api/event", content=slow_body()), timeout=1
+                        )
+                        assert response.status_code == 408
+                        assert calls == []
+                        assert any("A7S-EVENT-BODY-TIMEOUT" in line for line in logs)
+                        assert (await client.post("/api/event", content=b"{}")).status_code == 202
+                        assert len(calls) == 1
+
+        asyncio.run(scenario())
+
     def test_event_limit_applies_before_body_and_releases_after_413(self, tmp_path, monkeypatch):
         monkeypatch.setenv("A7S_SITE_KEY", "s_test_site")
         monkeypatch.setattr(a7s, "A7S_EVENT_MAX_CONCURRENCY", 2)
