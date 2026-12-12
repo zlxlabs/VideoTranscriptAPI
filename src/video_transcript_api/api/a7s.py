@@ -22,6 +22,8 @@ A7S_PROXY_TIMEOUT_SECONDS = 5.0
 A7S_SCRIPT_CACHE_TTL_SECONDS = 3600.0
 A7S_SCRIPT_FAILURE_COOLDOWN_SECONDS = 30.0
 A7S_EVENT_MAX_BODY_BYTES = 64 * 1024
+A7S_SCRIPT_MAX_BODY_BYTES = 256 * 1024
+A7S_EVENT_MAX_RESPONSE_BYTES = 64 * 1024
 A7S_EVENT_MAX_CONCURRENCY = 32
 A7S_MAX_INFLIGHT_COLLECT_TASKS = 64
 A7S_SCRIPT_DEGRADED_BODY = "/* a7s unavailable */\n"
@@ -153,24 +155,43 @@ def _resolve_logger(request: Request | None = None) -> Any:
     return get_logger()
 
 
+async def _read_bounded_response(response: httpx.Response, max_bytes: int) -> bytes | None:
+    try:
+        content_length = int(response.headers.get("content-length", ""))
+    except ValueError:
+        content_length = 0
+    if content_length > max_bytes:
+        return None
+    body = bytearray()
+    async for chunk in response.aiter_bytes():
+        if len(body) + len(chunk) > max_bytes:
+            return None
+        body.extend(chunk)
+    return bytes(body)
+
+
 async def _send_collect_event(
     secret_key: str,
     payload: dict[str, Any],
     req_logger: Any,
 ) -> None:
-    try:
+    async def send() -> int:
         async with httpx.AsyncClient(timeout=A7S_PROXY_TIMEOUT_SECONDS) as client:
-            upstream = await client.post(
-                A7S_COLLECT_URL,
+            async with client.stream(
+                "POST", A7S_COLLECT_URL,
                 json=payload,
                 headers={
                     "Authorization": f"Bearer {secret_key}",
                     "Content-Type": "application/json",
                 },
-            )
-        if upstream.status_code >= 400:
+            ) as upstream:
+                return upstream.status_code
+
+    try:
+        status_code = await asyncio.wait_for(send(), timeout=A7S_PROXY_TIMEOUT_SECONDS)
+        if not 200 <= status_code < 300:
             req_logger.warning(
-                f"A7S-COLLECT-FAILED: upstream status={upstream.status_code}"
+                f"A7S-COLLECT-FAILED: upstream status={status_code}"
             )
     except Exception as exc:
         req_logger.warning(f"A7S-COLLECT-FAILED: {type(exc).__name__}")
@@ -224,19 +245,26 @@ def register_a7s(app: FastAPI) -> None:
                     headers={"Cache-Control": "no-store"},
                 )
 
-            try:
+            async def fetch_script() -> tuple[int, bytes | None]:
                 async with httpx.AsyncClient(
                     timeout=A7S_PROXY_TIMEOUT_SECONDS,
                     follow_redirects=True,
                 ) as client:
-                    upstream = await client.get(A7S_SCRIPT_URL)
-                if upstream.status_code == 200 and upstream.content:
-                    script_cache["body"] = upstream.content
+                    async with client.stream("GET", A7S_SCRIPT_URL) as upstream:
+                        body = await _read_bounded_response(upstream, A7S_SCRIPT_MAX_BODY_BYTES)
+                        return upstream.status_code, body
+
+            try:
+                status_code, upstream_body = await asyncio.wait_for(
+                    fetch_script(), timeout=A7S_PROXY_TIMEOUT_SECONDS
+                )
+                if status_code == 200 and upstream_body:
+                    script_cache["body"] = upstream_body
                     script_cache["expires_at"] = (
                         time.monotonic() + A7S_SCRIPT_CACHE_TTL_SECONDS
                     )
                     return Response(
-                        content=upstream.content,
+                        content=upstream_body,
                         status_code=200,
                         media_type="application/javascript",
                         headers={
@@ -245,7 +273,7 @@ def register_a7s(app: FastAPI) -> None:
                     )
                 req_logger.warning(
                     "A7S-SCRIPT-PROXY-DEGRADED: upstream status="
-                    f"{upstream.status_code} length={len(upstream.content)}"
+                    f"{status_code} length={len(upstream_body) if upstream_body is not None else 'over-limit'}"
                 )
             except Exception as exc:
                 req_logger.warning(
@@ -296,13 +324,21 @@ def register_a7s(app: FastAPI) -> None:
             _resolve_logger(request).warning("A7S-EVENT-PROXY-DROPPED")
             return Response(status_code=204)
         event_inflight += 1
-        try:
+
+        async def forward_event() -> tuple[int, str | None, bytes | None]:
             async with httpx.AsyncClient(timeout=A7S_PROXY_TIMEOUT_SECONDS) as client:
-                upstream = await client.post(
-                    A7S_EVENT_URL,
-                    content=bytes(body),
-                    headers=forward_headers,
-                )
+                async with client.stream(
+                    "POST", A7S_EVENT_URL, content=bytes(body), headers=forward_headers
+                ) as upstream:
+                    response_body = await _read_bounded_response(
+                        upstream, A7S_EVENT_MAX_RESPONSE_BYTES
+                    )
+                    return upstream.status_code, upstream.headers.get("content-type"), response_body
+
+        try:
+            status_code, media_type, response_body = await asyncio.wait_for(
+                forward_event(), timeout=A7S_PROXY_TIMEOUT_SECONDS
+            )
         except Exception as exc:
             _resolve_logger(request).warning(
                 f"A7S-EVENT-PROXY-FAILED: {type(exc).__name__}"
@@ -311,12 +347,15 @@ def register_a7s(app: FastAPI) -> None:
         finally:
             event_inflight -= 1
 
-        if upstream.status_code == 204:
+        if response_body is None:
+            _resolve_logger(request).warning("A7S-EVENT-PROXY-FAILED: response too large")
+            return Response(status_code=204)
+        if status_code == 204:
             return Response(status_code=204)
         return Response(
-            content=upstream.content,
-            status_code=upstream.status_code,
-            media_type=upstream.headers.get("content-type"),
+            content=response_body,
+            status_code=status_code,
+            media_type=media_type,
         )
 
     @app.middleware("http")

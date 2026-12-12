@@ -322,6 +322,80 @@ class TestA7sHelpers:
 
 
 class TestA7sProxyRoutes:
+    @pytest.mark.parametrize("route,limit,marker", [
+        ("/js/a7s.js", 256 * 1024, "A7S-SCRIPT-PROXY-DEGRADED"),
+        ("/api/event", 64 * 1024, "A7S-EVENT-PROXY-FAILED"),
+    ])
+    @pytest.mark.parametrize("declared_length", [True, False])
+    def test_proxy_rejects_oversized_upstream_response(
+        self, app_client, monkeypatch, warning_logs, route, limit, marker, declared_length
+    ):
+        _app, client = app_client
+        consumed = []
+        closed = []
+
+        class Stream(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                for chunk in (b"x" * limit, b"y", b"unread"):
+                    consumed.append(len(chunk))
+                    yield chunk
+
+            async def aclose(self):
+                closed.append(True)
+
+        def handler(request):
+            headers = {"Content-Length": str(limit + 1)} if declared_length else {}
+            return httpx.Response(200, headers=headers, stream=Stream())
+
+        _patch_upstream_transport(monkeypatch, handler)
+        response = client.get(route) if route == "/js/a7s.js" else client.post(route, content=b"{}")
+        assert response.status_code == (200 if route == "/js/a7s.js" else 204)
+        if route == "/js/a7s.js":
+            assert response.text == a7s.A7S_SCRIPT_DEGRADED_BODY
+            assert response.headers["cache-control"] == "no-store"
+            assert client.get(route).text == a7s.A7S_SCRIPT_DEGRADED_BODY
+        assert any(marker in line for line in warning_logs)
+        assert consumed == ([] if declared_length else [limit, 1])
+        assert closed == [True]
+
+    def test_total_upstream_deadlines_cover_all_three_calls(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("A7S_SITE_KEY", "s_test_site")
+        monkeypatch.setenv("A7S_SECRET_KEY", "sk_test_timeout")
+        monkeypatch.setattr(a7s, "A7S_PROXY_TIMEOUT_SECONDS", 0.05)
+        config = _minimal_config(tmp_path)
+        app = create_app(config_loader=lambda: config, start_background=False)
+        calls = []
+
+        async def scenario():
+            class SlowStream(httpx.AsyncByteStream):
+                async def __aiter__(self):
+                    yield b"first chunk"
+                    await asyncio.Event().wait()
+
+            async def handler(request):
+                calls.append(str(request.url))
+                if str(request.url) == a7s.A7S_COLLECT_URL:
+                    await asyncio.Event().wait()
+                return httpx.Response(200, stream=SlowStream())
+
+            _patch_upstream_transport(monkeypatch, handler)
+            async with app.router.lifespan_context(app):
+                with _capture_warning_logs() as logs:
+                    async with httpx.AsyncClient(
+                        transport=httpx.ASGITransport(app=app), base_url="http://test"
+                    ) as client:
+                        script = await asyncio.wait_for(client.get("/js/a7s.js"), timeout=1)
+                        assert script.text == a7s.A7S_SCRIPT_DEGRADED_BODY
+                        event = await asyncio.wait_for(client.post("/api/event", content=b"{}"), timeout=1)
+                        assert event.status_code == 204
+                        assert (await client.get("/robots.txt", headers={"User-Agent": "GPTBot"})).status_code == 200
+                        await asyncio.wait_for(asyncio.gather(*list(a7s._BACKGROUND_TASKS)), timeout=1)
+                    for marker in ("A7S-SCRIPT-PROXY-DEGRADED", "A7S-EVENT-PROXY-FAILED", "A7S-COLLECT-FAILED"):
+                        assert any(marker in line and "TimeoutError" in line for line in logs)
+
+        asyncio.run(scenario())
+        assert calls == [a7s.A7S_SCRIPT_URL, a7s.A7S_EVENT_URL, a7s.A7S_COLLECT_URL]
+
     def test_proxy_routes_hidden_from_openapi_schema(self, app_client):
         app, _client = app_client
         schema_paths = app.openapi()["paths"]
@@ -596,6 +670,11 @@ class TestA7sProxyRoutes:
 
 
 class TestA7sCrawlerMiddleware:
+    def test_collect_redirect_is_logged_as_failure(self, monkeypatch, warning_logs):
+        _patch_upstream_transport(monkeypatch, lambda req: httpx.Response(302, headers={"Location": "https://example.com/"}))
+        asyncio.run(a7s._send_collect_event("sk_test", {"events": []}, a7s.get_logger()))
+        assert any("A7S-COLLECT-FAILED: upstream status=302" in line for line in warning_logs)
+
     def test_collect_limit_drops_and_recovers(self, tmp_path, monkeypatch):
         monkeypatch.setenv("A7S_SECRET_KEY", "sk_test_limit")
         config = _minimal_config(tmp_path)
