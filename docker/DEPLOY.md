@@ -32,24 +32,6 @@ docker pull crpi-0vsre5argteykh9m.cn-guangzhou.personal.cr.aliyuncs.com/zlx-pers
 
 入口地址、Tailscale 直连信息等基础设施细节维护在私有部署记忆中，不写入本公开仓。
 
-## 存量标题修复
-
-一次性修复命令默认只预览，不写数据库。报告按 `video_cache`、`task_status`、`task_audit_snapshots` 分别列出待改行数、平台计数、改前改后标题/作者，以及因原文无法确认保留而跳过的 `task_id`；`local_upload` 行始终跳过。
-
-```bash
-docker exec video-transcript-api uv run python -m video_transcript_api.maintenance.backfill_media_titles --cache-db /app/data/cache.db --audit-db /app/data/audit.db
-```
-
-确认预览后才执行写入。每次使用带时间戳的新备份目录，目录必须已经存在；命令先用 SQLite 在线备份 API 在该目录生成 `cache.db` 与 `audit.db`，再在事务内重新读取、计算并写入，不使用预览阶段的旧结果：
-
-```bash
-BACKUP_DIR="/app/data/backfill-backup-$(date +%Y%m%d%H%M%S)"
-docker exec video-transcript-api mkdir -p "$BACKUP_DIR"
-docker exec video-transcript-api uv run python -m video_transcript_api.maintenance.backfill_media_titles --cache-db /app/data/cache.db --audit-db /app/data/audit.db --apply --backup-dir "$BACKUP_DIR"
-```
-
-`--apply` 不带 `--backup-dir` 或目录不存在会非零退出且不写库。目录内已有 `cache.db` 或 `audit.db` 时也会拒绝执行，任一目标已存在都不会创建或覆盖另一份备份，更不会写源库；请换新目录，不要复用首次恢复点。出现 `BACKFILL-SKIPPED-UNPRESERVED` 时对应行不会修改；处理完成后再次预览，待改行数应为 0（仍需人工处理原文未保留的跳过行）。
-
 ## 入口分层与 Cloudflare 请求体上限
 
 公网入口经 Cloudflare 代理（Tunnel），**单请求 body 受 Cloudflare 套餐上限约束，超限的请求在边缘即被拒绝，不会到达源站**：
