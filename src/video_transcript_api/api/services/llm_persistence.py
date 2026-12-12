@@ -324,11 +324,16 @@ def _save_llm_results(
         # 仍如实记为 NONE（下面 save_llm_status 那行不变）——"产物已落盘"和
         # "校对未成功"是两件事，不再互相矛盾。
 
-        # Compare the actual round input, not the potentially changed cache input.
+        # 发布单调：本轮校对结果劣于已发布结果时不覆盖（issues #417 / #418）。
+        # 触发条件是「本轮这层没真正拿到完整校对」，含 PENDING（快轨占位——它不是
+        # 比 NONE 更好的结果，而是根本没校对，同样不得覆盖已发布的真校对稿）。
         if calibrate_requested and stats.get("calibration_status") in (
-            None, CalibrationStatus.NONE, CalibrationStatus.PARTIAL,
+            None,
+            CalibrationStatus.NONE,
+            CalibrationStatus.PARTIAL,
+            CalibrationStatus.PENDING,
         ):
-            from .transcription_cache_hit import calibration_input_matches_published
+            from .transcription_cache_hit import calibration_round_matches_published
 
             snapshot = cache_manager.get_cache(
                 platform, media_id, use_speaker_recognition=use_speaker_recognition,
@@ -338,13 +343,22 @@ def _save_llm_results(
                 previous = (snapshot.get("llm_status") or {}).get("calibration_status")
                 incoming = stats.get("calibration_status")
                 worse = previous == CalibrationStatus.FULL or (
-                    previous == CalibrationStatus.PARTIAL and incoming in (None, CalibrationStatus.NONE)
+                    previous == CalibrationStatus.PARTIAL
+                    and incoming in (
+                        None, CalibrationStatus.NONE, CalibrationStatus.PENDING,
+                    )
                 )
                 source = artifact_sources.get("calibration") or {}
                 fingerprint = source.get("source_fingerprint") if isinstance(source, dict) else None
-                # A missing incoming fingerprint cannot prove equivalence to a known one.
-                if worse and calibration_input_matches_published(
-                    snapshot, processing_options, round_fingerprint=fingerprint or "",
+                if incoming == CalibrationStatus.PENDING:
+                    # PENDING 轮没有真正跑校对（envelope 里 skip_calibration=True）：它的
+                    # 指纹与任何真校对稿的指纹必然不同，却证明不了内容变了。这种
+                    # 指纹不算「证明得了本轮输入不同」，按缺指纹处理（无法证明不同
+                    # 就不许覆盖）。
+                    fingerprint = None
+                # 无法证明本轮输入不同（本轮缺指纹 / 旧稿缺指纹）时按同一输入保护。
+                if worse and calibration_round_matches_published(
+                    snapshot, round_fingerprint=fingerprint,
                 ):
                     message = (
                         f"calibration-publish-downgrade-skipped task_id={task_id} "

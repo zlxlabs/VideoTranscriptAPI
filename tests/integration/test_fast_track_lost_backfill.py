@@ -27,7 +27,7 @@ from src.video_transcript_api.api.services import llm_ops
 from src.video_transcript_api.api.services.fast_track import PrioritizedLLMQueue
 from src.video_transcript_api.api.services.transcription_cache_hit import (
     calibration_input_fingerprints,
-    calibration_input_matches_published,
+    published_calibration_matches_current_input,
 )
 from src.video_transcript_api.cache.cache_manager import CacheManager
 from src.video_transcript_api.llm.coordinator import LLMCoordinator
@@ -70,7 +70,7 @@ class RecordingQueue:
         self.items.append(item)
 
 
-def _make_coordinator(tmp_path):
+def _make_coordinator(tmp_path, media_cache_manager):
     return LLMCoordinator(
         config_dict={
             "llm": {
@@ -92,6 +92,7 @@ def _make_coordinator(tmp_path):
             }
         },
         cache_dir=str(tmp_path / "llm_core_cache"),
+        media_cache_manager=media_cache_manager,
     )
 
 
@@ -227,7 +228,7 @@ def _read_status(cm):
 def _run_fast_track(cm, tmp_path, *, queue, prefilled=False):
     files_loc = _seed(cm)
     task_id = _create_task(cm, TaskStatus.CALIBRATING)
-    coordinator = _make_coordinator(tmp_path)
+    coordinator = _make_coordinator(tmp_path, cm)
     seen = []
     _install_llm_double(coordinator, seen)
     _ACTIVE_COORDINATOR["value"] = coordinator
@@ -413,6 +414,58 @@ class TestLostBackfillDoesNotSatisfyCalibration:
         response, later, _notifier, _new_task = _request_calibration_again(cm, monkeypatch)
         _assert_real_calibration_queued(response, later)
 
+    def test_legacy_published_full_without_fingerprint_is_not_a_hit(
+        self, cm, tmp_path, monkeypatch,
+    ):
+        """A published FULL draft without source provenance is not proof of
+        calibration for this input: the request must recalibrate for real."""
+        queue = PrioritizedLLMQueue(maxsize=8)
+        first = _run_fast_track(cm, tmp_path, queue=queue)
+        backfill = queue.get_nowait()
+        _drive(
+            cm, first["coordinator"], queue, backfill, first["router"],
+            {"async_calibration_backfill": True, "contradiction_scan_enabled": False},
+        )
+        status_path = Path(cm.get_cache(
+            PLATFORM, MEDIA_ID, use_speaker_recognition=True, exact_variant=True,
+        )["file_path"]) / "llm_status.json"
+        payload = json.loads(status_path.read_text(encoding="utf-8"))
+        assert payload["calibration_status"] == CalibrationStatus.FULL
+        payload.pop("artifact_provenance", None)
+        status_path.write_text(json.dumps(payload), encoding="utf-8")
+
+        response, later, _notifier, _new_task = _request_calibration_again(cm, monkeypatch)
+        _assert_real_calibration_queued(response, later)
+
+    def test_finished_backfill_fingerprint_is_recomputable(self, cm, tmp_path):
+        """The stored fingerprint is what the hit judgment recomputes.
+
+        Publish and hit sides must hash one envelope with the same inputs;
+        otherwise a finished backfill could never be recognized as a hit and
+        every request would silently recalibrate.
+        """
+        queue = PrioritizedLLMQueue(maxsize=8)
+        first = _run_fast_track(cm, tmp_path, queue=queue)
+        backfill = queue.get_nowait()
+        _drive(
+            cm, first["coordinator"], queue, backfill, first["router"],
+            {"async_calibration_backfill": True, "contradiction_scan_enabled": False},
+        )
+        snapshot = cm.get_cache(
+            PLATFORM, MEDIA_ID, use_speaker_recognition=True, exact_variant=True,
+        )
+        options = normalize_processing_options(
+            {"calibrate": True, "summarize": False, "chapters": False}
+        )
+        stored = snapshot["llm_status"]["artifact_provenance"]["layers"]["calibration"][
+            "source_fingerprint"
+        ]
+        with patch.object(llm_ops, "llm_coordinator", first["coordinator"]), patch.object(
+            hit_llm_ops, "llm_coordinator", first["coordinator"]
+        ):
+            assert stored in calibration_input_fingerprints(snapshot, options)
+            assert published_calibration_matches_current_input(snapshot, options) is True
+
     def test_pending_round_cannot_satisfy_the_hit_judgment(self, cm, tmp_path, monkeypatch):
         """A PENDING round's stored fingerprint never matches the hit judgment.
 
@@ -434,4 +487,4 @@ class TestLostBackfillDoesNotSatisfyCalibration:
             "source_fingerprint"
         ]
         assert stored not in calibration_input_fingerprints(snapshot, options)
-        assert calibration_input_matches_published(snapshot, options) is False
+        assert published_calibration_matches_current_input(snapshot, options) is False

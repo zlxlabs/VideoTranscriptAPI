@@ -365,6 +365,45 @@ class TestFingerprintAndOrder:
         assert _bytes(cm, "llm_calibrated.txt") == before_text
         assert _status_bytes(cm) == before_status
 
+    @pytest.mark.parametrize("prior", [CalibrationStatus.FULL, CalibrationStatus.PARTIAL])
+    def test_missing_round_fingerprint_is_treated_as_same_input(self, cm, prior):
+        """No round fingerprint means the input difference cannot be proven:
+        the published draft stays untouched."""
+        generation = _seed_transcript(cm)
+        _seed_published(cm, generation, prior)
+        before_text = _bytes(cm, "llm_calibrated.txt")
+        before_structured = _bytes(cm, "llm_processed.json")
+        before_status = _status_bytes(cm)
+
+        with pytest.raises(llm_ops.CalibrationPublishDowngrade):
+            _save(
+                cm, generation, CalibrationStatus.NONE,
+                fingerprint="", text="fallback without a round fingerprint",
+            )
+
+        assert _bytes(cm, "llm_calibrated.txt") == before_text
+        assert _bytes(cm, "llm_processed.json") == before_structured
+        assert _status_bytes(cm) == before_status
+
+    @pytest.mark.parametrize("prior", [CalibrationStatus.FULL, CalibrationStatus.PARTIAL])
+    def test_pending_round_does_not_replace_published_draft(self, cm, prior):
+        """A fast-track placeholder is not a better result than a published draft."""
+        generation = _seed_transcript(cm)
+        _seed_published(cm, generation, prior)
+        before_text = _bytes(cm, "llm_calibrated.txt")
+        before_structured = _bytes(cm, "llm_processed.json")
+        before_status = _status_bytes(cm)
+
+        with pytest.raises(llm_ops.CalibrationPublishDowngrade):
+            _save(
+                cm, generation, CalibrationStatus.PENDING,
+                text="placeholder awaiting background backfill",
+            )
+
+        assert _bytes(cm, "llm_calibrated.txt") == before_text
+        assert _bytes(cm, "llm_processed.json") == before_structured
+        assert _status_bytes(cm) == before_status
+
     def test_round_input_differs_from_cached_input(self, cm):
         generation = _seed_transcript(cm)
         _seed_published(cm, generation, CalibrationStatus.FULL)

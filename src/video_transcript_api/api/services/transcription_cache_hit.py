@@ -62,10 +62,15 @@ def _calibration_content_from_cache(cache_data):
 def calibration_input_fingerprints(cache_data, processing_options) -> list[str]:
     """当前这份输入在「校对输入指纹」口径下的全部候选值。
 
-    命中判定与发布保护共用本函数（单一来源）：谁都不能另起一套 envelope 去
-    判断「这是不是同一份输入」，否则同一份输入会在两处得到不同结论。候选
-    多于一个只是因为请求没写 ``contradiction_scan`` 时要接受静默补校对记下的
-    ``False``（见 ``calibration_input_matches_published``）。
+    这份 envelope 必须和协调器写进 ``artifact_provenance.layers.calibration.
+    source_fingerprint`` 的那一份逐字段一致（``llm/coordinator.py`` 的
+    ``calibration_envelope``）：同一份输入在落盘侧和读取侧必须算出同一个
+    hash，否则指纹永远对不上，「是不是同一份输入」就无从判断。
+    ``tests/integration/test_calibration_publish_monotonic.py`` 的指纹漂移
+    用例用真流水线写出的指纹锁住这条一致性。
+
+    候选多于一个只是因为请求没写 ``contradiction_scan`` 时要接受静默补校对
+    记下的 ``False``（见 ``published_calibration_matches_current_input``）。
     """
     from . import llm_ops as llm_facade
 
@@ -104,27 +109,46 @@ def calibration_input_fingerprints(cache_data, processing_options) -> list[str]:
     ]
 
 
-def calibration_input_matches_published(cache_data, processing_options, *, round_fingerprint=None) -> bool:
-    """已发布的校对稿是否对应当前这份输入（唯一口径，两个消费者）。
+def published_calibration_matches_current_input(cache_data, processing_options) -> bool:
+    """命中判定：已发布的校对稿能否证明就是当前这份输入。
 
-    消费者：
-    - 缓存命中判定（本模块 ``_try_handle_cache_hit``）：对得上才算
-      FULL/PARTIAL 命中；
-    - 发布保护（``llm_persistence._save_llm_results``）：对得上才把
-      旧稿当作「同一输入下更优的已发布结果」，本轮更差时不覆盖。
+    只能往保守的方向答错：没有来源指纹的旧稿（指纹机制上线前落盘的）、
+    缓存记录缺失、指纹核实不了，一律判「不是同一份输入」，让调用方真正跑
+    一次校对，而不是把一份来历不明的稿子当成已校对结果复用。多跑一次校对
+    是一次性代价；复用来历不明的产物是错误产物。
 
-    没有校对层指纹的旧缓存视为「同一输入」（旧稿不能因为缺记录就失去保护），
-    与命中侧的兼容口径一致。
+    发布保护（``llm_persistence._save_llm_results``）**不**复用本函数：它的
+    保守方向正好相反（证明不了不同就不许覆盖），见
+    ``calibration_round_matches_published``。
     """
     if not isinstance(cache_data, dict):
-        # 缓存记录缺失但状态文件存在（旧库/并发清理）：保守地按同一输入处理。
+        return False
+    stored = _stored_calibration_fingerprint(cache_data)
+    if stored is None:
+        return False
+    return stored in calibration_input_fingerprints(cache_data, processing_options)
+
+
+def calibration_round_matches_published(cache_data, *, round_fingerprint) -> bool:
+    """发布保护：本轮校对稿是否可能来自与已发布稿相同的输入。
+
+    判据是「无法证明不同就不许覆盖」（issues #417 / #418）：
+    - 本轮没有来源指纹（旧调用方/未接指纹的链路）：证明不了不同，按同一
+      输入处理，保护已发布结果不被更差的本轮覆盖；
+    - 已发布稿没有来源指纹（指纹机制上线前的旧稿）：同理按同一输入处理；
+    - 两者都有：只有逐字节相等才算同一输入。
+
+    与命中判定的 ``published_calibration_matches_current_input`` 是两个方向
+    相反的保守判断题，各自一个消费者，故意不合并成一个带开关的函数。
+    """
+    if not isinstance(cache_data, dict):
+        return True
+    if not round_fingerprint:
         return True
     stored = _stored_calibration_fingerprint(cache_data)
     if stored is None:
         return True
-    if round_fingerprint is not None:
-        return stored == round_fingerprint
-    return stored in calibration_input_fingerprints(cache_data, processing_options)
+    return stored == round_fingerprint
 
 
 def _try_handle_cache_hit(
@@ -243,14 +267,15 @@ def _try_handle_cache_hit(
     # 是一次性代价，不是数据损坏。
     # 只有已完成的 FULL/PARTIAL 才算命中。CalibrationStatus.PENDING 是快轨占位，
     # 后台补校对丢失或失败后必须允许下一次显式校对真正执行。
-    # 指纹对不上当前输入（含换代后拷贝的旧稿）时同样不算已校对。
+    # 指纹对不上当前输入（含换代后拷贝的旧稿）时同样不算已校对；没有来源指纹
+    # 的旧稿也算不上——证明不了它对应这份输入，就重新校对一次。
     calibrated_layer_satisfied = (
         has_llm_calibrated
         and cached_calibration_status in (
             CalibrationStatus.FULL,
             CalibrationStatus.PARTIAL,
         )
-        and calibration_input_matches_published(cache_data, processing_options)
+        and published_calibration_matches_current_input(cache_data, processing_options)
     )
     calibrate_requested = processing_options.get("calibrate", True)
     need_calibrated = calibrate_requested and not calibrated_layer_satisfied
