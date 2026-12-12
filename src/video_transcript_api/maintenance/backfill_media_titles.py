@@ -1,6 +1,7 @@
 """Preview or backfill legacy media titles without modifying local uploads."""
 
 import argparse
+from contextlib import closing
 import json
 from pathlib import Path
 import sqlite3
@@ -189,14 +190,14 @@ def _combined_report(mode, video_cache, task_status, audit):
 
 def preview_backfill(cache_db, audit_db):
     """Return the complete backfill plan while opening both databases read-only."""
-    with _connect(cache_db, read_only=True) as cache_connection:
+    with closing(_connect(cache_db, read_only=True)) as cache_connection:
         video_cache, descriptions = _video_cache_changes(
             cache_connection, write=False
         )
         task_status = _task_status_changes(
             cache_connection, descriptions, write=False
         )
-        with _connect(audit_db, read_only=True) as audit_connection:
+        with closing(_connect(audit_db, read_only=True)) as audit_connection:
             audit = _audit_changes(
                 cache_connection,
                 audit_connection,
@@ -204,6 +205,49 @@ def preview_backfill(cache_db, audit_db):
                 write=False,
             )
     return _combined_report("preview", video_cache, task_status, audit)
+
+
+def _backup_database(source_path, destination_path):
+    source_path = Path(source_path)
+    destination_path = Path(destination_path)
+    if source_path.resolve() == destination_path.resolve():
+        raise ValueError("Backup destination must differ from the source database")
+    with closing(_connect(source_path, read_only=True)) as source:
+        with closing(sqlite3.connect(destination_path)) as destination:
+            source.backup(destination)
+
+
+def apply_backfill(cache_db, audit_db, backup_dir, *, after_backup=None):
+    """Back up both databases, then recompute all writes in fresh transactions.
+
+    ``after_backup`` is the test seam for an application update racing the command.
+    It runs only after both backups have completed and before either write transaction.
+    """
+    backup_dir = Path(backup_dir)
+    _backup_database(cache_db, backup_dir / "cache.db")
+    _backup_database(audit_db, backup_dir / "audit.db")
+    if after_backup is not None:
+        after_backup()
+
+    with closing(_connect(cache_db)) as cache_connection:
+        with cache_connection:
+            cache_connection.execute("BEGIN IMMEDIATE")
+            video_cache, descriptions = _video_cache_changes(
+                cache_connection, write=True
+            )
+            task_status = _task_status_changes(
+                cache_connection, descriptions, write=True
+            )
+        with closing(_connect(audit_db)) as audit_connection:
+            with audit_connection:
+                audit_connection.execute("BEGIN IMMEDIATE")
+                audit = _audit_changes(
+                    cache_connection,
+                    audit_connection,
+                    descriptions,
+                    write=True,
+                )
+    return _combined_report("apply", video_cache, task_status, audit)
 
 
 def main(argv=None):
@@ -218,8 +262,9 @@ def main(argv=None):
     if args.backup_dir is not None and not args.backup_dir.is_dir():
         parser.error("Backup directory does not exist")
     if args.apply:
-        raise NotImplementedError("apply is not implemented")
-    report = preview_backfill(args.cache_db, args.audit_db)
+        report = apply_backfill(args.cache_db, args.audit_db, args.backup_dir)
+    else:
+        report = preview_backfill(args.cache_db, args.audit_db)
     print(json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True))
 
 
