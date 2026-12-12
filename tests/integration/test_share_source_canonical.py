@@ -10,6 +10,7 @@ Console output stays ASCII-only.
 """
 
 import asyncio
+import datetime
 
 import pytest
 from fastapi import FastAPI
@@ -126,6 +127,24 @@ def _stamp_created_at(cache, task_id, timestamp):
             "UPDATE task_status SET created_at = ? WHERE task_id = ?",
             (timestamp, task_id),
         )
+
+
+def _stamp_terminal_at(cache, task_id, timestamp):
+    with cache._get_cursor() as cursor:
+        cursor.execute(
+            "UPDATE task_status SET created_at = ?, completed_at = ? WHERE task_id = ?",
+            (timestamp, timestamp, task_id),
+        )
+
+
+def _recorded_issued_source(cache, view_token):
+    with cache._get_cursor() as cursor:
+        cursor.execute(
+            "SELECT issued_url FROM view_token_issued_source WHERE view_token = ?",
+            (view_token,),
+        )
+        row = cursor.fetchone()
+    return None if row is None else row["issued_url"]
 
 
 def _publish_success(cache, task_id):
@@ -364,3 +383,58 @@ def test_blank_issued_url_omits_source_instead_of_sibling(share_client):
     assert sibling_url not in raw.text
     assert "Source:" not in raw.text
     assert "x-source-url" not in raw.headers
+
+def test_share_source_survives_issuance_row_retention_cleanup(share_client):
+    """Retention may drop the issuing row; the share keeps its own address."""
+    client, runtime, _current_user = share_client
+    cache = runtime.cache_manager
+    owner = cache.create_task(
+        url=ACCOUNT_A_URL,
+        platform="youtube",
+        media_id=MEDIA_ID,
+        submitted_by="account-a",
+    )
+    _stamp_created_at(cache, owner["task_id"], "2026-01-01 00:00:00")
+    _publish_success(cache, owner["task_id"])
+    _stamp_terminal_at(cache, owner["task_id"], "2026-01-01 00:00:00")
+
+    sibling = cache.create_task(
+        url=ACCOUNT_B_URL,
+        platform="youtube",
+        media_id=MEDIA_ID,
+        submitted_by="account-b",
+    )
+    assert sibling["view_token"] == owner["view_token"]
+    _stamp_created_at(cache, sibling["task_id"], "2026-01-02 00:00:00")
+    _later_success(cache, sibling["task_id"])
+
+    deleted = cache.cleanup_task_status(
+        retention_days=30,
+        now=datetime.datetime.now(datetime.timezone.utc),
+    )
+    assert deleted == 1
+    assert cache.get_task_by_id(owner["task_id"]) is None
+    assert cache.get_task_by_id(sibling["task_id"]) is not None
+    _assert_issued_source(client, owner["view_token"], ACCOUNT_A_URL, ACCOUNT_B_URL)
+
+
+def test_dedup_reuse_keeps_the_recorded_issued_source(share_client):
+    """A later submission reusing the token does not rewrite its source."""
+    _client, runtime, _current_user = share_client
+    cache = runtime.cache_manager
+    owner = cache.create_task(
+        url=ACCOUNT_A_URL,
+        platform="youtube",
+        media_id=MEDIA_ID,
+        submitted_by="account-a",
+    )
+    assert _recorded_issued_source(cache, owner["view_token"]) == ACCOUNT_A_URL
+
+    sibling = cache.create_task(
+        url=ACCOUNT_B_URL,
+        platform="youtube",
+        media_id=MEDIA_ID,
+        submitted_by="account-b",
+    )
+    assert sibling["view_token"] == owner["view_token"]
+    assert _recorded_issued_source(cache, owner["view_token"]) == ACCOUNT_A_URL

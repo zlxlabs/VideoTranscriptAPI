@@ -148,6 +148,22 @@ class _SchemaMixin:
                 'CREATE INDEX IF NOT EXISTS idx_terminal_notifications_pending '
                 'ON task_terminal_notifications(notified_at, attempts)'
             )
+
+            # 一令牌一行的签发来源。写入只发生在 create_task 首次签发该
+            # 令牌的那一刻（复用同一令牌的后续任务行不覆盖），读取只走
+            # 这一行——分享页的来源因此不再依赖"事后从 task_status 反推
+            # 签发行"，也就不再随兄弟行的增删而漂移。
+            #
+            # 生命周期刻意长于 task_status 行：保留期清理只删除过期终态
+            # 任务行（见 cleanup_task_status），本表不参与清理，仍被其它
+            # 任务行引用的令牌因此不会因为最旧的一行被清掉而失去来源。
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS view_token_issued_source (
+                    view_token TEXT PRIMARY KEY,
+                    issued_url TEXT NOT NULL,
+                    issued_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            ''')
             
         # 执行数据库迁移
         self._migrate_database()
@@ -275,6 +291,29 @@ class _SchemaMixin:
                     cursor.execute(
                         "ALTER TABLE task_terminal_notifications ADD COLUMN channel_sent TEXT"
                     )
+
+                # 迁移8: 存量令牌的签发来源一次性回填。
+                # 本表引入之前的签发没有落过盘，只能用「当前最早现存行」
+                # （rowid 最小）作为一次性最佳近似——若那一行已被此前的
+                # 保留期清理删除，近似就会落在更新的兄弟行上；这是存量
+                # 数据无法恢复的事实，只在这一次回填里接受。INSERT OR
+                # IGNORE 保证重复迁移不覆盖既有记录：此后来源只由签发时
+                # 的那一次写入决定。
+                cursor.execute(
+                    """INSERT OR IGNORE INTO view_token_issued_source
+                       (view_token, issued_url)
+                       SELECT token_row.view_token, token_row.url
+                       FROM task_status AS token_row
+                       JOIN (
+                           SELECT view_token, MIN(rowid) AS first_rowid
+                           FROM task_status
+                           WHERE view_token IS NOT NULL AND view_token != ''
+                           GROUP BY view_token
+                       ) AS first_row
+                         ON first_row.view_token = token_row.view_token
+                        AND first_row.first_rowid = token_row.rowid
+                       WHERE token_row.url IS NOT NULL AND token_row.url != ''"""
+                )
 
                 if all(c in columns for c in ('calibration_status', 'summary_status', 'error_message')):
                     logger.debug("数据库结构正常，无需迁移")

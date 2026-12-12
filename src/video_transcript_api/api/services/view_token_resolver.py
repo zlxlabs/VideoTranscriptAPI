@@ -365,26 +365,29 @@ class ViewTokenResolver:
         }
 
     def _issued_request_url(self, view_token: str) -> str:
-        """Return the request address stored on the row this token was issued to.
+        """Return the request address recorded when this token was issued.
 
-        ``create_task`` inserts one row per submission and copies an existing
-        view_token onto later rows for the same media. ``get_task_by_view_token``
-        then prefers a successful, newer sibling, so that row's ``url`` is not
-        this share's own address. The issued row is the first insert for the
-        token. An empty ``url`` stays empty; a sibling address is not a fallback.
+        ``create_task`` writes this row in the same transaction that issues a
+        new view_token, and dedup reuse of an existing token never rewrites
+        it. Later submissions for the same media only add rows to
+        ``task_status``, so the share source is read from the issuance record
+        instead of being inferred from whichever task row happens to be the
+        oldest survivor. Retention cleanup deletes expired task rows only, so
+        losing the issuing row cannot move the source onto a sibling.
+
+        A token without a record yields an empty address; a sibling address
+        is not a fallback.
         """
         with self._cache_manager._get_cursor() as cursor:
             cursor.execute(
-                """SELECT url FROM task_status
-                   WHERE view_token = ?
-                   ORDER BY rowid ASC
-                   LIMIT 1""",
+                "SELECT issued_url FROM view_token_issued_source "
+                "WHERE view_token = ?",
                 (view_token,),
             )
             row = cursor.fetchone()
         if row is None:
             return ""
-        return row["url"] or ""
+        return row["issued_url"] or ""
 
     def get_view_data_by_token(self, view_token: str) -> Optional[Dict[str, Any]]:
         """Return the view-page data associated with a view token."""
@@ -401,9 +404,9 @@ class ViewTokenResolver:
 
             # Upload tokens are not stored on task_status.view_token; the
             # root row resolved above is already that upload's own address.
-            # Link tokens are shared with later dedup rows, so the priority
-            # row's url can belong to a sibling. The share source is only the
-            # address recorded when this token was first issued.
+            # Link tokens are shared with later dedup rows, so no task row is
+            # authoritative for the source: it comes from the issuance record
+            # written when the token was first handed out.
             if view_token.startswith("upload_"):
                 display_url = task_info.get("url") or ""
             else:
