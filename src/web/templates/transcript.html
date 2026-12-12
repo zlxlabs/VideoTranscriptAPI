@@ -453,6 +453,8 @@
     padding: 4px 6px;
 }
 
+.original-caption-content { white-space: pre-wrap; overflow-wrap: anywhere; }
+
 /* Summary compression guidance is informational, not a quality failure. */
 .summary-condensation-hint {
     margin: 0;
@@ -472,6 +474,12 @@
 {% endblock %}
 
 {% block content %}
+    {% if description is defined and description and (description | trim) and (description | trim) != (title | default('', true) | trim) %}
+    <details class="section" id="original-caption">
+        <summary>{{ t('web.transcript.original_caption') }}</summary>
+        <div class="original-caption-content">{{ description }}</div>
+    </details>
+    {% endif %}
     {% if status == 'interrupted' %}
     <div class="section" id="interrupted-banner">
         <div class="status-interrupted" role="status">
