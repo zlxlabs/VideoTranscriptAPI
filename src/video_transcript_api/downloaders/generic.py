@@ -4,7 +4,7 @@ import hashlib
 import time
 import requests
 from urllib.parse import urlparse, urlunparse, unquote, urljoin
-from .base import BaseDownloader
+from .base import BaseDownloader, _should_compare_content_length
 from .models import VideoMetadata, DownloadInfo
 from ..errors import InvalidURLError
 from ..utils.logging import setup_logger
@@ -13,12 +13,6 @@ from ..utils.logging import setup_logger
 # 具名导入会在导入时绑定函数对象，使得对源模块属性的打桩失效。
 from ..utils import url_validator
 from ..utils.pinned_ip_adapter import PinnedIPHTTPAdapter
-from ..utils.outbound_request_policy import (
-    DownloadBudget,
-    DownloadDeadlineExceeded,
-    DownloadSizeLimitExceeded,
-    download_to_path,
-)
 import datetime
 
 # 创建日志记录器
@@ -611,40 +605,85 @@ class GenericDownloader(BaseDownloader):
 
         max_retries = 3
         retry_backoff = (5, 15)
-        # 整次下载（含下面的重试）共用同一个绝对截止（#443）
-        budget = DownloadBudget()
+        chunk_size = 1024 * 1024  # 1MB 块大小
 
         for attempt in range(max_retries):
             if attempt > 0:
-                delay = min(
-                    retry_backoff[min(attempt - 1, len(retry_backoff) - 1)],
-                    max(budget.remaining(), 0.0),
-                )
+                delay = retry_backoff[min(attempt - 1, len(retry_backoff) - 1)]
                 logger.info(f"等待 {delay}s 后重试下载...")
                 time.sleep(delay)
             try:
                 logger.info(f"开始下载文件 (尝试 {attempt + 1}/{max_retries}): {url}")
-                # 响应生命周期、写前字节计数与绝对截止统一由受管出站入口负责；
-                # 本类不再维护第二套落盘循环与大小判定。
-                outcome = download_to_path(
+                response = self._safe_request(
+                    'get',
                     url,
-                    local_path,
-                    budget=budget,
-                    max_bytes=self.max_download_bytes,
-                    source="generic",
+                    stream=True,
+                    timeout=(30, 300),
                 )
+                response.raise_for_status()
 
+                compare_content_length = _should_compare_content_length(response)
+                content_length = response.headers.get('content-length')
+                expected_size = int(content_length) if content_length is not None else None
+                if expected_size is not None:
+                    logger.info(f"文件总大小: {expected_size / (1024*1024):.2f} MB")
+                    if (
+                        compare_content_length
+                        and self.max_download_bytes
+                        and expected_size > self.max_download_bytes
+                    ):
+                        logger.error(
+                            f"文件大小超过限制: {expected_size} > {self.max_download_bytes}"
+                        )
+                        if os.path.exists(local_path):
+                            os.remove(local_path)
+                        return None
+
+                downloaded = 0
+                size_exceeded = False
+                last_log_time = datetime.datetime.now()
+                with open(local_path, 'wb') as f:
+                    for chunk in response.iter_content(chunk_size=chunk_size):
+                        if chunk:
+                            f.write(chunk)
+                            downloaded += len(chunk)
+                            if self.max_download_bytes and downloaded > self.max_download_bytes:
+                                size_exceeded = True
+                                break
+
+                            now = datetime.datetime.now()
+                            if (now - last_log_time).seconds >= 10:
+                                if compare_content_length and expected_size:
+                                    progress = (downloaded / expected_size) * 100
+                                    logger.info(
+                                        f"下载进度: {progress:.1f}% "
+                                        f"({downloaded / (1024*1024):.2f}/"
+                                        f"{expected_size / (1024*1024):.2f} MB)"
+                                    )
+                                else:
+                                    logger.info(f"已下载: {downloaded / (1024*1024):.2f} MB")
+                                last_log_time = now
+
+                if size_exceeded:
+                    os.remove(local_path)
+                    logger.error(
+                        f"下载超过大小限制: {self.max_download_bytes} bytes"
+                    )
+                    return None
+
+                final_size = os.path.getsize(local_path)
                 if (
-                    outcome.expected is not None
-                    and outcome.written != outcome.expected
+                    compare_content_length
+                    and expected_size is not None
+                    and final_size != expected_size
                 ):
                     logger.warning(
-                        f"文件大小不匹配: 期望 {outcome.expected}, 实际 {outcome.written}"
+                        f"文件大小不匹配: 期望 {expected_size}, 实际 {final_size}"
                     )
                     os.remove(local_path)
                     continue
 
-                if outcome.written == 0:
+                if final_size == 0:
                     logger.warning("下载结果为空文件")
                     os.remove(local_path)
                     continue
@@ -655,20 +694,9 @@ class GenericDownloader(BaseDownloader):
                     return None
 
                 logger.info(
-                    f"文件下载成功: {local_path} "
-                    f"(大小: {outcome.written / (1024*1024):.2f} MB)"
+                    f"文件下载成功: {local_path} (大小: {final_size / (1024*1024):.2f} MB)"
                 )
                 return local_path
-
-            except (DownloadSizeLimitExceeded, DownloadDeadlineExceeded):
-                # 体积/时限是永久性终止条件；部分文件已由共享入口删除
-                return None
-
-            except url_validator.URLValidationError as e:
-                # 受管出站入口对目的地/重定向的拒绝是永久性错误，重试无意义；
-                # 本方法对外的既有契约仍是 InvalidURLError（用户可读的拒绝）。
-                logger.error(f"下载中止：URL 未通过安全校验，已阻止请求: {url}, 原因: {e}")
-                raise InvalidURLError("URL 指向内部网络地址，已被安全策略拦截") from e
 
             except InvalidURLError:
                 # SSRF 拦截是永久性错误（重定向目标不安全），重试无意义，
@@ -678,27 +706,34 @@ class GenericDownloader(BaseDownloader):
 
             except requests.exceptions.ChunkedEncodingError as e:
                 logger.warning(f"分块编码错误 (尝试 {attempt + 1}/{max_retries}): {str(e)}")
+                if attempt < max_retries - 1:
+                    logger.info("将从头重试下载...")
+                    continue
 
             except requests.exceptions.ConnectionError as e:
                 logger.warning(f"连接错误 (尝试 {attempt + 1}/{max_retries}): {str(e)}")
+                if attempt < max_retries - 1:
+                    logger.info("将从头重试下载...")
+                    continue
 
             except requests.exceptions.Timeout as e:
                 logger.warning(f"下载超时 (尝试 {attempt + 1}/{max_retries}): {str(e)}")
+                if attempt < max_retries - 1:
+                    logger.info("将重新下载...")
+                    continue
 
             except Exception as e:
                 logger.error(f"下载异常 (尝试 {attempt + 1}/{max_retries}): {str(e)}")
-
-            if budget.expired():
-                logger.warning(
-                    f"download-deadline-exceeded source=generic url={url[:100]} "
-                    f"attempts={attempt + 1} budget={budget.seconds:.0f}s"
-                )
-                break
+                if attempt < max_retries - 1:
+                    continue
 
         logger.error(f"文件下载失败，已尝试 {max_retries} 次: {url}")
         if os.path.exists(local_path):
-            os.remove(local_path)
-            logger.info("已清理不完整的下载文件")
+            try:
+                os.remove(local_path)
+                logger.info("已清理不完整的下载文件")
+            except:
+                pass
 
         return None
 
