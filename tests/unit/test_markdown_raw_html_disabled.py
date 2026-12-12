@@ -113,3 +113,37 @@ def test_markdown_images_keep_local_and_show_remote_alt(monkeypatch):
     assert "network" in soup.get_text()
     assert "port" in soup.get_text()
     assert "remote &lt;alt&gt;" in html
+
+
+def test_malformed_image_url_renders_alt_text_instead_of_failing(monkeypatch):
+    monkeypatch.setattr("video_transcript_api.utils.rendering.markdown_renderer.get_base_url",
+                        lambda: "https://site.example/app/view")
+    source = ('![broken <host>](http://[::1) tail **bold** text '
+              '![broken <port>](https://site.example:bad/a.png) end')
+    html = render_markdown_to_html(source)
+    soup = BeautifulSoup(html, "html.parser")
+    assert soup.find("img") is None
+    assert soup.find("strong") is not None
+    text = soup.get_text()
+    assert "broken <host>" in text
+    assert "broken <port>" in text
+    assert "tail" in text and "end" in text
+    assert "broken &lt;host&gt;" in html
+    assert "broken &lt;port&gt;" in html
+
+
+def test_protocol_relative_image_uses_base_scheme_for_origin(monkeypatch):
+    monkeypatch.setattr("video_transcript_api.utils.rendering.markdown_renderer.get_base_url",
+                        lambda: "https://site.example/app/view")
+    source = ('![same](//SITE.example/images/e.png) '
+              '![other](//cdn.example/a.png) '
+              '![port](//site.example:444/images/f.png)')
+    html = render_markdown_to_html(source)
+    soup = BeautifulSoup(html, "html.parser")
+    assert [image.get("src") for image in soup.find_all("img")] == [
+        "//SITE.example/images/e.png"
+    ]
+    text = soup.get_text()
+    assert "same" not in text
+    assert "other" in text
+    assert "port" in text
