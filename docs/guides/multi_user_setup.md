@@ -48,7 +48,9 @@
 - **enabled**：用户是否启用（false时该用户无法使用API）
 - **permissions**：权限数组，可选值为 `recalibrate`、`delete`、`admin`；未知权限会阻止启动或 reload
 
-已有 `users.json` 会被严格校验：缺字段、空或重复 `user_id`（包括 disabled 用户）、保留值、非法权限和错误类型都会被拒绝。只有文件不存在时才进入 legacy fallback；已有但为空、损坏或无效的文件不会静默降级。热加载采用 validate-then-swap，失败时保留上一份有效配置。
+已有 `users.json` 会被严格校验：缺字段、空或重复 `user_id`（包括 disabled 用户）、保留值、非法权限和错误类型都会被拒绝。只有文件不存在时才进入 legacy fallback；已有但为空、损坏或无效的文件不会静默降级。
+
+热加载按 `users.json` 的 mtime 惰性触发：每次鉴权前先比较文件 mtime，变化时先校验、后替换用户表（validate-then-swap），因此禁用 key、换 key、新增或删除用户都在**下一次鉴权**就生效，不需要重启进程。新文件校验失败时保留上一份有效用户表，并输出一条可 grep 的 warning：`users-file-invalid-kept-previous`（含文件路径与具体校验原因）；坏文件不会被当成空表处理，避免多用户模式因一次错误编辑退回 legacy 单 token 模式。
 
 ### 3. API密钥生成建议
 
@@ -104,6 +106,8 @@ curl -X GET "http://localhost:8000/api/users/profile" \
 ## 向下兼容
 
 如果没有创建 `users.json` 文件，系统会自动回退到单token模式，使用 `config.json` 中的 `auth_token` 配置。
+
+多用户模式下 `config.json` 的 `api.auth_token` **仍然保留**为系统所有者（`legacy_user`）的控制面令牌：它不参与 `users.json` 的用户表，持有它的调用方以所有者身份通过鉴权（例如 `GET /api/audit/stats` 的全局用量视角），而 `users.json` 中的用户一律按普通用户身份处理（即使配置里误写了 `is_legacy` 字段也不会生效）。因此该 token 必须是一份独立的随机密钥；发行示例 `config/config.example.jsonc` 里的占位值（`your-auth-token-here`）在启动预检阶段即被拒绝，错误信息只指名字段路径而不回显令牌内容。
 
 ## 安全考虑
 
