@@ -1599,25 +1599,39 @@ class TestViewTokenIssuedSourceBackfill:
                     "success",
                     "Blank",
                 ),
+                (
+                    "legacy-blank-sibling",
+                    "view-blank",
+                    "https://example.com/later",
+                    "generic",
+                    "legacy-blank-media",
+                    "success",
+                    "Later",
+                ),
             ],
         )
 
         cm = CacheManager(cache_dir=str(tmp_path / "cache-legacy"), db_path=str(db_path))
         try:
             assert self._issued_source(cm, "view-legacy") == "https://example.com/first"
-            # A token whose oldest row carried no address keeps no record, so
-            # its share shows nothing instead of borrowing a sibling address.
-            assert self._issued_source(cm, "view-blank") is None
+            # A token whose oldest row carried no address still gets a record,
+            # so its share shows nothing instead of borrowing a sibling
+            # address and a later migration run has nothing left to guess.
+            assert self._issued_source(cm, "view-blank") == ""
             with cm._get_cursor() as cursor:
-                cursor.execute("DELETE FROM task_status WHERE task_id = 'legacy-first'")
+                cursor.execute(
+                    "DELETE FROM task_status "
+                    "WHERE task_id IN ('legacy-first', 'legacy-blank')"
+                )
         finally:
             cm.close()
 
-        # Restart: the surviving oldest row is now the second one, but the
-        # backfill already ran and must not rewrite the recorded source.
+        # Restart: the surviving oldest rows are now the later siblings, but
+        # the backfill already ran and must not rewrite either source.
         cm = CacheManager(cache_dir=str(tmp_path / "cache-legacy"), db_path=str(db_path))
         try:
             assert self._issued_source(cm, "view-legacy") == "https://example.com/first"
+            assert self._issued_source(cm, "view-blank") == ""
         finally:
             cm.close()
 

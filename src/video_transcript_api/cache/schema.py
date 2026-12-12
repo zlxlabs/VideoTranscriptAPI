@@ -296,13 +296,18 @@ class _SchemaMixin:
                 # 本表引入之前的签发没有落过盘，只能用「当前最早现存行」
                 # （rowid 最小）作为一次性最佳近似——若那一行已被此前的
                 # 保留期清理删除，近似就会落在更新的兄弟行上；这是存量
-                # 数据无法恢复的事实，只在这一次回填里接受。INSERT OR
-                # IGNORE 保证重复迁移不覆盖既有记录：此后来源只由签发时
-                # 的那一次写入决定。
+                # 数据无法恢复的事实，只在这一次回填里接受。
+                #
+                # 地址为空的令牌也要落一条空记录（COALESCE 成空字符串），
+                # 不能因为“没地址”就跳过：「没有记录」意味着回填没发生过，
+                # 下一次迁移会重新猜，那时最早现存行可能已是后来兄弟提交的
+                # 地址，签发来源因此被误认。INSERT OR IGNORE 保证一个令牌
+                # 只回填一次，此后来源只由签发时的那一次写入决定。
                 cursor.execute(
                     """INSERT OR IGNORE INTO view_token_issued_source
                        (view_token, issued_url)
-                       SELECT token_row.view_token, token_row.url
+                       SELECT token_row.view_token,
+                              COALESCE(token_row.url, '')
                        FROM task_status AS token_row
                        JOIN (
                            SELECT view_token, MIN(rowid) AS first_rowid
@@ -311,8 +316,7 @@ class _SchemaMixin:
                            GROUP BY view_token
                        ) AS first_row
                          ON first_row.view_token = token_row.view_token
-                        AND first_row.first_rowid = token_row.rowid
-                       WHERE token_row.url IS NOT NULL AND token_row.url != ''"""
+                        AND first_row.first_rowid = token_row.rowid"""
                 )
 
                 if all(c in columns for c in ('calibration_status', 'summary_status', 'error_message')):
