@@ -210,3 +210,49 @@ def test_invalid_content_warns_once_per_digest_and_recovers(
 
     assert manager.validate_token("sk-tenant-a") is None
     assert manager.validate_token("sk-tenant-b")["user_id"] == "tenant_b"
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_concurrent_reload_preserves_latest_table(tmp_path, monkeypatch, explicit):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    path = tmp_path / "users.json"
+    _write_users(path, {"initial": _user("initial")})
+    manager = UserManager(str(path))
+    _write_users(path, {"old-key": _user("old")})
+    first_read = threading.Event()
+    release_first = threading.Event()
+    second_read = threading.Event()
+    original_read = manager._read_users_file_bytes
+    calls = 0
+    calls_lock = threading.Lock()
+
+    def coordinated_read():
+        nonlocal calls
+        raw = original_read()
+        with calls_lock:
+            calls += 1
+            call = calls
+        if call == 1:
+            first_read.set()
+            assert release_first.wait(5)
+        else:
+            second_read.set()
+        return raw
+
+    monkeypatch.setattr(manager, "_read_users_file_bytes", coordinated_read)
+    reload_users = manager.reload_config if explicit else manager._reload_if_changed
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(reload_users)
+        try:
+            assert first_read.wait(5)
+            _write_users(path, {"new-key": _user("new")})
+            second = pool.submit(reload_users)
+            second_read.wait(0.5)
+        finally:
+            release_first.set()
+        first.result(timeout=5)
+        second.result(timeout=5)
+
+    assert set(manager._users_data) == {"new-key"}
