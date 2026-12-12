@@ -40,14 +40,15 @@ docker pull crpi-0vsre5argteykh9m.cn-guangzhou.personal.cr.aliyuncs.com/zlx-pers
 docker exec video-transcript-api uv run python -m video_transcript_api.maintenance.backfill_media_titles --cache-db /app/data/cache.db --audit-db /app/data/audit.db
 ```
 
-确认预览后才执行写入。备份目录必须已经存在；命令先用 SQLite 在线备份 API 在该目录生成 `cache.db` 与 `audit.db`，再在事务内重新读取、计算并写入，不使用预览阶段的旧结果：
+确认预览后才执行写入。每次使用带时间戳的新备份目录，目录必须已经存在；命令先用 SQLite 在线备份 API 在该目录生成 `cache.db` 与 `audit.db`，再在事务内重新读取、计算并写入，不使用预览阶段的旧结果：
 
 ```bash
-docker exec video-transcript-api mkdir -p /app/data/backfill-backup
-docker exec video-transcript-api uv run python -m video_transcript_api.maintenance.backfill_media_titles --cache-db /app/data/cache.db --audit-db /app/data/audit.db --apply --backup-dir /app/data/backfill-backup
+BACKUP_DIR="/app/data/backfill-backup-$(date +%Y%m%d%H%M%S)"
+docker exec video-transcript-api mkdir -p "$BACKUP_DIR"
+docker exec video-transcript-api uv run python -m video_transcript_api.maintenance.backfill_media_titles --cache-db /app/data/cache.db --audit-db /app/data/audit.db --apply --backup-dir "$BACKUP_DIR"
 ```
 
-`--apply` 不带 `--backup-dir` 或目录不存在会非零退出且不写库。出现 `BACKFILL-SKIPPED-UNPRESERVED` 时对应行不会修改；处理完成后再次预览，待改行数应为 0（仍需人工处理原文未保留的跳过行）。
+`--apply` 不带 `--backup-dir` 或目录不存在会非零退出且不写库。目录内已有 `cache.db` 或 `audit.db` 时也会拒绝执行，任一目标已存在都不会创建或覆盖另一份备份，更不会写源库；请换新目录，不要复用首次恢复点。出现 `BACKFILL-SKIPPED-UNPRESERVED` 时对应行不会修改；处理完成后再次预览，待改行数应为 0（仍需人工处理原文未保留的跳过行）。
 
 ## 入口分层与 Cloudflare 请求体上限
 

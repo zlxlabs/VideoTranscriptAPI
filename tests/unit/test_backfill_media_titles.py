@@ -213,6 +213,47 @@ def test_apply_backs_up_updates_and_is_idempotent(tmp_path):
     assert again["changed"] == 0
 
 
+def test_apply_refuses_existing_backup_targets_before_writing(tmp_path):
+    cache_db, audit_db = _seed_databases(tmp_path)
+    backup_dir = tmp_path / "backup"
+    backup_dir.mkdir()
+    _run(cache_db, audit_db, "--apply", "--backup-dir", str(backup_dir))
+    first_backups = _digests(backup_dir / "cache.db", backup_dir / "audit.db")
+    sources_after_first_apply = _digests(cache_db, audit_db)
+
+    repeated = _run(
+        cache_db,
+        audit_db,
+        "--apply",
+        "--backup-dir",
+        str(backup_dir),
+        check=False,
+    )
+
+    assert repeated.returncode != 0
+    assert "Backup destination already exists" in repeated.stderr
+    assert _digests(backup_dir / "cache.db", backup_dir / "audit.db") == first_backups
+    assert _digests(cache_db, audit_db) == sources_after_first_apply
+
+    partial_dir = tmp_path / "partial"
+    partial_dir.mkdir()
+    existing_audit = partial_dir / "audit.db"
+    existing_audit.write_bytes(b"existing recovery point")
+    partial = _run(
+        cache_db,
+        audit_db,
+        "--apply",
+        "--backup-dir",
+        str(partial_dir),
+        check=False,
+    )
+
+    assert partial.returncode != 0
+    assert not (partial_dir / "cache.db").exists()
+    assert existing_audit.read_bytes() == b"existing recovery point"
+    assert _digests(cache_db, audit_db) == sources_after_first_apply
+
+
 def test_apply_recomputes_updates_after_backup(tmp_path):
     cache_db, audit_db = _seed_databases(tmp_path)
     backup_dir = tmp_path / "backup"

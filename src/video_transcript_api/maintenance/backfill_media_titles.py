@@ -209,8 +209,8 @@ def preview_backfill(cache_db, audit_db):
 def _backup_database(source_path, destination_path):
     source_path = Path(source_path)
     destination_path = Path(destination_path)
-    if source_path.resolve() == destination_path.resolve():
-        raise ValueError("Backup destination must differ from the source database")
+    if destination_path.exists():
+        raise FileExistsError(f"Backup destination already exists: {destination_path}")
     with closing(_connect(source_path, read_only=True)) as source:
         with closing(sqlite3.connect(destination_path)) as destination:
             source.backup(destination)
@@ -223,8 +223,15 @@ def apply_backfill(cache_db, audit_db, backup_dir, *, after_backup=None):
     It runs only after both backups have completed and before either write transaction.
     """
     backup_dir = Path(backup_dir)
-    _backup_database(cache_db, backup_dir / "cache.db")
-    _backup_database(audit_db, backup_dir / "audit.db")
+    backup_targets = (
+        (cache_db, backup_dir / "cache.db"),
+        (audit_db, backup_dir / "audit.db"),
+    )
+    for _source, destination in backup_targets:
+        if destination.exists():
+            raise FileExistsError(f"Backup destination already exists: {destination}")
+    for source, destination in backup_targets:
+        _backup_database(source, destination)
     if after_backup is not None:
         after_backup()
 
