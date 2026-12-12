@@ -319,6 +319,7 @@ class TestA7sProxyRoutes:
     ):
         _app, client = app_client
         attempt = [0]
+        clock = [1000.0]
 
         def handler(request: httpx.Request) -> httpx.Response:
             attempt[0] += 1
@@ -329,6 +330,7 @@ class TestA7sProxyRoutes:
             return httpx.Response(200, content=b"/* recovered */")
 
         _patch_upstream_transport(monkeypatch, handler)
+        monkeypatch.setattr(a7s.time, "monotonic", lambda: clock[0])
 
         # 1. Timeout -> fail-open 200 with degraded script + no-store + grepable warning
         resp1 = client.get("/js/a7s.js")
@@ -338,19 +340,89 @@ class TestA7sProxyRoutes:
         assert resp1.headers["cache-control"] == "no-store"
         assert any("A7S-SCRIPT-PROXY-DEGRADED" in line for line in warning_logs)
 
-        # 2. Non-200 -> degraded response was not cached, upstream retried, degrades again
+        # Cooldown returns immediately without another upstream call or warning.
         warning_logs.clear()
         resp2 = client.get("/js/a7s.js")
         assert resp2.status_code == 200
         assert resp2.text == "/* a7s unavailable */\n"
         assert resp2.headers["cache-control"] == "no-store"
-        assert any("A7S-SCRIPT-PROXY-DEGRADED" in line for line in warning_logs)
+        assert attempt[0] == 1
+        assert not warning_logs
 
-        # 3. Recovery -> serves real script and caches it
+        # After cooldown, a non-200 starts another cooldown.
+        clock[0] += 30.0
         resp3 = client.get("/js/a7s.js")
-        assert resp3.status_code == 200
-        assert resp3.text == "/* recovered */"
+        assert resp3.text == "/* a7s unavailable */\n"
+        assert attempt[0] == 2
+        clock[0] += 30.0
+        assert client.get("/js/a7s.js").text == "/* recovered */"
         assert attempt[0] == 3
+
+    def test_script_failure_cooldown_covers_waiting_requests(self, tmp_path, monkeypatch):
+        config = _minimal_config(tmp_path)
+        app = create_app(config_loader=lambda: config, start_background=False)
+        calls = []
+
+        async def scenario():
+            started = asyncio.Event()
+            release = asyncio.Event()
+
+            async def handler(request):
+                calls.append(request)
+                started.set()
+                await release.wait()
+                raise httpx.ReadTimeout("timeout", request=request)
+
+            _patch_upstream_transport(monkeypatch, handler)
+            async with app.router.lifespan_context(app):
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app), base_url="http://test"
+                ) as client:
+                    first = asyncio.create_task(client.get("/js/a7s.js"))
+                    await asyncio.wait_for(started.wait(), timeout=2)
+                    second = asyncio.create_task(client.get("/js/a7s.js"))
+                    await asyncio.sleep(0.01)
+                    release.set()
+                    responses = await asyncio.gather(first, second)
+                    assert all(r.text == a7s.A7S_SCRIPT_DEGRADED_BODY for r in responses)
+                    assert all(r.headers["cache-control"] == "no-store" for r in responses)
+            assert len(calls) == 1
+
+        asyncio.run(scenario())
+
+    def test_event_rejects_oversized_content_length_without_reading(self, app_client, monkeypatch):
+        _app, client = app_client
+        calls = []
+        _patch_upstream_transport(monkeypatch, lambda req: calls.append(req))
+        response = client.post(
+            "/api/event", content=b"x", headers={"Content-Length": str(64 * 1024 + 1)}
+        )
+        assert response.status_code == 413
+        assert calls == []
+
+    def test_event_stops_reading_oversized_stream(self, tmp_path, monkeypatch):
+        calls = []
+        _patch_upstream_transport(monkeypatch, lambda req: calls.append(req))
+        config = _minimal_config(tmp_path)
+        app = create_app(config_loader=lambda: config, start_background=False)
+        consumed = []
+
+        async def chunks():
+            for chunk in (b"a" * 32768, b"b" * 32769, b"unread"):
+                consumed.append(len(chunk))
+                yield chunk
+
+        async def scenario():
+            async with app.router.lifespan_context(app):
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app), base_url="http://test"
+                ) as client:
+                    response = await client.post("/api/event", content=chunks())
+                    assert response.status_code == 413
+
+        asyncio.run(scenario())
+        assert consumed == [32768, 32769]
+        assert calls == []
 
     def test_event_proxy_forwards_raw_body_and_headers(self, app_client, monkeypatch):
         _app, client = app_client
@@ -612,7 +684,7 @@ class TestA7sCrawlerMiddleware:
 
         def handler(request: httpx.Request) -> httpx.Response:
             if mode[0] == "timeout":
-                raise httpx.ReadTimeout("collect timed out", request=request)
+                raise httpx.ReadTimeout(f"collect timed out {secret}", request=request)
             return httpx.Response(500, text="internal server error")
 
         _patch_upstream_transport(monkeypatch, handler)
@@ -650,3 +722,5 @@ class TestA7sCrawlerMiddleware:
         ]
         assert len(collect_warnings) == 2
         assert all(secret not in line for line in captured_warnings)
+        assert any("A7S-COLLECT-FAILED: ReadTimeout" in line for line in collect_warnings)
+        assert all("collect timed out" not in line for line in collect_warnings)

@@ -27,6 +27,8 @@ A7S_COLLECT_URL = "https://a7s.ai/api/collect"
 
 A7S_PROXY_TIMEOUT_SECONDS = 5.0
 A7S_SCRIPT_CACHE_TTL_SECONDS = 3600.0
+A7S_SCRIPT_FAILURE_COOLDOWN_SECONDS = 30.0
+A7S_EVENT_MAX_BODY_BYTES = 64 * 1024
 A7S_SCRIPT_DEGRADED_BODY = "/* a7s unavailable */\n"
 
 _AUTOMATED_UA_RE = re.compile(
@@ -145,12 +147,12 @@ async def _send_collect_event(
                 f"A7S-COLLECT-FAILED: upstream status={upstream.status_code}"
             )
     except Exception as exc:
-        req_logger.warning(f"A7S-COLLECT-FAILED: {type(exc).__name__}: {exc}")
+        req_logger.warning(f"A7S-COLLECT-FAILED: {type(exc).__name__}")
 
 
 def register_a7s(app: FastAPI) -> None:
     """Register A7s same-origin proxy routes and AI crawler reporting middleware."""
-    script_cache: dict[str, Any] = {"body": None, "expires_at": 0.0}
+    script_cache: dict[str, Any] = {"body": None, "expires_at": 0.0, "degraded_until": 0.0}
     script_lock = asyncio.Lock()
 
     @app.get("/js/a7s.js", include_in_schema=False)
@@ -166,6 +168,12 @@ def register_a7s(app: FastAPI) -> None:
                     "Cache-Control": f"public, max-age={int(A7S_SCRIPT_CACHE_TTL_SECONDS)}"
                 },
             )
+        if now < script_cache["degraded_until"]:
+            return Response(
+                content=A7S_SCRIPT_DEGRADED_BODY,
+                media_type="application/javascript",
+                headers={"Cache-Control": "no-store"},
+            )
 
         req_logger = _resolve_logger(request)
         async with script_lock:
@@ -179,6 +187,12 @@ def register_a7s(app: FastAPI) -> None:
                     headers={
                         "Cache-Control": f"public, max-age={int(A7S_SCRIPT_CACHE_TTL_SECONDS)}"
                     },
+                )
+            if now < script_cache["degraded_until"]:
+                return Response(
+                    content=A7S_SCRIPT_DEGRADED_BODY,
+                    media_type="application/javascript",
+                    headers={"Cache-Control": "no-store"},
                 )
 
             try:
@@ -209,6 +223,7 @@ def register_a7s(app: FastAPI) -> None:
                     f"A7S-SCRIPT-PROXY-DEGRADED: {type(exc).__name__}: {exc}"
                 )
 
+            script_cache["degraded_until"] = time.monotonic() + A7S_SCRIPT_FAILURE_COOLDOWN_SECONDS
             return Response(
                 content=A7S_SCRIPT_DEGRADED_BODY,
                 status_code=200,
@@ -218,7 +233,18 @@ def register_a7s(app: FastAPI) -> None:
 
     @app.post("/api/event", include_in_schema=False)
     async def proxy_a7s_event(request: Request) -> Response:
-        body = await request.body()
+        content_length = request.headers.get("content-length", "")
+        try:
+            declared_length = int(content_length)
+        except ValueError:
+            declared_length = 0
+        if declared_length > A7S_EVENT_MAX_BODY_BYTES:
+            return Response(status_code=413)
+        body = bytearray()
+        async for chunk in request.stream():
+            if len(body) + len(chunk) > A7S_EVENT_MAX_BODY_BYTES:
+                return Response(status_code=413)
+            body.extend(chunk)
         forward_headers: dict[str, str] = {}
         user_agent = request.headers.get("user-agent")
         if user_agent:
@@ -236,7 +262,7 @@ def register_a7s(app: FastAPI) -> None:
             async with httpx.AsyncClient(timeout=A7S_PROXY_TIMEOUT_SECONDS) as client:
                 upstream = await client.post(
                     A7S_EVENT_URL,
-                    content=body,
+                    content=bytes(body),
                     headers=forward_headers,
                 )
         except Exception as exc:
