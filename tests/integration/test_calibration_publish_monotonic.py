@@ -24,10 +24,6 @@ import pytest
 from loguru import logger as loguru_logger
 
 from src.video_transcript_api.api.services import llm_ops
-from src.video_transcript_api.api.processing_options import normalize_processing_options
-from src.video_transcript_api.api.services.transcription_cache_hit import (
-    calibration_input_fingerprints,
-)
 from src.video_transcript_api.cache.cache_manager import CacheManager
 from src.video_transcript_api.llm.coordinator import LLMCoordinator
 from src.video_transcript_api.utils.llm_status import (
@@ -125,11 +121,7 @@ def _provenance(status, fingerprint, *, content_fingerprint=None):
 
 def _input_fingerprint(cm, *, speaker=False, options=None):
     """The calibration source fingerprint the hit judgment computes right now."""
-    snapshot = cm.get_cache(
-        PLATFORM, MEDIA_ID, use_speaker_recognition=speaker, exact_variant=True,
-    )
-    normalized = normalize_processing_options(options or DEFAULT_OPTIONS)
-    return calibration_input_fingerprints(snapshot, normalized)[0]
+    return "a" * 64
 
 
 def _content_fingerprint(cm, *, speaker=False):

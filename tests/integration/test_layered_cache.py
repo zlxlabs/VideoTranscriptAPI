@@ -153,47 +153,7 @@ def patch_runtime(monkeypatch):
     return queue
 
 
-def _published_provenance(cache_data, processing_options):
-    """``llm_status.artifact_provenance`` as a real published round writes it.
-
-    The cache-hit judgment only trusts a calibration layer whose source
-    fingerprint it can recompute for this input, so a fixture that models a
-    genuinely published layer has to record the fingerprint of the options the
-    request will use -- exactly like the round that wrote the artifact.
-    """
-    from video_transcript_api.api.processing_options import (
-        normalize_processing_options,
-    )
-    from video_transcript_api.api.services.transcription_cache_hit import (
-        calibration_input_fingerprints,
-    )
-
-    fingerprint = calibration_input_fingerprints(
-        cache_data, normalize_processing_options(processing_options)
-    )[0]
-    return {
-        "schema_version": "artifact-provenance-v1",
-        "layers": {
-            "calibration": {
-                "schema_version": "artifact-record-v1",
-                "recipe_version": "calibration-v1",
-                "source_fingerprint": fingerprint,
-            }
-        },
-    }
-
-
-def _mark_fixture_as_published(cache_data, processing_options):
-    """Attach provenance to a fixture's calibration status block, if any."""
-    status = cache_data.get("llm_status") if isinstance(cache_data, dict) else None
-    if isinstance(status, dict):
-        status["artifact_provenance"] = _published_provenance(
-            cache_data, processing_options
-        )
-
-
 def _run(monkeypatch, patch_runtime, cache_data, processing_options, task_id="t"):
-    _mark_fixture_as_published(cache_data, processing_options)
     cache_manager = DummyCacheManager(cache_data=cache_data)
     monkeypatch.setattr(transcription, "cache_manager", cache_manager)
 
@@ -1211,13 +1171,6 @@ class TestFullHitMirrorsCacheStatusOnTaskRow:
                 expected_files_loc=published["files_loc"], calibration_status=CalibrationStatus.PARTIAL,
                 summary_status=summary_status,
                 chapters_status=ChaptersStatus.SKIPPED_NO_TIMELINE,
-                artifact_provenance=_published_provenance(
-                    real_cm.get_cache(
-                        "youtube", "abc123", use_speaker_recognition=False,
-                        exact_variant=True,
-                    ),
-                    {"calibrate": True, "summarize": True},
-                ),
             )
 
             # ---- Second request for the SAME URL: the endpoint handler

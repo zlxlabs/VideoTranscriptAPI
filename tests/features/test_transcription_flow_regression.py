@@ -211,45 +211,6 @@ class OrderedNotificationRouter:
 AUDIO_ADMISSION_CALLS = []
 
 
-def _published_provenance(cache_data, processing_options):
-    """``llm_status.artifact_provenance`` as a real published round writes it.
-
-    The cache-hit judgment only trusts a calibration layer whose source
-    fingerprint it can recompute for this input, so a fixture that models a
-    published layer has to carry the fingerprint of its own request options.
-    """
-    from video_transcript_api.api.processing_options import (
-        normalize_processing_options,
-    )
-    from video_transcript_api.api.services.transcription_cache_hit import (
-        calibration_input_fingerprints,
-    )
-
-    fingerprint = calibration_input_fingerprints(
-        cache_data, normalize_processing_options(processing_options)
-    )[0]
-    return {
-        "schema_version": "artifact-provenance-v1",
-        "layers": {
-            "calibration": {
-                "schema_version": "artifact-record-v1",
-                "recipe_version": "calibration-v1",
-                "source_fingerprint": fingerprint,
-            }
-        },
-    }
-
-
-def _mark_fixture_as_published(cache_data, processing_options):
-    """Attach provenance to a fixture's calibration status block, if any."""
-    status = cache_data.get("llm_status") if isinstance(cache_data, dict) else None
-    if isinstance(status, dict):
-        status["artifact_provenance"] = _published_provenance(
-            cache_data, processing_options
-        )
-
-
-
 @pytest.fixture
 def patch_runtime(monkeypatch):
     queue = DummyQueue()
@@ -285,7 +246,6 @@ def test_flow_cache_hit(monkeypatch, patch_runtime):
                        "summary_status": "generated",
                        "chapters_status": ChaptersStatus.SKIPPED_SHORT},
     }
-    _mark_fixture_as_published(cache_data, None)
     cache_manager = DummyCacheManager(cache_data=cache_data)
     monkeypatch.setattr(transcription, "cache_manager", cache_manager)
     notification_router = MagicMock()
@@ -427,7 +387,6 @@ def test_flow_cache_hit_with_summary_disabled_shows_not_enabled_label(monkeypatc
             "summary_status": "disabled",
         },
     }
-    _mark_fixture_as_published(cache_data, {"calibrate": True, "summarize": False})
     cache_manager = DummyCacheManager(cache_data=cache_data)
     monkeypatch.setattr(transcription, "cache_manager", cache_manager)
 
@@ -481,7 +440,6 @@ def test_flow_cache_hit_with_full_calibration_has_no_disclaimer(monkeypatch, pat
             "chapters_status": ChaptersStatus.SKIPPED_SHORT,
         },
     }
-    _mark_fixture_as_published(cache_data, {"calibrate": True, "summarize": True})
     cache_manager = DummyCacheManager(cache_data=cache_data)
     monkeypatch.setattr(transcription, "cache_manager", cache_manager)
     monkeypatch.setattr(

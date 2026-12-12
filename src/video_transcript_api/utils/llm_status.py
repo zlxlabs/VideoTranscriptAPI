@@ -17,7 +17,6 @@
 """
 
 import hashlib
-import json
 import re
 from enum import StrEnum
 
@@ -179,34 +178,9 @@ def calibration_content_fingerprint(content) -> str | None:
     configuration changes while still allowing replacement when the transcript
     content itself changes.
     """
-    if content is None:
+    if not isinstance(content, str):
         return None
-    if isinstance(content, dict) and isinstance(content.get("segments"), list):
-        content = content["segments"]
-    canonical = json.dumps(
-        content,
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
-        allow_nan=False,
-    )
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-
-
-def calibration_task_content_fingerprint(
-    llm_task: dict, transcript, use_speaker_recognition: bool
-) -> str | None:
-    """Extract a round's raw transcript content and hash it."""
-    raw_content = transcript
-    if use_speaker_recognition:
-        transcription_data = llm_task.get("transcription_data")
-        if isinstance(transcription_data, dict) and isinstance(
-            transcription_data.get("segments"), list
-        ):
-            raw_content = transcription_data["segments"]
-        elif isinstance(transcription_data, list):
-            raw_content = transcription_data
-    return calibration_content_fingerprint(raw_content)
+    return hashlib.sha256(content.encode("utf-8")).hexdigest()
 
 
 def _stored_calibration_content_fingerprint(cache_data) -> str | None:

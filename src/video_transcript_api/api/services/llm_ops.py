@@ -46,7 +46,7 @@ from .fast_track import (
     handle_calibration_backfill, is_fast_track_eligible, mark_pending_calibration_status,
 )
 from ...utils.llm_status import (
-    ChaptersStatus, NotesStatus, calibration_task_content_fingerprint,
+    ChaptersStatus, NotesStatus, calibration_content_fingerprint,
 )
 from ...i18n import t
 from ...cache.cache_manager import language_mismatched_generation_layers
@@ -366,9 +366,7 @@ def _handle_llm_task(llm_task: dict):
 
                 # 准备内容参数
                 content = _prepare_llm_content(llm_task, transcript, use_speaker_recognition)
-                round_content_fingerprint = calibration_task_content_fingerprint(
-                    llm_task, transcript, use_speaker_recognition
-                )
+                round_content_fingerprint = calibration_content_fingerprint(transcript)
 
                 # T8 S4：本轮是否命中 plain 结构化路由（与 _prepare_llm_content
                 # 的 list 路由同一谓词——非说话人识别时既有代码从不返回 list，

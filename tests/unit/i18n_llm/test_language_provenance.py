@@ -198,25 +198,6 @@ def test_resubmit_queues_summary_and_logs_language_mismatch(language_config, mon
         },
         "file_path": "/tmp/unused-cache-dir",
     }
-    # A published calibration layer records the source fingerprint of its own
-    # input; the hit judgment only reuses a layer it can verify that way.
-    from video_transcript_api.api.processing_options import (
-        normalize_processing_options,
-    )
-    from video_transcript_api.api.services.transcription_cache_hit import (
-        calibration_input_fingerprints,
-    )
-
-    cache_data["llm_status"]["artifact_provenance"]["layers"]["calibration"] = {
-        "schema_version": "artifact-record-v1",
-        "recipe_version": "calibration-v1",
-        "source_fingerprint": calibration_input_fingerprints(
-            cache_data,
-            normalize_processing_options(
-                {"calibrate": True, "summarize": True, "chapters": True}
-            ),
-        )[0],
-    }
 
     class DummyCacheManager:
         def get_cache(self, platform, media_id, use_speaker_recognition, *, exact_variant=False):
