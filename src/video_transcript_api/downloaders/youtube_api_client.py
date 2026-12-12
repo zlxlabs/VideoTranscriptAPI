@@ -586,7 +586,10 @@ class YouTubeApiClient:
                 source="youtube-api",
                 trusted_origin=self.base_url,
             )
-            os.replace(outcome.temporary_path, local_path)
+            try:
+                os.replace(outcome.temporary_path, local_path)
+            finally:
+                Path(outcome.temporary_path).unlink(missing_ok=True)
             file_size = outcome.written
             logger.info(
                 f"[youtube-api] File downloaded: {local_path} ({file_size} bytes)"

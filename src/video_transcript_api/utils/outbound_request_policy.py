@@ -163,7 +163,6 @@ def download_to_path(
     headers: Optional[dict] = None,
     source: str = "http",
     trusted_origin: Optional[str] = None,
-    cookies=None,
 ) -> DownloadOutcome:
     """把 HTTP 响应体写进目标目录的临时文件，返回临时路径供调用方发布。
 
@@ -179,7 +178,6 @@ def download_to_path(
             "GET",
             url,
             headers=headers or None,
-            cookies=cookies,
             stream=True,
             timeout=budget.request_timeout(source),
             trusted_origin=trusted_origin,
@@ -205,10 +203,10 @@ def download_to_path(
                     handle.write(chunk)
                     written += len(chunk)
             budget.ensure(source)
-            outcome = DownloadOutcome(written, expected, temporary_path)
-            temporary_path = None
         finally:
             response.close()
+        outcome = DownloadOutcome(written, expected, temporary_path)
+        temporary_path = None
     except requests.exceptions.Timeout:
         # 读空闲被剩余预算截断：此时截止已过，按截止中止而不是普通网络超时。
         if budget.expired():

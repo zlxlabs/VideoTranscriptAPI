@@ -252,6 +252,6 @@ def test_read_timeout_is_not_retried_on_another_address(monkeypatch):
     )
 
     with pytest.raises(failure_type):
-        managed_request("GET", "https://api.example/audio.m4a", timeout=(1, 1))
+        managed_request("GET", "https://api.example/audio.m4a", timeout=(1, 1), stream=True)
 
     assert sent_to == ["1.2.3.4"]
