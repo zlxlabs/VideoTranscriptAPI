@@ -476,6 +476,7 @@ class TestURLParserShortURL:
 
     def test_dedicated_session_retries_ssl_eof_within_budget(self):
         """The dedicated Session retries SSLEOFError twice and not POST."""
+        import requests
         from video_transcript_api.utils.url_parser import _build_short_url_session
 
         session = _build_short_url_session()
