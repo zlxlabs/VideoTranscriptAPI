@@ -14,9 +14,7 @@ import queue
 from typing import Any, Callable, Optional
 
 from ..processing_options import normalize_processing_options
-from ...utils.llm_status import (
-    CalibrationStatus, calibration_task_content_fingerprint,
-)
+from ...utils.llm_status import CalibrationStatus
 from ...utils.logging import setup_logger
 
 logger = setup_logger(__name__)
@@ -203,9 +201,6 @@ def handle_calibration_backfill(
         content = prepare_llm_content(
             llm_task, llm_task["transcript"], use_speaker_recognition
         )
-        round_content_fingerprint = calibration_task_content_fingerprint(
-            llm_task, llm_task["transcript"], use_speaker_recognition
-        )
         plain_structured_active = (
             not use_speaker_recognition and isinstance(content, list)
         )
@@ -245,7 +240,6 @@ def handle_calibration_backfill(
         result_dict = {
             **build_result_dict(coordinator_result),
             "expected_files_loc": expected_files_loc,
-            "calibration_content_fingerprint": round_content_fingerprint,
         }
         effective_status = publish_inflight_result(
             cache_manager,
