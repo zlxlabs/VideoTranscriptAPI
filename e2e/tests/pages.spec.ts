@@ -102,6 +102,13 @@ test('public reading page displays transcript and opens a working text export', 
   }));
   const copyEvents = await page.evaluate(() => ((window as unknown as { a7s: { q: IArguments[] } }).a7s.q || []).filter((args) => args[0] === 'content_copied').length);
   expect(copyEvents).toBe(1);
+  await page.evaluate(() => { Object.defineProperty(navigator, 'share', { configurable: true, value: () => Promise.resolve() }); });
+  await page.locator('.share-summary-btn').click();
+  await expectA7s(page, 'summary_shared', { method: 'web_share' });
+  await page.evaluate(() => { Object.defineProperty(navigator, 'share', { configurable: true, value: () => Promise.reject(new DOMException('cancelled', 'AbortError')) }); });
+  await page.locator('.share-summary-btn').click();
+  const shareEvents = await page.evaluate(() => ((window as unknown as { a7s: { q: IArguments[] } }).a7s.q || []).filter((args) => args[0] === 'summary_shared').length);
+  expect(shareEvents).toBe(1);
   const ossBar = page.locator('.oss-bar');
   await expect(ossBar).toBeVisible();
   await expect(ossBar.locator('a[href="https://github.com/zlxlabs/VideoTranscriptAPI"]')).toBeVisible();
@@ -120,7 +127,11 @@ test('public reading page displays transcript and opens a working text export', 
   await exportMenu.locator('summary').click();
   const rawExport = page.getByTitle('导出校对文本（纯文本）');
   await expect(rawExport).toHaveAttribute('href', '/view/browser-fixture-view?raw=calibrated&lang=zh-CN');
-  await rawExport.evaluate((link) => link.addEventListener('click', (event) => event.preventDefault(), { once: true }));
+  await rawExport.evaluate((link) => link.parentElement!.addEventListener('click', (event) => event.preventDefault(), { once: true }));
+  await rawExport.click();
+  const cancelledExports = await page.evaluate(() => ((window as unknown as { a7s: { q: IArguments[] } }).a7s.q || []).filter((args) => args[0] === 'export_clicked').length);
+  expect(cancelledExports).toBe(0);
+  await page.evaluate(() => document.addEventListener('click', (event) => event.preventDefault(), { once: true }));
   await rawExport.click();
   await expectA7s(page, 'export_clicked', { format: 'raw', kind: 'calibrated' });
   await rawExport.click();

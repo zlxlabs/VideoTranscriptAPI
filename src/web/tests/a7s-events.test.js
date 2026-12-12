@@ -115,8 +115,10 @@ describe('A7s business events', () => {
     w.eval(transcript.slice(start, transcript.indexOf('</script>', start)));
     const link = w.document.querySelector('a');
     link.addEventListener('click', event => event.preventDefault(), { capture: true, once: true });
-    w.document.dispatchEvent(new w.Event('DOMContentLoaded'));
-    link.addEventListener('click', event => event.preventDefault());
+    w.document.addEventListener('click', event => event.preventDefault());
+    link.click();
+    expect(w.a7s).not.toHaveBeenCalled();
+    link.parentElement.addEventListener('click', event => event.preventDefault(), { once: true });
     link.click();
     expect(w.a7s).not.toHaveBeenCalled();
     for (const href of ['', 'http://[', 'javascript:alert(1)']) {
@@ -223,6 +225,36 @@ describe('A7s business events', () => {
     await new Promise(resolve => w.copyTextToClipboard('unrelated again', resolve));
     expect(w.a7s).toHaveBeenCalledTimes(7);
     expect(JSON.stringify(calls)).not.toMatch(/secret|private/);
+  });
+
+  it('reports native sharing only on success and copy only after a successful fallback', async () => {
+    for (const [result, copyOk] of [['resolve', true], ['abort', true], ['error', true], ['error', false]]) {
+      dom = new JSDOM('<button class="share-summary-btn"><span class="quick-copy-action">share</span></button>',
+        { url: 'https://vta.test/', runScripts: 'outside-only' });
+      const w = dom.window;
+      installI18n(w);
+      w.a7s = vi.fn();
+      w.document.execCommand = vi.fn(() => false);
+      w.console.warn = vi.fn();
+      Object.defineProperty(w.navigator, 'share', { value: vi.fn(() => result === 'resolve'
+        ? Promise.resolve() : Promise.reject(new w.DOMException('denied', result === 'abort' ? 'AbortError' : 'NotAllowedError'))) });
+      Object.defineProperty(w.navigator, 'clipboard', { value: { writeText: vi.fn(() => copyOk ? Promise.resolve() : Promise.reject(Error('denied'))) } });
+      w.eval(copyScript);
+      w.eval(shareScript);
+      await new Promise(resolve => w.addEventListener('DOMContentLoaded', resolve, { once: true }));
+      w.document.querySelector('.share-summary-btn').click();
+      for (let i = 0; i < 4; i++) await Promise.resolve();
+      if (result === 'resolve') {
+        expect(w.a7s).toHaveBeenCalledWith('summary_shared', { method: 'web_share' });
+        expect(w.navigator.clipboard.writeText).not.toHaveBeenCalled();
+      } else if (result === 'error' && copyOk) {
+        expect(w.a7s).toHaveBeenCalledWith('summary_shared', { method: 'copy' });
+      } else {
+        expect(w.a7s).not.toHaveBeenCalled();
+      }
+      if (result === 'abort') expect(w.navigator.clipboard.writeText).not.toHaveBeenCalled();
+      w.close();
+    }
   });
 
   it('reports clipboard failures via callback or warning without success events', async () => {

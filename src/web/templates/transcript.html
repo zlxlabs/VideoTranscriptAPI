@@ -770,19 +770,18 @@
 
 {% block extra_js %}
 <script>
-document.addEventListener('DOMContentLoaded', function() {
-    document.querySelectorAll('.export-links-content a').forEach(function(link) {
-        link.addEventListener('click', function(event) {
-            var href = link.getAttribute('href');
-            if (event.defaultPrevented || !href || !href.trim() || !['http:', 'https:'].includes(link.protocol)) return;
-            var params = new URL(link.href).searchParams;
-            var format = params.has('raw') ? 'raw' : 'page';
-            var kind = params.get(format);
-            if (['calibrated', 'summary', 'notes', 'transcript'].includes(kind)) {
-                trackA7sEvent('export_clicked', { format: format, kind: kind });
-            }
-        });
-    });
+document.addEventListener('click', function(event) {
+    if (event.defaultPrevented) return;
+    var link = event.target && event.target.closest ? event.target.closest('.export-links-content a') : null;
+    if (!link) return;
+    var href = link.getAttribute('href');
+    if (!href || !href.trim() || !['http:', 'https:'].includes(link.protocol)) return;
+    var params = new URL(link.href).searchParams;
+    var format = params.has('raw') ? 'raw' : 'page';
+    var kind = params.get(format);
+    if (['calibrated', 'summary', 'notes', 'transcript'].includes(kind)) {
+        trackA7sEvent('export_clicked', { format: format, kind: kind });
+    }
 });
 </script>
 <script src="/static/js/floating-toc.js?v={{ asset_v }}"></script>
@@ -1341,11 +1340,21 @@ document.addEventListener('DOMContentLoaded', function() {
     function installSummaryShareClick() {
         var shareButton = document.querySelector('.share-summary-btn');
         if (!shareButton) return;
-        shareButton.addEventListener('click', function() {
+        shareButton.addEventListener('click', async function() {
             if (shareButton.classList.contains('copied')) return;
             var actionEl = shareButton.querySelector('.quick-copy-action');
             var originalText = actionEl ? actionEl.textContent : '';
-            copyTextToClipboard(buildSummaryShareText(), function() {
+            var text = buildSummaryShareText();
+            if (typeof navigator.share === 'function') {
+                try {
+                    await navigator.share({ text: text });
+                    trackA7sEvent('summary_shared', { method: 'web_share' });
+                    return;
+                } catch (error) {
+                    if (error && error.name === 'AbortError') return;
+                }
+            }
+            copyTextToClipboard(text, function() {
                 trackA7sEvent('summary_shared', { method: 'copy' });
                 shareButton.classList.add('copied');
                 if (actionEl) actionEl.textContent = window.t('web.copy.copied');
