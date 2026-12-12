@@ -202,7 +202,7 @@ class TestYoutubeDownloaderCache:
                 downloader2 = YoutubeDownloader()
 
                 # Populate cache in downloader1
-                video_id = "test1234567"
+                video_id = "test123"
                 downloader1._cached_video_info[video_id] = {"video_title": "Test Video 1"}
 
                 # Verify downloader2's cache is empty
@@ -222,7 +222,7 @@ class TestYoutubeDownloaderCache:
                 downloader = YoutubeDownloader()
 
                 # Populate cache
-                video_id = "test1234567"
+                video_id = "test123"
                 downloader._cached_video_info[video_id] = {"video_title": "Test Video"}
 
                 # Verify cache exists
