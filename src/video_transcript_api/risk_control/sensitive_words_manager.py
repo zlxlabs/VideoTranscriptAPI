@@ -41,7 +41,11 @@ def _cache_identity(config: dict) -> str:
 
 
 def _default_file_mode() -> int:
-    """按当前 umask 得到一个新建文件应有的权限（0o666 & ~umask）。"""
+    """按当前 umask 得到一个新建文件应有的权限（0o666 & ~umask）。
+
+    读 umask 只能通过 os.umask 置换，所以进程 umask 会被短暂置 0 再还原；
+    这只发生在新快照首次落盘、旧快照不存在时。
+    """
     current_umask = os.umask(0)
     os.umask(current_umask)
     return 0o666 & ~current_umask
