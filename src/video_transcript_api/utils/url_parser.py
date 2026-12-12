@@ -12,7 +12,7 @@ import re
 import hashlib
 from dataclasses import dataclass
 from typing import Optional
-from urllib.parse import urljoin, urlparse
+from urllib.parse import parse_qs, urljoin, urlparse
 
 import requests
 import urllib3
@@ -446,14 +446,24 @@ class URLParser:
         Returns:
             tuple: (platform, video_id)，无法识别时返回 ('generic', '')
         """
+        parsed = urlparse(url)
         host = _hostname(url)
+        query = parse_qs(parsed.query)
         for platform, patterns in self.PATTERNS.items():
             if not _host_owned_by_platform(host, platform):
                 continue
+            identity_url = f"https://{host}{parsed.path}"
+            if platform == "youtube" and parsed.path == "/watch":
+                video_id = query.get("v", [""])[0]
+                if re.fullmatch(r"[A-Za-z0-9_-]+", video_id):
+                    identity_url += f"?v={video_id}"
+            elif platform == "apple_podcast":
+                episode_id = query.get("i", [""])[0]
+                if re.fullmatch(r"[0-9]+", episode_id):
+                    identity_url += f"?i={episode_id}"
             for pattern in patterns:
-                # 使用 IGNORECASE 标志使匹配不区分大小写
-                match = re.search(pattern, url, re.IGNORECASE)
-                if match:
+                match = re.search(pattern, identity_url, re.IGNORECASE)
+                if match and match.start() < len(f"https://{host}"):
                     video_id = match.group(1)
                     # 移除可能的片段标识符（#）
                     if '#' in video_id:
@@ -462,9 +472,9 @@ class URLParser:
                     if '&' in video_id:
                         video_id = video_id.split('&')[0]
                     if platform == 'bilibili' and video_id.startswith('BV'):
-                        page = re.search(r'[?&]p=(\d+)(?:[&#]|$)', url)
-                        if page and int(page.group(1)) > 1:
-                            video_id += f"_p{int(page.group(1))}"
+                        page = query.get('p', [''])[0]
+                        if re.fullmatch(r'\d+', page) and int(page) > 1:
+                            video_id += f"_p{int(page)}"
                     logger.debug(f"正则匹配成功: platform={platform}, pattern={pattern}, video_id={video_id}")
                     return platform, video_id
 
@@ -497,14 +507,9 @@ class URLParser:
             str: 平台名称，无法识别时返回 'generic'
         """
         host = _hostname(url)
-        for platform, patterns in self.PATTERNS.items():
-            # 正则只在真实主机属于该平台时才参与判定，query/fragment/userinfo 里的
-            # 域名子串不再命中。
-            if not _host_owned_by_platform(host, platform):
-                continue
-            for pattern in patterns:
-                if re.search(pattern, url, re.IGNORECASE):
-                    return platform
+        platform, _video_id = self._extract_platform_and_id(url)
+        if platform != 'generic':
+            return platform
 
         owned = _platform_for_host(host)
         if owned in ('youtube', 'bilibili', 'douyin', 'xiaoyuzhou',
