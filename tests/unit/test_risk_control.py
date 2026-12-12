@@ -161,7 +161,7 @@ class TestSensitiveWordsManagerLoadWords:
 
     @patch("requests.get")
     def test_load_words_partial_url_failure(self, mock_get):
-        """If one URL fails but another succeeds, words from the successful one are used."""
+        """One failed source keeps the previous snapshot and does not publish the other."""
         resp_ok = MagicMock()
         resp_ok.text = "goodword"
         resp_ok.raise_for_status = MagicMock()
@@ -172,11 +172,14 @@ class TestSensitiveWordsManagerLoadWords:
             "https://example.com/bad.txt",
             "https://example.com/good.txt",
         ])
+        manager.sensitive_words = {"previous-snapshot"}
 
-        with patch.object(manager, "_save_to_cache"):
+        with patch.object(manager, "_save_to_cache") as mock_save:
             result = manager.load_words()
 
-        assert result == {"goodword"}
+        assert result == {"previous-snapshot"}
+        assert "goodword" not in result
+        mock_save.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -446,6 +449,7 @@ class TestRiskControlModuleAPI:
         """init_risk_control with enabled=True should create manager and sanitizer."""
         mock_instance = MagicMock()
         mock_instance.load_words.return_value = {"badword"}
+        mock_instance.get_words.return_value = {"badword"}
         MockManager.return_value = mock_instance
 
         from src.video_transcript_api.risk_control import init_risk_control, is_enabled
@@ -460,6 +464,7 @@ class TestRiskControlModuleAPI:
         """sanitize_text should delegate to TextSanitizer when enabled."""
         mock_instance = MagicMock()
         mock_instance.load_words.return_value = {"forbidden"}
+        mock_instance.get_words.return_value = {"forbidden"}
         MockManager.return_value = mock_instance
 
         from src.video_transcript_api.risk_control import init_risk_control, sanitize_text
@@ -483,6 +488,7 @@ class TestRiskControlModuleAPI:
         """sanitize_text should pass text_type to TextSanitizer."""
         mock_instance = MagicMock()
         mock_instance.load_words.return_value = {"secret"}
+        mock_instance.get_words.return_value = {"secret"}
         MockManager.return_value = mock_instance
 
         from src.video_transcript_api.risk_control import init_risk_control, sanitize_text
