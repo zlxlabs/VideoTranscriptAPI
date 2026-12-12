@@ -332,3 +332,30 @@ class TestCrossBoundary:
         assert title == WECHAT_FIRST_LINE
         assert author == "\u4eba\u95f4\u4e07\u8c61\u64ad\u5ba2"
         assert description == data["title"]
+
+
+class TestFailureVisibility:
+    """The normalization markers must stay greppable in app.log (#484)."""
+
+    def _capture(self, call):
+        from loguru import logger as loguru_logger
+
+        records = []
+        sink_id = loguru_logger.add(lambda message: records.append(str(message)), level="INFO")
+        try:
+            call()
+        finally:
+            loguru_logger.remove(sink_id)
+        return records
+
+    def test_title_marker_emitted_when_changed(self):
+        records = self._capture(lambda: normalize_media_title("A headline\nbody", ""))
+        assert any("METADATA-TITLE-NORMALIZED" in record for record in records)
+
+    def test_title_marker_silent_when_unchanged(self):
+        records = self._capture(lambda: normalize_media_title("Short Title", "keep"))
+        assert not any("METADATA-TITLE-NORMALIZED" in record for record in records)
+
+    def test_author_marker_emitted_when_changed(self):
+        records = self._capture(lambda: normalize_media_author("line one\nline two"))
+        assert any("METADATA-AUTHOR-NORMALIZED" in record for record in records)
