@@ -371,6 +371,32 @@ class _ArtifactStoreMixin:
             self, platform, media_id, use_speaker_recognition, expected_files_loc=expected_files_loc,
         )
 
+    def read_llm_status(
+        self, platform: str, media_id: str, use_speaker_recognition: bool, *,
+        expected_files_loc: str,
+    ) -> Dict[str, Any]:
+        """读当前代次的 llm_status.json，不删除。
+
+        缺代次或代次已被替换时与写入路径一样拒绝（CacheGenerationMismatch）。
+        文件不在或目录不在返回空 dict。内容损坏时原样上抛。
+        """
+        expected_files_loc = require_cache_generation(
+            expected_files_loc, platform, media_id, caller="read_llm_status",
+        )
+        with self.media_lock(platform, media_id):
+            artifact_dir = self._resolve_variant_artifact_dir(
+                platform, media_id, use_speaker_recognition,
+                expected_files_loc=expected_files_loc,
+            )
+            if artifact_dir is None:
+                return {}
+            status_file = artifact_dir / "llm_status.json"
+            if not status_file.exists():
+                return {}
+            with open(status_file, "r", encoding="utf-8") as f:
+                old_status = json.load(f)
+            return old_status if isinstance(old_status, dict) else {}
+
     def invalidate_llm_status(
         self, platform: str, media_id: str, use_speaker_recognition: bool, *,
         expected_files_loc: str,

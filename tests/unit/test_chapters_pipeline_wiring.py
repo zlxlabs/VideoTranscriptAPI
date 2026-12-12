@@ -118,7 +118,9 @@ class TestSaveLlmResultsChapters:
         mock_cm.get_cache.return_value = snapshot or {
             "file_path": "/tmp/cache/x",
         }
-        mock_cm.invalidate_llm_status.return_value = old_status or {}
+        prior_status = old_status if old_status is not None else (snapshot or {}).get("llm_status") or {}
+        mock_cm.read_llm_status.return_value = prior_status
+        mock_cm.invalidate_llm_status.return_value = prior_status
         mock_cm.save_llm_result.return_value = True
         monkeypatch.setattr(llm_ops, "cache_manager", mock_cm)
         return mock_cm
@@ -477,6 +479,7 @@ class TestRecalibrateChaptersSkipGate:
                 ],
             },
         }
+        mock_cm.read_llm_status.return_value = {}
         mock_cm.invalidate_llm_status.return_value = {}
         mock_cm.save_llm_result.return_value = True
         mock_cm.save_llm_status.return_value = True

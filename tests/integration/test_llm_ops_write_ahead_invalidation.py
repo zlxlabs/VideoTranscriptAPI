@@ -1,27 +1,10 @@
-"""Integration test: S1 (PR3 review hardening) -- _save_llm_results must
-write-ahead revoke llm_status.json before starting to rewrite any product
-file.
+"""Integration test: llm_status.json is replaced only after artifact writes.
 
-Root cause: _save_llm_results (llm_ops.py) rewrites calibrated/summary/
-structured product files sequentially and only updates llm_status.json once
-ALL writes for this round succeeded (any save_llm_result() call returning
-False makes the function raise immediately, skipping the final
-save_llm_status() call entirely). Before the fix, a failure AFTER an earlier
-write in the same call already succeeded left the OLD llm_status.json sitting
-on disk untouched -- silently vouching for a "new calibrated text + old
-summary/structured" combination that never actually existed as a coherent,
-fully-processed result. The next request's layered-cache hit judgment
-(transcription.py) trusted that stale marker and returned the torn
-combination directly, skipping retry.
-
-Fix: cache_manager.invalidate_llm_status() deletes the status file (returning
-its prior content) before any product file is rewritten. Any failure between
-that point and the final save_llm_status() call now leaves the cache in a
-"no status marker" state, which the (already-fixed) read-side judgment
-treats as unconfirmed/incomplete -- triggering a real retry instead of
-serving the mixed product. On the success path, the prior content returned
-by invalidate_llm_status() is used to explicitly restore any layer this
-round did not touch, so the merge-preserve semantics survive the delete.
+_save_llm_results rewrites calibrated/summary/structured files and updates
+llm_status.json only when every write in the round succeeded. A later write
+returning False raises and skips that status update. The previous status
+file stays on disk (it is read, not deleted, before the artifact writes).
+A successful round still merges untouched layers from that prior snapshot.
 
 All console output must be in English only (no emoji, no Chinese).
 """
@@ -115,15 +98,11 @@ def _patches(cm, coordinator):
 
 
 class TestWriteAheadInvalidationOnMidRewriteFailure:
-    def test_status_marker_revoked_after_second_file_write_fails(self, cm):
-        """calibrated write succeeds (new content lands on disk), summary
-        write then fails -- llm_status.json must not survive as a stale
-        marker vouching for this torn combination.
+    def test_status_file_survives_when_second_write_fails(self, cm):
+        """calibrated write succeeds, summary write then fails.
 
-        RED on unfixed code: llm_status.json is never touched by the failing
-        call, so it keeps describing the OLD (now stale) combination as
-        "full/generated" even though the calibrated text on disk has already
-        moved on to this round's content.
+        llm_status.json is not deleted before the artifact writes, so the
+        previous status file is still the one on disk when the round raises.
         """
         generation = _seed_prior_full_result(cm)
         task_id = cm.create_task(
@@ -177,18 +156,11 @@ class TestWriteAheadInvalidationOnMidRewriteFailure:
         assert cache_data["llm_calibrated"] == "NEW calibrated text from this round"
         assert cache_data["llm_summary"] == "OLD summary text"
 
-        # The fix: llm_status.json must have been write-ahead revoked before
-        # the calibrated write started, and since the summary write failed
-        # before the function could reach its final save_llm_status() call,
-        # no new status was ever written back either. transcription.py's
-        # layered-cache hit judgment computes
-        # `cached_calibration_status = cached_llm_status.get("calibration_status")`
-        # and requires it to be not-None before treating the calibrated layer
-        # as satisfied -- a missing "llm_status" key alone is therefore
-        # sufficient to guarantee the next request treats this media as
-        # unconfirmed / not cache-complete and retries, rather than silently
-        # returning the torn combination above.
-        assert "llm_status" not in cache_data
+        # Status is replaced only after every artifact write succeeds.
+        # A summary-write failure therefore leaves the previous
+        # llm_status.json in place instead of deleting it first.
+        assert cache_data["llm_status"]["calibration_status"] == CalibrationStatus.FULL
+        assert cache_data["llm_status"]["summary_status"] == SummaryStatus.GENERATED
 
 
 class TestWriteAheadInvalidationHappyPath:

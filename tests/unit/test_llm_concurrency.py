@@ -43,6 +43,12 @@ class _DummyCacheManager:
         """
         yield
 
+    def read_llm_status(
+        self, platform, media_id, use_speaker_recognition, *, expected_files_loc
+    ):
+        """No prior status. The publisher reads this before writing artifacts."""
+        return {}
+
     def invalidate_llm_status(
         self, platform, media_id, use_speaker_recognition, *, expected_files_loc
     ):
