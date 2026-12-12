@@ -97,6 +97,11 @@ test('public reading page displays transcript and opens a working text export', 
   await page.locator('.quick-copy-btn:not(.deep-read-prompt-btn)[data-path*="?raw="]').click();
   await expectA7s(page, 'content_copied', { target: 'raw_url' });
   await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toContain('/view/browser-fixture-view?raw=calibrated');
+  await page.evaluate(() => new Promise<void>((resolve) => {
+    (window as unknown as { copyTextToClipboard: (text: string, done: () => void) => void }).copyTextToClipboard('unrelated', resolve);
+  }));
+  const copyEvents = await page.evaluate(() => ((window as unknown as { a7s: { q: IArguments[] } }).a7s.q || []).filter((args) => args[0] === 'content_copied').length);
+  expect(copyEvents).toBe(1);
   const ossBar = page.locator('.oss-bar');
   await expect(ossBar).toBeVisible();
   await expect(ossBar.locator('a[href="https://github.com/zlxlabs/VideoTranscriptAPI"]')).toBeVisible();
