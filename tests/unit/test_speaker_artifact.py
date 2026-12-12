@@ -522,7 +522,7 @@ def test_legacy_month_keyed_speaker_cache_is_not_a_mapping_source(tmp_path):
     generation = _seed_media(cache)
     month = datetime.datetime.now()
     legacy_dir = cache.cache_dir / "youtube" / month.strftime("%Y") / month.strftime("%Y%m") / "media-1"
-    legacy_dir.mkdir(parents=True)
+    legacy_dir.mkdir(parents=True, exist_ok=True)
     legacy_file = legacy_dir / "speaker_mapping.json"
     legacy_file.write_text(
         json.dumps({
