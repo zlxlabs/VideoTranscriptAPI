@@ -76,6 +76,7 @@ def _make_coordinator():
         coordinator = LLMCoordinator(
             config_dict=CONFIG_DICT,
             cache_dir="./test_cache_dir",
+            media_cache_manager=object(),
         )
     return coordinator
 

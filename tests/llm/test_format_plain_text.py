@@ -37,7 +37,7 @@ def create_test_processor():
         api_key="test",
         base_url="http://test",
     )
-    key_info_extractor = KeyInfoExtractor(llm_client, "test-model")
+    key_info_extractor = KeyInfoExtractor(llm_client=llm_client, model="test-model")
     quality_validator = UnifiedQualityValidator(
         llm_client=llm_client,
         model="test-model",

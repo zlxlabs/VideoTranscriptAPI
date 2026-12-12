@@ -59,7 +59,9 @@ def coordinator(mock_config_dict, tmp_path):
         "video_transcript_api.llm.coordinator.SummaryProcessor"
     ):
         coordinator = LLMCoordinator(
-            config_dict=mock_config_dict, cache_dir=str(tmp_path)
+            config_dict=mock_config_dict,
+            cache_dir=str(tmp_path),
+            media_cache_manager=object(),
         )
 
         # Mock processor results

@@ -3,7 +3,6 @@
 from .config import LLMConfig
 from .errors import LLMError, RetryableError, FatalError, classify_error
 from .llm_client import LLMClient, LLMResponse
-from .cache_manager import CacheManager
 from .key_info_extractor import KeyInfo, KeyInfoExtractor
 from .speaker_inferencer import SpeakerInferencer
 
@@ -15,7 +14,6 @@ __all__ = [
     "classify_error",
     "LLMClient",
     "LLMResponse",
-    "CacheManager",
     "KeyInfo",
     "KeyInfoExtractor",
     "SpeakerInferencer",

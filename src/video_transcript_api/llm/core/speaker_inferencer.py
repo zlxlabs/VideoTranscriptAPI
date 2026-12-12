@@ -11,11 +11,10 @@ import hashlib
 import json
 import math
 import re
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from ...utils.logging import setup_logger
 from .llm_client import LLMClient
-from .cache_manager import CacheManager
 from .key_info_extractor import KeyInfo
 from .speaker_self_intro_verifier import apply_self_intro_review
 from .speaker_naming_rules import build_corroboration_meta, finalize_speaker_naming, find_corroboration_cache_entry, is_generic_honorific_name, verify_call_response_full_scan
@@ -280,7 +279,7 @@ class SpeakerInferencer:
     def __init__(
         self,
         llm_client: LLMClient,
-        cache_manager: Optional[CacheManager] = None,
+        cache_manager: Optional[Any] = None,
         model: str = "claude-3-5-sonnet",
         reasoning_effort: Optional[str] = None,
         samples_per_speaker: int = 3,
@@ -293,7 +292,7 @@ class SpeakerInferencer:
 
         Args:
             llm_client: LLM 客户端
-            cache_manager: 缓存管理器（可选）
+            cache_manager: 注入的媒体缓存（说话人映射）。缺省表示本次不读写映射。
             model: 使用的模型
             reasoning_effort: reasoning effort 参数
             samples_per_speaker: 普通说话人的采样条数基准（默认 3）；top2 至少 8，0 关闭全部采样
@@ -359,7 +358,7 @@ class SpeakerInferencer:
               speaker_mapping.json，见下方 save_speaker_mapping 调用）。只有
               这个来源才应当触发下游的展示刷新。
             - "cache_hit"：命中此前已持久化的映射（本身也是历史上某次
-              "llm"来源的产物，见 CacheManager.get_speaker_mapping 的读侧校验），
+              "llm"来源的产物，见媒体缓存 get_speaker_mapping 的读侧校验），
               本轮没有发起任何新的 LLM 调用，也不因此重新刷新既有展示产物。
             - "identity_fallback"：没有任何真实推断依据——说话人列表为空、
               allow_llm=False、没有有效发言样本可采样、或 LLM 调用本身抛出

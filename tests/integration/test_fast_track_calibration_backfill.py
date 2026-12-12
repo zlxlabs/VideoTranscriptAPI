@@ -106,7 +106,7 @@ class LogSink:
         pass
 
 
-def _make_coordinator(tmp_path):
+def _make_coordinator(tmp_path, media_cache_manager):
     """Real coordinator with deterministic small thresholds; only the LLM
     client call site is replaced later (same recipe as t8 chain tests)."""
     return LLMCoordinator(
@@ -129,6 +129,7 @@ def _make_coordinator(tmp_path):
             }
         },
         cache_dir=str(tmp_path / "llm_core_cache"),
+        media_cache_manager=media_cache_manager,
     )
 
 
@@ -399,7 +400,7 @@ class TestMultiSpeakerFastTrackAndBackfill:
     def test_two_phase_fast_track_and_silent_backfill(self, cm, tmp_path):
         _seed_multi_speaker_cache(cm)
         task_id = _create_running_task(cm)
-        coordinator = _make_coordinator(tmp_path)
+        coordinator = _make_coordinator(tmp_path, cm)
         _CURRENT_COORDINATOR["value"] = coordinator
         seen = []
         _install_llm_double(coordinator, seen)
@@ -485,7 +486,7 @@ class TestPlainStructuredFastTrackBackfill:
     def test_plain_backfill_recomputes_chapters(self, cm, tmp_path):
         _seed_plain_cache(cm)
         task_id = _create_running_task(cm)
-        coordinator = _make_coordinator(tmp_path)
+        coordinator = _make_coordinator(tmp_path, cm)
         _CURRENT_COORDINATOR["value"] = coordinator
         seen = []
         _install_llm_double(coordinator, seen)
@@ -542,7 +543,7 @@ class TestBackfillFailureIsolation:
     def test_backfill_failure_is_isolated(self, cm, tmp_path):
         _seed_multi_speaker_cache(cm)
         task_id = _create_running_task(cm)
-        coordinator = _make_coordinator(tmp_path)
+        coordinator = _make_coordinator(tmp_path, cm)
         _CURRENT_COORDINATOR["value"] = coordinator
         seen = []
         _install_llm_double(coordinator, seen)
@@ -601,7 +602,7 @@ class TestEnqueueFullDegradation:
     def test_enqueue_full_degrades_to_warning(self, cm, tmp_path):
         _seed_multi_speaker_cache(cm)
         task_id = _create_running_task(cm)
-        coordinator = _make_coordinator(tmp_path)
+        coordinator = _make_coordinator(tmp_path, cm)
         _CURRENT_COORDINATOR["value"] = coordinator
         seen = []
         _install_llm_double(coordinator, seen)
@@ -646,7 +647,7 @@ class TestSwitchOffMatchesTrunk:
     def test_switch_off_uses_trunk_behavior(self, cm, tmp_path):
         _seed_multi_speaker_cache(cm)
         task_id = _create_running_task(cm)
-        coordinator = _make_coordinator(tmp_path)
+        coordinator = _make_coordinator(tmp_path, cm)
         _CURRENT_COORDINATOR["value"] = coordinator
         seen = []
         _install_llm_double(coordinator, seen)
@@ -673,7 +674,7 @@ class TestSwitchOffMatchesTrunk:
     def test_explicit_calibrate_false_never_fast_tracks(self, cm, tmp_path):
         _seed_multi_speaker_cache(cm)
         task_id = _create_running_task(cm)
-        coordinator = _make_coordinator(tmp_path)
+        coordinator = _make_coordinator(tmp_path, cm)
         _CURRENT_COORDINATOR["value"] = coordinator
         seen = []
         _install_llm_double(coordinator, seen)

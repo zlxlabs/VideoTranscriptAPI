@@ -159,9 +159,6 @@ class SpeakerAwareProcessor:
                 title=title,
                 author=author,
                 description=description,
-                platform=platform,
-                media_id=media_id,
-                publication_guard=publication_guard,
             )
 
         # 与转录预检共享说话人标签提取，保持映射指纹一致。
