@@ -78,7 +78,6 @@ from .llm import (
 )
 from .schemas import (
     CALIBRATION_RESULT_SCHEMA,
-    VALIDATION_RESULT_SCHEMA,
     UNIFIED_VALIDATION_SCHEMA,
 )
 # SPEAKER_MAPPING_SCHEMA 唯一定义在 prompts.schemas；llm.schemas 里的同名
@@ -157,7 +156,6 @@ __all__ = [
     "SpeakerAwareProcessor",
     # Schemas
     "CALIBRATION_RESULT_SCHEMA",
-    "VALIDATION_RESULT_SCHEMA",
     "UNIFIED_VALIDATION_SCHEMA",
     "SPEAKER_MAPPING_SCHEMA",
     # Prompts

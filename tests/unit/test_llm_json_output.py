@@ -24,6 +24,18 @@ from video_transcript_api.llm.llm import (
 )
 
 
+class _FakeChatResult:
+    """Minimal llm-compat ChatResult stand-in (str() yields the content)."""
+
+    def __init__(self, content: str = ""):
+        self.content = content
+        self.fallback_from = None
+        self.model = "test"
+
+    def __str__(self) -> str:
+        return self.content
+
+
 class TestGetJsonModeForModel:
     """Tests for _get_json_mode_for_model function."""
 
@@ -119,6 +131,117 @@ class TestGetJsonModeForModel:
 
         assert _get_json_mode_for_model("deepseek-v4-flash", config) == "json_object"
         assert _get_json_mode_for_model("deepseek-v4-pro", config) == "json_schema"
+
+
+class TestDefaultJsonModeMapping:
+    """#426: the model -> JSON mode default must live in exactly one place.
+
+    DeepSeek / Qwen / GLM do not support json_schema, so an empty config (or
+    the example config, which omits ``llm.json_output`` entirely) must send
+    them json_object. Every other model keeps the strict json_schema path.
+    An explicit ``mode_by_model`` still overrides the default.
+    """
+
+    def test_empty_config_pins_compat_models_to_json_object(self):
+        empty = {}
+        for model in (
+            "deepseek-v4-flash",
+            "deepseek-v4-pro",
+            "qwen-plus",
+            "Qwen-Max",
+            "glm-4",
+            "GLM-3-Turbo",
+        ):
+            assert _get_json_mode_for_model(model, empty) == "json_object", model
+
+        # Positive control in the same test: other models stay on strict.
+        assert _get_json_mode_for_model("gpt-4o", {}) == "json_schema"
+        assert _get_json_mode_for_model("gemini-2.5-flash", {}) == "json_schema"
+
+        # An explicit mode_by_model still wins over the default.
+        explicit = {
+            "llm": {
+                "json_output": {
+                    "mode_by_model": {"deepseek*": "json_schema", "*": "json_schema"}
+                }
+            }
+        }
+        assert _get_json_mode_for_model("deepseek-v4-flash", explicit) == "json_schema"
+
+    @patch("video_transcript_api.llm.llm.get_sync_client")
+    def test_call_without_config_sends_json_object_for_deepseek(self, mock_get_client):
+        """End-to-end: no config passed at all -> the compat layer sees
+        response_format=json_object for a DeepSeek model, and a legal response
+        still parses."""
+        client = MagicMock()
+        client.chat.return_value = _FakeChatResult(
+            content='{"corrections": []}'
+        )
+        mock_get_client.return_value = client
+        set_default_config(None)
+
+        result = call_llm_api(
+            model="deepseek-v4-flash",
+            prompt="p",
+            task_type="calibration",
+            response_schema={"type": "object", "required": ["corrections"]},
+        )
+
+        assert result.success is True
+        assert client.chat.call_args.kwargs["response_format"] == {"type": "json_object"}
+
+        # Positive control on the same path: gpt-4o keeps json_schema+strict.
+        strict_client = MagicMock()
+        strict_client.chat.return_value = _FakeChatResult(content='{"corrections": []}')
+        mock_get_client.return_value = strict_client
+        call_llm_api(
+            model="gpt-4o",
+            prompt="p",
+            task_type="calibration",
+            response_schema={"type": "object", "required": ["corrections"]},
+        )
+        response_format = strict_client.chat.call_args.kwargs["response_format"]
+        assert response_format["type"] == "json_schema"
+        assert response_format["json_schema"]["strict"] is True
+
+
+class TestJsonObjectSelfCorrectionKeepsInput:
+    """#445: the Self-Correction round must not drop the original request.
+
+    The retry used to send only the previous answer plus the format error;
+    the original user input and the schema instructions were gone, so the
+    model had nothing left to correct against.
+    """
+
+    @patch("video_transcript_api.llm.llm.get_sync_client")
+    def test_retry_messages_carry_input_schema_previous_answer_and_error(
+        self, mock_get_client
+    ):
+        client = MagicMock()
+        client.chat.side_effect = [
+            _FakeChatResult(content='{"wrong": true}'),
+            _FakeChatResult(content='{"ok": 1}'),
+        ]
+        mock_get_client.return_value = client
+
+        schema = {"type": "object", "required": ["ok"]}
+        result = call_llm_api(
+            model="deepseek-v4-flash",
+            prompt="ORIGINAL-USER-INPUT",
+            task_type="calibration",
+            response_schema=schema,
+            config={"llm": {"json_output": {"max_retries": 1}}},
+            force_json_mode="json_object",
+        )
+
+        assert result.success is True
+        assert client.chat.call_count == 2
+        retry_messages = client.chat.call_args.args[1]
+        joined = "\n".join(message["content"] for message in retry_messages)
+        assert "ORIGINAL-USER-INPUT" in joined, "original user input dropped"
+        assert "JSON Schema" in joined, "schema instructions dropped"
+        assert "{\"wrong\": true}" in joined, "previous answer dropped"
+        assert "Missing required fields: ok" in joined, "validation error dropped"
 
 
 class TestValidateRequiredFields:
