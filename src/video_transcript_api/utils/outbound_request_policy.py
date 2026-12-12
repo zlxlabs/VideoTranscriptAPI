@@ -7,12 +7,11 @@ pins the connection to an address that check already verified, and follows
 redirects itself so each hop repeats the same check. A refused destination is
 never retried as a plain direct connection.
 
-Notification webhooks use the narrower official-host check in this module
-instead of the generic pin path: the only channels are WeCom and Feishu, and
-their senders live in an external package.
+Notification webhooks additionally require an official HTTPS host.
 """
 
-from contextlib import contextmanager
+from functools import partial
+import time
 from urllib.parse import urljoin, urlparse
 
 import requests
@@ -43,10 +42,10 @@ class OutboundRequestRejected(URLValidationError):
 
 def _reject(url: str, reason: str) -> None:
     """Log the grep-able refusal code and raise. Never returns."""
-    logger.warning(f"outbound-request-rejected url={url} reason={reason}")
-    raise OutboundRequestRejected(
-        f"outbound-request-rejected: {reason}: {url}"
-    )
+    parsed = urlparse(url)
+    destination = f"{parsed.scheme}://{parsed.hostname or ''}"
+    logger.warning(f"outbound-request-rejected destination={destination} reason={reason}")
+    raise OutboundRequestRejected(f"outbound-request-rejected: {reason}: {destination}")
 
 
 def _scheme_and_host(url: str) -> tuple:
@@ -64,92 +63,57 @@ def _verified_ips(url: str) -> list:
     """Run the shared validator. DNS failure is a refusal, not a fallback."""
     try:
         _checked, ips = validate_url_safe_with_ips(url)
-    except URLValidationError as exc:
-        _reject(url, str(exc))
+    except URLValidationError:
+        _reject(url, "destination validation failed")
     if not ips:
         _reject(url, "dns resolution failed")
     return list(ips)
 
 
-def _dispatch_once(method: str, url: str, **kwargs) -> requests.Response:
-    """Send one hop to a verified address with redirects disabled."""
-    scheme, hostname = _scheme_and_host(url)
-    pinned_ips = _verified_ips(url)
-
-    headers = kwargs.pop("headers", None)
-    cookies = kwargs.pop("cookies", None)
-    kwargs.pop("allow_redirects", None)
-
-    session = requests.Session()
-    try:
-        prepared = session.prepare_request(
-            requests.Request(method.upper(), url, headers=headers, cookies=cookies)
-        )
-        original_url = prepared.url
-        normalized_host = urlparse(original_url).hostname or hostname
-
-        settings = session.merge_environment_settings(
-            prepared.url,
-            {},
-            kwargs.get("stream"),
-            kwargs.get("verify"),
-            kwargs.get("cert"),
-        )
-        send_kwargs = dict(kwargs)
-        send_kwargs.update(settings)
-        # 适配器的 send 不识别 allow_redirects。显式传 False 时由这里消费掉，
-        # 表示调用方要求不跟随跳转；没传时保留缺省，避免改变既有下载调用的
-        # 参数形态。跳转本身仍由 managed_request 逐跳重发。
-        if send_kwargs.get("allow_redirects") is False:
-            send_kwargs.pop("allow_redirects")
-
-        last_error = None
-        for candidate_ip in pinned_ips:
-            prepared.url = original_url
-            adapter = PinnedIPHTTPAdapter(
-                hostname=normalized_host,
-                pinned_ip=candidate_ip,
-                is_https=(scheme == "https"),
-            )
-            session.mount(f"{scheme}://", adapter)
-            try:
-                return adapter.send(prepared, **send_kwargs)
-            except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as exc:
-                last_error = exc
-        raise last_error
-    finally:
-        session.close()
-
-
 def managed_request(method: str, url: str, **kwargs) -> requests.Response:
-    """Send ``method`` to ``url`` through the single outbound policy.
-
-    Redirects are never followed by the HTTP library. Each ``Location`` is
-    joined against the current hop and sent through this function again, so
-    every hop is re-validated and re-pinned. The hop budget is
-    ``MAX_OUTBOUND_REDIRECTS``.
-
-    Raises:
-        OutboundRequestRejected: the destination, or any redirect hop, failed
-            the shared URL safety check, used a non-http(s) scheme, or could
-            not be resolved.
-        requests.RequestException: every verified address failed to connect.
-    """
+    """Send each hop through validation and a pinned transport."""
+    allow_redirects = kwargs.pop("allow_redirects", True)
+    retry = kwargs.pop("retry", None)
+    official_webhook = kwargs.pop("official_webhook", False)
+    headers = requests.structures.CaseInsensitiveDict(kwargs.pop("headers", {}) or {})
+    cookies = kwargs.pop("cookies", None)
     current = url
-    for _hop in range(MAX_OUTBOUND_REDIRECTS + 1):
-        response = _dispatch_once(method, current, **kwargs)
-        if not response.is_redirect:
-            return response
-        location = response.headers.get("Location")
-        if kwargs.get("stream"):
-            response.close()
-        if not location:
-            _reject(current, "redirect without location")
-        nxt = urljoin(current, location)
-        _scheme_and_host(nxt)
-        current = nxt
-        method = "GET" if method.upper() == "HEAD" else method
-    _reject(url, f"redirect budget {MAX_OUTBOUND_REDIRECTS} exhausted")
+    with requests.Session() as session:
+        if cookies:
+            session.cookies.update(cookies)
+        for hop in range(MAX_OUTBOUND_REDIRECTS + 1):
+            scheme, hostname = _scheme_and_host(current)
+            if official_webhook and (scheme != "https" or hostname.lower() not in OFFICIAL_WEBHOOK_HOSTS):
+                _reject(current, "webhook destination is not an official https host")
+            ips = _verified_ips(current)
+            request_args = {key: kwargs.pop(key) for key in ("json", "data", "params", "files", "auth") if key in kwargs}
+            prepared = session.prepare_request(requests.Request(method.upper(), current, headers=headers, **request_args))
+            settings = session.merge_environment_settings(prepared.url, {}, kwargs.get("stream"), kwargs.get("verify"), kwargs.get("cert"))
+            send_kwargs = dict(kwargs)
+            send_kwargs.update(settings)
+            adapter = PinnedIPHTTPAdapter(hostname=hostname, pinned_ip=ips[0], is_https=scheme == "https", max_retries=retry or 0)
+            try:
+                response = adapter.send(prepared, **send_kwargs)
+            finally:
+                adapter.close()
+            session.cookies.update(response.cookies)
+            if not allow_redirects or not response.is_redirect:
+                return response
+            if hop == MAX_OUTBOUND_REDIRECTS:
+                _reject(current, f"redirect budget {MAX_OUTBOUND_REDIRECTS} exhausted")
+            target = urljoin(current, response.headers["Location"])
+            old = urlparse(current)
+            new = urlparse(target)
+            if (old.scheme, old.hostname, old.port) != (new.scheme, new.hostname, new.port):
+                for name in ("Authorization", "Cookie", "Proxy-Authorization"):
+                    headers.pop(name, None)
+            if response.status_code in (301, 302, 303) and method.upper() not in ("GET", "HEAD"):
+                method = "GET"
+                for name in ("Content-Length", "Content-Type", "Transfer-Encoding"):
+                    headers.pop(name, None)
+            if kwargs.get("stream"):
+                response.close()
+            current = target
 
 
 def assert_official_webhook(url: str) -> str:
@@ -162,41 +126,25 @@ def assert_official_webhook(url: str) -> str:
     Returns the hostname that passed the check.
     """
     _scheme, hostname = _scheme_and_host(url)
-    if hostname.lower() not in OFFICIAL_WEBHOOK_HOSTS:
+    if _scheme != "https" or hostname.lower() not in OFFICIAL_WEBHOOK_HOSTS:
         _reject(url, "webhook host is not an official notification host")
     _verified_ips(url)
     return hostname.lower()
 
 
-@contextmanager
-def guarded_requests_post(requests_module):
-    """Wrap ``requests.post`` so a webhook redirect is never followed.
+def managed_webhook_send(sender, webhook_url, data):
+    """Send queued WeCom and Feishu payloads through the managed transport."""
+    if getattr(sender, "secret", None):
+        timestamp = int(time.time())
+        data = dict(data, timestamp=str(timestamp), sign=sender._gen_sign(timestamp))
+    response = managed_request("POST", webhook_url, json=data, timeout=sender.timeout,
+                               official_webhook=True)
+    response.raise_for_status()
+    result = response.json()
+    code = result.get("errcode", result.get("code", result.get("StatusCode")))
+    return code == 0, None if code == 0 else "notification API returned an error"
 
-    The external notifier posts directly and follows redirects by default.
-    A 3xx whose Location host is not an official notification host is turned
-    into a failed API body here, and the redirect target is not requested.
-    """
-    original = requests_module.post
 
-    def _post(url, **kwargs):
-        kwargs["allow_redirects"] = False
-        response = original(url, **kwargs)
-        status = getattr(response, "status_code", None)
-        if status in (301, 302, 303, 307, 308):
-            target = urljoin(str(url), response.headers.get("Location", ""))
-            host = (urlparse(target).hostname or "").lower()
-            if host not in OFFICIAL_WEBHOOK_HOSTS:
-                logger.warning(
-                    f"outbound-request-rejected url={target} "
-                    "reason=webhook redirect left official hosts"
-                )
-                response.status_code = 200
-                response._content = b'{"errcode": -1, "code": -1}'
-                response.headers["Content-Type"] = "application/json"
-        return response
-
-    requests_module.post = _post
-    try:
-        yield
-    finally:
-        requests_module.post = original
+def configure_webhook_sender(notifier):
+    """Install the managed transport on the notifier instance used by its queues."""
+    notifier.sender._send_request = partial(managed_webhook_send, notifier.sender)

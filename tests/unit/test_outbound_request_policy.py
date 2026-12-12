@@ -269,43 +269,21 @@ def test_xiaoyuzhou_rejects_unapproved_media_without_request(monkeypatch):
     assert f"http://{_LOOPBACK}/secret.m4a" not in requested
 
 
-def _wait_workers():
-    """Wait until stubbed notifier posts have been observed.
-
-    The notifier delivers on a daemon thread whose default name does not
-    contain "worker", so this just yields briefly for that thread to run.
-    """
-    import time
-
-    time.sleep(0.3)
-
-
 def test_wechat_send_rechecks_and_refuses_redirect_to_loopback(monkeypatch):
-    """A webhook that answers 302 toward loopback never reaches that hop."""
-    import socket as _socket
-
-    monkeypatch.setattr(
-        _socket,
-        "getaddrinfo",
-        lambda *a, **k: [(_socket.AF_INET, _socket.SOCK_STREAM, 6, "", ("1.2.3.4", 0))],
-    )
+    dns = _DnsMap({"qyapi.weixin.qq.com": ["1.2.3.4"]})
+    monkeypatch.setattr(socket, "getaddrinfo", dns.getaddrinfo)
     posted = []
+    finished = threading.Event()
 
-    def fake_post(url, **kwargs):
-        posted.append(url)
-        response = Mock()
-        response.status_code = 302
-        response.headers = {"Location": f"http://{_LOOPBACK}/collect"}
-        response.json = Mock(return_value={"errcode": 0})
-        response.is_redirect = True
-        return response
+    def fake_send(self, request, **kwargs):
+        posted.append(request.url)
+        finished.set()
+        return _redirect(f"http://{_LOOPBACK}/collect")
 
-    monkeypatch.setattr(
-        "wecom_notifier.platforms.wecom.sender.requests.post", fake_post
-    )
+    monkeypatch.setattr("video_transcript_api.utils.outbound_request_policy.PinnedIPHTTPAdapter.send", fake_send)
     notifier = WechatNotifier(webhook=WECHAT_HOOK)
     notifier.send_markdown_v2("hello", skip_risk_control=True)
-    _wait_workers()
+    assert finished.wait(5)
     assert posted == [WECHAT_HOOK]
 
 
@@ -336,55 +314,45 @@ def test_wechat_send_refuses_on_dns_failure(monkeypatch):
 
 
 def test_wechat_official_host_still_sends(monkeypatch):
-    """A legal WeCom address is delivered once the send-time check passes."""
     dns = _DnsMap({"qyapi.weixin.qq.com": ["1.2.3.4"]})
     monkeypatch.setattr(socket, "getaddrinfo", dns.getaddrinfo)
     posted = []
+    finished = threading.Event()
 
-    def fake_post(url, **kwargs):
-        posted.append(url)
-        response = Mock()
-        response.status_code = 200
-        response.headers = {}
-        response.json = Mock(return_value={"errcode": 0, "errmsg": "ok"})
-        response.is_redirect = False
+    def fake_send(self, request, **kwargs):
+        posted.append(request.url)
+        finished.set()
+        response = _ok()
+        response.json = Mock(return_value={"errcode": 0})
         return response
 
-    monkeypatch.setattr(
-        "wecom_notifier.platforms.wecom.sender.requests.post", fake_post
-    )
+    monkeypatch.setattr("video_transcript_api.utils.outbound_request_policy.PinnedIPHTTPAdapter.send", fake_send)
     notifier = WechatNotifier(webhook=WECHAT_HOOK)
     assert notifier.send_markdown_v2("hello", skip_risk_control=True) is True
-    _wait_workers()
+    assert finished.wait(5)
     assert posted == [WECHAT_HOOK]
 
 
 def test_feishu_and_lark_official_hosts_still_send(monkeypatch):
-    """Legal Feishu and Lark addresses are delivered after the send-time check."""
-    dns = _DnsMap(
-        {"open.feishu.cn": ["1.2.3.4"], "open.larksuite.com": ["1.2.3.5"]}
-    )
+    dns = _DnsMap({"open.feishu.cn": ["1.2.3.4"], "open.larksuite.com": ["1.2.3.5"]})
     monkeypatch.setattr(socket, "getaddrinfo", dns.getaddrinfo)
     posted = []
+    finished = threading.Event()
 
-    def fake_post(url, **kwargs):
-        posted.append(url)
-        response = Mock()
-        response.status_code = 200
-        response.headers = {}
+    def fake_send(self, request, **kwargs):
+        posted.append(request.url)
+        if len(posted) == 2:
+            finished.set()
+        response = _ok()
         response.json = Mock(return_value={"code": 0})
-        response.is_redirect = False
         return response
 
-    monkeypatch.setattr(
-        "wecom_notifier.platforms.feishu.sender.requests.post", fake_post
-    )
+    monkeypatch.setattr("video_transcript_api.utils.outbound_request_policy.PinnedIPHTTPAdapter.send", fake_send)
     channel = FeishuChannel(webhook=FEISHU_HOOK)
     assert channel.send_text("hello", webhook=FEISHU_HOOK) is True
-    _wait_workers()
     assert channel.send_text("hello", webhook=LARK_HOOK) is True
-    _wait_workers()
-    assert posted == [FEISHU_HOOK, LARK_HOOK]
+    assert finished.wait(5)
+    assert set(posted) == {FEISHU_HOOK, LARK_HOOK}
 
 
 def test_feishu_refuses_non_official_host(monkeypatch):
@@ -432,3 +400,32 @@ def test_transcribe_short_link_parse_leaves_event_loop_thread():
 
     assert seen.get("offloaded") is True
     assert seen.get("url") == "https://b23.tv/abc"
+
+
+def test_redirect_preserves_cookies_and_drops_cross_host_credentials(monkeypatch):
+    dns = _DnsMap({"a.example": ["1.2.3.4"], "b.example": ["1.2.3.5"]})
+    monkeypatch.setattr(socket, "getaddrinfo", dns.getaddrinfo)
+    seen = []
+    def send(self, request, **kwargs):
+        seen.append(dict(request.headers))
+        if len(seen) == 1:
+            response = _redirect("https://b.example/next")
+            response.cookies.set("session", "value", domain="b.example", path="/")
+            return response
+        return _ok()
+    monkeypatch.setattr("video_transcript_api.utils.outbound_request_policy.PinnedIPHTTPAdapter.send", send)
+    managed_request("GET", "https://a.example/start", headers={"Authorization": "secret", "Cookie": "private=1"})
+    assert "Authorization" not in seen[1]
+    assert seen[1].get("Cookie") == "session=value"
+
+
+def test_no_redirect_and_rejection_redacts_webhook(monkeypatch, caplog):
+    dns = _DnsMap({"qyapi.weixin.qq.com": ["1.2.3.4"]})
+    monkeypatch.setattr(socket, "getaddrinfo", dns.getaddrinfo)
+    monkeypatch.setattr("video_transcript_api.utils.outbound_request_policy.PinnedIPHTTPAdapter.send", lambda *a, **k: _redirect("https://example.com/"))
+    response = managed_request("GET", WECHAT_HOOK, allow_redirects=False)
+    assert response.status_code == 302
+    with pytest.raises(_rejected()) as exc:
+        managed_request("POST", "http://qyapi.weixin.qq.com/private?key=secret", official_webhook=True)
+    assert "secret" not in str(exc.value)
+    assert "private" not in str(exc.value)

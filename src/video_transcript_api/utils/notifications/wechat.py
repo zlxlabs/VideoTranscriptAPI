@@ -22,6 +22,8 @@ def init_global_notifier():
     global _global_wecom_notifier
     if _global_wecom_notifier is None:
         _global_wecom_notifier = WeComNotifier()
+        from ..outbound_request_policy import configure_webhook_sender
+        configure_webhook_sender(_global_wecom_notifier)
         logger.info("全局 WeComNotifier 实例已初始化")
     else:
         # 已初始化，静默跳过（幂等操作，不输出警告）
@@ -237,18 +239,12 @@ class WechatNotifier:
             logger.warning("outbound-request-rejected webhook send skipped")
             return False
 
-        # 使用 wecom-notifier 发送（完全异步模式）。发送库内部的 post 被包一层，
-        # 跳到非官方主机的响应不会被跟随。
-        from ..outbound_request_policy import guarded_requests_post
-        import wecom_notifier.platforms.wecom.sender as _wecom_sender
-
         try:
-            with guarded_requests_post(_wecom_sender.requests):
-                result = self.notifier.send_markdown(
-                    webhook_url=self.webhook,
-                    content=sanitized_content,
-                    async_send=True
-                )
+            self.notifier.send_markdown(
+                webhook_url=self.webhook,
+                content=sanitized_content,
+                async_send=True,
+            )
 
             # 完全异步：不等待结果，让消息在后台自动完成
             # wecom-notifier 会自动处理：

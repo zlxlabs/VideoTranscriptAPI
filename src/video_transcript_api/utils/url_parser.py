@@ -111,49 +111,20 @@ class _ManagedShortSession:
     仍是下面这组数字，只是由本对象自己执行，而不是交给 HTTPAdapter。
     """
 
-    _RETRY_TOTAL = 2
-
     def __init__(self):
-        self._closed = False
+        self.retry = urllib3.Retry(total=2, connect=2, read=1, backoff_factor=0.3,
+                                   allowed_methods=frozenset({"HEAD", "GET"}), redirect=0)
 
     def head(self, url, allow_redirects=False, timeout=10, headers=None):
-        return self._send("HEAD", url, timeout=timeout, headers=headers, stream=False)
+        return managed_request("HEAD", url, allow_redirects=allow_redirects,
+                               timeout=timeout, headers=headers, retry=self.retry)
 
     def get(self, url, allow_redirects=False, stream=True, timeout=10, headers=None):
-        return self._send("GET", url, timeout=timeout, headers=headers, stream=stream)
-
-    def _send(self, method, url, timeout, headers, stream):
-        last_error = None
-        for _attempt in range(self._RETRY_TOTAL + 1):
-            try:
-                return managed_request(
-                    method,
-                    url,
-                    allow_redirects=False,
-                    timeout=timeout,
-                    headers=headers,
-                    stream=stream,
-                )
-            except requests.RequestException as exc:
-                last_error = exc
-        raise last_error
+        return managed_request("GET", url, allow_redirects=allow_redirects,
+                               timeout=timeout, headers=headers, stream=stream, retry=self.retry)
 
     def close(self):
-        self._closed = True
-
-    def get_adapter(self, url):
-        """保留重试预算的可读形式，供既有重试预算测试核对数字。"""
-        retry = urllib3.Retry(
-            total=2,
-            connect=2,
-            read=1,
-            backoff_factor=0.3,
-            allowed_methods=frozenset({"HEAD", "GET"}),
-            redirect=0,
-        )
-        adapter = requests.adapters.HTTPAdapter(max_retries=retry)
-        adapter.max_retries = retry
-        return adapter
+        pass
 
 
 def _build_short_url_session():

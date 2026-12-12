@@ -150,7 +150,7 @@ class TestCacheTimelineRoundTrip:
 
         result = cm.save_cache(
             platform="youtube",
-            url="https://www.youtube.com/watch?v=t1ytvideoid",
+            url="https://www.youtube.com/watch?v=t1yt",
             media_id="t1yt",
             use_speaker_recognition=False,
             transcript_data=subtitle_result.text,
@@ -314,7 +314,7 @@ class TestGetSubtitleDelegation:
         )
         downloader.get_subtitle_result = Mock(return_value=expected)
 
-        text = downloader.get_subtitle("https://www.youtube.com/watch?v=abc1234567a")
+        text = downloader.get_subtitle("https://www.youtube.com/watch?v=abc12345678")
 
         assert text == "delegated text"
         downloader.get_subtitle_result.assert_called_once()
@@ -323,7 +323,7 @@ class TestGetSubtitleDelegation:
         downloader = YoutubeDownloader()
         downloader.get_subtitle_result = Mock(return_value=None)
 
-        text = downloader.get_subtitle("https://www.youtube.com/watch?v=abc1234567a")
+        text = downloader.get_subtitle("https://www.youtube.com/watch?v=abc12345678")
 
         assert text is None
 

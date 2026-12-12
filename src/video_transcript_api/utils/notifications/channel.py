@@ -46,6 +46,8 @@ def init_global_feishu_notifier():
         config = load_config()
         secret = config.get("feishu", {}).get("secret")
         _global_feishu_notifier = FeishuNotifier(secret=secret)
+        from ..outbound_request_policy import configure_webhook_sender
+        configure_webhook_sender(_global_feishu_notifier)
         logger.info("Global FeishuNotifier initialized")
 
 
@@ -304,16 +306,10 @@ class FeishuChannel:
             return False
         if not _webhook_allowed_at_send(target):
             return False
-        from ..outbound_request_policy import guarded_requests_post
-        import wecom_notifier.platforms.feishu.sender as _feishu_sender
-
         try:
-            with guarded_requests_post(_feishu_sender.requests):
-                self.notifier.send_text(
-                    webhook_url=target,
-                    content=content,
-                    async_send=True,
-                )
+            self.notifier.send_text(
+                webhook_url=target, content=content, async_send=True,
+            )
             logger.debug(f"[feishu] Text submitted: {content[:50]}...")
             return True
         except Exception as e:
@@ -334,17 +330,10 @@ class FeishuChannel:
             return False
         if not _webhook_allowed_at_send(target):
             return False
-        from ..outbound_request_policy import guarded_requests_post
-        import wecom_notifier.platforms.feishu.sender as _feishu_sender
-
         try:
-            with guarded_requests_post(_feishu_sender.requests):
-                self.notifier.send_card(
-                    webhook_url=target,
-                    content=content,
-                    title=title,
-                    async_send=True,
-                )
+            self.notifier.send_card(
+                webhook_url=target, content=content, title=title, async_send=True,
+            )
             logger.debug(f"[feishu] Card submitted: {content[:50]}...")
             return True
         except Exception as e:
