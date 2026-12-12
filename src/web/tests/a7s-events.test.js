@@ -65,9 +65,6 @@ describe('A7s business events', () => {
       expect(w.a7s).toHaveBeenLastCalledWith('task_submitted', { source: 'url', speaker_recognition: false });
       w.close();
     }
-  });
-
-  it('keeps the shared source for the in-flight request even if the input changes', async () => {
     const w = await indexPage('?url=https%3A%2F%2Fexample.com%2Fvideo');
     w.a7s = vi.fn();
     let resolve;
