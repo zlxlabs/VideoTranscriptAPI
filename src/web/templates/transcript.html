@@ -609,30 +609,30 @@
             <div class="export-group">
                 <span class="export-group-label">{{ t('web.transcript.export_raw_group') }}</span>
                 <span class="export-group-items">
-                    <a href="/view/{{ view_token }}?raw=calibrated&amp;lang={{ ui_language }}" title="{{ t('web.transcript.export_raw_calibrated_title') }}">{{ t('web.transcript.export_calibrated') }}</a>
+                    <a href="/view/{{ view_token }}?raw=calibrated&amp;lang={{ ui_language }}" data-a7s-event="export_clicked" data-a7s-prop-format="raw" data-a7s-prop-kind="calibrated" title="{{ t('web.transcript.export_raw_calibrated_title') }}">{{ t('web.transcript.export_calibrated') }}</a>
                     <span class="export-sep">·</span>
-                    <a href="/view/{{ view_token }}?raw=summary&amp;lang={{ ui_language }}" title="{{ t('web.transcript.export_raw_summary_title') }}">{{ t('web.transcript.export_summary') }}</a>
+                    <a href="/view/{{ view_token }}?raw=summary&amp;lang={{ ui_language }}" data-a7s-event="export_clicked" data-a7s-prop-format="raw" data-a7s-prop-kind="summary" title="{{ t('web.transcript.export_raw_summary_title') }}">{{ t('web.transcript.export_summary') }}</a>
                     {% if notes_html is defined and notes_html %}
                     <span class="export-sep">·</span>
-                    <a href="/view/{{ view_token }}?raw=notes&amp;lang={{ ui_language }}" title="{{ t('web.transcript.export_raw_notes_title') }}">{{ t('web.transcript.export_notes') }}</a>
+                    <a href="/view/{{ view_token }}?raw=notes&amp;lang={{ ui_language }}" data-a7s-event="export_clicked" data-a7s-prop-format="raw" data-a7s-prop-kind="notes" title="{{ t('web.transcript.export_raw_notes_title') }}">{{ t('web.transcript.export_notes') }}</a>
                     {% endif %}
                     <span class="export-sep">·</span>
-                    <a href="/view/{{ view_token }}?raw=transcript&amp;lang={{ ui_language }}" title="{{ t('web.transcript.export_raw_transcript_title') }}">{{ t('web.transcript.export_transcript') }}</a>
+                    <a href="/view/{{ view_token }}?raw=transcript&amp;lang={{ ui_language }}" data-a7s-event="export_clicked" data-a7s-prop-format="raw" data-a7s-prop-kind="transcript" title="{{ t('web.transcript.export_raw_transcript_title') }}">{{ t('web.transcript.export_transcript') }}</a>
                 </span>
                 <span class="export-hint">{{ t('web.transcript.export_raw_hint') }}</span>
             </div>
             <div class="export-group">
                 <span class="export-group-label">{{ t('web.transcript.export_html_group') }}</span>
                 <span class="export-group-items">
-                    <a href="/view/{{ view_token }}?page=calibrated&amp;lang={{ ui_language }}" title="{{ t('web.transcript.export_page_calibrated_title') }}">{{ t('web.transcript.export_calibrated') }}</a>
+                    <a href="/view/{{ view_token }}?page=calibrated&amp;lang={{ ui_language }}" data-a7s-event="export_clicked" data-a7s-prop-format="page" data-a7s-prop-kind="calibrated" title="{{ t('web.transcript.export_page_calibrated_title') }}">{{ t('web.transcript.export_calibrated') }}</a>
                     <span class="export-sep">·</span>
-                    <a href="/view/{{ view_token }}?page=summary&amp;lang={{ ui_language }}" title="{{ t('web.transcript.export_page_summary_title') }}">{{ t('web.transcript.export_summary') }}</a>
+                    <a href="/view/{{ view_token }}?page=summary&amp;lang={{ ui_language }}" data-a7s-event="export_clicked" data-a7s-prop-format="page" data-a7s-prop-kind="summary" title="{{ t('web.transcript.export_page_summary_title') }}">{{ t('web.transcript.export_summary') }}</a>
                     {% if notes_html is defined and notes_html %}
                     <span class="export-sep">·</span>
-                    <a href="/view/{{ view_token }}?page=notes&amp;lang={{ ui_language }}" title="{{ t('web.transcript.export_page_notes_title') }}">{{ t('web.transcript.export_notes') }}</a>
+                    <a href="/view/{{ view_token }}?page=notes&amp;lang={{ ui_language }}" data-a7s-event="export_clicked" data-a7s-prop-format="page" data-a7s-prop-kind="notes" title="{{ t('web.transcript.export_page_notes_title') }}">{{ t('web.transcript.export_notes') }}</a>
                     {% endif %}
                     <span class="export-sep">·</span>
-                    <a href="/view/{{ view_token }}?page=transcript&amp;lang={{ ui_language }}" title="{{ t('web.transcript.export_page_transcript_title') }}">{{ t('web.transcript.export_transcript') }}</a>
+                    <a href="/view/{{ view_token }}?page=transcript&amp;lang={{ ui_language }}" data-a7s-event="export_clicked" data-a7s-prop-format="page" data-a7s-prop-kind="transcript" title="{{ t('web.transcript.export_page_transcript_title') }}">{{ t('web.transcript.export_transcript') }}</a>
                 </span>
                 <span class="export-hint">{{ t('web.transcript.export_html_hint') }}</span>
             </div>
@@ -769,23 +769,6 @@
 {% endblock %}
 
 {% block extra_js %}
-<script>
-window.addEventListener('click', function(event) {
-    var link = event.target && event.target.closest ? event.target.closest('.export-links-content a') : null;
-    if (!link) return;
-    Promise.resolve().then(function() {
-        if (event.defaultPrevented) return;
-        var href = link.getAttribute('href');
-        if (!href || !href.trim() || !['http:', 'https:'].includes(link.protocol)) return;
-        var params = new URL(link.href).searchParams;
-        var format = params.has('raw') ? 'raw' : 'page';
-        var kind = params.get(format);
-        if (['calibrated', 'summary', 'notes', 'transcript'].includes(kind)) {
-            trackA7sEvent('export_clicked', { format: format, kind: kind });
-        }
-    });
-});
-</script>
 <script src="/static/js/floating-toc.js?v={{ asset_v }}"></script>
 {% if view_token %}
 <script src="/static/js/transcript-protected-action.js?v={{ asset_v }}"></script>

@@ -127,21 +127,20 @@ test('public reading page displays transcript and opens a working text export', 
   await exportMenu.locator('summary').click();
   const rawExport = page.getByTitle('导出校对文本（纯文本）');
   await expect(rawExport).toHaveAttribute('href', '/view/browser-fixture-view?raw=calibrated&lang=zh-CN');
-  await rawExport.evaluate((link) => link.parentElement!.addEventListener('click', (event) => event.preventDefault(), { once: true }));
-  await rawExport.click();
-  const cancelledExports = await page.evaluate(() => ((window as unknown as { a7s: { q: IArguments[] } }).a7s.q || []).filter((args) => args[0] === 'export_clicked').length);
-  expect(cancelledExports).toBe(0);
-  await page.evaluate(() => window.addEventListener('click', (event) => event.preventDefault(), { once: true }));
-  await rawExport.click();
-  const windowCancelled = await page.evaluate(() => ((window as unknown as { a7s: { q: IArguments[] } }).a7s.q || []).filter((args) => args[0] === 'export_clicked').length);
-  expect(windowCancelled).toBe(0);
-  await rawExport.evaluate((link) => link.setAttribute('target', '_blank'));
-  const exportPopupPromise = page.waitForEvent('popup');
-  await rawExport.click();
-  const exportPopup = await exportPopupPromise;
-  await expectA7s(page, 'export_clicked', { format: 'raw', kind: 'calibrated' });
-  await exportPopup.close();
-  await rawExport.evaluate((link) => link.removeAttribute('target'));
+  for (const format of ['raw', 'page']) {
+    for (const kind of ['calibrated', 'summary', 'transcript']) {
+      const link = page.locator(`.export-links-content a[href*="?${format}=${kind}"]`);
+      await expect(link).toHaveAttribute('data-a7s-event', 'export_clicked');
+      await expect(link).toHaveAttribute('data-a7s-prop-format', format);
+      await expect(link).toHaveAttribute('data-a7s-prop-kind', kind);
+    }
+    const notes = page.locator(`.export-links-content a[href*="?${format}=notes"]`);
+    if (await notes.count()) {
+      await expect(notes).toHaveAttribute('data-a7s-event', 'export_clicked');
+      await expect(notes).toHaveAttribute('data-a7s-prop-format', format);
+      await expect(notes).toHaveAttribute('data-a7s-prop-kind', 'notes');
+    }
+  }
   await rawExport.click();
   await expect(page.locator('body')).toContainText('隔离浏览器夹具中的正文，验证公开阅读与导出。');
 

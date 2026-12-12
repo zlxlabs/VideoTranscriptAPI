@@ -106,37 +106,24 @@ describe('A7s business events', () => {
     expect(w.a7s).toHaveBeenCalledWith('transcript_opened', { from: 'history' });
   });
 
-  it('records valid exports after dispatch and excludes cancelled or invalid links', async () => {
-    dom = new JSDOM('<div class="export-links-content"><a href="/view/secret?raw=notes">export</a></div>', { url: 'https://vta.test/', runScripts: 'outside-only' });
-    const w = dom.window;
-    w.a7s = vi.fn();
-    w.eval(trackingHelper);
-    const start = transcript.indexOf('<script>', transcript.indexOf('{% block extra_js %}')) + 8;
-    w.eval(transcript.slice(start, transcript.indexOf('</script>', start)));
-    const link = w.document.querySelector('a');
-    link.addEventListener('click', event => event.preventDefault(), { capture: true, once: true });
-    link.click();
-    await Promise.resolve();
-    expect(w.a7s).not.toHaveBeenCalled();
-    link.parentElement.addEventListener('click', event => event.preventDefault(), { once: true });
-    link.click();
-    await Promise.resolve();
-    expect(w.a7s).not.toHaveBeenCalled();
-    w.addEventListener('click', event => event.preventDefault(), { once: true });
-    link.click();
-    await Promise.resolve();
-    expect(w.a7s).not.toHaveBeenCalled();
-    for (const href of ['', 'http://[', 'javascript:alert(1)']) {
-      link.setAttribute('href', href);
-      link.click();
-      await Promise.resolve();
-      expect(w.a7s).not.toHaveBeenCalled();
-    }
-    link.setAttribute('href', '/view/secret?raw=notes');
-    link.click();
-    expect(w.a7s).not.toHaveBeenCalled();
-    await Promise.resolve();
-    expect(w.a7s).toHaveBeenCalledWith('export_clicked', { format: 'raw', kind: 'notes' });
+  it('declares the A7s export event and exact properties on every export link', () => {
+    const start = transcript.indexOf('<div class="export-links-content">');
+    const end = transcript.indexOf('</details>', start);
+    dom = new JSDOM(transcript.slice(start, end));
+    const links = [...dom.window.document.querySelectorAll('a')];
+    expect(links).toHaveLength(8);
+    const pairs = links.map((link) => {
+      const params = new URL(link.getAttribute('href'), 'https://vta.test').searchParams;
+      const format = params.has('raw') ? 'raw' : 'page';
+      const kind = params.get(format);
+      expect(link.dataset.a7sEvent).toBe('export_clicked');
+      expect(link.dataset.a7sPropFormat).toBe(format);
+      expect(link.dataset.a7sPropKind).toBe(kind);
+      return `${format}:${kind}`;
+    });
+    expect(pairs).toEqual(['raw:calibrated', 'raw:summary', 'raw:notes', 'raw:transcript',
+      'page:calibrated', 'page:summary', 'page:notes', 'page:transcript']);
+    expect(transcript).not.toContain("trackA7sEvent('export_clicked'");
   });
 
   it('does not report failed tasks and tolerates missing or throwing analytics', async () => {
