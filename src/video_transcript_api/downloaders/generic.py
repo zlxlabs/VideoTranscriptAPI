@@ -17,6 +17,7 @@ from ..utils.pinned_ip_adapter import PinnedIPHTTPAdapter
 from ..utils.outbound_request_policy import (
     DownloadBudget,
     DownloadDeadlineExceeded,
+    DownloadReadError,
     DownloadSizeLimitExceeded,
     download_to_path,
 )
@@ -666,7 +667,7 @@ class GenericDownloader(BaseDownloader):
                 )
                 return local_path
 
-            except (DownloadSizeLimitExceeded, DownloadDeadlineExceeded):
+            except (DownloadSizeLimitExceeded, DownloadDeadlineExceeded, DownloadReadError, requests.exceptions.ReadTimeout):
                 # 体积/时限是永久性终止条件；部分文件已由共享入口删除
                 return None
 

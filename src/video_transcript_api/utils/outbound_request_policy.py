@@ -66,6 +66,10 @@ class DownloadAbortedError(RuntimeError):
     """A download was stopped by the shared write boundary."""
 
 
+class DownloadReadError(DownloadAbortedError):
+    """A response failed after connection; sending again is unsafe."""
+
+
 class DownloadSizeLimitExceeded(DownloadAbortedError):
     """Writing the next block would pass the configured per-file byte limit."""
 
@@ -196,6 +200,10 @@ def download_to_path(
                         chunk = next(chunks)
                     except StopIteration:
                         break
+                    except requests.exceptions.RequestException as exc:
+                        if budget.expired():
+                            budget.ensure(source)
+                        raise DownloadReadError("download-read-failed") from exc
                     if not chunk:
                         continue
                     check_written_bytes(source, written + len(chunk), max_bytes)
@@ -305,9 +313,11 @@ def managed_request(method: str, url: str, **kwargs) -> requests.Response:
                 except (requests.exceptions.ConnectionError, requests.exceptions.ConnectTimeout) as exc:
                     from urllib3.exceptions import ProtocolError, ReadTimeoutError
                     cause = exc.args[0] if exc.args else None
+                    if (kwargs.get("stream") and method.upper() == "GET"
+                            and isinstance(cause, (ProtocolError, ReadTimeoutError))):
+                        raise DownloadReadError("download-read-failed") from exc
                     if (not kwargs.get("stream") or method.upper() != "GET"
                             or isinstance(exc, requests.exceptions.SSLError)
-                            or isinstance(cause, (ProtocolError, ReadTimeoutError))
                             or index == len(ips) - 1):
                         raise
                     logger.warning(f"download-connection-candidate-failed address={ip} trying_next=true")

@@ -17,6 +17,7 @@ from ..utils.logging import setup_logger, load_config, ensure_dir
 from ..utils.outbound_request_policy import (
     DownloadBudget,
     DownloadDeadlineExceeded,
+    DownloadReadError,
     DownloadSizeLimitExceeded,
     OutboundRequestRejected,
     download_to_path,
@@ -249,7 +250,7 @@ class BaseDownloader(ABC):
                 logger.info(f"file downloaded and validated: {local_path}")
                 return str(local_path)
 
-            except (DownloadSizeLimitExceeded, DownloadDeadlineExceeded):
+            except (DownloadSizeLimitExceeded, DownloadDeadlineExceeded, DownloadReadError, requests.exceptions.ReadTimeout):
                 # 体积/时限是永久性终止条件：部分文件已由共享入口删除，不再重试
                 if temporary_path and os.path.exists(temporary_path):
                     os.unlink(temporary_path)
