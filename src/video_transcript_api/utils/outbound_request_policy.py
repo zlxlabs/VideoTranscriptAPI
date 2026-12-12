@@ -165,7 +165,7 @@ def download_to_path(
     trusted_origin: Optional[str] = None,
     cookies=None,
 ) -> DownloadOutcome:
-    """把一次 HTTP 响应体写进 ``path``，全程受字节上限与绝对截止约束。
+    """把 HTTP 响应体写进目标目录的临时文件，返回临时路径供调用方发布。
 
     这里集中管理响应生命周期（任何退出路径都关闭响应）、写前字节计数和
     绝对截止；超限或超时立即中止、关闭响应并删除部分文件，然后把
@@ -291,7 +291,8 @@ def managed_request(method: str, url: str, **kwargs) -> requests.Response:
             scheme, hostname = _scheme_and_host(current)
             if official_webhook and (scheme != "https" or hostname.lower() not in OFFICIAL_WEBHOOK_HOSTS):
                 _reject(current, "webhook destination is not an official https host")
-            ips = _verified_ips(current, trusted_origin=trusted_origin)
+            ips = (_verified_ips(current, trusted_origin=trusted_origin)
+                   if trusted_origin is not None else _verified_ips(current))
             prepared = session.prepare_request(requests.Request(method.upper(), current, headers=headers, **request_args))
             settings = session.merge_environment_settings(prepared.url, {}, kwargs.get("stream"), kwargs.get("verify"), kwargs.get("cert"))
             send_kwargs = dict(kwargs)

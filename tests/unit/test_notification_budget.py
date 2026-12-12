@@ -285,6 +285,7 @@ def test_large_generic_download_sends_no_progress_notification(tmp_path, monkeyp
     downloader = GenericDownloader.__new__(GenericDownloader)
     downloader.temp_manager = SimpleNamespace(get_current_task_dir=lambda: tmp_path)
     downloader.max_download_bytes = 0
+    downloader.download_headers = {}
     downloader._validate_or_raise = downloader._validate_media_file = lambda _p: True
     # 大文件落盘也走受管出站入口：在这一个接缝上注入流式响应
     monkeypatch.setattr(

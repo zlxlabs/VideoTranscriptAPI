@@ -133,7 +133,9 @@ def test_generic_nonempty_body_without_content_length_runs_media_validation(
 
     assert result == str(task_dir / "audio.mp3")
     assert (task_dir / "audio.mp3").read_bytes() == payload
-    assert validations == [str(task_dir / "audio.mp3")]
+    assert len(validations) == 1
+    assert os.path.dirname(validations[0]) == str(task_dir)
+    assert validations[0] != str(task_dir / "audio.mp3")
 
 
 def test_generic_streaming_size_limit_discards_oversized_body(tmp_path, monkeypatch):
