@@ -115,6 +115,9 @@ def _save_llm_results(
     if not isinstance(artifact_sources, dict):
         artifact_sources = {}
     round_content_fingerprint = result_dict.get("calibration_content_fingerprint")
+    round_transcript_source_fingerprint = result_dict.get(
+        "transcript_source_fingerprint"
+    )
     calibrate_success = result_dict.get("calibrate_success", True)
     summary_success = result_dict.get("summary_success", True)
 
@@ -687,12 +690,21 @@ def _save_llm_results(
                 requested_model = source.get("requested_model")
                 if isinstance(requested_model, str) and requested_model:
                     record["requested_model"] = requested_model
-                if (
-                    layer == "calibration"
-                    and isinstance(round_content_fingerprint, str)
-                    and re.fullmatch(r"[0-9a-f]{64}", round_content_fingerprint) is not None
-                ):
-                    record["content_fingerprint"] = round_content_fingerprint
+                if layer == "calibration":
+                    if (
+                        isinstance(round_content_fingerprint, str)
+                        and re.fullmatch(r"[0-9a-f]{64}", round_content_fingerprint) is not None
+                    ):
+                        record["content_fingerprint"] = round_content_fingerprint
+                    if (
+                        isinstance(round_transcript_source_fingerprint, str)
+                        and re.fullmatch(
+                            r"[0-9a-f]{64}", round_transcript_source_fingerprint
+                        ) is not None
+                    ):
+                        record["transcript_source_fingerprint"] = (
+                            round_transcript_source_fingerprint
+                        )
                 return record
 
             if calibrated_saved:

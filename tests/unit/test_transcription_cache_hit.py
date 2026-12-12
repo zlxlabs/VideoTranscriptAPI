@@ -16,6 +16,7 @@ from video_transcript_api.utils.llm_status import (
     LayerValidity,
     artifact_layer_validity,
     calibration_content_fingerprint,
+    transcript_source_fingerprint,
 )
 from video_transcript_api.utils.llm_status import CalibrationStatus, SummaryStatus
 
@@ -104,17 +105,39 @@ class TestCalibrationLayerValidity:
         ) is LayerValidity.SATISFIED
 
     def test_unusable_source_fingerprint_does_not_force_redo(self):
-        """Legacy caches without a recorded fingerprint, and structured
-        (funasr) transcripts that have no direct text fingerprint, keep their
-        trusted status instead of being redone on every request."""
+        """Legacy caches without a recorded fingerprint keep their trusted
+        status instead of being redone on every request."""
         legacy = _cache(calibration_status=CalibrationStatus.FULL)
         legacy["transcript_data"] = "transcript"
         assert artifact_layer_validity(
             legacy, layer="calibration", artifact_present=True,
         ) is LayerValidity.SATISFIED
 
-        structured = _provenance_calibration(calibration_content_fingerprint("x"))
-        structured["transcript_data"] = {"segments": []}
+    def test_superseded_structured_source_fingerprint_forces_redo(self):
+        structured = _provenance_calibration(
+            calibration_content_fingerprint("old formatted transcript")
+        )
+        structured["transcript_data"] = {
+            "segments": [{"start": 0.0, "end": 1.0, "text": "new transcript"}]
+        }
+        assert artifact_layer_validity(
+            structured, layer="calibration", artifact_present=True,
+        ) is LayerValidity.REDO
+
+    def test_matching_structured_source_fingerprint_stays_satisfied(self):
+        transcript_data = {
+            "segments": [{"start": 0.0, "end": 1.0, "text": "same transcript"}]
+        }
+        structured = _provenance_calibration(
+            calibration_content_fingerprint("formatted transcript")
+        )
+        calibration_record = structured["llm_status"]["artifact_provenance"][
+            "layers"
+        ]["calibration"]
+        calibration_record["transcript_source_fingerprint"] = (
+            transcript_source_fingerprint(transcript_data)
+        )
+        structured["transcript_data"] = transcript_data
         assert artifact_layer_validity(
             structured, layer="calibration", artifact_present=True,
         ) is LayerValidity.SATISFIED
@@ -160,6 +183,16 @@ class TestSummaryLayerValidity:
             layer="summary",
             artifact_present=True,
             generation_mismatch=True,
+        ) is LayerValidity.REDO
+
+    def test_superseded_calibration_source_also_invalidates_summary(self):
+        cache = _provenance_calibration(
+            calibration_content_fingerprint("old transcript")
+        )
+        cache["transcript_data"] = "new transcript"
+        cache["llm_status"]["summary_status"] = SummaryStatus.GENERATED
+        assert artifact_layer_validity(
+            cache, layer="summary", artifact_present=True,
         ) is LayerValidity.REDO
 
 

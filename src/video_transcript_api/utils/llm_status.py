@@ -17,6 +17,7 @@
 """
 
 import hashlib
+import json
 import re
 from enum import StrEnum
 
@@ -183,6 +184,27 @@ def calibration_content_fingerprint(content) -> str | None:
     return hashlib.sha256(content.encode("utf-8")).hexdigest()
 
 
+def transcript_source_fingerprint(content) -> str | None:
+    """Hash the persisted plain-text or structured transcript source.
+
+    This is deliberately separate from ``calibration_content_fingerprint``:
+    the latter remains the text-only publish-guard contract, while cache
+    validity must compare FunASR segment payloads before formatting them.
+    """
+    if isinstance(content, str):
+        serialized = content
+    elif isinstance(content, (dict, list)):
+        serialized = json.dumps(
+            content,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+    else:
+        return None
+    return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+
+
 def _stored_calibration_content_fingerprint(cache_data) -> str | None:
     status = cache_data.get("llm_status") if isinstance(cache_data, dict) else None
     provenance = status.get("artifact_provenance") if isinstance(status, dict) else None
@@ -259,19 +281,35 @@ def _layer_status(cache_data, layer: str):
     return status.get(f"{layer}_status")
 
 
-def _calibration_source_superseded(cache_data) -> bool:
-    """校对产物是否由「另一份转录内容」产出（来源指纹不一致）。
+def _stored_transcript_source_fingerprint(cache_data) -> str | None:
+    status = cache_data.get("llm_status") if isinstance(cache_data, dict) else None
+    provenance = status.get("artifact_provenance") if isinstance(status, dict) else None
+    if (
+        not isinstance(provenance, dict)
+        or provenance.get("schema_version") != "artifact-provenance-v1"
+        or not isinstance(provenance.get("layers"), dict)
+    ):
+        return None
+    record = provenance["layers"].get("calibration")
+    if not isinstance(record, dict):
+        return None
+    stored = _valid_sha256_hex(record.get("transcript_source_fingerprint"))
+    if stored is not None:
+        return stored
+    # Caches written before the structured-source field used the text-only
+    # content fingerprint as the validity source. Keep that compatibility;
+    # structured legacy records conservatively redo once after a new write.
+    return _valid_sha256_hex(record.get("content_fingerprint"))
 
-    只比较两侧都是合法 sha256 的情形；任一侧缺失（旧缓存从未记录过指纹，
-    或转录内容是 funasr 结构化 dict 无法直接取指纹）时不据此强制重做，
-    与发布守卫 ``calibration_content_matches_published`` 的保守方向一致。
-    """
+
+def _calibration_source_superseded(cache_data) -> bool:
+    """校对/总结来源是否已被另一份纯文本或结构化转录取代。"""
     if not isinstance(cache_data, dict):
         return False
-    stored = _stored_calibration_content_fingerprint(cache_data)
+    stored = _stored_transcript_source_fingerprint(cache_data)
     if stored is None:
         return False
-    current = calibration_content_fingerprint(cache_data.get("transcript_data"))
+    current = transcript_source_fingerprint(cache_data.get("transcript_data"))
     return current is not None and current != stored
 
 
@@ -308,7 +346,7 @@ def artifact_layer_validity(
         return LayerValidity.DISABLED
     if generation_mismatch:
         return LayerValidity.REDO
-    if layer == "calibration" and _calibration_source_superseded(cache_data):
+    if _calibration_source_superseded(cache_data):
         return LayerValidity.REDO
     if artifact_present and status in _TRUSTED_TERMINAL_LAYER_STATUSES[layer]:
         return LayerValidity.SATISFIED

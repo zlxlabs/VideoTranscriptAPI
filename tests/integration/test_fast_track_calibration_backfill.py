@@ -31,6 +31,7 @@ llm_status.json is read straight from disk (cross-publish-boundary check).
 All console output is ASCII English.
 """
 
+import hashlib
 import json
 import re
 from pathlib import Path
@@ -417,8 +418,14 @@ class TestMultiSpeakerFastTrackAndBackfill:
             use_speaker_recognition=True, exact_variant=True,
         )
         main_task = _make_multi_speaker_task(task_id, snapshot["files_loc"])
-        _run_phase(cm, llm_queue, main_task, router=router,
-                  config_llm={"async_calibration_backfill": True})
+        from video_transcript_api.api.context import _InflightTaskRegistry
+
+        registry = _InflightTaskRegistry({"transcription": 4, "llm": 4})
+        with patch.object(llm_ops, "get_inflight_registry", lambda: registry):
+            _run_phase(cm, llm_queue, main_task, router=router,
+                      config_llm={"async_calibration_backfill": True})
+        backfill_inflight_id = f"calibration-backfill:{task_id}"
+        assert backfill_inflight_id in registry.all_task_ids()
 
         # ---- Phase 1: fast-track main path ----
         # Speaker inference ran, chunk calibration did NOT.
@@ -447,6 +454,7 @@ class TestMultiSpeakerFastTrackAndBackfill:
         assert llm_queue.qsize() == 1
         backfill_task = llm_queue.get_nowait()
         assert backfill_task["task_id"] == task_id
+        assert backfill_task["inflight_task_id"] == backfill_inflight_id
         assert backfill_task["calibration_backfill"] is True
         assert backfill_task["queue_priority"] == 10
         assert backfill_task["calibrate_only"] is True
@@ -456,6 +464,10 @@ class TestMultiSpeakerFastTrackAndBackfill:
         # ---- Phase 2: silent background backfill (real consumer path) ----
         _run_phase(cm, llm_queue, backfill_task, router=router,
                   config_llm={"async_calibration_backfill": True}, already_queued=True)
+        # This direct driver bypasses process_llm_queue/track_future; emulate
+        # the real future-completion callback after the worker returns.
+        registry.release("llm", backfill_inflight_id)
+        assert backfill_inflight_id not in registry.all_task_ids()
 
         # Real chunk-level calibration ran in the backfill phase.
         assert "calibrate_chunk" in seen
@@ -474,6 +486,41 @@ class TestMultiSpeakerFastTrackAndBackfill:
         assert (backfill_stats.get("dialog_counts") or {}).get("applied", 0) > 0
         status_after = _read_llm_status(cm)
         assert status_after["calibration_status"] == "full"
+        source_payload = json.dumps(
+            {"segments": MULTI_SPEAKER_SEGMENTS},
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        expected_source_fingerprint = hashlib.sha256(
+            source_payload.encode("utf-8")
+        ).hexdigest()
+        calibration_record = status_after["artifact_provenance"]["layers"][
+            "calibration"
+        ]
+        assert calibration_record["transcript_source_fingerprint"] == (
+            expected_source_fingerprint
+        )
+        replaced_source_cache = cm.get_cache(
+            PLATFORM, MEDIA_ID,
+            use_speaker_recognition=True, exact_variant=True,
+        )
+        replaced_source_cache["transcript_data"] = {
+            "segments": [
+                {
+                    "text": "A replacement transcript from another ASR round.",
+                    "start": 0.0,
+                    "end": 5.0,
+                    "speaker": "Speaker1",
+                }
+            ]
+        }
+        for layer in ("calibration", "summary"):
+            assert artifact_layer_validity(
+                replaced_source_cache,
+                layer=layer,
+                artifact_present=True,
+            ) is LayerValidity.REDO
         # summary_status preserved (never touched by the backfill round).
         assert status_after["summary_status"] == "generated"
         assert status_after["chapters_status"] == "generated"

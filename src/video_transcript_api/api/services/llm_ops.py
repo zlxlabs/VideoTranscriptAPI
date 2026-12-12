@@ -21,6 +21,7 @@ from functools import partial
 from ..context import (
     get_cache_manager,
     get_config,
+    get_inflight_registry,
     get_llm_coordinator,
     get_llm_executor,
     get_llm_queue,
@@ -48,6 +49,7 @@ from .fast_track import (
 from ...utils.llm_status import (
     ARTIFACT_VALIDITY_NOT_SATISFIED, ChaptersStatus, LayerValidity, NotesStatus,
     artifact_layer_validity, calibration_content_fingerprint,
+    transcript_source_fingerprint,
 )
 from ...i18n import t
 from ...cache.cache_manager import language_mismatched_generation_layers
@@ -150,6 +152,10 @@ def process_llm_queue():
                 llm_task_queue.task_done()
                 return
 
+            inflight_task_id = (
+                llm_task.get("inflight_task_id") or llm_task.get("task_id")
+            )
+
             # 消费泵容量闸门（本地 codex review 第 14 轮，见本函数
             # docstring）：出队之后、submit 之前限制"已提交未完成"的量。
             acquired = runtime.llm_submit_semaphore.acquire(timeout=0.2)
@@ -170,10 +176,10 @@ def process_llm_queue():
                     f"提交到线程池（当前队列任务完成数: {getattr(llm_task_queue, 'completed', '未知')}）"
                 )
                 future = llm_executor.submit(
-                    run_inflight_with_runtime, runtime, "llm", llm_task.get("task_id"),
+                    run_inflight_with_runtime, runtime, "llm", inflight_task_id,
                     _handle_llm_task, llm_task,
                 )
-                runtime.track_future(future, kind="llm", task_id=llm_task.get("task_id"))
+                runtime.track_future(future, kind="llm", task_id=inflight_task_id)
             except Exception as exc:
                 logger.exception(f"提交LLM任务失败: {exc}")
                 # 提交失败意味着 _handle_llm_task 永远不会运行——此前转录阶段
@@ -192,7 +198,7 @@ def process_llm_queue():
                 # （如任务源自 transcription 的内部 handoff，见
                 # _InflightTaskRegistry 类文档）也只是静默 no-op。
                 submit_fail_task_id = llm_task.get("task_id")
-                inflight_registry.release("llm", submit_fail_task_id)
+                inflight_registry.release("llm", inflight_task_id)
                 # 容量闸门信号量同理必须显式 release（本地 codex review
                 # 第 14 轮）：上面 acquire 成功之后 submit() 才抛异常，
                 # future 从未真正创建，track_future 的完成回调（release
@@ -367,6 +373,14 @@ def _handle_llm_task(llm_task: dict):
                 # 准备内容参数
                 content = _prepare_llm_content(llm_task, transcript, use_speaker_recognition)
                 round_content_fingerprint = calibration_content_fingerprint(transcript)
+                round_source = (
+                    llm_task.get("transcription_data")
+                    if use_speaker_recognition
+                    else transcript
+                )
+                round_transcript_source_fingerprint = transcript_source_fingerprint(
+                    round_source
+                )
 
                 # T8 S4：本轮是否命中 plain 结构化路由（与 _prepare_llm_content
                 # 的 list 路由同一谓词——非说话人识别时既有代码从不返回 list，
@@ -543,6 +557,7 @@ def _handle_llm_task(llm_task: dict):
                     **_build_result_dict(coordinator_result),
                     "expected_files_loc": expected_files_loc,
                     "calibration_content_fingerprint": round_content_fingerprint,
+                    "transcript_source_fingerprint": round_transcript_source_fingerprint,
                 }
                 # 快轨轮校对实际延后到后台补校对，落盘诚实状态必须是 PENDING
                 # （协调器 skip_calibration 时给 DISABLED，语义不符，原地改标）。
@@ -696,8 +711,20 @@ def _handle_llm_task(llm_task: dict):
                     # 完成通知已投出后再挂低优后台补校对；队列满只记
                     # FAST_TRACK_BACKFILL_ENQUEUE_FULL，SUCCESS 终态与通知不受影响。
                     if fast_track:
-                        enqueue_calibration_backfill(llm_task_queue, build_backfill_llm_task(
-                            llm_task, plain_structured_active=plain_structured_active))
+                        backfill_task = build_backfill_llm_task(
+                            llm_task,
+                            plain_structured_active=plain_structured_active,
+                        )
+                        backfill_inflight_id = backfill_task["inflight_task_id"]
+                        get_inflight_registry().register_internal(
+                            "llm", backfill_inflight_id
+                        )
+                        if not enqueue_calibration_backfill(
+                            llm_task_queue, backfill_task
+                        ):
+                            get_inflight_registry().release(
+                                "llm", backfill_inflight_id
+                            )
                 else:
                     current_task = cache_manager.get_task_by_id(task_id)
                     current_status = current_task.get("status") if current_task else "unknown"

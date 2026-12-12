@@ -2169,6 +2169,48 @@ class TestFullHitNotificationExceptionDoesNotFailTask:
         notification_router.notify_task_status.assert_called_once()
 
 
+class TestSupersededTranscriptInvalidatesDependentLayers:
+    def test_cache_hit_recalibrates_and_regenerates_stale_summary(
+        self, monkeypatch, patch_runtime
+    ):
+        from video_transcript_api.utils.llm_status import (
+            calibration_content_fingerprint,
+        )
+
+        cache_data = {
+            **BASE_CACHE_DATA,
+            "transcript_data": "new transcript",
+            "llm_calibrated": "old calibrated text",
+            "llm_summary": "old summary text",
+            "llm_status": {
+                "calibration_status": CalibrationStatus.FULL,
+                "summary_status": SummaryStatus.GENERATED,
+                "artifact_provenance": {
+                    "schema_version": "artifact-provenance-v1",
+                    "layers": {
+                        "calibration": {
+                            "content_fingerprint": (
+                                calibration_content_fingerprint("old transcript")
+                            )
+                        }
+                    },
+                },
+            },
+        }
+
+        _result, queued = _run(
+            monkeypatch,
+            patch_runtime,
+            cache_data,
+            {"calibrate": True, "summarize": True, "chapters": False},
+        )
+
+        task, = queued
+        assert task["transcript"] == "new transcript"
+        assert task["processing_options"]["calibrate"] is True
+        assert task["processing_options"]["summarize"] is True
+
+
 class TestPendingCalibrationPlaceholderIsNotAHit:
     """#417: a fast-track PENDING placeholder is not a finished calibration.
 
@@ -2252,3 +2294,50 @@ class TestPendingCalibrationPlaceholderIsNotAHit:
         result, queued = _run(monkeypatch, patch_runtime, finished_cache, options)
         assert result["data"]["cached"] is True
         assert len(queued) == queued_before
+
+    def test_live_pending_backfill_waits_without_duplicate_work(
+        self, monkeypatch, patch_runtime
+    ):
+        from video_transcript_api.api.context import _InflightTaskRegistry
+
+        original_task_id = "t-original-fast-track"
+        backfill_inflight_id = f"calibration-backfill:{original_task_id}"
+        registry = _InflightTaskRegistry({"transcription": 4, "llm": 4})
+        registry.register_internal("llm", backfill_inflight_id)
+        monkeypatch.setattr(transcription, "get_inflight_registry", lambda: registry)
+
+        cache_data = dict(self.PENDING_CACHE)
+        cache_data["llm_status"] = dict(self.PENDING_CACHE["llm_status"])
+        cache_manager = DummyCacheManager(cache_data=cache_data)
+        cache_manager.tasks[original_task_id] = {
+            "task_id": original_task_id,
+            "platform": "youtube",
+            "media_id": "abc123",
+            "use_speaker_recognition": False,
+        }
+        monkeypatch.setattr(transcription, "cache_manager", cache_manager)
+
+        def finish_backfill():
+            cache_data["llm_calibrated"] = "REAL calibrated text"
+            cache_data["llm_status"]["calibration_status"] = CalibrationStatus.FULL
+            registry.release("llm", backfill_inflight_id)
+
+        patch_runtime.join = MagicMock(side_effect=finish_backfill)
+        result = transcription.process_transcription(
+            task_id="t-waiting-request",
+            url="https://www.youtube.com/watch?v=abc123",
+            use_speaker_recognition=False,
+            processing_options={
+                "calibrate": True, "summarize": True, "chapters": False,
+            },
+        )
+
+        patch_runtime.join.assert_called_once_with()
+        assert patch_runtime.items == []
+        assert result["status"] == "success"
+        assert result["data"]["cached"] is True
+        assert [
+            status
+            for _task_id, status, _kwargs in cache_manager.status_updates
+            if status in (TaskStatus.SUCCESS, TaskStatus.FAILED)
+        ] == [TaskStatus.SUCCESS]
