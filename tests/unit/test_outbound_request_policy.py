@@ -531,6 +531,20 @@ def _warnings(monkeypatch):
     return collected
 
 
+def test_aborted_download_preserves_existing_destination(tmp_path, monkeypatch):
+    policy = _policy()
+    destination = tmp_path / "media"
+    destination.write_bytes(b"original")
+    response = _ok(b"oversized")
+    monkeypatch.setattr(policy, "managed_request", lambda *a, **kw: response)
+    with pytest.raises(policy.DownloadSizeLimitExceeded):
+        policy.download_to_path("https://example.com/file", str(destination),
+                                budget=policy.DownloadBudget(10), max_bytes=2)
+    assert destination.read_bytes() == b"original"
+    assert list(tmp_path.iterdir()) == [destination]
+    response.close.assert_called_once()
+
+
 def test_download_streams_to_completion_and_closes_response(tmp_path, monkeypatch):
     budget = _policy().DownloadBudget()
     target = tmp_path / "audio.bin"

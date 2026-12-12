@@ -12,6 +12,7 @@ Notification webhooks additionally require an official HTTPS host.
 
 from functools import partial
 import os
+import tempfile
 import time
 from typing import NamedTuple, Optional
 from urllib.parse import urljoin, urlparse
@@ -29,11 +30,6 @@ logger = setup_logger("outbound_request_policy")
 
 # Same hop budget URLParser already uses for short-link expansion.
 MAX_OUTBOUND_REDIRECTS = 5
-
-# One hostname may resolve to several validated addresses (dual-stack,
-# multi-node DNS). A connection-class failure on one candidate moves on to
-# the next; the cap keeps that from multiplying the caller's own retry loop.
-MAX_PINNED_IP_CANDIDATES = 3
 
 # Official notification hosts. Anything else is refused at send time.
 OFFICIAL_WEBHOOK_HOSTS = frozenset({
@@ -173,6 +169,7 @@ def download_to_path(
     """
     written = 0
     expected: Optional[int] = None
+    temporary_path = None
     try:
         response = managed_request(
             "GET",
@@ -186,7 +183,8 @@ def download_to_path(
             expected = _declared_body_length(response)
             if expected is not None:
                 check_written_bytes(source, expected, max_bytes)
-            with open(path, "wb") as handle:
+            fd, temporary_path = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(path)), prefix=".download-")
+            with os.fdopen(fd, "wb") as handle:
                 for chunk in response.iter_content(chunk_size=DOWNLOAD_CHUNK_SIZE):
                     if not chunk:
                         continue
@@ -194,17 +192,19 @@ def download_to_path(
                     budget.ensure(source)
                     handle.write(chunk)
                     written += len(chunk)
+            budget.ensure(source)
+            os.replace(temporary_path, path)
+            temporary_path = None
         finally:
             response.close()
     except requests.exceptions.Timeout:
         # 读空闲被剩余预算截断：此时截止已过，按截止中止而不是普通网络超时。
         if budget.expired():
-            _discard_partial_file(path, source)
             budget.ensure(source)
         raise
-    except DownloadAbortedError:
-        _discard_partial_file(path, source)
-        raise
+    finally:
+        if temporary_path is not None:
+            _discard_partial_file(temporary_path, source)
     return DownloadOutcome(written, expected)
 
 
@@ -263,27 +263,13 @@ def managed_request(method: str, url: str, **kwargs) -> requests.Response:
             settings = session.merge_environment_settings(prepared.url, {}, kwargs.get("stream"), kwargs.get("verify"), kwargs.get("cert"))
             send_kwargs = dict(kwargs)
             send_kwargs.update(settings)
-            adapter = None
             original_url = prepared.url
-            candidate_ips = ips[:MAX_PINNED_IP_CANDIDATES]
-            response = None
-            for candidate_index, candidate_ip in enumerate(candidate_ips):
-                adapter = PinnedIPHTTPAdapter(hostname=hostname, pinned_ip=candidate_ip, is_https=scheme == "https", max_retries=retry or 0)
-                try:
-                    response = adapter.send(prepared, **send_kwargs)
-                    break
-                except (requests.exceptions.ConnectionError, requests.exceptions.Timeout):
-                    # 连接类失败说明"这个地址连不上"，换下一个已验证候选；
-                    # 全部候选都失败时透传最后一个原始异常。
-                    if candidate_index == len(candidate_ips) - 1:
-                        raise
-                    logger.warning(
-                        f"pinned-ip-connect-failed candidate={candidate_ip} "
-                        f"next={candidate_index + 2}/{len(candidate_ips)}"
-                    )
-                finally:
-                    adapter.close()
-                    prepared.url = original_url
+            adapter = PinnedIPHTTPAdapter(hostname=hostname, pinned_ip=ips[0], is_https=scheme == "https", max_retries=retry or 0)
+            try:
+                response = adapter.send(prepared, **send_kwargs)
+            finally:
+                adapter.close()
+                prepared.url = original_url
             if response.raw and getattr(response.raw, "_original_response", None):
                 response.cookies.clear()
                 requests.cookies.extract_cookies_to_jar(response.cookies, prepared, response.raw)
