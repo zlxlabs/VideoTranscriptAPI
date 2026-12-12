@@ -519,11 +519,18 @@ def test_legacy_month_keyed_speaker_cache_is_not_a_mapping_source(tmp_path):
     assert not hasattr(llm_package, "CacheManager")
 
     cache = CacheManager(str(tmp_path / "cache"))
-    legacy_dir = cache.cache_dir / "youtube" / "2026" / "202607" / "media-1"
+    month = datetime.datetime.now()
+    legacy_dir = cache.cache_dir / "youtube" / month.strftime("%Y") / month.strftime("%Y%m") / "media-1"
     legacy_dir.mkdir(parents=True)
     legacy_file = legacy_dir / "speaker_mapping.json"
     legacy_file.write_text(
-        json.dumps({"schema_version": 1, "result": {"Speaker1": "Alice"}}),
+        json.dumps({
+            "schema_version": 1,
+            "input_fingerprint": "legacy-fingerprint",
+            "speakers": ["Speaker1", "Speaker2"],
+            "source": "llm",
+            "result": {"Speaker1": "Alice"},
+        }),
         encoding="utf-8",
     )
     speakers = ["Speaker1", "Speaker2"]
