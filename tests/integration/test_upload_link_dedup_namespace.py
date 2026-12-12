@@ -192,7 +192,10 @@ def _submit_link(client, url, *, speaker=False):
 
 
 def _drain_link_worker(runtime):
-    item = asyncio.run(runtime.task_queue.get())
+    try:
+        item = asyncio.run(asyncio.wait_for(runtime.task_queue.get(), timeout=2))
+    except TimeoutError:
+        raise AssertionError("transcription queue had no item before timeout")
     runtime.task_queue.task_done()
     return item
 

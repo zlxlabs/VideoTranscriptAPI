@@ -1,9 +1,10 @@
-"""A public share keeps the media canonical source across later submissions.
+"""A public share keeps the request address of the task its token was issued to.
 
 Two synthetic accounts share one public media identity. After account A
-publishes a successful share, account B resubmits the same identity with a
-different request address. A's share page, HTML export, and text metadata
-must keep the platform-and-media canonical source, not B's request address.
+publishes a share, account B resubmits the same identity with a different
+request address and becomes the newer successful row. A's share page, HTML
+export, and text metadata keep A's own request address, not B's and not an
+address rebuilt from the media id.
 
 Console output stays ASCII-only.
 """
@@ -24,11 +25,11 @@ from video_transcript_api.utils.logging.audit_logger import AuditLogger
 from video_transcript_api.utils.task_status import TaskStatus
 
 MEDIA_ID = "sharecanon1"
-CANONICAL_URL = f"https://www.youtube.com/watch?v={MEDIA_ID}"
 ACCOUNT_A_URL = f"https://youtu.be/{MEDIA_ID}"
 ACCOUNT_B_URL = f"https://m.youtube.com/watch?v={MEDIA_ID}"
-TRANSCRIPT_BODY = "canonical share transcript body"
-SUMMARY_BODY = "Canonical share summary paragraph."
+TRANSCRIPT_BODY = "share source transcript body"
+SUMMARY_BODY = "Share source summary paragraph."
+SHARE_TITLE = "Share source title"
 
 
 def _config(tmp_path):
@@ -111,42 +112,56 @@ def _submit(client, url):
 
 
 def _drain(runtime):
-    item = asyncio.run(runtime.task_queue.get())
+    try:
+        item = asyncio.run(asyncio.wait_for(runtime.task_queue.get(), timeout=2))
+    except TimeoutError:
+        raise AssertionError("transcription queue had no item before timeout")
     runtime.task_queue.task_done()
     return item
 
 
+def _stamp_created_at(cache, task_id, timestamp):
+    with cache._get_cursor() as cursor:
+        cursor.execute(
+            "UPDATE task_status SET created_at = ? WHERE task_id = ?",
+            (timestamp, task_id),
+        )
+
+
 def _publish_success(cache, task_id):
+    task = cache.get_task_by_id(task_id)
+    platform = task["platform"]
+    media_id = task["media_id"]
     published = cache.save_cache(
-        platform="youtube",
-        url=CANONICAL_URL,
-        media_id=MEDIA_ID,
+        platform=platform,
+        url=task["url"],
+        media_id=media_id,
         use_speaker_recognition=False,
         transcript_data=TRANSCRIPT_BODY,
         transcript_type="capswriter",
-        title="Canonical share title",
+        title=SHARE_TITLE,
         author="Share author",
         description="",
     )
     cache.save_llm_result(
-        platform="youtube",
-        media_id=MEDIA_ID,
+        platform=platform,
+        media_id=media_id,
         use_speaker_recognition=False,
         llm_type="calibrated",
         expected_files_loc=published["files_loc"],
         content=TRANSCRIPT_BODY,
     )
     cache.save_llm_result(
-        platform="youtube",
-        media_id=MEDIA_ID,
+        platform=platform,
+        media_id=media_id,
         use_speaker_recognition=False,
         llm_type="summary",
         expected_files_loc=published["files_loc"],
         content=SUMMARY_BODY,
     )
     cache.save_llm_status(
-        platform="youtube",
-        media_id=MEDIA_ID,
+        platform=platform,
+        media_id=media_id,
         use_speaker_recognition=False,
         expected_files_loc=published["files_loc"],
         summary_status=SummaryStatus.GENERATED,
@@ -154,53 +169,198 @@ def _publish_success(cache, task_id):
     cache.update_task_status(
         task_id,
         TaskStatus.SUCCESS,
-        platform="youtube",
-        media_id=MEDIA_ID,
-        title="Canonical share title",
+        platform=platform,
+        media_id=media_id,
+        title=SHARE_TITLE,
         summary_status=SummaryStatus.GENERATED,
     )
 
 
-def test_share_source_stays_canonical_after_sibling_request(share_client):
-    """Account B's request address must not replace account A's public source."""
-    client, runtime, current_user = share_client
-    cache = runtime.cache_manager
-
-    first = _submit(client, ACCOUNT_A_URL)
-    queued = _drain(runtime)
-    assert queued["url"] == ACCOUNT_A_URL
-    _publish_success(cache, first["task_id"])
-
-    home_before = client.get(f"/view/{first['view_token']}")
-    assert home_before.status_code == 200
-    assert TRANSCRIPT_BODY in home_before.text
-    assert SUMMARY_BODY in home_before.text
-
-    current_user["user_id"] = "account-b"
-    second = _submit(client, ACCOUNT_B_URL)
-    assert second["view_token"] == first["view_token"]
-    assert second["task_id"] != first["task_id"]
-    sibling = _drain(runtime)
-    assert sibling["url"] == ACCOUNT_B_URL
+def _later_success(cache, task_id):
+    task = cache.get_task_by_id(task_id)
     cache.update_task_status(
-        second["task_id"],
+        task_id,
         TaskStatus.SUCCESS,
-        platform="youtube",
-        media_id=MEDIA_ID,
-        title="Canonical share title",
+        platform=task["platform"],
+        media_id=task["media_id"],
+        title=SHARE_TITLE,
         summary_status=SummaryStatus.GENERATED,
     )
 
-    home = client.get(f"/view/{first['view_token']}")
-    page = client.get(f"/view/{first['view_token']}?page=summary")
-    raw = client.get(f"/view/{first['view_token']}?raw=summary")
+
+def _assert_issued_source(client, view_token, owner_url, sibling_url):
+    home = client.get(f"/view/{view_token}")
+    page = client.get(f"/view/{view_token}?page=summary")
+    raw = client.get(f"/view/{view_token}?raw=summary")
     assert home.status_code == 200
     assert page.status_code == 200
     assert raw.status_code == 200
-    assert ACCOUNT_B_URL not in home.text
-    assert ACCOUNT_B_URL not in page.text
-    assert ACCOUNT_B_URL not in raw.text
-    assert CANONICAL_URL in home.text
-    assert CANONICAL_URL in page.text
-    assert f"Source: {CANONICAL_URL}" in raw.text
-    assert raw.headers["x-source-url"] == CANONICAL_URL
+    assert TRANSCRIPT_BODY in home.text
+    for body in (home.text, page.text, raw.text):
+        assert owner_url in body
+        assert sibling_url not in body
+    assert f"Source: {owner_url}" in raw.text
+    assert raw.headers["x-source-url"] == owner_url
+
+
+def _share_then_newer_sibling(share_client, owner_url, sibling_url):
+    """Issue a share, then let another account's later success reuse the token."""
+    client, runtime, current_user = share_client
+    cache = runtime.cache_manager
+    first = _submit(client, owner_url)
+    queued = _drain(runtime)
+    assert queued["url"] == owner_url
+    _stamp_created_at(cache, first["task_id"], "2026-01-01 00:00:00")
+    _publish_success(cache, first["task_id"])
+
+    current_user["user_id"] = "account-b"
+    second = _submit(client, sibling_url)
+    assert second["view_token"] == first["view_token"]
+    assert second["task_id"] != first["task_id"]
+    sibling = _drain(runtime)
+    assert sibling["url"] == sibling_url
+    _stamp_created_at(cache, second["task_id"], "2026-01-02 00:00:00")
+    _later_success(cache, second["task_id"])
+    return client, first["view_token"]
+
+
+def test_share_source_stays_canonical_after_sibling_request(share_client):
+    """The token keeps the request address it was issued with."""
+    client, view_token = _share_then_newer_sibling(
+        share_client, ACCOUNT_A_URL, ACCOUNT_B_URL
+    )
+    _assert_issued_source(client, view_token, ACCOUNT_A_URL, ACCOUNT_B_URL)
+
+
+def test_xiaohongshu_access_parameter_stays_on_issued_share(share_client):
+    """A note access parameter stays on the share that was issued with it."""
+    owner_url = (
+        "https://www.xiaohongshu.com/explore/xhsshare01"
+        "?xsec_token=access-token-value"
+    )
+    sibling_url = "https://www.xiaohongshu.com/discovery/item/xhsshare01"
+    client, view_token = _share_then_newer_sibling(
+        share_client, owner_url, sibling_url
+    )
+    _assert_issued_source(client, view_token, owner_url, sibling_url)
+
+
+def test_bilibili_first_page_query_stays_on_issued_share(share_client):
+    """The first-page query on the issued address is not dropped."""
+    owner_url = "https://www.bilibili.com/video/BV1pageone01?p=1"
+    sibling_url = "https://m.bilibili.com/video/BV1pageone01"
+    client, view_token = _share_then_newer_sibling(
+        share_client, owner_url, sibling_url
+    )
+    _assert_issued_source(client, view_token, owner_url, sibling_url)
+
+
+def test_bilibili_part_query_stays_on_issued_share(share_client):
+    """A later part's request address is kept, not rebuilt from its media id."""
+    owner_url = "https://m.bilibili.com/video/BV1pagetwo02?p=2"
+    sibling_url = "https://www.bilibili.com/video/BV1pagetwo02?p=2"
+    client, view_token = _share_then_newer_sibling(
+        share_client, owner_url, sibling_url
+    )
+    _assert_issued_source(client, view_token, owner_url, sibling_url)
+    assert "BV1pagetwo02_p2" not in client.get(f"/view/{view_token}").text
+
+
+def test_uncovered_platform_sibling_address_stays_off_issued_share(share_client):
+    """A platform without a rebuilt address still does not show the sibling."""
+    owner_url = "https://podcasts.apple.com/us/podcast/show/id424242?i=777000111"
+    sibling_url = "https://podcasts.apple.com/cn/podcast/show/id424242?i=777000111"
+    client, view_token = _share_then_newer_sibling(
+        share_client, owner_url, sibling_url
+    )
+    _assert_issued_source(client, view_token, owner_url, sibling_url)
+
+
+def test_bilibili_part_suffix_media_keeps_issued_request(share_client):
+    """A stored part suffix is not spliced into the public source address."""
+    client, _runtime, current_user = share_client
+    cache = _runtime.cache_manager
+    owner_url = "https://www.bilibili.com/video/BV1suffix01?p=1"
+    sibling_url = "https://m.bilibili.com/video/BV1suffix01?p=1"
+    owner = cache.create_task(
+        url=owner_url,
+        platform="bilibili",
+        media_id="BV1suffix01_p1",
+        submitted_by="account-a",
+    )
+    _stamp_created_at(cache, owner["task_id"], "2026-01-01 00:00:00")
+    _publish_success(cache, owner["task_id"])
+    current_user["user_id"] = "account-b"
+    sibling = cache.create_task(
+        url=sibling_url,
+        platform="bilibili",
+        media_id="BV1suffix01_p1",
+        submitted_by="account-b",
+    )
+    assert sibling["view_token"] == owner["view_token"]
+    _stamp_created_at(cache, sibling["task_id"], "2026-01-02 00:00:00")
+    _later_success(cache, sibling["task_id"])
+    _assert_issued_source(client, owner["view_token"], owner_url, sibling_url)
+    assert "BV1suffix01_p1" not in client.get(f"/view/{owner['view_token']}").text
+
+
+def test_blank_issued_url_omits_source_instead_of_sibling(share_client):
+    """An issued row with no address does not borrow a sibling address."""
+    client, _runtime, current_user = share_client
+    cache = _runtime.cache_manager
+    sibling_url = "https://sibling.example/watch/blanksrc01"
+    owner = cache.create_task(
+        url="",
+        platform="generic",
+        media_id="blanksrc01",
+        submitted_by="account-a",
+    )
+    _stamp_created_at(cache, owner["task_id"], "2026-01-01 00:00:00")
+    task = cache.get_task_by_id(owner["task_id"])
+    published = cache.save_cache(
+        platform=task["platform"],
+        url=sibling_url,
+        media_id=task["media_id"],
+        use_speaker_recognition=False,
+        transcript_data=TRANSCRIPT_BODY,
+        transcript_type="capswriter",
+        title=SHARE_TITLE,
+        author="Share author",
+        description="",
+    )
+    cache.save_llm_result(
+        platform=task["platform"],
+        media_id=task["media_id"],
+        use_speaker_recognition=False,
+        llm_type="calibrated",
+        expected_files_loc=published["files_loc"],
+        content=TRANSCRIPT_BODY,
+    )
+    cache.save_llm_result(
+        platform=task["platform"],
+        media_id=task["media_id"],
+        use_speaker_recognition=False,
+        llm_type="summary",
+        expected_files_loc=published["files_loc"],
+        content=SUMMARY_BODY,
+    )
+    current_user["user_id"] = "account-b"
+    sibling = cache.create_task(
+        url=sibling_url,
+        platform="generic",
+        media_id="blanksrc01",
+        submitted_by="account-b",
+    )
+    assert sibling["view_token"] == owner["view_token"]
+    _stamp_created_at(cache, sibling["task_id"], "2026-01-02 00:00:00")
+    _later_success(cache, sibling["task_id"])
+
+    home = client.get(f"/view/{owner['view_token']}")
+    page = client.get(f"/view/{owner['view_token']}?page=summary")
+    raw = client.get(f"/view/{owner['view_token']}?raw=summary")
+    assert home.status_code == 200
+    assert sibling_url not in home.text
+    assert sibling_url not in page.text
+    assert sibling_url not in raw.text
+    assert "Source:" not in raw.text
+    assert "x-source-url" not in raw.headers
