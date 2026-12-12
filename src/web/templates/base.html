@@ -1179,7 +1179,7 @@
             <div class="meta">
                 {% if author %}👤 {{ author }}{% endif %}
                 {% if url %}
-                    <br>🔗 <a href="{{ url }}" target="_blank" rel="noopener">{{ t('web.viewer.view_original') }}</a>
+                    <br>🔗 {{ render_source_link_html(url, t('web.viewer.view_original'), extra_attributes='target="_blank" rel="noopener"') | safe }}
                 {% endif %}
                 {% if created_at_display %}
                     <br>⏰ {{ created_at_display }}

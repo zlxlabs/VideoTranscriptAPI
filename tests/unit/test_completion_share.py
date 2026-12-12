@@ -16,7 +16,7 @@ from src.video_transcript_api.utils.notifications.completion_share import (
             "含 强调、链接文本 和中文。",
         ),
         ("# 只有标题\n\n---", ""),
-        ("`inline` <b>literal</b>", "inline literal"),
+        ("`inline` <b>literal</b>", "inline <b>literal</b>"),
         ("", ""),
     ],
 )

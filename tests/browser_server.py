@@ -42,7 +42,10 @@ from video_transcript_api.i18n import (
 )
 from video_transcript_api.api.context import get_deep_read_prompt_presets
 from video_transcript_api.api.a7s import get_a7s_site_key, inject_a7s_head, render_a7s_head_snippet
-from video_transcript_api.api.routes.views import _build_page_html
+from video_transcript_api.api.routes.views import (
+    VIEW_CONTENT_SECURITY_POLICY,
+    _build_page_html,
+)
 from video_transcript_api.utils.logging.logger import load_config
 from video_transcript_api.api.services.view_token_resolver import (
     build_stage_progress_display,
@@ -293,6 +296,8 @@ class BrowserFixtureHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(content)))
         self.send_header("Cache-Control", "no-store")
+        if content_type.startswith("text/html"):
+            self.send_header("Content-Security-Policy", VIEW_CONTENT_SECURITY_POLICY)
         self.end_headers()
         self.wfile.write(content)
 
