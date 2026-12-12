@@ -5,6 +5,7 @@ All console output must stay ASCII-only.
 
 import asyncio
 import queue
+import sqlite3
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -381,13 +382,8 @@ def test_generate_notes_coalesces_inflight_task_created_during_admission(
         notes_cache, monkeypatch, inflight_registry=registry
     )
     racing_task_id = "task-notes-racing-winner"
-    call_index = 0
 
     def _simulate_concurrent_enqueue(cursor, view_token):
-        nonlocal call_index
-        call_index += 1
-        if call_index == 1:
-            return None
         return racing_task_id
 
     monkeypatch.setattr(
@@ -412,7 +408,6 @@ def test_generate_notes_coalesces_inflight_task_created_during_admission(
         )
         task_count_after = cursor.fetchone()[0]
 
-    assert call_index == 2
     assert response.code == 202
     assert response.data == {
         "task_id": racing_task_id,
@@ -505,3 +500,119 @@ def test_generate_notes_attaches_inflight_task_ahead_of_existing_notes(
         "coalesced": True,
     }
     assert llm_queue.qsize() == 1
+
+
+def test_generate_notes_full_registry_still_converges_without_503(
+    notes_cache, monkeypatch,
+):
+    """A full LLM bucket must not hide already_exists or an in-flight attach."""
+    ready = _seed_notes_source(notes_cache, notes_status=NotesStatus.GENERATED)
+    full_registry = _InflightTaskRegistry({"transcription": 1, "llm": 1})
+    assert full_registry.try_register("llm", "occupied-slot") is True
+    tasks_route, llm_queue = _configure_notes_route(
+        notes_cache, monkeypatch, inflight_registry=full_registry
+    )
+
+    ready_response = _call_generate_notes(tasks_route, ready["view_token"])
+
+    assert ready_response.code == 200
+    assert ready_response.data["status"] == "already_exists"
+    assert llm_queue.empty()
+    assert full_registry.try_register("llm", "still-full-after-ready") is False
+
+    pending = notes_cache.create_task(
+        url="https://example.com/notes-inflight-capacity",
+        platform="youtube",
+        media_id="notes-inflight-capacity",
+        submitted_by="notes-owner",
+    )
+    generation = notes_cache.save_cache(
+        platform="youtube",
+        url="https://example.com/notes-inflight-capacity",
+        media_id="notes-inflight-capacity",
+        use_speaker_recognition=False,
+        transcript_data="source transcript",
+        transcript_type="capswriter",
+        title="Notes inflight",
+        author="Owner",
+        description="Demo description",
+    )["files_loc"]
+    notes_cache.save_llm_result(
+        platform="youtube",
+        media_id="notes-inflight-capacity",
+        use_speaker_recognition=False,
+        expected_files_loc=generation,
+        llm_type="chapters",
+        content={
+            "format_version": "v1",
+            "source": {"kind": "segments", "segment_count": 1, "fingerprint": "fp"},
+            "chapters": [{"title": "Chapter", "gist": "Gist", "start_seg": 0, "end_seg": 0}],
+        },
+    )
+    notes_cache.save_llm_status(
+        platform="youtube",
+        media_id="notes-inflight-capacity",
+        use_speaker_recognition=False,
+        expected_files_loc=generation,
+        chapters_status=ChaptersStatus.GENERATED,
+    )
+    with notes_cache._get_cursor() as cursor:
+        cursor.execute(
+            """INSERT INTO task_status
+               (task_id, view_token, url, platform, media_id, status, processing_options)
+               VALUES (?, ?, ?, 'youtube', ?, 'processing', ?)""",
+            (
+                "task-notes-already-running",
+                pending["view_token"],
+                "https://example.com/notes-inflight-capacity",
+                "notes-inflight-capacity",
+                '{"notes": true}',
+            ),
+        )
+
+    attached = _call_generate_notes(tasks_route, pending["view_token"])
+
+    assert attached.code == 202
+    assert attached.data == {
+        "task_id": "task-notes-already-running",
+        "view_token": pending["view_token"],
+        "coalesced": True,
+    }
+    assert llm_queue.empty()
+    assert full_registry.try_register("llm", "still-full-after-attach") is False
+
+
+def test_generate_notes_releases_slot_when_insert_fails(notes_cache, monkeypatch):
+    """A slot taken inside the transaction is released if INSERT then fails."""
+    task = _seed_notes_source(notes_cache)
+    registry = _InflightTaskRegistry({"transcription": 1, "llm": 1})
+    tasks_route, llm_queue = _configure_notes_route(
+        notes_cache, monkeypatch, inflight_registry=registry
+    )
+
+    class _FailingCursor(sqlite3.Cursor):
+        def execute(self, sql, *args):
+            statement = sql if isinstance(sql, str) else ""
+            if statement.lstrip().upper().startswith("INSERT INTO TASK_STATUS"):
+                raise RuntimeError("injected notes insert failure")
+            return sqlite3.Cursor.execute(self, sql, *args)
+
+    class _FailingConnection(sqlite3.Connection):
+        def cursor(self, *args, **kwargs):
+            return sqlite3.Connection.cursor(self, factory=_FailingCursor)
+
+    def _failing_connection():
+        connection = sqlite3.connect(
+            str(notes_cache.db_path), factory=_FailingConnection
+        )
+        connection.row_factory = sqlite3.Row
+        return connection
+
+    monkeypatch.setattr(notes_cache, "_get_connection", _failing_connection)
+
+    with pytest.raises(HTTPException) as exc_info:
+        _call_generate_notes(tasks_route, task["view_token"])
+
+    assert exc_info.value.status_code == 500
+    assert llm_queue.empty()
+    assert registry.try_register("llm", "probe-after-insert-failure") is True

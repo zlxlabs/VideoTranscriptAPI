@@ -1,4 +1,10 @@
-"""Shared idempotent state-convergence helpers for /api/generate_notes and /api/resummarize."""
+"""Shared idempotent state-convergence helpers for /api/generate_notes and /api/resummarize.
+
+Output language is the process-global ``i18n.get_language()`` value. Neither
+``GenerateNotesRequest`` nor ``ResummarizeRequest`` carries a per-request
+language, so every in-flight task in this process targets that same language.
+Attaching one does not mix generation languages.
+"""
 
 from __future__ import annotations
 
@@ -63,7 +69,11 @@ def _find_inflight_task(
     view_token: str,
     matcher: Callable[[Any], bool],
 ) -> str | None:
-    """Find an in-flight task matching ``matcher`` without grouping uploads by blank alias."""
+    """Find an in-flight task matching ``matcher`` without grouping uploads by blank alias.
+
+    The matched task uses the same process-global ``i18n.get_language()`` as
+    this request: these endpoints have no per-request language override.
+    """
     if view_token.startswith("upload_"):
         cursor.execute(
             "SELECT media_id FROM local_uploads WHERE view_token = ?",
@@ -263,65 +273,20 @@ def log_and_build_coalesced_response(
     )
 
 
-def check_fast_path_convergence(
+def _release_registered_slot(
+    release_registration: Callable[[], None] | None,
     *,
+    registered: bool,
     layer: ConvergenceLayer,
-    cache_manager: Any,
-    cache_data: dict[str, Any],
-    view_token: str,
-    audit_logger: Any,
-    api_key: str | None,
-    user_id: str | None,
-    endpoint: str,
-    request: Request,
-    start_time: datetime.datetime,
     logger: Any,
-) -> TranscribeResponse | None:
-    """Return an immediate convergence response when the layer is in-flight or ready.
-
-    Attach an in-flight task before reporting a ready artifact. Otherwise a
-    regeneration already running would be hidden behind the previous snapshot
-    and the caller would stop polling.
-    """
-    label = _LAYER_LABELS[layer]
+) -> None:
+    if not registered or release_registration is None:
+        return
     try:
-        with cache_manager._get_cursor() as cursor:
-            inflight_task_id = _find_inflight_layer_task(layer, cursor, view_token)
+        release_registration()
     except Exception as exc:
-        logger.error(f"查询在途{label}任务失败(fail-closed 拒绝): {exc}")
-        if layer == "notes":
-            raise ApiError(503, "notes_status_unavailable")
-        raise ApiError(503, "service_unavailable")
-
-    if inflight_task_id is not None:
-        logger.info(
-            f"附着已有在途{label}任务: view_token={view_token}, task_id={inflight_task_id}"
-        )
-        return log_and_build_coalesced_response(
-            audit_logger=audit_logger,
-            api_key=api_key,
-            user_id=user_id,
-            endpoint=endpoint,
-            request=request,
-            start_time=start_time,
-            view_token=view_token,
-            task_id=inflight_task_id,
-            message=_COALESCED_MESSAGES[layer],
-        )
-
-    if _is_layer_already_generated(layer, cache_data):
-        logger.info(f"{label}产物已存在，幂等收敛返回 already_exists: {view_token}")
-        return log_and_build_already_exists_response(
-            audit_logger=audit_logger,
-            api_key=api_key,
-            user_id=user_id,
-            endpoint=endpoint,
-            request=request,
-            start_time=start_time,
-            view_token=view_token,
-            message=_ALREADY_EXISTS_MESSAGES[layer],
-        )
-    return None
+        logger.error(f"释放{_LAYER_LABELS[layer]}在途槽位失败: {exc}")
+        raise
 
 
 def admit_or_converge_task(
@@ -342,25 +307,48 @@ def admit_or_converge_task(
     request: Request,
     start_time: datetime.datetime,
     logger: Any,
-) -> TranscribeResponse | None:
-    """Serialize upload admission, in-flight/fresh-status recheck, and task INSERT."""
+    try_register: Callable[[], bool],
+    release_registration: Callable[[], None] | None = None,
+) -> tuple[TranscribeResponse | None, bool]:
+    """Serialize admission, convergence, capacity, and task INSERT.
+
+    Order inside one ``BEGIN IMMEDIATE`` transaction: upload gate, in-flight
+    attach, fresh non-empty artifact, then ``try_register`` and INSERT.
+    Convergence returns without taking a registry slot. A slot taken before a
+    failed INSERT is released here before the error propagates.
+    """
     label = _LAYER_LABELS[layer]
     cache_file_path = cache_data.get("file_path")
     inflight_task_id: str | None = None
     generated_during_admission = False
+    registered = False
 
     try:
         with cache_manager._get_cursor() as cursor:
             # Serialize check + insert so concurrent requests cannot both
             # observe "no in-flight task" and enqueue duplicates.
             cursor.execute("BEGIN IMMEDIATE")
-            child_view_token = admit_upload(cursor, view_token, user_id, cache_data)
-            inflight_task_id = _find_inflight_layer_task(layer, cursor, view_token)
+            try:
+                child_view_token = admit_upload(cursor, view_token, user_id, cache_data)
+                inflight_task_id = _find_inflight_layer_task(layer, cursor, view_token)
+            except HTTPException:
+                raise
+            except Exception as exc:
+                logger.error(f"查询在途{label}任务失败(fail-closed 拒绝): {exc}")
+                if layer == "notes":
+                    raise ApiError(503, "notes_status_unavailable") from exc
+                raise ApiError(503, "service_unavailable") from exc
             if inflight_task_id is None:
                 generated_during_admission = _is_fresh_layer_generated(
                     layer, cache_file_path
                 )
                 if not generated_during_admission:
+                    if not try_register():
+                        logger.warning(
+                            f"在途 LLM 任务已达受理上限，拒绝{label}任务: {view_token}"
+                        )
+                        raise ApiError(503, "task_capacity_reached")
+                    registered = True
                     cursor.execute(
                         """
                         INSERT INTO task_status
@@ -384,12 +372,18 @@ def admit_or_converge_task(
                         ),
                     )
     except HTTPException:
+        _release_registered_slot(
+            release_registration, registered=registered, layer=layer, logger=logger
+        )
         raise
     except Exception as exc:
+        _release_registered_slot(
+            release_registration, registered=registered, layer=layer, logger=logger
+        )
         logger.error(f"创建{label}任务失败: {exc}")
         if layer == "notes":
-            raise ApiError(500, "notes_creation_failed", error=str(exc))
-        raise ApiError(500, "resummary_creation_failed", error=str(exc))
+            raise ApiError(500, "notes_creation_failed", error=str(exc)) from exc
+        raise ApiError(500, "resummary_creation_failed", error=str(exc)) from exc
 
     if inflight_task_id is not None:
         logger.info(
@@ -406,7 +400,7 @@ def admit_or_converge_task(
             view_token=view_token,
             task_id=inflight_task_id,
             message=_COALESCED_MESSAGES[layer],
-        )
+        ), False
     if generated_during_admission:
         logger.info(f"{label}产物已在准入期间生成，幂等收敛返回 already_exists: {view_token}")
         return log_and_build_already_exists_response(
@@ -418,5 +412,5 @@ def admit_or_converge_task(
             start_time=start_time,
             view_token=view_token,
             message=_ALREADY_EXISTS_MESSAGES[layer],
-        )
-    return None
+        ), False
+    return None, registered

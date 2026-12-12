@@ -45,8 +45,9 @@ def test_reprocess_child_uses_new_request_targets_not_parent_targets(
     user_manager = MagicMock()
     user_manager.check_permission.return_value = True
     task_queue = queue.Queue()
-    inflight_registry = MagicMock()
-    inflight_registry.try_register.return_value = True
+    from video_transcript_api.api.context import _InflightTaskRegistry
+
+    inflight_registry = _InflightTaskRegistry({"transcription": 4, "llm": 4})
     monkeypatch.setattr(tasks, "cache_manager", cache)
     monkeypatch.setattr(tasks, "user_manager", user_manager)
     monkeypatch.setattr(tasks, "audit_logger", MagicMock())

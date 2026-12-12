@@ -25,6 +25,7 @@ Tests cover:
 """
 
 import queue
+import sqlite3
 from unittest.mock import MagicMock
 
 import pytest
@@ -104,10 +105,13 @@ class TestResummarizeRoute:
         if llm_queue is None:
             llm_queue = queue.Queue(maxsize=10)
         monkeypatch.setattr(context_module, "get_llm_queue", lambda: llm_queue)
-        if inflight_registry is not None:
-            monkeypatch.setattr(
-                context_module, "get_inflight_registry", lambda: inflight_registry
+        if inflight_registry is None:
+            inflight_registry = context_module._InflightTaskRegistry(
+                {"transcription": 4, "llm": 4}
             )
+        monkeypatch.setattr(
+            context_module, "get_inflight_registry", lambda: inflight_registry
+        )
 
         fake_user_manager = MagicMock()
         fake_user_manager.check_permission.return_value = permission
@@ -390,7 +394,7 @@ class TestResummarizeRoute:
             def _complete_before_tx(cursor, token):
                 nonlocal call_index
                 call_index += 1
-                if call_index == 2:
+                if call_index == 1:
                     cache_manager.save_llm_result(
                         platform="youtube",
                         media_id="abc123",
@@ -421,7 +425,7 @@ class TestResummarizeRoute:
                 )
                 task_count_after = cursor.fetchone()[0]
 
-            assert call_index == 2
+            assert call_index == 1
             assert resp.status_code == 200
             assert resp.json()["code"] == 200
             assert resp.json()["data"] == {
@@ -456,12 +460,9 @@ class TestResummarizeRoute:
                 audit_logger=audit_logger,
             )
             racing_task_id = "task-resum-racing-winner"
-            call_index = 0
 
             def _simulate_racing_summary(cursor, token):
-                nonlocal call_index
-                call_index += 1
-                return None if call_index == 1 else racing_task_id
+                return racing_task_id
 
             monkeypatch.setattr(
                 task_convergence, "find_inflight_summary_task", _simulate_racing_summary
@@ -469,7 +470,6 @@ class TestResummarizeRoute:
 
             resp = client.post("/api/resummarize", json={"view_token": view_token})
 
-            assert call_index == 2
             assert resp.status_code == 200
             assert resp.json()["code"] == 202
             assert resp.json()["data"] == {
@@ -640,6 +640,90 @@ class TestResummarizeRoute:
 
             assert resp.status_code == 503
             assert cache_manager.get_task_by_id("task-resum-registry-full") is None
+            assert full_registry.try_register("llm", "still-full") is False
+        finally:
+            cache_manager.close()
+
+    def test_full_registry_still_converges_existing_summary(
+        self, tmp_path, monkeypatch,
+    ):
+        """Capacity exhaustion must not turn a ready summary into HTTP 503."""
+        from video_transcript_api.api.context import _InflightTaskRegistry
+        from video_transcript_api.cache.cache_manager import CacheManager
+        from video_transcript_api.utils.llm_status import SummaryStatus
+
+        cache_manager = CacheManager(str(tmp_path / "cache"))
+        try:
+            view_token = self._seed_original_task(cache_manager, with_calibrated=True)
+            generation = cache_manager.get_cache(
+                "youtube", "abc123", exact_variant=True
+            )["files_loc"]
+            cache_manager.save_llm_result(
+                platform="youtube", media_id="abc123",
+                use_speaker_recognition=False,
+                expected_files_loc=generation,
+                llm_type="summary", content="an existing summary",
+            )
+            cache_manager.save_llm_status(
+                platform="youtube", media_id="abc123",
+                use_speaker_recognition=False,
+                expected_files_loc=generation,
+                summary_status=SummaryStatus.GENERATED,
+            )
+            full_registry = _InflightTaskRegistry({"transcription": 1, "llm": 1})
+            assert full_registry.try_register("llm", "occupied-slot") is True
+            client, llm_queue = self._build_client(
+                cache_manager, monkeypatch, inflight_registry=full_registry,
+            )
+
+            resp = client.post("/api/resummarize", json={"view_token": view_token})
+
+            assert resp.status_code == 200
+            assert resp.json()["code"] == 200
+            assert resp.json()["data"]["status"] == "already_exists"
+            assert llm_queue.empty()
+            assert full_registry.try_register("llm", "still-full-after-ready") is False
+        finally:
+            cache_manager.close()
+
+    def test_insert_failure_releases_registered_slot(self, tmp_path, monkeypatch):
+        """INSERT failure after try_register must not keep the LLM slot."""
+        from video_transcript_api.api.context import _InflightTaskRegistry
+        from video_transcript_api.cache.cache_manager import CacheManager
+
+        cache_manager = CacheManager(str(tmp_path / "cache"))
+        try:
+            view_token = self._seed_original_task(cache_manager, with_calibrated=True)
+            registry = _InflightTaskRegistry({"transcription": 1, "llm": 1})
+            client, llm_queue = self._build_client(
+                cache_manager, monkeypatch, inflight_registry=registry,
+            )
+
+            class _FailingCursor(sqlite3.Cursor):
+                def execute(self, sql, *args):
+                    statement = sql if isinstance(sql, str) else ""
+                    if statement.lstrip().upper().startswith("INSERT INTO TASK_STATUS"):
+                        raise RuntimeError("injected summary insert failure")
+                    return sqlite3.Cursor.execute(self, sql, *args)
+
+            class _FailingConnection(sqlite3.Connection):
+                def cursor(self, *args, **kwargs):
+                    return sqlite3.Connection.cursor(self, factory=_FailingCursor)
+
+            def _failing_connection():
+                connection = sqlite3.connect(
+                    str(cache_manager.db_path), factory=_FailingConnection
+                )
+                connection.row_factory = sqlite3.Row
+                return connection
+
+            monkeypatch.setattr(cache_manager, "_get_connection", _failing_connection)
+
+            resp = client.post("/api/resummarize", json={"view_token": view_token})
+
+            assert resp.status_code == 500
+            assert llm_queue.empty()
+            assert registry.try_register("llm", "probe-after-insert-failure") is True
         finally:
             cache_manager.close()
 
@@ -685,6 +769,10 @@ class TestResummarizeOwnership:
 
         fake_llm_queue = queue.Queue(maxsize=10)
         monkeypatch.setattr(context_module, "get_llm_queue", lambda: fake_llm_queue)
+        registry = context_module._InflightTaskRegistry({"transcription": 4, "llm": 4})
+        monkeypatch.setattr(
+            context_module, "get_inflight_registry", lambda: registry
+        )
 
         fake_user_manager = MagicMock()
         fake_user_manager.check_permission.return_value = True

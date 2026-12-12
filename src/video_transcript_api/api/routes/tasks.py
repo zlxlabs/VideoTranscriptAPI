@@ -827,25 +827,8 @@ async def resummarize(
             )
             raise ApiError(403, "resummary_ownership_denied")
 
-    # 幂等状态收敛（在归属校验之后，避免向非任务归属方泄露总结层状态）：
-    # 总结已存在且语种匹配时返回 code=200 already_exists；已有在途同类任务时
-    # 附着返回 code=202 coalesced=True，均不创建任务、不占并发槽位。
-    converged_response = task_convergence.check_fast_path_convergence(
-        layer="summary",
-        cache_manager=cache_manager,
-        cache_data=cache_data,
-        view_token=view_token,
-        audit_logger=audit_logger,
-        api_key=api_key,
-        user_id=user_id,
-        endpoint="/api/resummarize",
-        request=request,
-        start_time=start_time,
-        logger=logger,
-    )
-    if converged_response is not None:
-        return converged_response
-
+    # 幂等状态收敛放在归属校验之后的同一 BEGIN IMMEDIATE 事务里，避免向非
+    # 任务归属方泄露总结层状态，也避免事务外快照与提前占槽互相打架。
     platform = cache_data.get("platform")
     media_id = cache_data.get("media_id")
     use_speaker_recognition = cache_data.get("use_speaker_recognition", False)
@@ -866,24 +849,16 @@ async def resummarize(
         "chapters": False,
     }
 
-    # 创建新任务（复用原 view_token）。准入即登记：与 recalibrate 相同的
-    # inflight registry 容量语义（llm 桶，容量取 LLM_QUEUE_MAXSIZE），
-    # 满载拒绝不落库。
+    # 容量只在事务确认既无在途任务、产物也未就绪之后占用。收敛返回不占槽；
+    # 槽位从真正 INSERT 成功起归属本次请求，直到 llm_queue.put_nowait 交接。
     from ..context import get_inflight_registry, get_llm_queue
 
     task_id = cache_manager.generate_task_id()
     inflight_registry = get_inflight_registry()
-    if not inflight_registry.try_register("llm", task_id):
-        logger.warning("在途 LLM 任务已达受理上限，拒绝重新生成总结任务: {}", view_token)
-        raise ApiError(503, "task_capacity_reached")
-
-    # 登记表配额从这里开始"归属"这次 HTTP 请求，直到下面 llm_queue.
-    # put_nowait 成功把任务交给消费者——中途任何异常或收敛早退都必须在
-    # 最下面的 finally 里释放，否则名额永久占用。
-    registration_owned = True
+    registration_owned = False
     try:
         resum_webhooks = resolve_notify_targets(user_info, request_body)
-        converged_response = task_convergence.admit_or_converge_task(
+        converged_response, registration_owned = task_convergence.admit_or_converge_task(
             layer="summary",
             cache_manager=cache_manager,
             admit_upload=_admit_upload_reprocess,
@@ -900,6 +875,8 @@ async def resummarize(
             request=request,
             start_time=start_time,
             logger=logger,
+            try_register=lambda: inflight_registry.try_register("llm", task_id),
+            release_registration=lambda: inflight_registry.release("llm", task_id),
         )
         if converged_response is not None:
             return converged_response
@@ -1100,21 +1077,6 @@ async def generate_notes(
     if llm_status.get("chapters_status") != ChaptersStatus.GENERATED:
         logger.warning(f"详细笔记依赖的章节层尚未生成: {view_token}")
         raise ApiError(409, "notes_chapters_required")
-    converged_response = task_convergence.check_fast_path_convergence(
-        layer="notes",
-        cache_manager=cache_manager,
-        cache_data=cache_data,
-        view_token=view_token,
-        audit_logger=audit_logger,
-        api_key=api_key,
-        user_id=user_id,
-        endpoint="/api/generate_notes",
-        request=request,
-        start_time=start_time,
-        logger=logger,
-    )
-    if converged_response is not None:
-        return converged_response
 
     platform = cache_data.get("platform")
     media_id = cache_data.get("media_id")
@@ -1137,14 +1099,10 @@ async def generate_notes(
 
     task_id = cache_manager.generate_task_id()
     inflight_registry = get_inflight_registry()
-    if not inflight_registry.try_register("llm", task_id):
-        logger.warning("在途 LLM 任务已达受理上限，拒绝详细笔记任务: {}", view_token)
-        raise ApiError(503, "task_capacity_reached")
-
-    registration_owned = True
+    registration_owned = False
     try:
         notes_webhooks = resolve_notify_targets(user_info, request_body)
-        converged_response = task_convergence.admit_or_converge_task(
+        converged_response, registration_owned = task_convergence.admit_or_converge_task(
             layer="notes",
             cache_manager=cache_manager,
             admit_upload=_admit_upload_reprocess,
@@ -1161,6 +1119,8 @@ async def generate_notes(
             request=request,
             start_time=start_time,
             logger=logger,
+            try_register=lambda: inflight_registry.try_register("llm", task_id),
+            release_registration=lambda: inflight_registry.release("llm", task_id),
         )
         if converged_response is not None:
             return converged_response
