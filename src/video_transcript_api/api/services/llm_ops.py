@@ -413,7 +413,7 @@ def _handle_llm_task(llm_task: dict):
                     summary_validity = artifact_layer_validity(
                         cache_snapshot_for_flags,
                         layer="summary",
-                        artifact_present="llm_summary" in (cache_snapshot_for_flags or {}),
+                        artifact_present=bool((cache_snapshot_for_flags or {}).get("llm_summary", "").strip()),
                     )
                     if summary_validity is LayerValidity.REDO:
                         summary_backfill = True

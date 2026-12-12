@@ -410,6 +410,16 @@ class TestRecalibrateRespectsSummaryLayerState:
         assert cache_data["llm_summary"] == "EXISTING valid summary text"
         assert cache_data["llm_status"]["summary_status"] == SummaryStatus.GENERATED
 
+    def test_generated_empty_summary_is_redone(self, cm):
+        generation = _seed_recalibrate_cache(
+            cm, summary_text="   ", summary_status=SummaryStatus.GENERATED
+        )
+        calls = []
+        _run_recalibrate(cm, _recalibrate_task(generation), _recording_coordinator(calls))
+        assert calls[0]["skip_summary"] is False
+        cache_data = cm.get_cache("youtube", "vid1", use_speaker_recognition=False)
+        assert cache_data["llm_summary"] == "a fresh summary from this round"
+
     def test_legacy_summary_file_without_status_is_redone_once(self, cm):
         generation = _seed_recalibrate_cache(
             cm, summary_text="STALE legacy summary text"

@@ -120,7 +120,7 @@ def _try_handle_cache_hit(
     summary_validity = artifact_layer_validity(
         cache_data,
         layer="summary",
-        artifact_present="llm_summary" in cache_data,
+        artifact_present=bool(cache_data.get("llm_summary", "").strip()),
         generation_mismatch="summary" in mismatched_generation_layers,
     )
     summary_layer_satisfied = summary_validity is LayerValidity.SATISFIED
