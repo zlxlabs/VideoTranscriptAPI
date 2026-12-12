@@ -6,7 +6,7 @@
 * :func:`extract_filename_from_url` / :func:`generate_media_id_from_url` ——
   URL 到文件名 / media_id 的确定性派生；
 * :func:`merge_metadata` / :func:`finalize_presentation_metadata` —— 元数据合并
-  与写边界处的展示字段定稿；
+  与写边界处的展示字段定稿（含 issue #484 的标题/作者单行化归一化）；
 * :func:`verify_token` —— 多用户 Bearer 令牌鉴权入口。
 
 门面访问约定：``logger`` 与 ``user_manager`` 是 ``transcription`` 门面上被测试
@@ -21,6 +21,7 @@ from fastapi import Header, Request
 from pydantic import BaseModel, Field
 
 from ..context import ApiError
+from ...utils.metadata_text import normalize_media_author, normalize_media_title
 
 
 class TranscribeResponse(BaseModel):
@@ -68,6 +69,30 @@ def generate_media_id_from_url(url: str) -> str:
     return hashlib.md5(url.encode()).hexdigest()[:16]
 
 
+def _presentation_text(value: Any) -> str:
+    """非字符串的展示字段一律当空串（写入边界不做类型猜测）。"""
+    return value if isinstance(value, str) else ""
+
+
+def normalize_presentation_fields(
+    title: Any, author: Any, description: Any
+) -> tuple[str, str, str]:
+    """写入边界处的展示字段归一化（issue #484）。
+
+    标题单行化并限宽，被改动的原文无损保存进 description；作者单行化并限宽。
+    ``merge_metadata`` 与 ``finalize_presentation_metadata`` 共用同一进出口，
+    保证自动解析值、override 值与 get_metadata 重试值走同一套规则。
+    """
+    normalized_title, normalized_description = normalize_media_title(
+        _presentation_text(title), _presentation_text(description)
+    )
+    return (
+        normalized_title,
+        normalize_media_author(_presentation_text(author)),
+        normalized_description,
+    )
+
+
 def merge_metadata(parsed_metadata: Optional[dict], metadata_override: Optional[dict], url: str) -> dict:
     """
     合并解析的元数据和用户提供的元数据覆盖
@@ -105,11 +130,23 @@ def merge_metadata(parsed_metadata: Optional[dict], metadata_override: Optional[
         final_metadata = metadata_override or {}
         logger.info("元数据解析失败或未提供，使用 metadata_override 作为覆盖")
 
-    # 步骤2：填充默认值（如果仍然缺失或为空）
+    # 步骤2：展示字段在写入边界归一化（issue #484）：视频号/Twitter/TikTok 会把
+    # 整段多行文案当标题，这里统一单行化，被改动的原文保底进 description。
+    normalized_title, normalized_author, normalized_description = normalize_presentation_fields(
+        final_metadata.get('title'),
+        final_metadata.get('author'),
+        final_metadata.get('description'),
+    )
+    final_metadata['title'] = normalized_title
+    final_metadata['author'] = normalized_author
+    final_metadata['description'] = normalized_description
+    if 'video_title' in final_metadata:
+        final_metadata['video_title'] = normalized_title
+
+    # 步骤3：填充默认值（如果仍然缺失或为空）
     # 注意：不能用 setdefault，因为它不会覆盖空字符串或 None
     if not (final_metadata.get('title') or '').strip():
         final_metadata['title'] = extract_filename_from_url(url) or "Untitled"
-    final_metadata.setdefault('description', "")
     if not (final_metadata.get('author') or '').strip():
         final_metadata['author'] = "Unknown"
     final_metadata.setdefault('platform', 'generic')
@@ -154,6 +191,9 @@ def finalize_presentation_metadata(
 
     Returns:
         Tuple of finalized (title, author, description).
+
+    展示字段在兜底之前先过一遍写入边界归一化（issue #484）：标题/作者单行化并
+    限宽，标题被改动的原文无损保存进 description。
     """
     from . import transcription as _facade
 
@@ -194,6 +234,12 @@ def finalize_presentation_metadata(
                 resolved_description = _accepted_str(metadata_obj.description)
         except Exception as exc:
             logger.warning(f"[presentation metadata] get_metadata retry failed: {exc}")
+
+    # 归一化必须先于兜底：标题整段只剩话题/表情时归一化为空串，此时才轮到
+    # extract_filename_from_url / "Untitled" 与 "Unknown" 接手。
+    resolved_title, resolved_author, resolved_description = normalize_presentation_fields(
+        resolved_title, resolved_author, resolved_description
+    )
 
     if not resolved_title:
         resolved_title = extract_filename_from_url(url) or "Untitled"

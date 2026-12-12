@@ -110,3 +110,90 @@ class TestGenerateMediaIdFromUrl:
     def test_length(self):
         """ID should be 16 characters."""
         assert len(generate_media_id_from_url("https://example.com")) == 16
+
+
+class TestMergeMetadataNormalizesPresentationFields:
+    """issue #484: the merge boundary is where titles/authors become single-line."""
+
+    def test_multiline_title_becomes_first_line_and_original_lands_in_description(self):
+        parsed = {
+            "title": "A headline\nbody line two\n#tag",
+            "author": "x",
+            "description": "",
+            "platform": "wechat_channels",
+            "video_id": "1",
+        }
+        result = merge_metadata(parsed, None, "https://weixin.qq.com/sph/x")
+        assert result["title"] == "A headline"
+        assert result["description"] == "A headline\nbody line two\n#tag"
+
+    def test_multiline_title_upload_path_keeps_override_author_single_line(self):
+        parsed = {
+            "title": "First\nSecond",
+            "author": "line one\nline two",
+            "platform": "twitter",
+            "video_id": "2",
+        }
+        result = merge_metadata(parsed, None, "https://x.com/u/status/2")
+        assert result["title"] == "First"
+        assert result["author"] == "line one line two"
+
+    def test_override_multiline_title_is_normalized_without_error(self):
+        parsed = {"title": "Parsed", "author": "a", "platform": "yt", "video_id": "3"}
+        override = {"title": "Override line\nrest of caption"}
+        result = merge_metadata(parsed, override, "https://example.com/v/3")
+        assert result["title"] == "Override line"
+        assert result["description"] == "Override line\nrest of caption"
+
+    def test_long_title_truncated_and_original_preserved(self):
+        title = "word " * 100
+        parsed = {"title": title, "author": "a", "platform": "yt", "video_id": "4"}
+        result = merge_metadata(parsed, None, "https://example.com/v/4")
+        assert "\n" not in result["title"]
+        assert len(result["title"]) < len(title)
+        assert result["title"].endswith("\u2026")
+        assert result["description"] == title.strip()
+
+    def test_video_title_field_follows_normalized_title(self):
+        parsed = {"title": "First\nSecond", "video_title": "First\nSecond", "video_id": "5"}
+        result = merge_metadata(parsed, None, "https://example.com/v/5")
+        assert result["title"] == "First"
+        assert result["video_title"] == "First"
+
+    def test_short_single_line_title_untouched(self):
+        parsed = {
+            "title": "Short Title",
+            "author": "Some Author",
+            "description": "keep me",
+            "platform": "yt",
+            "video_id": "6",
+        }
+        result = merge_metadata(parsed, None, "https://example.com/v/6")
+        assert result["title"] == "Short Title"
+        assert result["author"] == "Some Author"
+        assert result["description"] == "keep me"
+
+    def test_description_already_holding_caption_is_not_duplicated(self):
+        caption = "A headline\nbody line two"
+        parsed = {
+            "title": caption,
+            "author": "a",
+            "description": caption,
+            "platform": "wechat_channels",
+            "video_id": "7",
+        }
+        result = merge_metadata(parsed, None, "https://weixin.qq.com/sph/7")
+        assert result["title"] == "A headline"
+        assert result["description"] == caption
+
+    def test_title_with_only_hashtags_falls_back_to_url_filename(self):
+        parsed = {
+            "title": "#one #two",
+            "author": "a",
+            "description": "",
+            "platform": "wechat_channels",
+            "video_id": "8",
+        }
+        result = merge_metadata(parsed, None, "https://example.com/path/fallback_name.mp4")
+        assert result["title"] == "fallback_name"
+        assert result["description"] == "#one #two"
