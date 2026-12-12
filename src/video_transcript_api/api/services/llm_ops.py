@@ -45,9 +45,7 @@ from .fast_track import (
     build_backfill_llm_task, enqueue_calibration_backfill, fast_track_enabled,
     handle_calibration_backfill, is_fast_track_eligible, mark_pending_calibration_status,
 )
-from ...utils.llm_status import (
-    ChaptersStatus, NotesStatus, calibration_content_fingerprint,
-)
+from ...utils.llm_status import ChaptersStatus, NotesStatus
 from ...i18n import t
 from ...cache.cache_manager import language_mismatched_generation_layers
 from ...cache.variant_isolation import CacheGenerationMismatch, require_cache_generation
@@ -63,8 +61,7 @@ from .speaker_refresh import (
     structured_dialogs_consistent_with_mapping,
 )
 from .llm_persistence import (
-    CalibrationPublishDowngrade, _atomic_write_json, _save_llm_results,
-    _should_backfill_summary,
+    _atomic_write_json, _save_llm_results, _should_backfill_summary,
 )
 from .llm_presentation import (
     _build_calibration_warning, _build_result_dict, _generate_title_if_needed,
@@ -366,7 +363,6 @@ def _handle_llm_task(llm_task: dict):
 
                 # 准备内容参数
                 content = _prepare_llm_content(llm_task, transcript, use_speaker_recognition)
-                round_content_fingerprint = calibration_content_fingerprint(transcript)
 
                 # T8 S4：本轮是否命中 plain 结构化路由（与 _prepare_llm_content
                 # 的 list 路由同一谓词——非说话人识别时既有代码从不返回 list，
@@ -533,11 +529,7 @@ def _handle_llm_task(llm_task: dict):
                     )
 
                 # 适配返回格式
-                result_dict = {
-                    **_build_result_dict(coordinator_result),
-                    "expected_files_loc": expected_files_loc,
-                    "calibration_content_fingerprint": round_content_fingerprint,
-                }
+                result_dict = {**_build_result_dict(coordinator_result), "expected_files_loc": expected_files_loc}
                 # 快轨轮校对实际延后到后台补校对，落盘诚实状态必须是 PENDING
                 # （协调器 skip_calibration 时给 DISABLED，语义不符，原地改标）。
                 if fast_track:
@@ -742,11 +734,7 @@ def _handle_llm_task(llm_task: dict):
                         error_message=fail_message,
                         url=display_url,
                         title=video_title,
-                        notify_error=(
-                            str(exc)
-                            if isinstance(exc, (CacheGenerationMismatch, CalibrationPublishDowngrade))
-                            else f"【LLM API调用异常】{exc}"
-                        ),
+                        notify_error=str(exc) if isinstance(exc, CacheGenerationMismatch) else f"【LLM API调用异常】{exc}",
                         terminal_snapshot=failure_snapshot,
                         channel_name=notification_channel,
                         cache_manager=cache_manager,
