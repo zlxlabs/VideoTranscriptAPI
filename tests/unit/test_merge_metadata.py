@@ -152,7 +152,9 @@ class TestMergeMetadataNormalizesPresentationFields:
         assert "\n" not in result["title"]
         assert len(result["title"]) < len(title)
         assert result["title"].endswith("\u2026")
-        assert result["description"] == title.strip()
+        # I5：完整原标题（不 strip）逐字保留在 description 里
+        assert result["description"] == title
+        assert result["description"].startswith(result["title"].rstrip("\u2026"))
 
     def test_video_title_field_follows_normalized_title(self):
         parsed = {"title": "First\nSecond", "video_title": "First\nSecond", "video_id": "5"}
@@ -186,7 +188,12 @@ class TestMergeMetadataNormalizesPresentationFields:
         assert result["title"] == "A headline"
         assert result["description"] == caption
 
-    def test_title_with_only_hashtags_falls_back_to_url_filename(self):
+    def test_title_with_only_hashtags_is_kept_as_is(self):
+        """收口决策 1（覆盖原卡锁定决策 2）：VTA 不再做话题语义清洗。
+
+        "#one #two" 含字母，按普通行处理；行尾话题被留在标题里，归上游
+        MediaResolverAPI#104 处理。
+        """
         parsed = {
             "title": "#one #two",
             "author": "a",
@@ -195,12 +202,29 @@ class TestMergeMetadataNormalizesPresentationFields:
             "video_id": "8",
         }
         result = merge_metadata(parsed, None, "https://example.com/path/fallback_name.mp4")
+        assert result["title"] == "#one #two"
+        assert result["description"] == ""
+
+    def test_title_without_letters_digits_falls_back_to_url_filename(self):
+        """只有表情（无字母/数字）的标题交给文件名兜底（决策 3）。"""
+        parsed = {
+            "title": "\U0001F389\U0001F389",
+            "author": "a",
+            "description": "",
+            "platform": "wechat_channels",
+            "video_id": "8b",
+        }
+        result = merge_metadata(parsed, None, "https://example.com/path/fallback_name.mp4")
         assert result["title"] == "fallback_name"
-        assert result["description"] == "#one #two"
+        assert result["description"] == "\U0001F389\U0001F389"
 
     def test_video_title_follows_url_fallback(self):
         """When the title falls back to the URL filename, video_title must agree."""
-        parsed = {"video_title": "#one #two", "platform": "wechat_channels", "video_id": "9"}
+        parsed = {
+            "video_title": "\U0001F389\U0001F389",
+            "platform": "wechat_channels",
+            "video_id": "9",
+        }
         result = merge_metadata(parsed, None, "https://example.com/path/fallback_name.mp4")
         assert result["title"] == "fallback_name"
         assert result["video_title"] == result["title"]
