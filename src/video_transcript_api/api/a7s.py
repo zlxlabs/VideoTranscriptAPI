@@ -14,13 +14,6 @@ from fastapi.responses import Response
 
 from .context import get_logger
 
-A7S_HEAD_SNIPPET = (
-    '<script>window.a7s=window.a7s||function(){(window.a7s.q=window.a7s.q||[]).push(arguments)};</script>\n'
-    '<script defer data-site="s_mfa4276k" data-api="/api/event" '
-    'data-scroll-depth data-outbound-links data-file-downloads '
-    'data-form-submissions data-hash-routing src="/js/a7s.js"></script>'
-)
-
 A7S_SCRIPT_URL = "https://a7s.ai/js/a7s.js"
 A7S_EVENT_URL = "https://a7s.ai/api/event"
 A7S_COLLECT_URL = "https://a7s.ai/api/collect"
@@ -64,6 +57,37 @@ _SKIPPED_EXACT_PATHS = frozenset({"/js/a7s.js", "/api/event"})
 # Strong references for fire-and-forget collect tasks so GC cannot drop them
 # before completion.
 _BACKGROUND_TASKS: set[asyncio.Task[Any]] = set()
+
+
+def get_a7s_site_key() -> str:
+    site_key = os.environ.get("A7S_SITE_KEY", "").strip()
+    if site_key and not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", site_key):
+        get_logger().warning("A7S-SITE-KEY-INVALID")
+        return ""
+    return site_key
+
+
+def render_a7s_head_snippet(site_key: str | None = None) -> str:
+    if site_key is None:
+        site_key = get_a7s_site_key()
+    if not site_key or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", site_key):
+        return ""
+    return (
+        '<script>window.a7s=window.a7s||function(){(window.a7s.q=window.a7s.q||[]).push(arguments)};</script>\n'
+        f'<script defer data-site="{site_key}" data-api="/api/event" '
+        'data-scroll-depth data-outbound-links data-file-downloads '
+        'data-form-submissions data-hash-routing src="/js/a7s.js"></script>'
+    )
+
+
+def inject_a7s_head(html: str, site_key: str | None = None) -> str:
+    snippet = render_a7s_head_snippet(site_key)
+    if not snippet:
+        return html
+    match = re.search(r"</head>", html, flags=re.IGNORECASE)
+    if match is None:
+        return html
+    return html[:match.start()] + snippet + "\n" + html[match.start():]
 
 
 def is_automated_user_agent(ua: str) -> bool:
@@ -157,6 +181,8 @@ def register_a7s(app: FastAPI) -> None:
 
     @app.get("/js/a7s.js", include_in_schema=False)
     async def proxy_a7s_script(request: Request) -> Response:
+        if not get_a7s_site_key():
+            return Response(status_code=404)
         now = time.monotonic()
         cached_body = script_cache["body"]
         if cached_body is not None and now < script_cache["expires_at"]:
@@ -233,6 +259,8 @@ def register_a7s(app: FastAPI) -> None:
 
     @app.post("/api/event", include_in_schema=False)
     async def proxy_a7s_event(request: Request) -> Response:
+        if not get_a7s_site_key():
+            return Response(status_code=404)
         content_length = request.headers.get("content-length", "")
         try:
             declared_length = int(content_length)

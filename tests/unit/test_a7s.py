@@ -56,11 +56,11 @@ def _extract_head(html: str) -> str:
 
 def _assert_a7s_tags_in_head(html: str) -> None:
     head = _extract_head(html)
-    lines = a7s.A7S_HEAD_SNIPPET.splitlines()
+    lines = a7s.render_a7s_head_snippet("s_test_site").splitlines()
     assert len(lines) == 2
     for line in lines:
         assert line in head, f"Missing expected A7s script tag in <head>: {line}"
-    assert 'data-site="s_mfa4276k"' in head
+    assert 'data-site="s_test_site"' in head
     assert 'data-api="/api/event"' in head
     assert 'src="/js/a7s.js"' in head
     for attr in (
@@ -109,7 +109,8 @@ def warning_logs():
 
 
 @pytest.fixture
-def app_client(tmp_path: Path):
+def app_client(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("A7S_SITE_KEY", "s_test_site")
     config = _minimal_config(tmp_path)
     app = create_app(config_loader=lambda: config, start_background=False)
     with TestClient(app) as client:
@@ -117,6 +118,53 @@ def app_client(tmp_path: Path):
 
 
 class TestA7sHeadSnippets:
+    def test_default_disabled_for_pages_and_proxy_routes(self, app_client, monkeypatch):
+        _app, client = app_client
+        monkeypatch.delenv("A7S_SITE_KEY", raising=False)
+        calls = []
+        _patch_upstream_transport(monkeypatch, lambda req: calls.append(req))
+        for path in ("/", "/add_task_by_web", "/static/index.html", "/static/history.html"):
+            response = client.get(path)
+            assert response.status_code == 200
+            assert "window.a7s" not in _extract_head(response.text)
+        template = get_templates().env.get_template("error.html").render(message="Not found")
+        export = views_mod._build_page_html(
+            {"title": "Export", "platform": "youtube", "url": "https://example.com"},
+            "calibrated", "<p>Text</p>",
+        )
+        assert "window.a7s" not in _extract_head(template)
+        assert "window.a7s" not in _extract_head(export)
+        assert client.get("/js/a7s.js").status_code == 404
+        assert client.post("/api/event", content=b"{}").status_code == 404
+        assert calls == []
+
+    def test_invalid_site_key_is_rejected_without_logging_value(self, app_client, monkeypatch, warning_logs):
+        _app, client = app_client
+        invalid = 'invalid-secret-<script>'
+        monkeypatch.setenv("A7S_SITE_KEY", invalid)
+        assert a7s.get_a7s_site_key() == ""
+        assert a7s.render_a7s_head_snippet() == ""
+        assert a7s.render_a7s_head_snippet(invalid) == ""
+        assert client.get("/js/a7s.js").status_code == 404
+        assert client.post("/api/event", content=b"{}").status_code == 404
+        assert any("A7S-SITE-KEY-INVALID" in line for line in warning_logs)
+        assert all(invalid not in line for line in warning_logs)
+
+    def test_injection_uses_first_case_insensitive_head_and_static_cache(self, app_client, monkeypatch):
+        _app, client = app_client
+        html = "<HEAD></HEAD><head></head>"
+        injected = a7s.inject_a7s_head(html, "s_test_site")
+        assert injected.index('data-site="s_test_site"') < injected.index("</HEAD>")
+        assert a7s.inject_a7s_head(html, "") == html
+        monkeypatch.delenv("A7S_SITE_KEY", raising=False)
+        original = client.get("/static/history.html")
+        assert client.get("/static/history.html", headers={"If-None-Match": original.headers["etag"]}).status_code == 304
+        monkeypatch.setenv("A7S_SITE_KEY", " s_test_site ")
+        enabled = client.get("/static/history.html", headers={"If-None-Match": original.headers["etag"]})
+        assert enabled.status_code == 200
+        assert enabled.headers["cache-control"] == "no-cache"
+        _assert_a7s_tags_in_head(enabled.text)
+
     def test_all_five_html_entries_render_a7s_tags_in_head(self, app_client):
         _app, client = app_client
 
@@ -129,14 +177,14 @@ class TestA7sHeadSnippets:
 
         # 2. Submit page (src/web/static/index.html + /add_task_by_web + /static/index.html)
         index_html = (get_static_dir() / "index.html").read_text(encoding="utf-8")
-        _assert_a7s_tags_in_head(index_html)
+        assert 'src="/js/a7s.js"' not in index_html
         assert client.get("/add_task_by_web").status_code == 200
         _assert_a7s_tags_in_head(client.get("/add_task_by_web").text)
         _assert_a7s_tags_in_head(client.get("/static/index.html").text)
 
         # 3. History page (src/web/static/history.html + /static/history.html)
         history_html = (get_static_dir() / "history.html").read_text(encoding="utf-8")
-        _assert_a7s_tags_in_head(history_html)
+        assert 'src="/js/a7s.js"' not in history_html
         _assert_a7s_tags_in_head(client.get("/static/history.html").text)
 
         # 4. Jinja base.html and all child templates (transcript/processing/cleaned/error)
@@ -144,7 +192,7 @@ class TestA7sHeadSnippets:
         base_source = (Path(templates.env.loader.searchpath[0]) / "base.html").read_text(
             encoding="utf-8"
         )
-        _assert_a7s_tags_in_head(base_source)
+        assert "a7s_head_snippet()" in base_source
         for template_name, ctx in (
             (
                 "transcript.html",
@@ -359,6 +407,7 @@ class TestA7sProxyRoutes:
         assert attempt[0] == 3
 
     def test_script_failure_cooldown_covers_waiting_requests(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("A7S_SITE_KEY", "s_test_site")
         config = _minimal_config(tmp_path)
         app = create_app(config_loader=lambda: config, start_background=False)
         calls = []
@@ -401,6 +450,7 @@ class TestA7sProxyRoutes:
         assert calls == []
 
     def test_event_stops_reading_oversized_stream(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("A7S_SITE_KEY", "s_test_site")
         calls = []
         _patch_upstream_transport(monkeypatch, lambda req: calls.append(req))
         config = _minimal_config(tmp_path)
@@ -433,7 +483,7 @@ class TestA7sProxyRoutes:
             return httpx.Response(202, content=b"accepted", headers={"content-type": "text/plain"})
 
         timeouts = _patch_upstream_transport(monkeypatch, handler)
-        raw_payload = b'{"n":"pageview","u":"https://sum.zlxlabs.com/","s":"s_mfa4276k"}'
+        raw_payload = b'{"n":"pageview","u":"https://sum.zlxlabs.com/","s":"s_test_site"}'
 
         resp = client.post(
             "/api/event",
@@ -512,6 +562,7 @@ class TestA7sCrawlerMiddleware:
     def test_skips_browsers_and_static_assets_reports_crawler_pages(
         self, tmp_path: Path, monkeypatch
     ):
+        monkeypatch.setenv("A7S_SITE_KEY", "s_test_site")
         secret = "sk_live_never_leak_this_secret_value"
         monkeypatch.setenv("A7S_SECRET_KEY", secret)
         captured: list[httpx.Request] = []

@@ -19,9 +19,7 @@
     <meta property="og:locale" content="{{ og_locale() }}">
     <meta property="og:site_name" content="Video Transcript API">
     {% block og_image_meta %}{% endblock %}
-    <title>{% block title %}{{ t('web.viewer.default_title') }}{% endblock %}</title>
-    <script>window.a7s=window.a7s||function(){(window.a7s.q=window.a7s.q||[]).push(arguments)};</script>
-    <script defer data-site="s_mfa4276k" data-api="/api/event" data-scroll-depth data-outbound-links data-file-downloads data-form-submissions data-hash-routing src="/js/a7s.js"></script>
+    <title>{% block title %}{{ t('web.viewer.default_title') }}{% endblock %}</title>{% if a7s_head_snippet is defined %}{{ a7s_head_snippet() | safe }}{% endif %}
     <style>
         /* CSS变量定义 - 主题系统 */
         :root {

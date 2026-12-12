@@ -8,6 +8,7 @@ import datetime
 import hashlib
 import json
 import mimetypes
+import os
 import sqlite3
 import sys
 import tempfile
@@ -40,6 +41,7 @@ from video_transcript_api.i18n import (
     web_catalog_script,
 )
 from video_transcript_api.api.context import get_deep_read_prompt_presets
+from video_transcript_api.api.a7s import get_a7s_site_key, inject_a7s_head, render_a7s_head_snippet
 from video_transcript_api.api.routes.views import _build_page_html
 from video_transcript_api.utils.logging.logger import load_config
 from video_transcript_api.api.services.view_token_resolver import (
@@ -66,7 +68,9 @@ TEMPLATES = Environment(
     autoescape=select_autoescape(["html", "xml"]),
 )
 TEMPLATES.globals["asset_v"] = "browser-test"
+TEMPLATES.globals["a7s_head_snippet"] = render_a7s_head_snippet
 install_i18n(TEMPLATES)
+os.environ.pop("A7S_SITE_KEY", None)
 FIXTURE_TRANSCRIPT_ZH = "隔离浏览器夹具中的正文，验证公开阅读与导出。"
 FIXTURE_TRANSCRIPT_EN = (
     "Isolated browser fixture body used to verify public reading and export."
@@ -342,6 +346,9 @@ class BrowserFixtureHandler(BaseHTTPRequestHandler):
             self.serve_static(STATIC_DIR / "sw.js")
             return
         if path == "/js/a7s.js":
+            if not get_a7s_site_key():
+                self.send_bytes(404, b"", "text/plain")
+                return
             self.send_bytes(
                 200,
                 b"/* a7s browser test stub */\n",
@@ -586,13 +593,18 @@ class BrowserFixtureHandler(BaseHTTPRequestHandler):
             content_length = int(self.headers.get("Content-Length", "0"))
             if content_length > 0:
                 self.rfile.read(content_length)
-            self.send_bytes(204, b"", "text/plain; charset=utf-8")
+            self.send_bytes(204 if get_a7s_site_key() else 404, b"", "text/plain; charset=utf-8")
             return
         if path == "/__e2e__/reset":
+            os.environ.pop("A7S_SITE_KEY", None)
             _fixture_language = "zh-CN"
             load_config()["language"] = "zh-CN"
             with sqlite3.connect(self.db_path) as db:
                 seed_database(db)
+            self.send_json(200, {"ok": True})
+            return
+        if path == "/__e2e__/a7s":
+            os.environ["A7S_SITE_KEY"] = str(self.read_json().get("site_key", ""))
             self.send_json(200, {"ok": True})
             return
         if path == "/__e2e__/language":
@@ -722,7 +734,10 @@ class BrowserFixtureHandler(BaseHTTPRequestHandler):
         content_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
         if content_type.startswith("text/") or content_type in ("application/javascript", "application/json"):
             content_type += "; charset=utf-8"
-        self.send_bytes(200, path.read_bytes(), content_type)
+        if path in (STATIC_DIR / "index.html", STATIC_DIR / "history.html"):
+            self.send_bytes(200, inject_a7s_head(path.read_text(encoding="utf-8")).encode("utf-8"), content_type)
+        else:
+            self.send_bytes(200, path.read_bytes(), content_type)
 
     def serve_view(
         self,
