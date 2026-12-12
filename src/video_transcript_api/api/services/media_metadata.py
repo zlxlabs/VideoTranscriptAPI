@@ -140,8 +140,6 @@ def merge_metadata(parsed_metadata: Optional[dict], metadata_override: Optional[
     final_metadata['title'] = normalized_title
     final_metadata['author'] = normalized_author
     final_metadata['description'] = normalized_description
-    if 'video_title' in final_metadata:
-        final_metadata['video_title'] = normalized_title
 
     # 步骤3：填充默认值（如果仍然缺失或为空）
     # 注意：不能用 setdefault，因为它不会覆盖空字符串或 None
@@ -149,6 +147,10 @@ def merge_metadata(parsed_metadata: Optional[dict], metadata_override: Optional[
         final_metadata['title'] = extract_filename_from_url(url) or "Untitled"
     if not (final_metadata.get('author') or '').strip():
         final_metadata['author'] = "Unknown"
+    # ``video_title`` 是同一个展示字段的旧名，兜底后必须跟 title 完全一致，
+    # 不能出现“title=兜底文件名、video_title=已完成归一化的空串”这种分叉。
+    if 'video_title' in final_metadata:
+        final_metadata['video_title'] = final_metadata['title']
     final_metadata.setdefault('platform', 'generic')
     if not final_metadata.get('video_id'):
         final_metadata['video_id'] = generate_media_id_from_url(url)

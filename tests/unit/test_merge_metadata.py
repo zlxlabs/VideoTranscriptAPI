@@ -197,3 +197,10 @@ class TestMergeMetadataNormalizesPresentationFields:
         result = merge_metadata(parsed, None, "https://example.com/path/fallback_name.mp4")
         assert result["title"] == "fallback_name"
         assert result["description"] == "#one #two"
+
+    def test_video_title_follows_url_fallback(self):
+        """When the title falls back to the URL filename, video_title must agree."""
+        parsed = {"video_title": "#one #two", "platform": "wechat_channels", "video_id": "9"}
+        result = merge_metadata(parsed, None, "https://example.com/path/fallback_name.mp4")
+        assert result["title"] == "fallback_name"
+        assert result["video_title"] == result["title"]
