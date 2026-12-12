@@ -786,7 +786,7 @@ document.addEventListener('DOMContentLoaded', function() {
     }, true);
     window.copyTextToClipboard = function(text, onDone, onError) {
         var activeClick = window.event && window.event.type === 'click' ? window.event : null;
-        var button = activeClick === handledClick ? null : clickedButton;
+        var button = activeClick && activeClick === handledClick ? null : clickedButton;
         if (!button && activeClick && activeClick !== handledClick) button = activeClick.target.closest('button');
         clickedButton = null;
         if (activeClick) handledClick = activeClick;
