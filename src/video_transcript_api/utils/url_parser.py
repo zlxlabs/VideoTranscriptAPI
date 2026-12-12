@@ -18,11 +18,6 @@ import requests
 import urllib3
 
 from .logging import setup_logger
-from .outbound_request_policy import (
-    MAX_OUTBOUND_REDIRECTS,
-    OutboundRequestRejected,
-    managed_request,
-)
 from .url_validator import URLValidationError, validate_url_safe
 
 # 创建日志记录器
@@ -54,8 +49,8 @@ SHORT_URL_USER_AGENT = (
 _SHORT_URL_UA_DOMAINS = ("xhslink.com", "xhslink.cn")
 
 
-# 单次受理允许的最大跳数：与出站策略入口的跳数上限是同一个数字。
-MAX_SHORT_URL_HOPS = MAX_OUTBOUND_REDIRECTS
+# 单次受理允许的最大跳数：已知短链通常 1~2 跳即落到规范页，超过即视为异常。
+MAX_SHORT_URL_HOPS = 5
 
 # 平台自有域名：短链跳转目标只有**主机名**属于对应平台时，才能认定它
 # 真的是规范视频身份。平台路径（如 ``/video/BV...``）本身不可信——任何
@@ -74,27 +69,12 @@ _PLATFORM_HOST_SUFFIXES = {
 }
 
 
-def _host_matches_suffix(host: str, suffix: str) -> bool:
-    """主机名是否精确等于后缀，或以「.后缀」结尾（标签边界，不是子串）。"""
-    host = (host or "").lower().rstrip(".")
-    suffix = suffix.lower()
-    return host == suffix or host.endswith("." + suffix)
-
-
 def _host_owned_by_platform(host: str, platform: str) -> bool:
     """主机名是否属于该平台自有域名（按标签边界后缀匹配）。"""
     return any(
-        _host_matches_suffix(host, suffix)
+        host == suffix or host.endswith("." + suffix)
         for suffix in _PLATFORM_HOST_SUFFIXES.get(platform, ())
     )
-
-
-def _platform_for_host(host: str) -> Optional[str]:
-    """按解析后的真实主机名判平台；命中不了返回 None。"""
-    for platform in _PLATFORM_HOST_SUFFIXES:
-        if _host_owned_by_platform(host, platform):
-            return platform
-    return None
 
 
 def _hostname(url: str) -> str:
@@ -102,63 +82,27 @@ def _hostname(url: str) -> str:
     return (urlparse(url).hostname or "").lower()
 
 
-class _ManagedShortSession:
-    """短链展开使用的请求对象：每一次发送都走受管出站入口。
+def _build_short_url_session() -> requests.Session:
+    """构造短链展开专用 Session：只对幂等 HEAD/GET 做有界瞬时错误重试。
 
-    对外仍暴露 ``head`` / ``get`` / ``close``，所以既有的逐跳展开测试可以
-    替换 ``_build_short_url_session``。真实发送不经过 requests 的自动重定向，
-    地址校验、IP 钉定和跳转都由 ``managed_request`` 负责。瞬时错误的重试预算
-    仍是下面这组数字，只是由本对象自己执行，而不是交给 HTTPAdapter。
+    生产事故（issue #463）中的偶发 ``SSLEOFError`` 是落地页 TLS 抖动，展开
+    本身幂等，因此在这里吸收 2 次瞬时错误。不跟随重定向（``redirect=0``）、
+    也不对任何状态码重试：每一次跳转都必须由 ``_resolve_short_url`` 逐跳显式
+    校验后才继续。下游任何位置都不再加兜底重试。
     """
-
-    _RETRY_TOTAL = 2
-
-    def __init__(self):
-        self._closed = False
-
-    def head(self, url, allow_redirects=False, timeout=10, headers=None):
-        return self._send("HEAD", url, timeout=timeout, headers=headers, stream=False)
-
-    def get(self, url, allow_redirects=False, stream=True, timeout=10, headers=None):
-        return self._send("GET", url, timeout=timeout, headers=headers, stream=stream)
-
-    def _send(self, method, url, timeout, headers, stream):
-        last_error = None
-        for _attempt in range(self._RETRY_TOTAL + 1):
-            try:
-                return managed_request(
-                    method,
-                    url,
-                    allow_redirects=False,
-                    timeout=timeout,
-                    headers=headers,
-                    stream=stream,
-                )
-            except requests.RequestException as exc:
-                last_error = exc
-        raise last_error
-
-    def close(self):
-        self._closed = True
-
-    def get_adapter(self, url):
-        """保留重试预算的可读形式，供既有重试预算测试核对数字。"""
-        retry = urllib3.Retry(
-            total=2,
-            connect=2,
-            read=1,
-            backoff_factor=0.3,
-            allowed_methods=frozenset({"HEAD", "GET"}),
-            redirect=0,
-        )
-        adapter = requests.adapters.HTTPAdapter(max_retries=retry)
-        adapter.max_retries = retry
-        return adapter
-
-
-def _build_short_url_session():
-    """构造短链展开专用请求对象。真正的 HTTP 只从受管入口发出。"""
-    return _ManagedShortSession()
+    retry = urllib3.Retry(
+        total=2,
+        connect=2,
+        read=1,
+        backoff_factor=0.3,
+        allowed_methods=frozenset({"HEAD", "GET"}),
+        redirect=0,
+    )
+    session = requests.Session()
+    adapter = requests.adapters.HTTPAdapter(max_retries=retry)
+    session.mount("http://", adapter)
+    session.mount("https://", adapter)
+    return session
 
 
 def short_url_headers(url: str) -> Optional[dict]:
@@ -167,8 +111,7 @@ def short_url_headers(url: str) -> Optional[dict]:
     xhslink hosts get the shared mobile User-Agent; every other domain gets
     None so the request stays byte-identical to the pre-UA behaviour.
     """
-    host = _hostname(url)
-    if any(_host_matches_suffix(host, domain) for domain in _SHORT_URL_UA_DOMAINS):
+    if any(domain in url for domain in _SHORT_URL_UA_DOMAINS):
         return {"User-Agent": SHORT_URL_USER_AGENT}
     return None
 
@@ -361,11 +304,14 @@ class URLParser:
         try:
             for hop in range(1, MAX_SHORT_URL_HOPS + 1):
                 try:
-                    location = self._fetch_redirect_location(session, current, timeout)
-                except OutboundRequestRejected as exc:
+                    validate_url_safe(current)
+                except URLValidationError as exc:
                     raise ShortURLResolveError(
-                        f"短链第 {hop} 跳目标未通过出站请求策略: {current} ({exc})"
+                        f"短链第 {hop} 跳目标未通过 SSRF 校验: {current} ({exc})"
                     ) from exc
+
+                try:
+                    location = self._fetch_redirect_location(session, current, timeout)
                 except requests.RequestException as exc:
                     # 瞬时错误已由 Session 上的 Retry 吸收过（total=2）；走到这里
                     # 就是重试预算耗尽，按受理边界的错误契约 fail-fast。
@@ -377,15 +323,6 @@ class URLParser:
                     raise ShortURLResolveError(
                         f"短链第 {hop} 跳目标协议不受支持: {target}"
                     )
-                # 下一跳在被请求之前先过出站策略；被拒绝即终止，不发请求。
-                # validate_url_safe 保留为测试可替换的校验接缝，语义上仍是
-                # 「先校验再发」，真正发请求的只有 managed_request。
-                try:
-                    validate_url_safe(target)
-                except URLValidationError as exc:
-                    raise ShortURLResolveError(
-                        f"短链第 {hop} 跳目标未通过出站请求策略校验: {target} ({exc})"
-                    ) from exc
 
                 platform, video_id = self._extract_platform_and_id(target)
                 if (
@@ -427,7 +364,7 @@ class URLParser:
         相对 ``Location`` 原样返回，由调用方 ``urljoin`` 并重新校验。
         """
         headers = short_url_headers(url)
-        if any(_host_matches_suffix(_hostname(url), domain) for domain in _SHORT_URL_UA_DOMAINS):
+        if _hostname(url) in _SHORT_URL_UA_DOMAINS:
             location = self._get_location(session, url, timeout, headers)
             if location:
                 return location
@@ -475,10 +412,7 @@ class URLParser:
         Returns:
             tuple: (platform, video_id)，无法识别时返回 ('generic', '')
         """
-        host = _hostname(url)
         for platform, patterns in self.PATTERNS.items():
-            if not _host_owned_by_platform(host, platform):
-                continue
             for pattern in patterns:
                 # 使用 IGNORECASE 标志使匹配不区分大小写
                 match = re.search(pattern, url, re.IGNORECASE)
@@ -525,21 +459,29 @@ class URLParser:
         Returns:
             str: 平台名称，无法识别时返回 'generic'
         """
-        host = _hostname(url)
         for platform, patterns in self.PATTERNS.items():
-            # 正则只在真实主机属于该平台时才参与判定，query/fragment/userinfo 里的
-            # 域名子串不再命中。
-            if not _host_owned_by_platform(host, platform):
-                continue
+            # 注意：PATTERNS 不再包含短链域名，短链平台靠下方的域名关键字识别
             for pattern in patterns:
                 if re.search(pattern, url, re.IGNORECASE):
                     return platform
 
-        owned = _platform_for_host(host)
-        if owned in ('youtube', 'bilibili', 'douyin', 'xiaoyuzhou',
-                     'apple_podcast', 'xiaohongshu', 'wechat_channels'):
-            return owned
-        if owned in ('twitter', 'twitter_space'):
+        # 检查是否包含平台域名关键字（不依赖正则）
+        url_lower = url.lower()
+        if 'youtube.com' in url_lower or 'youtu.be' in url_lower:
+            return 'youtube'
+        elif 'bilibili.com' in url_lower or 'b23.tv' in url_lower:
+            return 'bilibili'
+        elif 'douyin.com' in url_lower:
+            return 'douyin'
+        elif 'xiaoyuzhoufm.com' in url_lower:
+            return 'xiaoyuzhou'
+        elif 'podcasts.apple.com' in url_lower:
+            return 'apple_podcast'
+        elif 'xiaohongshu.com' in url_lower or 'xhslink.com' in url_lower or 'xhslink.cn' in url_lower:
+            return 'xiaohongshu'
+        elif 'weixin.qq.com' in url_lower:
+            return 'wechat_channels'
+        elif 'twitter.com' in url_lower or bool(_X_DOMAIN_RE.search(url_lower)):
             return 'twitter'
 
         return 'generic'

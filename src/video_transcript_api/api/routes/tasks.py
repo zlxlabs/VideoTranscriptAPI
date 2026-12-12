@@ -201,8 +201,7 @@ async def transcribe_video(
     url_parse_attempted = True
     try:
         from ...utils.url_parser import ShortURLResolveError, URLParser
-        # 短链展开含同步网络调用，挪出事件循环线程。
-        preparsed_url = await asyncio.to_thread(URLParser().parse, url)
+        preparsed_url = URLParser().parse(url)
         parsed_platform = preparsed_url.platform
         parsed_media_id = preparsed_url.video_id
         logger.info(f"URL预解析成功: platform={parsed_platform}, media_id={parsed_media_id}")

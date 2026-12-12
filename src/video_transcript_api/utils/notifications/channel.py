@@ -16,25 +16,6 @@ from .wechat import WechatNotifier
 
 logger = setup_logger("notification_channel")
 
-
-def _webhook_allowed_at_send(webhook: str) -> bool:
-    """Re-check an official notification host immediately before sending.
-
-    A refused destination is not posted. The warning line carries the
-    outbound-request-rejected code so the refusal stays grep-able.
-    """
-    from ..outbound_request_policy import (
-        OutboundRequestRejected,
-        assert_official_webhook,
-    )
-
-    try:
-        assert_official_webhook(webhook)
-    except OutboundRequestRejected:
-        logger.warning("outbound-request-rejected webhook send skipped")
-        return False
-    return True
-
 # Global FeishuNotifier singleton
 _global_feishu_notifier: Optional[FeishuNotifier] = None
 
@@ -302,18 +283,12 @@ class FeishuChannel:
         if not content or not content.strip():
             logger.warning("[feishu] Empty content, skipping send_text")
             return False
-        if not _webhook_allowed_at_send(target):
-            return False
-        from ..outbound_request_policy import guarded_requests_post
-        import wecom_notifier.platforms.feishu.sender as _feishu_sender
-
         try:
-            with guarded_requests_post(_feishu_sender.requests):
-                self.notifier.send_text(
-                    webhook_url=target,
-                    content=content,
-                    async_send=True,
-                )
+            self.notifier.send_text(
+                webhook_url=target,
+                content=content,
+                async_send=True,
+            )
             logger.debug(f"[feishu] Text submitted: {content[:50]}...")
             return True
         except Exception as e:
@@ -332,19 +307,13 @@ class FeishuChannel:
         if not content or not content.strip():
             logger.warning("[feishu] Empty content, skipping send_rich")
             return False
-        if not _webhook_allowed_at_send(target):
-            return False
-        from ..outbound_request_policy import guarded_requests_post
-        import wecom_notifier.platforms.feishu.sender as _feishu_sender
-
         try:
-            with guarded_requests_post(_feishu_sender.requests):
-                self.notifier.send_card(
-                    webhook_url=target,
-                    content=content,
-                    title=title,
-                    async_send=True,
-                )
+            self.notifier.send_card(
+                webhook_url=target,
+                content=content,
+                title=title,
+                async_send=True,
+            )
             logger.debug(f"[feishu] Card submitted: {content[:50]}...")
             return True
         except Exception as e:
