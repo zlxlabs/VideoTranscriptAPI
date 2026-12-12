@@ -61,8 +61,7 @@ from .speaker_refresh import (
     structured_dialogs_consistent_with_mapping,
 )
 from .llm_persistence import (
-    CalibrationPublishDowngrade, _atomic_write_json, _save_llm_results,
-    _should_backfill_summary,
+    _atomic_write_json, _save_llm_results, _should_backfill_summary,
 )
 from .llm_presentation import (
     _build_calibration_warning, _build_result_dict, _generate_title_if_needed,
@@ -735,11 +734,7 @@ def _handle_llm_task(llm_task: dict):
                         error_message=fail_message,
                         url=display_url,
                         title=video_title,
-                        notify_error=(
-                            str(exc)
-                            if isinstance(exc, (CacheGenerationMismatch, CalibrationPublishDowngrade))
-                            else f"【LLM API调用异常】{exc}"
-                        ),
+                        notify_error=str(exc) if isinstance(exc, CacheGenerationMismatch) else f"【LLM API调用异常】{exc}",
                         terminal_snapshot=failure_snapshot,
                         channel_name=notification_channel,
                         cache_manager=cache_manager,

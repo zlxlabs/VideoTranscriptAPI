@@ -10,6 +10,7 @@ normalize_processing_options / _atomic_write_json 以及两个说话人 helper�
 在函数体内经 `_facade.<attr>` 动态读取，不在本模块顶层早绑定。
 """
 
+import hashlib
 import json
 import os
 import re
@@ -19,41 +20,7 @@ from pathlib import Path
 from typing import Optional
 
 from ...i18n import get_language
-from ...utils.llm_status import CalibrationStatus, ChaptersStatus, SummaryStatus
-
-
-class CalibrationPublishDowngrade(RuntimeError):
-    """本轮校对低于已发布的 FULL/PARTIAL，产物与状态都不写。"""
-
-
-def _calibration_publish_rank(status) -> int:
-    """已发布成果的保护等级。PENDING/NONE/DISABLED 不保护旧稿。"""
-    if status == CalibrationStatus.FULL:
-        return 2
-    if status == CalibrationStatus.PARTIAL:
-        return 1
-    return 0
-
-
-def _published_calibration_is_same_input(
-    cache_manager, platform: str, media_id: str, *,
-    use_speaker_recognition: bool, expected_files_loc: str, processing_options: dict,
-) -> bool:
-    """已发布校对稿是否对应本次输入（复用缓存命中判定的同一个指纹函数）。
-
-    发布保护与命中判定必须用同一口径回答「这是不是同一份输入」：同一份输入
-    在一处算相等、在另一处算不等（例如 contradiction_scan 缺省时的兼容分支、
-    或缺失来源指纹的旧稿），保护就会静默失效。这里直接调命中侧现算输入指纹
-    的同一个函数，不再另起一套比较。被拒绝/跳过的判断不在这里记日志，由上
-    层黄警告统一带 task_id。
-    """
-    from .transcription_cache_hit import calibration_input_matches_published
-
-    snapshot = cache_manager.get_cache(
-        platform, media_id,
-        use_speaker_recognition=use_speaker_recognition, exact_variant=True,
-    )
-    return calibration_input_matches_published(snapshot, processing_options)
+from ...utils.llm_status import ChaptersStatus, SummaryStatus
 
 
 def _atomic_write_json(path: Path, data: dict) -> None:
@@ -240,21 +207,7 @@ def _save_llm_results(
     # 兜底"覆盖到 B 刚写好的真实产物之上，破坏"缓存产物只增不减"的分层
     # 缓存不变式。cache_manager.media_lock 是 RLock，本函数末尾调用的
     # save_llm_status 内部也会请求同一把锁，同线程可重入，不会死锁。
-    #
-    # 与媒体锁同一个 with 语句打开本轮的两阶段发布批次（publish）：下面每一次
-    # save_llm_result/save_llm_status 都只往 publish 里暂存同目录临时文件，
-    # 最后 publish.commit() 才逐个 os.replace 换版，状态文件因为最后暂存而最后
-    # 换版。写阶段任何一次失败（返回 False、序列化/磁盘异常）都会从 with 块里
-    # 抛出，未换版的暂存文件被删除，正式产物与状态保持上一版——不会出现「新校对
-    # 文本 + 旧总结/旧结构化」那种读取方可见的混合产物，也不会因为先删状态而丢掉
-    # 已发布结果。
-    with cache_manager.media_lock(platform, media_id), \
-            cache_manager.begin_llm_artifact_publish(
-                platform=platform,
-                media_id=media_id,
-                use_speaker_recognition=use_speaker_recognition,
-                expected_files_loc=expected_files_loc,
-            ) as publish:
+    with cache_manager.media_lock(platform, media_id):
         processing_options = normalize_processing_options(processing_options)
         calibrate_requested = processing_options.get("calibrate", True)
         summarize_requested = processing_options.get("summarize", True)
@@ -367,38 +320,31 @@ def _save_llm_results(
         # 仍如实记为 NONE（下面 save_llm_status 那行不变）——"产物已落盘"和
         # "校对未成功"是两件事，不再互相矛盾。
 
-        # 先读已发布状态，再两阶段换版本轮产物，全部成功后才换版 llm_status.json。
-        # 不再先删状态：中途失败时旧状态与旧产物都保持上一版。同一输入上本轮
-        # 低于已发布 FULL/PARTIAL 时不覆盖文本、结构化数据与状态。
-        old_llm_status = cache_manager.read_llm_status(
-            platform, media_id, use_speaker_recognition=use_speaker_recognition,
-            expected_files_loc=expected_files_loc,
+        # ---- write-ahead 撤销 llm_status.json（S1，PR3 review hardening）----
+        # 必须在下面任何一次产物文件重写之前完成：本函数只有在"全部产物写入
+        # 都成功"时才会执行到末尾的 save_llm_status 调用（下面任意一次
+        # save_llm_result 失败都会直接 raise，跳过末尾那次调用）。修复前的
+        # bug 正是：中途失败后，旧的 llm_status.json 原样留在磁盘，继续为
+        # "新校对文本 + 旧总结/旧结构化"这份此刻并不存在过的混合产物背书；
+        # 下一次请求把它当完整缓存直接返回，静默不一致且跳过重试。
+        #
+        # 撤销后返回的旧内容（old_llm_status）供下面"层未触碰、按合并语义
+        # 保留旧值"的位置显式回填——不能继续依赖 save_llm_status 自己读磁盘
+        # 做 merge：那次读取此刻只会读到刚被撤销的空文件（见
+        # cache_manager.invalidate_llm_status 文档）。
+        #
+        # 并发读取窗口：撤销 -> 重写 -> 写新状态整段仍在本函数顶部
+        # `with cache_manager.media_lock(...)` 持锁范围内；另一个请求的并发
+        # 读取（如 transcription.py 的分层缓存命中判定）不经过这把锁，如果
+        # 恰好落在撤销之后、新状态写完之前，会读到"状态缺失"，按既有判定
+        # 逻辑视为未确认完成、触发一次真实重算——是可接受的保守行为（多算
+        # 一次，不会返回错误产物）。并发写入则被这把 media lock 完全阻塞，
+        # 不会有两个写者同时撤销/重写同一份状态文件。
+        old_llm_status = cache_manager.invalidate_llm_status(
+            platform, media_id, use_speaker_recognition=use_speaker_recognition, expected_files_loc=expected_files_loc,
         )
         if not isinstance(old_llm_status, dict):
             old_llm_status = {}
-        incoming_calibration = stats.get("calibration_status")
-        published_calibration = old_llm_status.get("calibration_status")
-        if (
-            not suppress_calibration
-            and _calibration_publish_rank(incoming_calibration)
-            < _calibration_publish_rank(published_calibration)
-            and _published_calibration_is_same_input(
-                cache_manager, platform, media_id,
-                use_speaker_recognition=use_speaker_recognition,
-                expected_files_loc=expected_files_loc,
-                processing_options=processing_options,
-            )
-        ):
-            logger.warning(
-                f"calibration-publish-downgrade-skipped task_id={task_id} "
-                f"published_status={published_calibration} "
-                f"incoming_status={incoming_calibration}"
-            )
-            raise CalibrationPublishDowngrade(
-                f"calibration-publish-downgrade-skipped task_id={task_id} "
-                f"published_status={published_calibration} "
-                f"incoming_status={incoming_calibration}"
-            )
 
         old_artifact_provenance = old_llm_status.get("artifact_provenance")
         old_artifact_layers = (
@@ -418,7 +364,6 @@ def _save_llm_results(
                 use_speaker_recognition=use_speaker_recognition, expected_files_loc=expected_files_loc,
                 llm_type="calibrated",
                 content=calibrated_text,
-                publish=publish,
             ):
                 raise OSError("failed to persist calibrated artifact")
             if calibrate_success:
@@ -446,7 +391,6 @@ def _save_llm_results(
                     use_speaker_recognition=use_speaker_recognition, expected_files_loc=expected_files_loc,
                     llm_type="summary",
                     content=summary_text,
-                    publish=publish,
                 ):
                     raise OSError("failed to persist summary artifact")
                 summary_saved = True
@@ -464,7 +408,6 @@ def _save_llm_results(
                 use_speaker_recognition=use_speaker_recognition, expected_files_loc=expected_files_loc,
                 llm_type="summary",
                 content=calibrated_text,
-                publish=publish,
             ):
                 raise OSError("failed to persist short-summary artifact")
             summary_saved = True
@@ -478,6 +421,68 @@ def _save_llm_results(
             logger.info(f"总结层已存在且本轮未请求生成总结，保留原有总结文件: {task_id}")
         else:
             logger.warning(f"总结状态未知或仍在处理中({summary_status})，跳过保存总结文件: {task_id}")
+
+        # ---- share card 文案落盘（og 大图卡片，卡 A；与 llm_summary.txt 始终对应）----
+        # 保留路径（不动文件）：仅校对模式（calibrate_only 且未 backfill）、
+        # 本轮未请求总结且协调器未尝试（summary_status None）——两种情况下磁盘总结
+        # 未被触碰，旧卡仍对应当前总结。
+        # 其余（本轮真实尝试总结）先删旧卡：无论本轮总结成败，旧卡都不再保证对应
+        # 新总结（SKIPPED_SHORT 会覆盖写校对文本；FAILED 时按锁定决策
+        # 「重新总结时先删旧卡」，不留过期卡片）。
+        # 本轮 GENERATED 且协调器产出新卡时再原子写入新文件；卡片生成失败只记
+        # error 日志（带 task_id 与原因），不写文件、不改终态、不重试。
+        # 磁盘触碰前提：result_dict 带 "share_card" 键（即本轮经过 coordinator 的
+        # 生产路径）——手工构造的旧式 result_dict（无此键）不动卡片，也不为此
+        # 多探一次缓存（保持「全流程默认不探缓存」的分层缓存性能约定）。
+        share_card_data = result_dict.get("share_card")
+        share_card_error = result_dict.get("share_card_error")
+        share_card_touched = not (calibrate_only and not summary_backfill) and (
+            summarize_requested or summary_status is not None
+        )
+        if share_card_touched and "share_card" in result_dict:
+            # 设计不变式 2：卡片落盘段（探缓存、删旧卡、原子写）的任何异常都
+            # 不得冒泡——任务终态与总结落盘与卡片无关（门禁主审 F1）。隔离
+            # 范围只包本段，后面的结构化/chapters 落盘不受影响；异常必须留
+            # error 痕迹（task_id + 异常类型 + 信息 + traceback，loguru 的
+            # exc_info 等价写法是 opt(exception=True)）。
+            try:
+                artifact_cache_for_card = cache_manager.get_cache(
+                    platform, media_id,
+                    use_speaker_recognition=use_speaker_recognition, exact_variant=True,
+                )
+                if artifact_cache_for_card and artifact_cache_for_card.get("file_path"):
+                    share_card_path = (
+                        Path(artifact_cache_for_card["file_path"]) / "llm_share_card.json"
+                    )
+                    if share_card_path.exists():
+                        share_card_path.unlink()
+                        logger.info(
+                            f"removed stale share card (summary regenerated): {task_id}"
+                        )
+                    if summary_status == SummaryStatus.GENERATED and isinstance(
+                        share_card_data, dict
+                    ):
+                        _atomic_write_json(share_card_path, share_card_data)
+                        logger.info(f"share card saved: {task_id}")
+                    elif share_card_data is None and share_card_error:
+                        logger.error(
+                            f"share card generation failed, task continues without card: "
+                            f"task_id={task_id} reason={share_card_error}"
+                        )
+                else:
+                    # 缓存定位失败（get_cache 空或缺 file_path）：静默跳过会让
+                    # 已生成的卡片文案无声丢失（门禁主审 F2），必须留 error；
+                    # card_generated 区分「新卡丢失」与「无新卡只是定位不到」。
+                    logger.error(
+                        f"share card cache path unavailable, card not persisted: "
+                        f"task_id={task_id} "
+                        f"card_generated={isinstance(share_card_data, dict)}"
+                    )
+            except Exception as exc:
+                logger.opt(exception=True).error(
+                    f"share card persistence failed, task continues without card: "
+                    f"task_id={task_id} {type(exc).__name__}: {exc}"
+                )
 
         # 保存结构化数据（同样受校对层抑制保护，避免覆盖已有的真实说话人校对结果）。
         # T8 S4：落盘 gate 由仅 use_speaker_recognition 放宽为「或本轮命中 plain
@@ -528,7 +533,6 @@ def _save_llm_results(
                     use_speaker_recognition=use_speaker_recognition, expected_files_loc=expected_files_loc,
                     llm_type="structured",
                     content=structured_data,
-                    publish=publish,
                 )
                 if save_ok:
                     logger.info(f"结构化数据已保存到缓存: {platform}/{media_id}/llm_processed.json")
@@ -601,7 +605,6 @@ def _save_llm_results(
                 use_speaker_recognition=use_speaker_recognition, expected_files_loc=expected_files_loc,
                 llm_type="chapters",
                 content=chapters_file_payload,
-                publish=publish,
             ):
                 raise OSError("failed to persist chapters artifact")
             chapters_saved = True
@@ -645,11 +648,17 @@ def _save_llm_results(
                 ):
                     return None
 
-                # output_sha256 直接取本轮暂存字节的哈希，不回读正式文件：
-                # 哈希对象恰好就是即将换版的那些字节，不存在「保存声称成功
-                # 但正式文件读不到」的中间态（两阶段换版之前的 FileNotFoundError
-                # 兜底因此不再需要）。
-                output_sha256 = publish.staged_sha256(filename)
+                artifact_cache = cache_manager.get_cache(
+                    platform, media_id,
+                    use_speaker_recognition=use_speaker_recognition, exact_variant=True,
+                )
+                if not artifact_cache:
+                    raise FileNotFoundError(
+                        f"cache record not found while hashing artifacts for {platform}/{media_id}"
+                    )
+                artifact_dir = Path(artifact_cache["file_path"])
+                output_path = artifact_dir / filename
+                output_sha256 = hashlib.sha256(output_path.read_bytes()).hexdigest()
                 record = {
                     "schema_version": "artifact-record-v1",
                     "recipe_version": recipe_version,
@@ -714,70 +723,7 @@ def _save_llm_results(
         }
         if final_artifact_provenance or old_artifact_provenance is not None:
             status_updates["artifact_provenance"] = final_artifact_provenance
-        cache_manager.save_llm_status(**status_updates, publish=publish)
-        publish.commit()
-        logger.info(f"LLM 产物换版完成: {platform}/{media_id}")
-        # ---- share card 文案落盘（og 大图卡片，卡 A；与 llm_summary.txt 始终对应）----
-        # 保留路径（不动文件）：仅校对模式（calibrate_only 且未 backfill）、
-        # 本轮未请求总结且协调器未尝试（summary_status None）——两种情况下磁盘总结
-        # 未被触碰，旧卡仍对应当前总结。
-        # 其余（本轮真实尝试总结）先删旧卡：无论本轮总结成败，旧卡都不再保证对应
-        # 新总结（SKIPPED_SHORT 会覆盖写校对文本；FAILED 时按锁定决策
-        # 「重新总结时先删旧卡」，不留过期卡片）。
-        # 本轮 GENERATED 且协调器产出新卡时再原子写入新文件；卡片生成失败只记
-        # error 日志（带 task_id 与原因），不写文件、不改终态、不重试。
-        # 磁盘触碰前提：result_dict 带 "share_card" 键（即本轮经过 coordinator 的
-        # 生产路径）——手工构造的旧式 result_dict（无此键）不动卡片，也不为此
-        # 多探一次缓存（保持「全流程默认不探缓存」的分层缓存性能约定）。
-        share_card_data = result_dict.get("share_card")
-        share_card_error = result_dict.get("share_card_error")
-        share_card_touched = not (calibrate_only and not summary_backfill) and (
-            summarize_requested or summary_status is not None
-        )
-        if share_card_touched and "share_card" in result_dict:
-            # 设计不变式 2：卡片落盘段（探缓存、删旧卡、原子写）的任何异常都
-            # 不得冒泡——任务终态与总结落盘与卡片无关（门禁主审 F1）。隔离
-            # 范围只包本段：产物与状态已换版完成，卡片失败只留 error 痕迹
-            # （task_id + 异常类型 + 信息 + traceback，loguru 的
-            # exc_info 等价写法是 opt(exception=True)）。
-            try:
-                artifact_cache_for_card = cache_manager.get_cache(
-                    platform, media_id,
-                    use_speaker_recognition=use_speaker_recognition, exact_variant=True,
-                )
-                if artifact_cache_for_card and artifact_cache_for_card.get("file_path"):
-                    share_card_path = (
-                        Path(artifact_cache_for_card["file_path"]) / "llm_share_card.json"
-                    )
-                    if share_card_path.exists():
-                        share_card_path.unlink()
-                        logger.info(
-                            f"removed stale share card (summary regenerated): {task_id}"
-                        )
-                    if summary_status == SummaryStatus.GENERATED and isinstance(
-                        share_card_data, dict
-                    ):
-                        _atomic_write_json(share_card_path, share_card_data)
-                        logger.info(f"share card saved: {task_id}")
-                    elif share_card_data is None and share_card_error:
-                        logger.error(
-                            f"share card generation failed, task continues without card: "
-                            f"task_id={task_id} reason={share_card_error}"
-                        )
-                else:
-                    # 缓存定位失败（get_cache 空或缺 file_path）：静默跳过会让
-                    # 已生成的卡片文案无声丢失（门禁主审 F2），必须留 error；
-                    # card_generated 区分「新卡丢失」与「无新卡只是定位不到」。
-                    logger.error(
-                        f"share card cache path unavailable, card not persisted: "
-                        f"task_id={task_id} "
-                        f"card_generated={isinstance(share_card_data, dict)}"
-                    )
-            except Exception as exc:
-                logger.opt(exception=True).error(
-                    f"share card persistence failed, task continues without card: "
-                    f"task_id={task_id} {type(exc).__name__}: {exc}"
-                )
+        cache_manager.save_llm_status(**status_updates)
 
     # calibrated_saved 覆盖了"即便 calibrate_success=False（NONE 全降级）仍落盘
     # 兜底文本"的新语义（codex-review R4 #2）——不能再单纯用 calibrate_success
