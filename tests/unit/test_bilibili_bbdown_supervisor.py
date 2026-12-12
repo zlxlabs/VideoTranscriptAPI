@@ -439,3 +439,28 @@ def test_termination_failures_do_not_mask_supervisor_download_error(supervisor, 
             ValueError, match=r"stage=preflight_stalled"
         ):
             supervisor._get_video_info_bbdown(CANONICAL_URL)
+
+
+def test_oversized_bbdown_output_aborts_and_removes_partial_files(supervisor):
+    """BBDown 子进程写出的文件超过字节上限时立即中止、清理并只尝试一次。"""
+    clock = FakeClock()
+    process = FakeProcess([None] * 30)
+    supervisor.max_download_bytes = 8
+    logged = []
+    with patch(
+        "video_transcript_api.utils.outbound_request_policy.logger.warning",
+        side_effect=lambda message, *a, **k: logged.append(str(message)),
+    ):
+        def write_oversized(count):
+            if count == 1:
+                attempt_dir = supervisor.temp_manager.attempt_dirs[0]
+                (attempt_dir / "[BV1AoEg6SEW4]big.m4a").write_bytes(b"x" * 16)
+
+        process.on_poll = write_oversized
+
+        with pytest.raises(ValueError, match="stage=size_limit_exceeded"):
+            _run_with_fakes(supervisor, [process], clock)
+
+    assert process.terminated is True
+    assert not supervisor.temp_manager.attempt_dirs[0].exists()
+    assert any("download-size-limit-exceeded" in message for message in logged)

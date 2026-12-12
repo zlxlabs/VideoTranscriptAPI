@@ -6,6 +6,7 @@ import time
 import datetime
 import xml.etree.ElementTree as ET
 import requests
+import shutil
 import yt_dlp
 import tempfile
 from pathlib import Path
@@ -16,6 +17,10 @@ from .models import VideoMetadata, DownloadInfo
 from .subtitle_types import SubtitleResult, sanitize_time_pair
 from ..utils.logging import setup_logger
 from ..utils import create_debug_dir
+from ..utils.outbound_request_policy import (
+    DownloadSizeLimitExceeded,
+    check_written_bytes,
+)
 from ..utils.ytdlp import YtdlpConfigBuilder
 
 # 创建日志记录器
@@ -154,7 +159,9 @@ class YoutubeDownloader(BaseDownloader):
         if use_speaker_recognition:
             # 必须下载音频用于说话人识别
             if result.audio and result.audio.url:
-                audio_path = self._youtube_api_client.download_to_local(result.audio.url)
+                audio_path = self._youtube_api_client.download_to_local(
+                    result.audio.url, max_bytes=self.max_download_bytes
+                )
                 need_transcription = True
                 logger.info(f"[youtube] Audio downloaded for speaker recognition: {audio_path}")
             else:
@@ -179,7 +186,9 @@ class YoutubeDownloader(BaseDownloader):
                 )
             elif result.audio and result.audio.url:
                 # 无字幕，下载 fallback 的音频
-                audio_path = self._youtube_api_client.download_to_local(result.audio.url)
+                audio_path = self._youtube_api_client.download_to_local(
+                    result.audio.url, max_bytes=self.max_download_bytes
+                )
                 need_transcription = True
                 logger.info(f"[youtube] No transcript, audio fallback: {audio_path}")
             else:
@@ -1095,6 +1104,12 @@ class YoutubeDownloader(BaseDownloader):
         logger.info(f"[youtube] Starting download (without cookie): {video_id}")
         return self._download_with_ytdlp(video_id, use_cookie=False)
 
+    def _enforce_written_byte_limit(self, temp_dir) -> None:
+        """yt-dlp 落盘产物按同一字节上限复查；超限立即抛错（调用方删目录）。"""
+        for path in Path(temp_dir).rglob("*"):
+            if path.is_file():
+                check_written_bytes("ytdlp", path.stat().st_size, self.max_download_bytes)
+
     def _download_with_ytdlp(self, video_id: str, use_cookie: bool = False) -> dict | None:
         """
         执行 yt-dlp 下载
@@ -1128,6 +1143,9 @@ class YoutubeDownloader(BaseDownloader):
                 info = ydl.extract_info(video_url, download=True)
                 logger.info(f"[youtube] yt-dlp extract info success: {info.get('title', 'Unknown')}")
 
+            # 真实写入边界复查：进度钩子之外的落盘产物同样受同一个字节上限约束
+            self._enforce_written_byte_limit(temp_dir)
+
             # 查找下载的音频文件
             if Path(output_path).exists():
                 logger.info(f"[youtube] Audio file generated: {output_path}")
@@ -1150,6 +1168,11 @@ class YoutubeDownloader(BaseDownloader):
                     }
 
             logger.error(f"[youtube] Audio file not found after download: {video_id}")
+            return None
+
+        except DownloadSizeLimitExceeded:
+            logger.error(f"[youtube] Download aborted at size limit: {video_id}")
+            shutil.rmtree(temp_dir, ignore_errors=True)
             return None
 
         except Exception as e:

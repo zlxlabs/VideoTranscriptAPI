@@ -272,6 +272,8 @@ def test_large_generic_download_sends_no_progress_notification(tmp_path, monkeyp
             assert chunk_size == 1024 * 1024
             for size in sizes:
                 yield b"x" * size
+        def close(self):
+            pass
 
     class Clock:
         ticks = 0
@@ -284,7 +286,11 @@ def test_large_generic_download_sends_no_progress_notification(tmp_path, monkeyp
     downloader.temp_manager = SimpleNamespace(get_current_task_dir=lambda: tmp_path)
     downloader.max_download_bytes = 0
     downloader._validate_or_raise = downloader._validate_media_file = lambda _p: True
-    downloader._safe_request = lambda *_a, **_k: Response()
+    # 大文件落盘也走受管出站入口：在这一个接缝上注入流式响应
+    monkeypatch.setattr(
+        "video_transcript_api.utils.outbound_request_policy.managed_request",
+        lambda *_a, **_k: Response(),
+    )
     monkeypatch.setattr(generic_module, "datetime", SimpleNamespace(datetime=Clock))
     notifier = MagicMock()
     monkeypatch.setattr(notifications, "WechatNotifier", notifier)

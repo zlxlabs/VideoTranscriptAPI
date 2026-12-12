@@ -9,6 +9,7 @@ from email.message import Message
 from types import SimpleNamespace
 import socket
 import threading
+import time
 from unittest.mock import Mock, patch
 
 import pytest
@@ -475,3 +476,247 @@ def test_redirect_307_keeps_body_and_pins_each_hop(monkeypatch):
     assert [entry[0] for entry in seen] == ["1.2.3.4", "1.2.3.5"]
     assert seen[0][1:3] == seen[1][1:3]
     assert "Authorization" not in seen[1][3]
+
+
+# ---------------------------------------------------------------------------
+# Download write boundary (#443 #454): one shared place owns the response
+# lifetime, the pre-write byte count and the absolute deadline measured from
+# the start of the download.
+# ---------------------------------------------------------------------------
+
+
+class _StreamResponse:
+    """Minimal streamed response stub: no sockets, fully deterministic."""
+
+    def __init__(self, chunks, headers=None, stall_before_chunk=None, pause=0.0,
+                 stall_pause=0.0):
+        self.headers = requests.structures.CaseInsensitiveDict(headers or {})
+        self.chunks = list(chunks)
+        self.stall_before_chunk = stall_before_chunk
+        self.pause = pause
+        self.stall_pause = stall_pause
+        self.closed = False
+        self.status_code = 200
+
+    def raise_for_status(self):
+        return None
+
+    def iter_content(self, chunk_size):
+        for index, chunk in enumerate(self.chunks):
+            if self.stall_before_chunk is not None and index == self.stall_before_chunk:
+                time.sleep(self.stall_pause)
+                raise requests.exceptions.ReadTimeout("read timed out while waiting")
+            if self.pause:
+                time.sleep(self.pause)
+            yield chunk
+
+    def close(self):
+        self.closed = True
+
+
+def _install_stream(monkeypatch, response, captured=None):
+    def fake_managed_request(method, url, **kwargs):
+        if captured is not None:
+            captured.update(kwargs)
+        return response
+
+    monkeypatch.setattr(_policy(), "managed_request", fake_managed_request)
+
+
+def _warnings(monkeypatch):
+    collected = []
+    monkeypatch.setattr(
+        _policy().logger, "warning", lambda message, *a, **k: collected.append(str(message))
+    )
+    return collected
+
+
+def test_download_streams_to_completion_and_closes_response(tmp_path, monkeypatch):
+    budget = _policy().DownloadBudget()
+    target = tmp_path / "audio.bin"
+    response = _StreamResponse([b"aaaa", b"bbbb"])
+    _install_stream(monkeypatch, response)
+    warnings = _warnings(monkeypatch)
+
+    outcome = _policy().download_to_path(
+        "https://cdn.example/audio.bin", str(target), budget=budget, max_bytes=1024
+    )
+
+    assert outcome.written == 8
+    assert outcome.expected is None
+    assert target.read_bytes() == b"aaaabbbb"
+    assert response.closed is True
+    assert warnings == []
+
+
+def test_download_within_budget_matches_declared_length(tmp_path, monkeypatch):
+    budget = _policy().DownloadBudget()
+    target = tmp_path / "audio.bin"
+    response = _StreamResponse([b"abcd", b"efgh"], {"Content-Length": "8"})
+    _install_stream(monkeypatch, response)
+
+    outcome = _policy().download_to_path(
+        "https://cdn.example/audio.bin", str(target), budget=budget, max_bytes=1024
+    )
+
+    assert (outcome.written, outcome.expected) == (8, 8)
+    assert target.read_bytes() == b"abcdefgh"
+    assert response.closed is True
+
+
+def test_download_stalled_waiting_for_next_block_hits_absolute_deadline(
+    tmp_path, monkeypatch
+):
+    budget = _policy().DownloadBudget(seconds=0.05)
+    target = tmp_path / "audio.bin"
+    # 第一块已经写完之后，连接在等待下一块时空转直到读超时触发
+    response = _StreamResponse(
+        [b"1234", b"5678"], stall_before_chunk=1, stall_pause=0.08
+    )
+    _install_stream(monkeypatch, response)
+    warnings = _warnings(monkeypatch)
+
+    with pytest.raises(_policy().DownloadDeadlineExceeded):
+        _policy().download_to_path(
+            "https://cdn.example/audio.bin", str(target), budget=budget, max_bytes=0
+        )
+
+    assert response.closed is True
+    assert not target.exists()
+    assert any("download-deadline-exceeded" in message for message in warnings)
+
+
+def test_download_stops_when_slow_blocks_pass_the_absolute_deadline(
+    tmp_path, monkeypatch
+):
+    budget = _policy().DownloadBudget(seconds=0.05)
+    target = tmp_path / "audio.bin"
+    response = _StreamResponse([b"1234", b"5678", b"90ab"], pause=0.03)
+    _install_stream(monkeypatch, response)
+    warnings = _warnings(monkeypatch)
+
+    with pytest.raises(_policy().DownloadDeadlineExceeded):
+        _policy().download_to_path(
+            "https://cdn.example/audio.bin", str(target), budget=budget, max_bytes=0
+        )
+
+    assert response.closed is True
+    assert not target.exists()
+    assert any("download-deadline-exceeded" in message for message in warnings)
+
+
+def test_worker_thread_can_start_the_next_download_after_a_deadline_abort(
+    tmp_path, monkeypatch
+):
+    stalled_budget = _policy().DownloadBudget(seconds=0.05)
+    stalled_response = _StreamResponse(
+        [b"1234", b"5678"], stall_before_chunk=1, stall_pause=0.08
+    )
+    _install_stream(monkeypatch, stalled_response)
+    with pytest.raises(_policy().DownloadDeadlineExceeded):
+        _policy().download_to_path(
+            "https://cdn.example/first.bin",
+            str(tmp_path / "first.bin"),
+            budget=stalled_budget,
+            max_bytes=0,
+        )
+
+    next_response = _StreamResponse([b"next-file"], {"Content-Length": "9"})
+    _install_stream(monkeypatch, next_response)
+    outcome = _policy().download_to_path(
+        "https://cdn.example/second.bin",
+        str(tmp_path / "second.bin"),
+        budget=_policy().DownloadBudget(),
+        max_bytes=1024,
+    )
+
+    assert outcome.written == 9
+    assert (tmp_path / "second.bin").read_bytes() == b"next-file"
+    assert next_response.closed is True
+
+
+def test_download_block_past_the_byte_limit_aborts_and_discards_partial_file(
+    tmp_path, monkeypatch
+):
+    target = tmp_path / "audio.bin"
+    response = _StreamResponse([b"12345", b"67890"])
+    _install_stream(monkeypatch, response)
+    warnings = _warnings(monkeypatch)
+
+    with pytest.raises(_policy().DownloadSizeLimitExceeded):
+        _policy().download_to_path(
+            "https://cdn.example/audio.bin",
+            str(target),
+            budget=_policy().DownloadBudget(),
+            max_bytes=8,
+        )
+
+    assert response.closed is True
+    assert not target.exists()
+    assert any("download-size-limit-exceeded" in message for message in warnings)
+
+
+def test_download_declared_length_over_the_limit_aborts_before_writing(
+    tmp_path, monkeypatch
+):
+    target = tmp_path / "audio.bin"
+    response = _StreamResponse([b"never-written"], {"Content-Length": "4096"})
+    _install_stream(monkeypatch, response)
+    warnings = _warnings(monkeypatch)
+
+    with pytest.raises(_policy().DownloadSizeLimitExceeded):
+        _policy().download_to_path(
+            "https://cdn.example/audio.bin",
+            str(target),
+            budget=_policy().DownloadBudget(),
+            max_bytes=16,
+        )
+
+    assert response.closed is True
+    assert not target.exists()
+    assert any("download-size-limit-exceeded" in message for message in warnings)
+
+
+def test_zero_byte_limit_writes_the_whole_unknown_length_body(tmp_path, monkeypatch):
+    target = tmp_path / "audio.bin"
+    body = [b"x" * 4096] * 4
+    response = _StreamResponse(body)
+    _install_stream(monkeypatch, response)
+
+    outcome = _policy().download_to_path(
+        "https://cdn.example/audio.bin",
+        str(target),
+        budget=_policy().DownloadBudget(),
+        max_bytes=0,
+    )
+
+    assert outcome.written == 4 * 4096
+    assert target.stat().st_size == 4 * 4096
+
+
+def test_download_request_timeout_is_capped_by_the_remaining_budget(tmp_path, monkeypatch):
+    captured = {}
+    response = _StreamResponse([b"data"], {"Content-Length": "4"})
+    _install_stream(monkeypatch, response, captured)
+    policy = _policy()
+    budget = policy.DownloadBudget(seconds=policy.DOWNLOAD_READ_TIMEOUT_SECONDS + 5)
+
+    policy.download_to_path(
+        "https://cdn.example/audio.bin", str(tmp_path / "a.bin"), budget=budget, max_bytes=0
+    )
+
+    connect_timeout, read_timeout = captured["timeout"]
+    assert connect_timeout <= policy.DOWNLOAD_CONNECT_TIMEOUT_SECONDS
+    assert read_timeout <= budget.seconds
+    assert captured["stream"] is True
+
+
+def test_written_byte_check_passes_at_the_limit_and_rejects_one_byte_over():
+    policy = _policy()
+    limit = 1024
+
+    policy.check_written_bytes("boundary", limit, limit)
+    with pytest.raises(policy.DownloadSizeLimitExceeded):
+        policy.check_written_bytes("boundary", limit + 1, limit)
+    # 0 表示不限：任何写入量都放行
+    policy.check_written_bytes("boundary", limit * 1024, 0)

@@ -8,6 +8,9 @@ import requests
 from video_transcript_api.downloaders.base import BaseDownloader
 from video_transcript_api.downloaders.generic import GenericDownloader
 
+# 落盘请求统一从受管出站入口发出；测试只在这一个接缝上打桩。
+MANAGED_REQUEST_PATH = "video_transcript_api.utils.outbound_request_policy.managed_request"
+
 
 class _FakeResponse:
     def __init__(self, body, headers=None):
@@ -16,6 +19,9 @@ class _FakeResponse:
         self.status_code = 200
 
     def raise_for_status(self):
+        return None
+
+    def close(self):
         return None
 
     def iter_content(self, chunk_size):
@@ -82,7 +88,8 @@ def test_existing_partial_file_is_replaced_by_full_200_body(tmp_path, monkeypatc
         requests_seen.append((method, kwargs))
         return response
 
-    monkeypatch.setattr(downloader, "_safe_request", fake_request)
+    # generic 的落盘循环已并入受管出站入口，断言点随之落在这里
+    monkeypatch.setattr(MANAGED_REQUEST_PATH, fake_request)
     monkeypatch.setattr(downloader, "_validate_media_file", lambda path: True)
     monkeypatch.setattr("time.sleep", lambda seconds: None)
 
@@ -90,18 +97,14 @@ def test_existing_partial_file_is_replaced_by_full_200_body(tmp_path, monkeypatc
 
     assert result == str(local_path)
     assert local_path.read_bytes() == payload
-    assert all("Range" not in kwargs.get("headers", {}) for _, kwargs in requests_seen)
+    assert all("Range" not in (kwargs.get("headers") or {}) for _, kwargs in requests_seen)
 
 
 def test_generic_empty_response_without_content_length_fails_and_leaves_no_file(
     tmp_path, monkeypatch
 ):
     downloader, task_dir = _make_generic(tmp_path)
-    monkeypatch.setattr(
-        downloader,
-        "_safe_request",
-        lambda *args, **kwargs: _FakeResponse(b""),
-    )
+    monkeypatch.setattr(MANAGED_REQUEST_PATH, lambda *args, **kwargs: _FakeResponse(b""))
     monkeypatch.setattr("time.sleep", lambda seconds: None)
 
     result = downloader.download_file("https://files.example/audio.mp3", "audio.mp3")
@@ -117,8 +120,7 @@ def test_generic_nonempty_body_without_content_length_runs_media_validation(
     payload = b"media-payload"
     validations = []
     monkeypatch.setattr(
-        downloader,
-        "_safe_request",
+        MANAGED_REQUEST_PATH,
         lambda *args, **kwargs: _FakeResponse(payload),
     )
     monkeypatch.setattr(
@@ -139,8 +141,7 @@ def test_generic_streaming_size_limit_discards_oversized_body(tmp_path, monkeypa
     downloader.max_download_bytes = 3
     payload = b"too-large"
     monkeypatch.setattr(
-        downloader,
-        "_safe_request",
+        MANAGED_REQUEST_PATH,
         lambda *args, **kwargs: _FakeResponse(payload),
     )
 
@@ -157,7 +158,7 @@ def test_base_content_length_mismatch_fails_and_discards_temp_file(
     downloader.temp_manager = _BaseTempManager(str(tmp_path))
     downloader.max_download_bytes = 0
     monkeypatch.setattr(
-        "video_transcript_api.utils.outbound_request_policy.managed_request",
+        MANAGED_REQUEST_PATH,
         lambda *args, **kwargs: _FakeResponse(
             b"short", {"Content-Length": "12", "Content-Encoding": "IdEnTiTy"}
         ),
@@ -194,7 +195,7 @@ def test_base_gzip_length_is_not_compared_to_decoded_bytes(tmp_path, monkeypatch
         },
     )
     monkeypatch.setattr(
-        "video_transcript_api.utils.outbound_request_policy.managed_request",
+        MANAGED_REQUEST_PATH,
         lambda *args, **kwargs: response,
     )
     monkeypatch.setattr(downloader, "_validate_media_file", lambda path: True)
@@ -220,10 +221,114 @@ def test_generic_gzip_length_is_not_compared_to_decoded_bytes(tmp_path, monkeypa
             "Content-Length": str(len(compressed_body)),
         },
     )
-    monkeypatch.setattr(downloader, "_safe_request", lambda *args, **kwargs: response)
+    monkeypatch.setattr(MANAGED_REQUEST_PATH, lambda *args, **kwargs: response)
     monkeypatch.setattr(downloader, "_validate_media_file", lambda path: True)
 
     result = downloader.download_file("https://files.example/audio.mp3", "audio.mp3")
 
     assert result == str(task_dir / "audio.mp3")
     assert (task_dir / "audio.mp3").read_bytes() == decoded_body
+
+
+# ---------------------------------------------------------------------------
+# Byte limit (#454): the same threshold behaviour on both HTTP downloaders --
+# threshold both sides, unknown length, and 0 meaning unlimited.
+# ---------------------------------------------------------------------------
+
+
+def _collect_size_limit_logs(monkeypatch):
+    collected = []
+    monkeypatch.setattr(
+        "video_transcript_api.utils.outbound_request_policy.logger.warning",
+        lambda message, *args, **kwargs: collected.append(str(message)),
+    )
+    return collected
+
+
+def _make_base(tmp_path):
+    downloader = _ConcreteBaseDownloader()
+    downloader.temp_manager = _BaseTempManager(str(tmp_path))
+    return downloader
+
+
+def _make_generic_with_limit(tmp_path, limit):
+    downloader, task_dir = _make_generic(tmp_path)
+    downloader.max_download_bytes = limit
+    return downloader, task_dir
+
+
+def test_base_body_one_byte_over_the_byte_limit_is_aborted(tmp_path, monkeypatch):
+    downloader = _make_base(tmp_path)
+    downloader.max_download_bytes = 8
+    response = _FakeResponse(b"123456789", {"Content-Length": "9"})
+    monkeypatch.setattr(MANAGED_REQUEST_PATH, lambda *args, **kwargs: response)
+    monkeypatch.setattr(downloader, "_validate_media_file", lambda path: True)
+    logs = _collect_size_limit_logs(monkeypatch)
+
+    result = downloader.download_file(
+        "https://files.example/audio.mp4", "audio.mp4", max_retries=1
+    )
+
+    assert result is None
+    assert not os.path.exists(downloader.temp_manager.created[0])
+    assert any("download-size-limit-exceeded" in message for message in logs)
+
+
+def test_base_unknown_length_body_over_the_limit_is_aborted(tmp_path, monkeypatch):
+    downloader = _make_base(tmp_path)
+    downloader.max_download_bytes = 8
+    monkeypatch.setattr(
+        MANAGED_REQUEST_PATH, lambda *args, **kwargs: _FakeResponse(b"unknown-length-body")
+    )
+    monkeypatch.setattr(downloader, "_validate_media_file", lambda path: True)
+    logs = _collect_size_limit_logs(monkeypatch)
+
+    result = downloader.download_file(
+        "https://files.example/audio.mp4", "audio.mp4", max_retries=1
+    )
+
+    assert result is None
+    assert not os.path.exists(downloader.temp_manager.created[0])
+    assert any("download-size-limit-exceeded" in message for message in logs)
+
+
+def test_generic_body_exactly_at_the_byte_limit_is_accepted(tmp_path, monkeypatch):
+    downloader, task_dir = _make_generic_with_limit(tmp_path, 8)
+    response = _FakeResponse(b"12345678", {"content-length": "8"})
+    monkeypatch.setattr(MANAGED_REQUEST_PATH, lambda *args, **kwargs: response)
+    monkeypatch.setattr(downloader, "_validate_media_file", lambda path: True)
+    logs = _collect_size_limit_logs(monkeypatch)
+
+    result = downloader.download_file("https://files.example/audio.mp3", "audio.mp3")
+
+    assert result == str(task_dir / "audio.mp3")
+    assert (task_dir / "audio.mp3").read_bytes() == b"12345678"
+    assert not any("download-size-limit-exceeded" in message for message in logs)
+
+
+def test_generic_body_one_byte_over_the_byte_limit_is_aborted(tmp_path, monkeypatch):
+    downloader, task_dir = _make_generic_with_limit(tmp_path, 8)
+    response = _FakeResponse(b"123456789")
+    monkeypatch.setattr(MANAGED_REQUEST_PATH, lambda *args, **kwargs: response)
+    logs = _collect_size_limit_logs(monkeypatch)
+
+    result = downloader.download_file("https://files.example/audio.mp3", "audio.mp3")
+
+    assert result is None
+    assert not (task_dir / "audio.mp3").exists()
+    assert any("download-size-limit-exceeded" in message for message in logs)
+
+
+def test_generic_zero_limit_accepts_any_body_size(tmp_path, monkeypatch):
+    downloader, task_dir = _make_generic_with_limit(tmp_path, 0)
+    payload = b"y" * 4096
+    monkeypatch.setattr(
+        MANAGED_REQUEST_PATH,
+        lambda *args, **kwargs: _FakeResponse(payload, {"content-length": str(len(payload))}),
+    )
+    monkeypatch.setattr(downloader, "_validate_media_file", lambda path: True)
+
+    result = downloader.download_file("https://files.example/audio.mp3", "audio.mp3")
+
+    assert result == str(task_dir / "audio.mp3")
+    assert (task_dir / "audio.mp3").read_bytes() == payload
