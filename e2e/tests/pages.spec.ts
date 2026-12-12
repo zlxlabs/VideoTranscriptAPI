@@ -254,7 +254,9 @@ test('names_unresolved uses a softer info style than the segmentation warning', 
 });
 
 test('speaker roster page survives theme toggle with highlight intact', async ({ page }) => {
+  await page.emulateMedia({ colorScheme: 'dark' });
   await page.goto(`/view/${ROSTER_VIEW}`);
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
   await expect(page.locator('.speaker-roster')).toBeVisible();
   await page.locator('#theme-toggle').click();
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
