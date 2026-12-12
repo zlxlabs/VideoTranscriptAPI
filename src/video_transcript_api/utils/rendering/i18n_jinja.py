@@ -6,7 +6,6 @@ configured site language otherwise; the shared Jinja environment is unchanged.
 """
 
 from ...i18n import get_ui_language, t
-from .source_link_renderer import render_source_link_html
 
 
 def html_lang() -> str:
@@ -20,8 +19,7 @@ def og_locale() -> str:
 
 
 def install_i18n(env) -> None:
-    """Expose catalog helpers and the source-link helper as Jinja globals."""
+    """Expose catalog helpers as Jinja globals on ``env``."""
     env.globals["t"] = t
     env.globals["html_lang"] = html_lang
     env.globals["og_locale"] = og_locale
-    env.globals["render_source_link_html"] = render_source_link_html

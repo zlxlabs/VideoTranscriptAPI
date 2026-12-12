@@ -11,7 +11,7 @@
             <h3>{{ t('web.cleaned.you_can') }}</h3>
             <ul class="action-list">
                 {% if url %}
-                <li>📎 {{ render_source_link_html(url, t('web.cleaned.view_original'), extra_attributes='target="_blank" rel="noopener"') | safe }}</li>
+                <li>📎 <a href="{{ url }}" target="_blank" rel="noopener">{{ t('web.cleaned.view_original') }}</a></li>
                 {% endif %}
                 <li>{{ t('web.cleaned.resubmit') }}</li>
             </ul>
