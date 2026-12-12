@@ -17,6 +17,32 @@ if TYPE_CHECKING:
 logger = setup_logger("view_token_resolver")
 UPLOAD_DISABLED = "UPLOAD_DISABLED"
 
+# Public share and export surfaces show the trusted source derived from the
+# media identity, never a sibling task's request address. Platforms without
+# a stable public page (and local uploads) keep the recorded address.
+_CANONICAL_MEDIA_SOURCE = {
+    "youtube": "https://www.youtube.com/watch?v={media_id}",
+    "bilibili": "https://www.bilibili.com/video/{media_id}",
+    "douyin": "https://www.douyin.com/video/{media_id}",
+    "xiaoyuzhou": "https://www.xiaoyuzhoufm.com/episode/{media_id}",
+    "xiaohongshu": "https://www.xiaohongshu.com/explore/{media_id}",
+    "wechat_channels": "https://channels.weixin.qq.com/sph/{media_id}",
+    "twitter": "https://x.com/i/status/{media_id}",
+    "twitter_space": "https://x.com/i/spaces/{media_id}",
+}
+
+
+def canonical_media_source(platform: Optional[str], media_id: Optional[str]) -> Optional[str]:
+    """Return the trusted public source for a platform media identity."""
+    if platform == "bilibili" and media_id and "_p" in media_id:
+        base_id, _, page = media_id.partition("_p")
+        if base_id and page.isdigit() and int(page) > 1:
+            return f"https://www.bilibili.com/video/{base_id}?p={int(page)}"
+    template = _CANONICAL_MEDIA_SOURCE.get(platform or "")
+    if template is None or not media_id:
+        return None
+    return template.format(media_id=media_id)
+
 #: 瞬时阶段：经同一入口计时发布，但页面上不单独成步，归入"准备"。
 #: 其余发布名按 web.processing.stage.<name> 查词表，无词表条目的新阶段
 #: 直接以内部名上页。
@@ -377,7 +403,13 @@ class ViewTokenResolver:
             if not task_info:
                 return None
 
-            display_url = task_info.get("url") or task_info.get("download_url") or ""
+            recorded_url = task_info.get("url") or task_info.get("download_url") or ""
+            display_url = (
+                canonical_media_source(
+                    task_info.get("platform"), task_info.get("media_id")
+                )
+                or recorded_url
+            )
 
             if task_info["status"] in ["queued", "processing", "calibrating"]:
                 # 终态任务不展示残留 progress（阶段是从属元数据）；非终态
