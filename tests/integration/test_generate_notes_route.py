@@ -11,6 +11,8 @@ import pytest
 from fastapi import HTTPException
 from starlette.requests import Request
 
+from video_transcript_api.api.context import _InflightTaskRegistry
+from video_transcript_api.api.routes import task_convergence
 from video_transcript_api.api.services.transcription import GenerateNotesRequest
 from video_transcript_api.cache.cache_manager import CacheManager
 from video_transcript_api.utils.llm_status import ChaptersStatus, NotesStatus
@@ -97,12 +99,17 @@ def _configure_notes_route(
     *,
     owned=True,
     permission=True,
+    inflight_registry=None,
 ):
     from video_transcript_api.api.routes import tasks as tasks_route
     import video_transcript_api.api.context as context_module
 
     llm_queue = queue.Queue(maxsize=10)
     monkeypatch.setattr(context_module, "get_llm_queue", lambda: llm_queue)
+    if inflight_registry is not None:
+        monkeypatch.setattr(
+            context_module, "get_inflight_registry", lambda: inflight_registry
+        )
     monkeypatch.setattr(
         tasks_route,
         "check_view_token_ownership",
@@ -187,19 +194,43 @@ def test_generate_notes_requires_generated_chapters(notes_cache, monkeypatch):
     assert llm_queue.empty()
 
 
-def test_generate_notes_rejects_generated_notes(notes_cache, monkeypatch):
+def test_generate_notes_converges_when_notes_already_generated(notes_cache, monkeypatch):
     task = _seed_notes_source(
         notes_cache,
         notes_status=NotesStatus.GENERATED,
     )
-    tasks_route, llm_queue = _configure_notes_route(notes_cache, monkeypatch)
+    full_registry = _InflightTaskRegistry({"transcription": 1, "llm": 1})
+    assert full_registry.try_register("llm", "occupied-slot") is True
+    tasks_route, llm_queue = _configure_notes_route(
+        notes_cache, monkeypatch, inflight_registry=full_registry
+    )
 
-    with pytest.raises(HTTPException) as exc_info:
-        _call_generate_notes(tasks_route, task["view_token"])
+    with notes_cache._get_cursor() as cursor:
+        cursor.execute(
+            "SELECT COUNT(*) FROM task_status WHERE view_token = ?",
+            (task["view_token"],),
+        )
+        task_count_before = cursor.fetchone()[0]
 
-    assert exc_info.value.status_code == 400
-    assert "详细笔记已存在" in exc_info.value.detail
+    response = _call_generate_notes(tasks_route, task["view_token"])
+
+    with notes_cache._get_cursor() as cursor:
+        cursor.execute(
+            "SELECT COUNT(*) FROM task_status WHERE view_token = ?",
+            (task["view_token"],),
+        )
+        task_count_after = cursor.fetchone()[0]
+
+    assert response.code == 200
+    assert response.data == {
+        "view_token": task["view_token"],
+        "status": "already_exists",
+    }
+    assert task_count_after == task_count_before
     assert llm_queue.empty()
+    audit_calls = tasks_route.audit_logger.log_api_call.call_args_list
+    assert audit_calls[-1].kwargs["status_code"] == 200
+    assert audit_calls[-1].kwargs["endpoint"] == "/api/generate_notes"
 
 
 def test_generate_notes_rejects_cross_user(notes_cache, monkeypatch):
@@ -230,22 +261,28 @@ def test_generate_notes_allows_failed_retry(notes_cache, monkeypatch):
     assert llm_queue.qsize() == 1
 
 
-def test_generate_notes_rejects_inflight_notes_task(notes_cache, monkeypatch):
+def test_generate_notes_coalesces_inflight_notes_task(notes_cache, monkeypatch):
     task = _seed_notes_source(notes_cache)
-    tasks_route, llm_queue = _configure_notes_route(notes_cache, monkeypatch)
+    registry = _InflightTaskRegistry({"transcription": 1, "llm": 1})
+    tasks_route, llm_queue = _configure_notes_route(
+        notes_cache, monkeypatch, inflight_registry=registry
+    )
 
     first_response = _call_generate_notes(tasks_route, task["view_token"])
-
-    with pytest.raises(HTTPException) as exc_info:
-        _call_generate_notes(tasks_route, task["view_token"])
+    # Registry is now at capacity (1/1); coalescing must succeed without needing a new slot.
+    second_response = _call_generate_notes(tasks_route, task["view_token"])
 
     assert first_response.code == 202
-    assert exc_info.value.status_code == 409
-    assert (
-        exc_info.value.detail
-        == "详细笔记正在生成中，请等待当前任务完成"
-    )
+    assert second_response.code == 202
+    assert second_response.data == {
+        "task_id": first_response.data["task_id"],
+        "view_token": task["view_token"],
+        "coalesced": True,
+    }
     assert llm_queue.qsize() == 1
+    audit_calls = tasks_route.audit_logger.log_api_call.call_args_list
+    assert audit_calls[-1].kwargs["status_code"] == 202
+    assert audit_calls[-1].kwargs["task_id"] == first_response.data["task_id"]
 
 
 def test_generate_notes_rechecks_status_after_inflight_task_completes(
@@ -253,9 +290,13 @@ def test_generate_notes_rechecks_status_after_inflight_task_completes(
     monkeypatch,
 ):
     task = _seed_notes_source(notes_cache)
-    tasks_route, llm_queue = _configure_notes_route(notes_cache, monkeypatch)
+    registry = _InflightTaskRegistry({"transcription": 1, "llm": 1})
+    tasks_route, llm_queue = _configure_notes_route(
+        notes_cache, monkeypatch, inflight_registry=registry
+    )
     first_response = _call_generate_notes(tasks_route, task["view_token"])
     llm_queue.get_nowait()
+    registry.release("llm", first_response.data["task_id"])
 
     with notes_cache._get_cursor() as cursor:
         cursor.execute(
@@ -264,7 +305,7 @@ def test_generate_notes_rechecks_status_after_inflight_task_completes(
         )
         task_count_before = cursor.fetchone()[0]
 
-    original_find = tasks_route._find_inflight_notes_task
+    original_find = task_convergence.find_inflight_notes_task
     completion_injected = False
 
     def _complete_during_admission(cursor, view_token):
@@ -290,13 +331,12 @@ def test_generate_notes_rechecks_status_after_inflight_task_completes(
         return inflight_task_id
 
     monkeypatch.setattr(
-        tasks_route,
-        "_find_inflight_notes_task",
+        task_convergence,
+        "find_inflight_notes_task",
         _complete_during_admission,
     )
 
-    with pytest.raises(HTTPException) as exc_info:
-        _call_generate_notes(tasks_route, task["view_token"])
+    response = _call_generate_notes(tasks_route, task["view_token"])
 
     with notes_cache._get_cursor() as cursor:
         cursor.execute(
@@ -306,7 +346,70 @@ def test_generate_notes_rechecks_status_after_inflight_task_completes(
         task_count_after = cursor.fetchone()[0]
 
     assert completion_injected is True
-    assert exc_info.value.status_code == 400
-    assert exc_info.value.detail == "详细笔记已存在，无需重复生成"
+    assert response.code == 200
+    assert response.data == {
+        "view_token": task["view_token"],
+        "status": "already_exists",
+    }
     assert task_count_after == task_count_before
     assert llm_queue.empty()
+    # Pre-registered slot must have been released after admission convergence.
+    assert registry.try_register("llm", "probe-after-already-exists") is True
+    audit_calls = tasks_route.audit_logger.log_api_call.call_args_list
+    assert audit_calls[-1].kwargs["status_code"] == 200
+
+
+def test_generate_notes_coalesces_inflight_task_created_during_admission(
+    notes_cache,
+    monkeypatch,
+):
+    task = _seed_notes_source(notes_cache)
+    registry = _InflightTaskRegistry({"transcription": 1, "llm": 1})
+    tasks_route, llm_queue = _configure_notes_route(
+        notes_cache, monkeypatch, inflight_registry=registry
+    )
+    racing_task_id = "task-notes-racing-winner"
+    call_index = 0
+
+    def _simulate_concurrent_enqueue(cursor, view_token):
+        nonlocal call_index
+        call_index += 1
+        if call_index == 1:
+            return None
+        return racing_task_id
+
+    monkeypatch.setattr(
+        task_convergence,
+        "find_inflight_notes_task",
+        _simulate_concurrent_enqueue,
+    )
+
+    with notes_cache._get_cursor() as cursor:
+        cursor.execute(
+            "SELECT COUNT(*) FROM task_status WHERE view_token = ?",
+            (task["view_token"],),
+        )
+        task_count_before = cursor.fetchone()[0]
+
+    response = _call_generate_notes(tasks_route, task["view_token"])
+
+    with notes_cache._get_cursor() as cursor:
+        cursor.execute(
+            "SELECT COUNT(*) FROM task_status WHERE view_token = ?",
+            (task["view_token"],),
+        )
+        task_count_after = cursor.fetchone()[0]
+
+    assert call_index == 2
+    assert response.code == 202
+    assert response.data == {
+        "task_id": racing_task_id,
+        "view_token": task["view_token"],
+        "coalesced": True,
+    }
+    assert task_count_after == task_count_before
+    assert llm_queue.empty()
+    assert registry.try_register("llm", "probe-after-coalesce") is True
+    audit_calls = tasks_route.audit_logger.log_api_call.call_args_list
+    assert audit_calls[-1].kwargs["status_code"] == 202
+    assert audit_calls[-1].kwargs["task_id"] == racing_task_id

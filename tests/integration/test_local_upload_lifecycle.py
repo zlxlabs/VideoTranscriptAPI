@@ -368,9 +368,9 @@ def test_upload_reprocess_routes_use_owner_gate_and_never_persist_legacy_token(
         _make_upload(
             cache,
             title=f"Owner title {index}",
-            include_summary=index != 1,
+            include_summary=index not in (1, 4),
         )
-        for index in range(4)
+        for index in range(5)
     ]
     child_ids = []
 
@@ -389,14 +389,46 @@ def test_upload_reprocess_routes_use_owner_gate_and_never_persist_legacy_token(
         assert child["submitted_by"] == "alice"
         assert llm_queue.get_nowait()["task_id"] == child_id
 
+    repeated_resummarize = client.post(
+        "/api/resummarize", json={"view_token": uploads[1]["view_token"]}
+    )
+    assert repeated_resummarize.status_code == 200, repeated_resummarize.text
+    assert repeated_resummarize.json()["code"] == 202
+    assert repeated_resummarize.json()["data"] == {
+        "task_id": child_ids[1],
+        "view_token": uploads[1]["view_token"],
+        "coalesced": True,
+    }
+    assert llm_queue.empty()
+
+    distinct_resummarize = client.post(
+        "/api/resummarize", json={"view_token": uploads[4]["view_token"]}
+    )
+    assert distinct_resummarize.status_code == 200, distinct_resummarize.text
+    distinct_resum_payload = distinct_resummarize.json()
+    assert distinct_resum_payload["code"] == 202
+    assert distinct_resum_payload["data"].get("coalesced") is not True
+    distinct_resum_child = cache.get_task_by_id(distinct_resum_payload["data"]["task_id"])
+    assert distinct_resum_child["media_id"] == uploads[4]["media_id"]
+    assert llm_queue.get_nowait()["task_id"] == distinct_resum_child["task_id"]
+
     repeated_notes = client.post(
         "/api/generate_notes", json={"view_token": uploads[2]["view_token"]}
     )
-    assert repeated_notes.status_code == 409
+    assert repeated_notes.status_code == 200, repeated_notes.text
+    assert repeated_notes.json()["code"] == 202
+    assert repeated_notes.json()["data"] == {
+        "task_id": child_ids[2],
+        "view_token": uploads[2]["view_token"],
+        "coalesced": True,
+    }
+    assert llm_queue.empty()
+
     distinct_notes = client.post(
         "/api/generate_notes", json={"view_token": uploads[3]["view_token"]}
     )
     assert distinct_notes.status_code == 200, distinct_notes.text
+    assert distinct_notes.json()["data"].get("coalesced") is not True
     distinct_child = cache.get_task_by_id(distinct_notes.json()["data"]["task_id"])
     assert distinct_child["media_id"] == uploads[3]["media_id"]
     assert llm_queue.get_nowait()["task_id"] == distinct_child["task_id"]

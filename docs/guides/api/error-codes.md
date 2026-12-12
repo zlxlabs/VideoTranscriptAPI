@@ -32,8 +32,6 @@ HTTP 状态来自生产代码中的 `ApiError(status, error_code)` 调用。`dyn
 | `metadata_ownership_denied` | 403 | 无权编辑该分享页的标题或作者 | You are not authorized to edit this page's title or author |
 | `metadata_permission_denied` | 403 | 无编辑分享页元数据权限 | You do not have permission to edit share page metadata |
 | `metadata_shared_denied` | 403 | 该媒体存在其他账号提交的任务，禁止修改 | This media has tasks submitted by other accounts and cannot be edited |
-| `notes_already_exists` | 400 | 详细笔记已存在，无需重复生成 | Detailed notes already exist |
-| `notes_already_in_progress` | 409 | 详细笔记正在生成中，请等待当前任务完成 | Detailed notes are already being generated |
 | `notes_chapters_required` | 409 | 详细笔记依赖已生成的章节层，请先生成章节后再重试 | Generate chapters before requesting detailed notes |
 | `notes_creation_failed` | 500 | 创建详细笔记任务失败: {error} | Failed to create the detailed notes task: {error} |
 | `notes_ownership_denied` | 403 | 无权对该任务生成详细笔记 | You are not authorized to generate detailed notes for this task |
@@ -55,7 +53,6 @@ HTTP 状态来自生产代码中的 `ApiError(status, error_code)` 调用。`dyn
 | `service_busy` | 503 | service busy or lock unavailable, retry shortly | Service busy or lock unavailable, retry shortly |
 | `service_unavailable` | 503 | 服务暂时不可用，请稍后重试 | The service is temporarily unavailable. Please try again later. |
 | `short_url_resolve_failed` | 422 | 短链地址无法解析为已知平台的视频地址: {error} | The short link could not be resolved to a known platform video URL: {error} |
-| `summary_already_exists` | 400 | 总结已存在，无需重新生成 | A summary already exists |
 | `summary_fetch_failed` | 500 | 获取摘要失败: {error} | Failed to retrieve the summary: {error} |
 | `summary_ratio_failed` | 500 | 获取总结比例统计失败: {error} | Failed to retrieve summary ratio statistics: {error} |
 | `summary_ratio_permission_denied` | 403 | 无权访问全局总结比例统计 | You do not have permission to view global summary ratio statistics |

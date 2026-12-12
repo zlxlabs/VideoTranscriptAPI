@@ -16,7 +16,10 @@ Tests cover:
   llm_calibrated, transcription_data=None, cached_speaker_count handoff,
   no calibrate_only)
 - llm_calibrated missing -> transcript falls back to the raw transcript
-- summary already generated -> 400
+- summary already generated -> 200 already_exists without occupying inflight slot
+- in-flight resummarize -> 202 coalesced=True without enqueuing duplicate
+- BEGIN IMMEDIATE race checks release pre-registered inflight slot
+- language mismatch allows regeneration while matching language converges
 - LLM queue full -> 503 and the inserted task row is CAS'd to failed
 - inflight registry full -> 503 without inserting the task row
 """
@@ -93,7 +96,7 @@ class TestResummarizeRoute:
         return task_info["view_token"]
 
     def _build_client(self, cache_manager, monkeypatch, *, llm_queue=None,
-                      inflight_registry=None, permission=True):
+                      inflight_registry=None, permission=True, audit_logger=None):
         from video_transcript_api.api.services.transcription import verify_token
         from video_transcript_api.api.routes import tasks as tasks_route
         import video_transcript_api.api.context as context_module
@@ -110,7 +113,7 @@ class TestResummarizeRoute:
         fake_user_manager.check_permission.return_value = permission
         monkeypatch.setattr(tasks_route, "user_manager", fake_user_manager)
         monkeypatch.setattr(tasks_route, "cache_manager", cache_manager)
-        monkeypatch.setattr(tasks_route, "audit_logger", MagicMock())
+        monkeypatch.setattr(tasks_route, "audit_logger", audit_logger or MagicMock())
 
         app = FastAPI()
         app.include_router(tasks_route.router)
@@ -199,11 +202,11 @@ class TestResummarizeRoute:
         finally:
             cache_manager.close()
 
-    def test_summary_already_generated_returns_400(self, tmp_path, monkeypatch):
+    def test_summary_already_generated_returns_already_exists(self, tmp_path, monkeypatch):
         """A task whose llm_summary.txt already exists (non-empty) and whose
-        llm_status.summary_status is 'generated' must be rejected -- the
-        endpoint exists to repair failed/missing summaries, not to re-burn
-        LLM quota on an accidental double click."""
+        llm_status.summary_status is 'generated' converges idempotently to
+        code=200 already_exists without enqueuing work or consuming a slot."""
+        from video_transcript_api.api.context import _InflightTaskRegistry
         from video_transcript_api.cache.cache_manager import CacheManager
         from video_transcript_api.utils.llm_status import SummaryStatus
 
@@ -223,14 +226,276 @@ class TestResummarizeRoute:
                 summary_status=SummaryStatus.GENERATED,
                 expected_files_loc=generation,
             )
-            client, llm_queue = self._build_client(cache_manager, monkeypatch)
+            full_registry = _InflightTaskRegistry({"transcription": 1, "llm": 1})
+            assert full_registry.try_register("llm", "occupied-slot") is True
+            audit_logger = MagicMock()
+            client, llm_queue = self._build_client(
+                cache_manager,
+                monkeypatch,
+                inflight_registry=full_registry,
+                audit_logger=audit_logger,
+            )
+
+            with cache_manager._get_cursor() as cursor:
+                cursor.execute(
+                    "SELECT COUNT(*) FROM task_status WHERE view_token = ?",
+                    (view_token,),
+                )
+                task_count_before = cursor.fetchone()[0]
 
             resp = client.post("/api/resummarize", json={"view_token": view_token})
 
-            assert resp.status_code == 400
-            assert "总结已存在" in resp.json()["detail"]
-            assert llm_queue.empty(), "rejected request must not enqueue any llm_task"
+            with cache_manager._get_cursor() as cursor:
+                cursor.execute(
+                    "SELECT COUNT(*) FROM task_status WHERE view_token = ?",
+                    (view_token,),
+                )
+                task_count_after = cursor.fetchone()[0]
+
+            assert resp.status_code == 200
+            body = resp.json()
+            assert body["code"] == 200
+            assert body["data"] == {
+                "view_token": view_token,
+                "status": "already_exists",
+            }
+            assert task_count_after == task_count_before
+            assert llm_queue.empty(), "already_exists response must not enqueue any llm_task"
+            assert audit_logger.log_api_call.call_args_list[-1].kwargs["status_code"] == 200
         finally:
+            cache_manager.close()
+
+    def test_inflight_resummarize_coalesces_without_enqueuing_duplicate(
+        self, tmp_path, monkeypatch,
+    ):
+        """A second POST /api/resummarize while a summary-only task is already
+        in-flight must attach and return code=202 coalesced=True without
+        creating another task or occupying an inflight registry slot."""
+        from video_transcript_api.api.context import _InflightTaskRegistry
+        from video_transcript_api.cache.cache_manager import CacheManager
+
+        cache_manager = CacheManager(str(tmp_path / "cache"))
+        try:
+            view_token = self._seed_original_task(cache_manager, with_calibrated=True)
+            registry = _InflightTaskRegistry({"transcription": 1, "llm": 1})
+            audit_logger = MagicMock()
+            client, llm_queue = self._build_client(
+                cache_manager,
+                monkeypatch,
+                inflight_registry=registry,
+                audit_logger=audit_logger,
+            )
+
+            first = client.post("/api/resummarize", json={"view_token": view_token})
+            assert first.status_code == 200
+            first_task_id = first.json()["data"]["task_id"]
+
+            # Registry is at capacity (1/1); coalescing still succeeds on fast path.
+            second = client.post("/api/resummarize", json={"view_token": view_token})
+
+            assert second.status_code == 200
+            body = second.json()
+            assert body["code"] == 202
+            assert body["data"] == {
+                "task_id": first_task_id,
+                "view_token": view_token,
+                "coalesced": True,
+            }
+            assert llm_queue.qsize() == 1
+            last_audit = audit_logger.log_api_call.call_args_list[-1].kwargs
+            assert last_audit["status_code"] == 202
+            assert last_audit["task_id"] == first_task_id
+        finally:
+            cache_manager.close()
+
+    def test_resummarize_rechecks_status_during_admission_and_releases_slot(
+        self, tmp_path, monkeypatch,
+    ):
+        """When summary finishes between the fast-path check and BEGIN IMMEDIATE,
+        resummarize converges to code=200 already_exists and releases its
+        pre-registered inflight slot."""
+        from video_transcript_api.api.context import _InflightTaskRegistry
+        from video_transcript_api.api.routes import task_convergence
+        from video_transcript_api.cache.cache_manager import CacheManager
+        from video_transcript_api.utils.llm_status import SummaryStatus
+
+        cache_manager = CacheManager(str(tmp_path / "cache"))
+        try:
+            view_token = self._seed_original_task(cache_manager, with_calibrated=True)
+            generation = cache_manager.get_cache("youtube", "abc123", exact_variant=True)["files_loc"]
+            registry = _InflightTaskRegistry({"transcription": 1, "llm": 1})
+            audit_logger = MagicMock()
+            client, llm_queue = self._build_client(
+                cache_manager,
+                monkeypatch,
+                inflight_registry=registry,
+                audit_logger=audit_logger,
+            )
+
+            with cache_manager._get_cursor() as cursor:
+                cursor.execute(
+                    "SELECT COUNT(*) FROM task_status WHERE view_token = ?",
+                    (view_token,),
+                )
+                task_count_before = cursor.fetchone()[0]
+
+            call_index = 0
+
+            def _complete_before_tx(cursor, token):
+                nonlocal call_index
+                call_index += 1
+                if call_index == 2:
+                    cache_manager.save_llm_result(
+                        platform="youtube",
+                        media_id="abc123",
+                        use_speaker_recognition=False,
+                        expected_files_loc=generation,
+                        llm_type="summary",
+                        content="freshly generated summary",
+                    )
+                    cache_manager.save_llm_status(
+                        platform="youtube",
+                        media_id="abc123",
+                        use_speaker_recognition=False,
+                        expected_files_loc=generation,
+                        summary_status=SummaryStatus.GENERATED,
+                    )
+                return None
+
+            monkeypatch.setattr(
+                task_convergence, "find_inflight_summary_task", _complete_before_tx
+            )
+
+            resp = client.post("/api/resummarize", json={"view_token": view_token})
+
+            with cache_manager._get_cursor() as cursor:
+                cursor.execute(
+                    "SELECT COUNT(*) FROM task_status WHERE view_token = ?",
+                    (view_token,),
+                )
+                task_count_after = cursor.fetchone()[0]
+
+            assert call_index == 2
+            assert resp.status_code == 200
+            assert resp.json()["code"] == 200
+            assert resp.json()["data"] == {
+                "view_token": view_token,
+                "status": "already_exists",
+            }
+            assert task_count_after == task_count_before
+            assert llm_queue.empty()
+            assert registry.try_register("llm", "probe-after-resum-ready") is True
+            assert audit_logger.log_api_call.call_args_list[-1].kwargs["status_code"] == 200
+        finally:
+            cache_manager.close()
+
+    def test_resummarize_coalesces_inflight_task_created_during_admission(
+        self, tmp_path, monkeypatch,
+    ):
+        """When another resummarize wins BEGIN IMMEDIATE first, the second
+        caller attaches with code=202 coalesced=True and releases its slot."""
+        from video_transcript_api.api.context import _InflightTaskRegistry
+        from video_transcript_api.api.routes import task_convergence
+        from video_transcript_api.cache.cache_manager import CacheManager
+
+        cache_manager = CacheManager(str(tmp_path / "cache"))
+        try:
+            view_token = self._seed_original_task(cache_manager, with_calibrated=True)
+            registry = _InflightTaskRegistry({"transcription": 1, "llm": 1})
+            audit_logger = MagicMock()
+            client, llm_queue = self._build_client(
+                cache_manager,
+                monkeypatch,
+                inflight_registry=registry,
+                audit_logger=audit_logger,
+            )
+            racing_task_id = "task-resum-racing-winner"
+            call_index = 0
+
+            def _simulate_racing_summary(cursor, token):
+                nonlocal call_index
+                call_index += 1
+                return None if call_index == 1 else racing_task_id
+
+            monkeypatch.setattr(
+                task_convergence, "find_inflight_summary_task", _simulate_racing_summary
+            )
+
+            resp = client.post("/api/resummarize", json={"view_token": view_token})
+
+            assert call_index == 2
+            assert resp.status_code == 200
+            assert resp.json()["code"] == 202
+            assert resp.json()["data"] == {
+                "task_id": racing_task_id,
+                "view_token": view_token,
+                "coalesced": True,
+            }
+            assert llm_queue.empty()
+            assert registry.try_register("llm", "probe-after-resum-coalesce") is True
+            last_audit = audit_logger.log_api_call.call_args_list[-1].kwargs
+            assert last_audit["status_code"] == 202
+            assert last_audit["task_id"] == racing_task_id
+        finally:
+            cache_manager.close()
+
+    def test_resummarize_allows_language_mismatch_and_converges_when_matching(
+        self, tmp_path, monkeypatch,
+    ):
+        """An existing zh-CN summary must still be regenerable when server
+        language is switched to en, and converge to already_exists when matching."""
+        from video_transcript_api.cache.cache_manager import CacheManager
+        from video_transcript_api.utils.llm_status import SummaryStatus
+        from video_transcript_api.utils.logging.logger import load_config
+
+        config = load_config()
+        had_key = "language" in config
+        original_language = config.get("language")
+        cache_manager = CacheManager(str(tmp_path / "cache"))
+        try:
+            view_token = self._seed_original_task(cache_manager, with_calibrated=True)
+            generation = cache_manager.get_cache("youtube", "abc123", exact_variant=True)["files_loc"]
+            cache_manager.save_llm_result(
+                platform="youtube", media_id="abc123",
+                use_speaker_recognition=False,
+                expected_files_loc=generation,
+                llm_type="summary", content="existing zh summary",
+            )
+            cache_manager.save_llm_status(
+                platform="youtube", media_id="abc123",
+                use_speaker_recognition=False,
+                expected_files_loc=generation,
+                summary_status=SummaryStatus.GENERATED,
+                artifact_provenance={
+                    "schema_version": "artifact-provenance-v1",
+                    "layers": {"summary": {"language": "zh-CN"}},
+                },
+            )
+            client, llm_queue = self._build_client(cache_manager, monkeypatch)
+
+            config["language"] = "en"
+            mismatch_resp = client.post("/api/resummarize", json={"view_token": view_token})
+            assert mismatch_resp.status_code == 200
+            mismatch_body = mismatch_resp.json()
+            assert mismatch_body["code"] == 202
+            assert mismatch_body["data"].get("coalesced") is not True
+            assert llm_queue.qsize() == 1
+            llm_queue.get_nowait()
+
+            config["language"] = "zh-CN"
+            matched_resp = client.post("/api/resummarize", json={"view_token": view_token})
+            assert matched_resp.status_code == 200
+            assert matched_resp.json()["code"] == 200
+            assert matched_resp.json()["data"] == {
+                "view_token": view_token,
+                "status": "already_exists",
+            }
+            assert llm_queue.empty()
+        finally:
+            if had_key:
+                config["language"] = original_language
+            else:
+                config.pop("language", None)
             cache_manager.close()
 
     def test_summary_failed_is_allowed(self, tmp_path, monkeypatch):
