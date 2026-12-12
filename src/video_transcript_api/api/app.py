@@ -364,13 +364,17 @@ async def _periodic_maintenance(config: dict) -> None:
                 if deleted:
                     logger.info(f"定期清理：删除 {deleted} 条超过 {cache_days} 天的缓存记录")
             if snapshot_repair_failed:
-                # cleanup_task_status deletes the live terminal row after the
-                # audit snapshot is the remaining history. A failed repair can
-                # leave that snapshot missing, so this pass must not delete it.
+                # 快照存在性不由这一步保证：cleanup_task_status 在删除临界区
+                # 里先 archive_task_snapshot() 再 DELETE task_status（见该方法
+                # 的 "archive -> expire -> delete" 说明），删行必然伴随快照
+                # 落地，与 repair_task_snapshots 是否运行、每轮补了几批无关。
+                # 这里跳过只是不在一轮里叠加第二个 cache.db 写步骤，留待下个
+                # 周期重试。
                 logger.warning(
                     "snapshot-repair-failed-skip-status-cleanup: "
                     "repair_task_snapshots failed; skipping cleanup_task_status "
-                    "so an unarchived terminal row is not deleted"
+                    "for this sweep so a failed repair pass is not stacked with "
+                    "an additional cache.db deletion pass"
                 )
             elif task_status_days > 0:
                 # 公开正文分享链路依赖 task_status；audit history 已改由

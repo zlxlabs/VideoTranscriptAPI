@@ -432,6 +432,16 @@ class _CleanupMixin:
         比较，避免依赖 sqlite3 模块的隐式 datetime adapter（该 adapter 从
         Python 3.12 起已弃用），做法与 AuditLogger.cleanup_old_logs 一致。
 
+        删除与快照的先后是一条不变式，不依赖 repair_task_snapshots 的批次
+        进度：每行的归档、capability 作废、删行都在同一个
+        `_terminal_archive_lock` + `BEGIN IMMEDIATE` 临界区里依次完成，
+        `archive_task_snapshot()` 抛错就让 cache.db 回滚、行原样保留。因此
+        "这一行被删掉"必然蕴含"audit.db 里已经有该任务的快照"，无论修复步骤
+        是否运行过、每轮只补了几批（每轮 500 行上限）。快照存在 audit.db、
+        删行发生在 cache.db，跨库无法在一条 DELETE 里表达"快照已存在"谓词；
+        先查 audit.db 再决定删不删反而把退休正确性重新绑回修复批次的推进。
+        没有 audit_logger 时这里直接抛 RuntimeError，不静默删行。
+
         Args:
             retention_days: 保留天数，早于 (当前 UTC 时间 - retention_days) 的
                 终态记录会被删除
