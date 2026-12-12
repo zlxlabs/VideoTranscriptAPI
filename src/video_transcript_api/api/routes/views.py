@@ -220,16 +220,38 @@ def resolve_export_file_path(cache_dir: str, export_type: str) -> Optional[Path]
     return None
 
 
+def _read_plain_structured_enabled(
+    app_config: Optional[Dict[str, Any]] = None,
+) -> bool:
+    """Read llm.structured_calibration_for_plain (default True; False on error)."""
+    try:
+        cfg = get_config() if app_config is None else app_config
+        llm_cfg = (cfg or {}).get("llm") or {}
+        return bool(llm_cfg.get("structured_calibration_for_plain", True))
+    except Exception as exc:
+        logger.warning(f"Failed to read llm.structured_calibration_for_plain: {exc}")
+        return False
+
+
 def _read_export_content(
-    view_data: Dict[str, Any], file_path: Path, export_type: str
+    view_data: Dict[str, Any], file_path: Optional[Path], export_type: str
 ) -> Optional[str]:
-    """Read an artifact, using the resolver-selected body for calibrated exports."""
-    content = file_path.read_text(encoding="utf-8") if file_path.exists() else None
-    if export_type == "calibrated" and not (content and content.strip()):
+    """Read export content; calibrated exports always use resolver's selected body."""
+    if export_type == "calibrated":
+        if "transcript_source" in view_data:
+            if view_data["transcript_source"] is None:
+                return None
+            selected = view_data.get("transcript")
+            return selected if isinstance(selected, str) and selected.strip() else None
         selected = view_data.get("transcript")
         if isinstance(selected, str) and selected.strip():
             return selected
-    return content
+    if not file_path:
+        return None
+    path = Path(file_path)
+    if not path.is_file():
+        return None
+    return path.read_text(encoding="utf-8")
 
 
 def is_notes_export_generated(
@@ -791,9 +813,14 @@ async def export_content(view_token: str, export_type: str, request: Request):
         FileResponse: 文件响应
     """
     try:
+        plain_structured_enabled = _read_plain_structured_enabled()
         # 获取查看页面数据（同步 SQLite + 文件读取，线程池执行避免阻塞事件循环）
         view_data = await asyncio.to_thread(
-            ViewTokenResolver(cache_manager).get_view_data_by_token, view_token
+            ViewTokenResolver(
+                cache_manager,
+                plain_structured_enabled=plain_structured_enabled,
+            ).get_view_data_by_token,
+            view_token,
         )
         if not view_data:
             return Response(
@@ -1183,11 +1210,7 @@ def _prepare_success_view(view_data: Dict[str, Any]) -> Dict[str, Any]:
         view_data["deep_read_prompt_presets"] = get_deep_read_prompt_presets(
             app_config, warning_logger=logger
         )
-        _llm_cfg = app_config.get("llm") or {}
-        # 缺键默认 True（与 LLMConfig 一致，T9 验收后翻正）；读取异常兜底 False
-        plain_structured_enabled = bool(
-            _llm_cfg.get("structured_calibration_for_plain", True)
-        )
+        plain_structured_enabled = _read_plain_structured_enabled(app_config)
     except Exception as exc:
         logger.warning(f"Failed to read llm.structured_calibration_for_plain: {exc}")
         view_data["deep_read_prompt_presets"] = get_deep_read_prompt_presets(
@@ -1315,8 +1338,12 @@ def _prepare_success_view(view_data: Dict[str, Any]) -> Dict[str, Any]:
                     # Jump targets require structured dialog anchors on the page
                     # (id="dlg-{i}"). Timeline-only sources may fingerprint-match
                     # but still have no anchors — do not offer dead #dlg jumps.
-                    has_dlg_anchors = _page_has_dialog_anchors(
-                        cache_dir_path, plain_structured_enabled
+                    has_dlg_anchors = (
+                        view_data.get("transcript_source") == "structured"
+                        if "transcript_source" in view_data
+                        else _page_has_dialog_anchors(
+                            cache_dir_path, plain_structured_enabled
+                        )
                     )
                     fingerprint_ok = fingerprint_match and has_dlg_anchors
                     if fingerprint_match and not has_dlg_anchors:
@@ -1398,13 +1425,27 @@ def _prepare_success_view(view_data: Dict[str, Any]) -> Dict[str, Any]:
                     "chapters_status=generated but llm_chapters.json missing; skip block"
                 )
 
-    # 页面正文与导出共用 resolver 已选择的文本；结构化产物仍走富渲染。
-    view_data["calibrated_html"] = render_calibrated_content_smart(
-        cache_dir,
-        plain_structured_enabled,
-        chapters=chapters_for_view,
-        fallback_text=view_data.get("transcript"),
-    )
+    # 页面正文由 resolver 选出的来源和内容确定驱动，不重跑目录策略。
+    if "transcript_source" in view_data:
+        selected_source = view_data["transcript_source"]
+        view_data["calibrated_html"] = (
+            render_calibrated_content_smart(
+                cache_dir,
+                plain_structured_enabled,
+                chapters=chapters_for_view,
+                transcript_source=selected_source,
+                transcript_text=view_data.get("transcript"),
+                structured_data=view_data.get("transcript_structured"),
+            )
+            if selected_source is not None
+            else None
+        )
+    else:
+        view_data["calibrated_html"] = render_calibrated_content_smart(
+            cache_dir,
+            plain_structured_enabled,
+            chapters=chapters_for_view,
+        )
     return stats
 
 
@@ -1462,9 +1503,14 @@ async def _render_view_transcript(
     ui_language: str,
 ):
     try:
+        plain_structured_enabled = _read_plain_structured_enabled()
         # 同步 SQLite + 文件读取，线程池执行避免阻塞事件循环
         view_data = await asyncio.to_thread(
-            ViewTokenResolver(cache_manager).get_view_data_by_token, view_token
+            ViewTokenResolver(
+                cache_manager,
+                plain_structured_enabled=plain_structured_enabled,
+            ).get_view_data_by_token,
+            view_token,
         )
         if not view_data:
             if raw:

@@ -502,7 +502,7 @@
     {% set notes_length = stats.get('notes_length', 0) if stats else 0 %}
     {% set summary_percentage = (summary_length / original_length * 100)|round(1) if original_length > 0 and summary_length > 0 else 0 %}
     {% set has_readable_notes = notes_html is defined and notes_html %}
-    {% set has_calibrated_content = transcript_source is not defined or transcript_source != 'original' %}
+    {% set has_calibrated_content = transcript_source is not defined or transcript_source in ('calibrated', 'structured') %}
     {% set show_summary_stats = original_length > 0 and summary_length > 0 and summary_length != calibrated_length and summary_state != 'skipped_short' %}
     {% if original_length > 0 %}
     <div class="stats-line">
@@ -730,9 +730,9 @@
     {% if calibrated_html %}
     <div class="section" id="calibrated-section" data-section="calibrated">
         <div class="section-header">
-            <h2>{{ t('web.transcript.section_calibrated') }}</h2>
+            <h2>{% if has_calibrated_content %}{{ t('web.transcript.section_calibrated') }}{% else %}{{ t('web.export.content_transcript') }}{% endif %}</h2>
             <div class="section-header-actions">
-                <button class="recalibrate-btn copy-content-btn" type="button" data-copy-target="calibrated-content-block" title="{{ t('web.transcript.copy_calibrated_title') }}">{{ t('web.transcript.copy_content') }}</button>
+                <button class="recalibrate-btn copy-content-btn" type="button" data-copy-target="calibrated-content-block" title="{% if has_calibrated_content %}{{ t('web.transcript.copy_calibrated_title') }}{% else %}{{ t('web.transcript.copy_content') }}{% endif %}">{{ t('web.transcript.copy_content') }}</button>
                 {% if view_token and has_calibrated_content %}
                 <span id="recalibrateArea">
                     <button class="recalibrate-btn" id="recalibrateBtn" type="button" data-protected-action="recalibrate">{{ t('web.transcript.recalibrate') }}</button>

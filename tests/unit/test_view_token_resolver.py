@@ -670,6 +670,98 @@ class TestViewTokenResolver:
         assert view_data["transcript_source"] == "structured"
         assert "raw original" not in view_data["transcript"]
 
+    def test_plain_structured_artifact_respects_config_boundary(
+        self, cm, resolver, monkeypatch
+    ):
+        failed_only_structured = _make_failed_task(
+            cm, "vid-plain-structured-only", "interrupted after plain structured"
+        )
+        plain_structured_payload = {
+            "mode": "plain_structured",
+            "dialogs": [{"text": "Plain structured paragraph"}],
+        }
+
+        def fake_only_plain_structured(**kwargs):
+            return {
+                "title": "Plain Video",
+                "author": "",
+                "description": "",
+                "file_path": str(cm.cache_dir),
+                "platform": "youtube",
+                "use_speaker_recognition": False,
+                "transcript_data": "",
+                "llm_processed": plain_structured_payload,
+            }
+
+        monkeypatch.setattr(cm, "get_cache", fake_only_plain_structured)
+        monkeypatch.setattr(
+            "src.video_transcript_api.api.services.view_token_resolver.get_config",
+            lambda: {"llm": {"structured_calibration_for_plain": False}},
+        )
+        gated_off = resolver.get_view_data_by_token(
+            failed_only_structured["view_token"]
+        )
+        assert gated_off["status"] == "failed"
+        assert "transcript" not in gated_off
+
+        monkeypatch.setattr(
+            "src.video_transcript_api.api.services.view_token_resolver.get_config",
+            lambda: {"llm": {"structured_calibration_for_plain": True}},
+        )
+        gated_on = resolver.get_view_data_by_token(
+            failed_only_structured["view_token"]
+        )
+        assert gated_on["status"] == "interrupted"
+        assert gated_on["transcript_source"] == "structured"
+        assert gated_on["transcript"] == "Plain structured paragraph"
+        assert gated_on["transcript_structured"] == plain_structured_payload
+
+        def fake_plain_with_original(**kwargs):
+            return {
+                "title": "Plain Video",
+                "author": "",
+                "description": "",
+                "file_path": str(cm.cache_dir),
+                "platform": "youtube",
+                "use_speaker_recognition": False,
+                "transcript_data": "Raw original transcript",
+                "llm_processed": plain_structured_payload,
+            }
+
+        monkeypatch.setattr(cm, "get_cache", fake_plain_with_original)
+        monkeypatch.setattr(
+            "src.video_transcript_api.api.services.view_token_resolver.get_config",
+            lambda: {"llm": {"structured_calibration_for_plain": False}},
+        )
+        fallback_original = resolver.get_view_data_by_token(
+            failed_only_structured["view_token"]
+        )
+        assert fallback_original["status"] == "interrupted"
+        assert fallback_original["transcript_source"] == "original"
+        assert fallback_original["transcript"] == "Raw original transcript"
+        assert fallback_original["transcript_structured"] is None
+
+        def fake_funasr_structured(**kwargs):
+            return {
+                "title": "FunASR Video",
+                "author": "",
+                "description": "",
+                "file_path": str(cm.cache_dir),
+                "platform": "youtube",
+                "use_speaker_recognition": True,
+                "transcript_data": {"segments": [{"text": "Raw funasr"}]},
+                "llm_processed": {
+                    "dialogs": [{"speaker": "Alice", "text": "FunASR dialog"}]
+                },
+            }
+
+        monkeypatch.setattr(cm, "get_cache", fake_funasr_structured)
+        funasr_still_structured = resolver.get_view_data_by_token(
+            failed_only_structured["view_token"]
+        )
+        assert funasr_still_structured["transcript_source"] == "structured"
+        assert funasr_still_structured["transcript"] == "Alice: FunASR dialog"
+
     @pytest.mark.parametrize(
         "transcript_data",
         [
