@@ -236,16 +236,18 @@ def _read_plain_structured_enabled(
 def _read_export_content(
     view_data: Dict[str, Any], file_path: Optional[Path], export_type: str
 ) -> Optional[str]:
-    """Read export content; calibrated exports always use resolver's selected body."""
-    if export_type == "calibrated":
-        if "transcript_source" in view_data:
-            if view_data["transcript_source"] is None:
-                return None
-            selected = view_data.get("transcript")
-            return selected if isinstance(selected, str) and selected.strip() else None
+    """Read export content; calibrated exports serve only the resolver's calibrated body.
+
+    A bare original transcript must never answer the calibrated export: when the
+    resolver selected the original source this returns None so all three export
+    entry points keep their existing missing-artifact response, and the original
+    transcript stays reachable through the "transcript" export type.
+    """
+    if export_type == "calibrated" and "transcript_source" in view_data:
+        if view_data["transcript_source"] not in ("calibrated", "structured"):
+            return None
         selected = view_data.get("transcript")
-        if isinstance(selected, str) and selected.strip():
-            return selected
+        return selected if isinstance(selected, str) and selected.strip() else None
     if not file_path:
         return None
     path = Path(file_path)

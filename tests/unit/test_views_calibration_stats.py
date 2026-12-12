@@ -250,6 +250,8 @@ def test_interrupted_view_displays_original_without_calibration(
     raw = _get_view(view_data, "?raw=calibrated")
     html = _get_view(view_data, "?page=calibrated")
     export = _get_route(view_data, "/export/view_test_token/calibrated")
+    raw_transcript = _get_view(view_data, "?raw=transcript")
+    export_transcript = _get_route(view_data, "/export/view_test_token/transcript")
 
     assert response.status_code == 200
     assert "Original interrupted transcript" in response.text
@@ -260,17 +262,96 @@ def test_interrupted_view_displays_original_without_calibration(
     assert 'title="复制校对文本正文"' not in response.text
     assert "?raw=calibrated" not in response.text
     assert "?page=calibrated" not in response.text
+    assert "?raw=transcript" in response.text
+    assert "?page=transcript" in response.text
     assert 'id="recalibrateBtn"' not in response.text
     assert en_response.status_code == 200
     assert "<h2>Original transcript</h2>" in en_response.text
     assert "✨ Proofread transcript" not in en_response.text
     assert 'title="Copy proofread transcript"' not in en_response.text
-    assert raw.status_code == 200
-    assert "Original interrupted transcript" in raw.text
-    assert html.status_code == 200
-    assert "Original interrupted transcript" in html.text
-    assert export.status_code == 200
-    assert "Original interrupted transcript" in export.text
+    # The calibrated entry point never answers with the bare original transcript.
+    assert raw.status_code == 404
+    assert "校对文本文件不存在" in raw.text
+    assert "Original interrupted transcript" not in raw.text
+    assert html.status_code == 404
+    assert "校对文本文件不存在" in html.text
+    assert "Original interrupted transcript" not in html.text
+    assert export.status_code == 404
+    assert "校对文本文件不存在" in export.text
+    assert "Original interrupted transcript" not in export.text
+    # The original transcript stays reachable through its own export entry point.
+    assert raw_transcript.status_code == 200
+    assert "Original interrupted transcript" in raw_transcript.text
+    assert export_transcript.status_code == 200
+    assert "Original interrupted transcript" in export_transcript.text
+
+
+@pytest.mark.parametrize("transcript_kind", ["capswriter", "funasr"])
+def test_interrupted_original_only_task_routes_exports_by_selected_source(
+    tmp_path, transcript_kind
+):
+    """Real resolver: an original-only interrupted task must not fill the calibrated export."""
+    original = "Original interrupted transcript body " * 20
+    use_speaker = transcript_kind == "funasr"
+    cm = CacheManager(cache_dir=str(tmp_path / "cache"))
+    app = FastAPI()
+    app.include_router(views_mod.router)
+    try:
+        transcript_data = (
+            {"segments": [{"text": original}]} if use_speaker else original
+        )
+        saved = cm.save_cache(
+            platform="youtube",
+            url="https://example.com/original-only",
+            media_id="original-only",
+            use_speaker_recognition=use_speaker,
+            transcript_data=transcript_data,
+            transcript_type=transcript_kind,
+            title="Original Only",
+            author="Author",
+        )
+        task = cm.create_task(
+            url="https://example.com/original-only",
+            platform="youtube",
+            media_id="original-only",
+            use_speaker_recognition=use_speaker,
+        )
+        cm.update_task_status(
+            task["task_id"],
+            "failed",
+            platform="youtube",
+            media_id="original-only",
+            error_message="orphan recovered after deploy restart",
+        )
+        assert saved["files_loc"]
+        token = task["view_token"]
+
+        with patch.object(views_mod, "cache_manager", cm), patch(
+            "video_transcript_api.api.routes.views.get_config",
+            return_value={"web": {}, "llm": {"structured_calibration_for_plain": True}},
+        ):
+            client = TestClient(app)
+            page = client.get(f"/view/{token}")
+            raw = client.get(f"/view/{token}?raw=calibrated")
+            html = client.get(f"/view/{token}?page=calibrated")
+            export = client.get(f"/export/{token}/calibrated")
+            raw_transcript = client.get(f"/view/{token}?raw=transcript")
+            export_transcript = client.get(f"/export/{token}/transcript")
+
+        assert page.status_code == 200
+        assert "Original interrupted transcript" in page.text
+        assert "No text available" not in page.text
+        assert "?raw=calibrated" not in page.text
+        assert "?raw=transcript" in page.text
+        for resp in (raw, html, export):
+            assert resp.status_code == 404
+            assert "校对文本文件不存在" in resp.text
+            assert "Original interrupted transcript" not in resp.text
+        for resp in (raw_transcript, export_transcript):
+            assert resp.status_code == 200
+            assert "Original interrupted transcript" in resp.text
+    finally:
+        cm.close()
 
 
 def test_view_and_three_exports_share_single_resolver_source(tmp_path):
