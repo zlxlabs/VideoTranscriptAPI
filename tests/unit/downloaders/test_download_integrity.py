@@ -332,3 +332,35 @@ def test_generic_zero_limit_accepts_any_body_size(tmp_path, monkeypatch):
 
     assert result == str(task_dir / "audio.mp3")
     assert (task_dir / "audio.mp3").read_bytes() == payload
+
+
+def test_existing_destination_survives_download_failures(tmp_path, monkeypatch):
+    downloader, task_dir = _make_generic(tmp_path)
+    destination = task_dir / "audio.mp3"
+    destination.write_bytes(b"original")
+    monkeypatch.setattr("time.sleep", lambda seconds: None)
+    monkeypatch.setattr(downloader, "_validate_media_file", lambda path: False)
+    monkeypatch.setattr(MANAGED_REQUEST_PATH, lambda *a, **k: _FakeResponse(b"bad"))
+    assert downloader.download_file("https://files.example/audio.mp3", "audio.mp3") is None
+    assert destination.read_bytes() == b"original"
+    monkeypatch.setattr(MANAGED_REQUEST_PATH, lambda *a, **k: _FakeResponse(b"bad", {"content-length": "4"}))
+    assert downloader.download_file("https://files.example/audio.mp3", "audio.mp3") is None
+    assert destination.read_bytes() == b"original"
+    downloader.max_download_bytes = 1
+    monkeypatch.setattr(MANAGED_REQUEST_PATH, lambda *a, **k: _FakeResponse(b"bad"))
+    assert downloader.download_file("https://files.example/audio.mp3", "audio.mp3") is None
+    assert destination.read_bytes() == b"original"
+    assert list(task_dir.iterdir()) == [destination]
+
+
+def test_generic_forwards_download_credentials(tmp_path, monkeypatch):
+    downloader, task_dir = _make_generic(tmp_path)
+    downloader.download_headers = {"Authorization": "Bearer test", "Cookie": "session=test"}
+    seen = {}
+    def fake_request(method, url, **kwargs):
+        seen.update(kwargs)
+        return _FakeResponse(b"media")
+    monkeypatch.setattr(MANAGED_REQUEST_PATH, fake_request)
+    monkeypatch.setattr(downloader, "_validate_media_file", lambda path: True)
+    assert downloader.download_file("https://files.example/audio.mp3", "audio.mp3") == str(task_dir / "audio.mp3")
+    assert seen["headers"] == downloader.download_headers

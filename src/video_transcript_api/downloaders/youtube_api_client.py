@@ -5,6 +5,7 @@ YouTube Download API Server 客户端
 支持创建下载任务、轮询等待、下载文件等功能。
 """
 
+import os
 import re
 import time
 import tempfile
@@ -585,6 +586,7 @@ class YouTubeApiClient:
                 source="youtube-api",
                 trusted_origin=self.base_url,
             )
+            os.replace(outcome.temporary_path, local_path)
             file_size = outcome.written
             logger.info(
                 f"[youtube-api] File downloaded: {local_path} ({file_size} bytes)"

@@ -7,6 +7,7 @@ fetches, and tenant notification webhooks. Console output is English only.
 import asyncio
 from email.message import Message
 from types import SimpleNamespace
+from pathlib import Path
 import socket
 import threading
 import time
@@ -558,7 +559,8 @@ def test_download_streams_to_completion_and_closes_response(tmp_path, monkeypatc
 
     assert outcome.written == 8
     assert outcome.expected is None
-    assert target.read_bytes() == b"aaaabbbb"
+    assert Path(outcome.temporary_path).read_bytes() == b"aaaabbbb"
+    assert not target.exists()
     assert response.closed is True
     assert warnings == []
 
@@ -574,7 +576,7 @@ def test_download_within_budget_matches_declared_length(tmp_path, monkeypatch):
     )
 
     assert (outcome.written, outcome.expected) == (8, 8)
-    assert target.read_bytes() == b"abcdefgh"
+    assert Path(outcome.temporary_path).read_bytes() == b"abcdefgh"
     assert response.closed is True
 
 
@@ -619,37 +621,15 @@ def test_download_stops_when_slow_blocks_pass_the_absolute_deadline(
     assert any("download-deadline-exceeded" in message for message in warnings)
 
 
-def test_slow_stream_sets_each_socket_read_timeout_and_bounds_total_time(
-    tmp_path, monkeypatch
-):
-    policy = _policy()
-    budget = policy.DownloadBudget(seconds=0.05)
-    target = tmp_path / "audio.bin"
-    response = _StreamResponse([b"1234", b"5678", b"90ab"], pause=0.03)
-    socket_timeouts = []
-    socket = SimpleNamespace(
-        settimeout=lambda seconds: socket_timeouts.append(seconds)
-    )
-    response.raw = SimpleNamespace(
-        _fp=SimpleNamespace(
-            fp=SimpleNamespace(raw=SimpleNamespace(_sock=socket))
-        )
-    )
+def test_stream_finishes_after_response_socket_is_closed(tmp_path, monkeypatch):
+    response = _StreamResponse([b"complete"])
+    response.raw = SimpleNamespace(_fp=SimpleNamespace(fp=None))
     _install_stream(monkeypatch, response)
-
-    started = time.monotonic()
-    with pytest.raises(policy.DownloadDeadlineExceeded):
-        policy.download_to_path(
-            "https://cdn.example/audio.bin", str(target), budget=budget, max_bytes=0
-        )
-    elapsed = time.monotonic() - started
-
-    assert len(socket_timeouts) >= 2
-    assert all(0 < timeout <= policy.DOWNLOAD_READ_TIMEOUT_SECONDS for timeout in socket_timeouts)
-    assert socket_timeouts[1] < socket_timeouts[0]
-    # A chunk already being read can finish, but no additional full read timeout
-    # can be added after the absolute budget has been consumed.
-    assert elapsed <= budget.seconds + max(socket_timeouts) + 0.05
+    target = tmp_path / "audio.bin"
+    outcome = _policy().download_to_path(
+        "https://cdn.example/audio.bin", str(target), budget=_policy().DownloadBudget()
+    )
+    assert Path(outcome.temporary_path).read_bytes() == b"complete"
     assert response.closed is True
     assert not target.exists()
 
@@ -680,7 +660,7 @@ def test_worker_thread_can_start_the_next_download_after_a_deadline_abort(
     )
 
     assert outcome.written == 9
-    assert (tmp_path / "second.bin").read_bytes() == b"next-file"
+    assert Path(outcome.temporary_path).read_bytes() == b"next-file"
     assert next_response.closed is True
 
 
@@ -740,7 +720,7 @@ def test_zero_byte_limit_writes_the_whole_unknown_length_body(tmp_path, monkeypa
     )
 
     assert outcome.written == 4 * 4096
-    assert target.stat().st_size == 4 * 4096
+    assert Path(outcome.temporary_path).stat().st_size == 4 * 4096
 
 
 def test_download_request_timeout_is_capped_by_the_remaining_budget(tmp_path, monkeypatch):

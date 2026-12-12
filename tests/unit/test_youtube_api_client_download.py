@@ -229,13 +229,8 @@ def test_other_private_origin_remains_rejected(tmp_path, monkeypatch):
     assert not (tmp_path / "audio.m4a").exists()
 
 
-@pytest.mark.parametrize(
-    "failure_type",
-    [requests.exceptions.ConnectionError, requests.exceptions.ReadTimeout],
-)
-def test_single_address_failure_is_not_retried_on_another_address(
-    monkeypatch, failure_type
-):
+def test_read_timeout_is_not_retried_on_another_address(monkeypatch):
+    failure_type = requests.exceptions.ReadTimeout
     """One prepared request is sent once; the original transport error escapes."""
     sent_to = []
 

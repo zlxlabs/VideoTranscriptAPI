@@ -79,6 +79,7 @@ class DownloadOutcome(NamedTuple):
 
     written: int
     expected: Optional[int]
+    temporary_path: str
 
 
 def max_download_bytes_from_config(config: Optional[dict]) -> int:
@@ -162,6 +163,7 @@ def download_to_path(
     headers: Optional[dict] = None,
     source: str = "http",
     trusted_origin: Optional[str] = None,
+    cookies=None,
 ) -> DownloadOutcome:
     """把一次 HTTP 响应体写进 ``path``，全程受字节上限与绝对截止约束。
 
@@ -177,6 +179,7 @@ def download_to_path(
             "GET",
             url,
             headers=headers or None,
+            cookies=cookies,
             stream=True,
             timeout=budget.request_timeout(source),
             trusted_origin=trusted_origin,
@@ -186,17 +189,11 @@ def download_to_path(
             expected = _declared_body_length(response)
             if expected is not None:
                 check_written_bytes(source, expected, max_bytes)
-            fd, temporary_path = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(path)), prefix=".download-")
+            fd, temporary_path = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(path)), prefix=".download-", suffix=os.path.splitext(path)[1])
             with os.fdopen(fd, "wb") as handle:
                 chunks = iter(response.iter_content(chunk_size=DOWNLOAD_CHUNK_SIZE))
                 while True:
-                    remaining = budget.remaining()
-                    if remaining <= 0:
-                        budget.ensure(source)
-                    read_timeout = min(DOWNLOAD_READ_TIMEOUT_SECONDS, remaining)
-                    raw = getattr(response, "raw", None)
-                    if raw is not None:
-                        raw._fp.fp.raw._sock.settimeout(read_timeout)
+                    budget.ensure(source)
                     try:
                         chunk = next(chunks)
                     except StopIteration:
@@ -208,7 +205,7 @@ def download_to_path(
                     handle.write(chunk)
                     written += len(chunk)
             budget.ensure(source)
-            os.replace(temporary_path, path)
+            outcome = DownloadOutcome(written, expected, temporary_path)
             temporary_path = None
         finally:
             response.close()
@@ -220,7 +217,7 @@ def download_to_path(
     finally:
         if temporary_path is not None:
             _discard_partial_file(temporary_path, source)
-    return DownloadOutcome(written, expected)
+    return outcome
 
 
 class OutboundRequestRejected(URLValidationError):
@@ -300,12 +297,24 @@ def managed_request(method: str, url: str, **kwargs) -> requests.Response:
             send_kwargs = dict(kwargs)
             send_kwargs.update(settings)
             original_url = prepared.url
-            adapter = PinnedIPHTTPAdapter(hostname=hostname, pinned_ip=ips[0], is_https=scheme == "https", max_retries=retry or 0)
-            try:
-                response = adapter.send(prepared, **send_kwargs)
-            finally:
-                adapter.close()
+            for index, ip in enumerate(ips):
                 prepared.url = original_url
+                adapter = PinnedIPHTTPAdapter(hostname=hostname, pinned_ip=ip, is_https=scheme == "https", max_retries=retry or 0)
+                try:
+                    response = adapter.send(prepared, **send_kwargs)
+                    break
+                except (requests.exceptions.ConnectionError, requests.exceptions.ConnectTimeout) as exc:
+                    from urllib3.exceptions import ProtocolError, ReadTimeoutError
+                    cause = exc.args[0] if exc.args else None
+                    if (not kwargs.get("stream") or method.upper() != "GET"
+                            or isinstance(exc, requests.exceptions.SSLError)
+                            or isinstance(cause, (ProtocolError, ReadTimeoutError))
+                            or index == len(ips) - 1):
+                        raise
+                    logger.warning(f"download-connection-candidate-failed address={ip} trying_next=true")
+                finally:
+                    adapter.close()
+                    prepared.url = original_url
             if response.raw and getattr(response.raw, "_original_response", None):
                 response.cookies.clear()
                 requests.cookies.extract_cookies_to_jar(response.cookies, prepared, response.raw)

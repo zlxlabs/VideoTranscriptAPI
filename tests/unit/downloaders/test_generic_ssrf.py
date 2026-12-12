@@ -767,11 +767,10 @@ def _multi_public_addrinfo(*ips):
 
 
 class TestPinnedIpCandidateRetry:
-    def test_download_outer_retry_does_not_switch_validated_address(
+    def test_first_candidate_unreachable_second_succeeds_two_requests_total(
         self, tmp_path
     ):
-        """A failed managed download is retried only by the existing outer
-        download loop; it never switches addresses inside one request."""
+        """A connection failure switches to the next validated address."""
         downloader = _make_downloader(tmp_path)
         url = "https://multi.example.com/audio.mp3"
         sent_urls = []
@@ -793,7 +792,7 @@ class TestPinnedIpCandidateRetry:
         assert local_path is not None
         assert sent_urls == [
             "https://93.184.216.1/audio.mp3",
-            "https://93.184.216.1/audio.mp3",
+            "https://93.184.216.2/audio.mp3",
         ]
         assert sent_hosts == ["multi.example.com", "multi.example.com"]
 

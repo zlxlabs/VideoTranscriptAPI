@@ -208,6 +208,7 @@ class BaseDownloader(ABC):
 
         for attempt in range(1, max_retries + 1):
             local_path = None
+            temporary_path = None
             try:
                 logger.info(f"downloading file (attempt {attempt}/{max_retries}): {url[:100]}...")
 
@@ -223,6 +224,7 @@ class BaseDownloader(ABC):
                     headers=self.download_headers or None,
                     source="base",
                 )
+                temporary_path = outcome.temporary_path
                 logger.info(f"actual file size: {outcome.written / 1024 / 1024:.2f} MB")
 
                 if outcome.expected is not None and outcome.written != outcome.expected:
@@ -231,30 +233,32 @@ class BaseDownloader(ABC):
                         f"actual {outcome.written}"
                     )
                     logger.error(message)
-                    self._discard_temp(local_path)
+                    os.unlink(temporary_path)
                     raise DownloadFailedError(message)
 
                 if outcome.written == 0:
-                    self._discard_temp(local_path)
+                    os.unlink(temporary_path)
                     raise DownloadFailedError(f"downloaded file is 0 bytes: {local_path}")
 
-                if not self._validate_media_file(local_path):
-                    self._discard_temp(local_path)
+                if not self._validate_media_file(temporary_path):
+                    os.unlink(temporary_path)
                     raise InvalidMediaError(f"downloaded file is not valid media: {local_path}")
 
+                os.replace(temporary_path, local_path)
+                temporary_path = None
                 logger.info(f"file downloaded and validated: {local_path}")
                 return str(local_path)
 
             except (DownloadSizeLimitExceeded, DownloadDeadlineExceeded):
                 # 体积/时限是永久性终止条件：部分文件已由共享入口删除，不再重试
-                if local_path:
-                    self._discard_temp(local_path)
+                if temporary_path and os.path.exists(temporary_path):
+                    os.unlink(temporary_path)
                 return None
 
             except OutboundRequestRejected as e:
                 # 目的地被受管出站策略拒绝是永久性错误，重试无意义
-                if local_path:
-                    self._discard_temp(local_path)
+                if temporary_path and os.path.exists(temporary_path):
+                    os.unlink(temporary_path)
                 logger.error(f"download rejected by outbound policy, not retrying: {e}")
                 return None
 
@@ -283,8 +287,8 @@ class BaseDownloader(ABC):
                 last_error = DownloadFailedError(f"unexpected error: {e}")
 
             # Clean up on retry — only this download's file, never other tasks'
-            if local_path and os.path.exists(local_path):
-                self._discard_temp(local_path)
+            if temporary_path and os.path.exists(temporary_path):
+                os.unlink(temporary_path)
 
             if budget.expired():
                 logger.warning(

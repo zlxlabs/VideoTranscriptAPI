@@ -1,4 +1,5 @@
 import os
+from pathlib import Path
 import mimetypes
 import hashlib
 import time
@@ -622,6 +623,7 @@ class GenericDownloader(BaseDownloader):
                 )
                 logger.info(f"等待 {delay}s 后重试下载...")
                 time.sleep(delay)
+            temporary_path = None
             try:
                 logger.info(f"开始下载文件 (尝试 {attempt + 1}/{max_retries}): {url}")
                 # 响应生命周期、写前字节计数与绝对截止统一由受管出站入口负责；
@@ -632,8 +634,10 @@ class GenericDownloader(BaseDownloader):
                     budget=budget,
                     max_bytes=self.max_download_bytes,
                     source="generic",
+                    headers=self.download_headers or None,
                 )
 
+                temporary_path = outcome.temporary_path
                 if (
                     outcome.expected is not None
                     and outcome.written != outcome.expected
@@ -641,19 +645,21 @@ class GenericDownloader(BaseDownloader):
                     logger.warning(
                         f"文件大小不匹配: 期望 {outcome.expected}, 实际 {outcome.written}"
                     )
-                    os.remove(local_path)
+                    os.unlink(temporary_path)
                     continue
 
                 if outcome.written == 0:
                     logger.warning("下载结果为空文件")
-                    os.remove(local_path)
+                    os.unlink(temporary_path)
                     continue
 
-                if not self._validate_media_file(local_path):
+                if not self._validate_media_file(temporary_path):
                     logger.error(f"下载文件媒体校验失败: {local_path}")
-                    os.remove(local_path)
+                    os.unlink(temporary_path)
                     return None
 
+                os.replace(temporary_path, local_path)
+                temporary_path = None
                 logger.info(
                     f"文件下载成功: {local_path} "
                     f"(大小: {outcome.written / (1024*1024):.2f} MB)"
@@ -688,6 +694,9 @@ class GenericDownloader(BaseDownloader):
             except Exception as e:
                 logger.error(f"下载异常 (尝试 {attempt + 1}/{max_retries}): {str(e)}")
 
+            if temporary_path:
+                Path(temporary_path).unlink(missing_ok=True)
+
             if budget.expired():
                 logger.warning(
                     f"download-deadline-exceeded source=generic url={url[:100]} "
@@ -696,10 +705,6 @@ class GenericDownloader(BaseDownloader):
                 break
 
         logger.error(f"文件下载失败，已尝试 {max_retries} 次: {url}")
-        if os.path.exists(local_path):
-            os.remove(local_path)
-            logger.info("已清理不完整的下载文件")
-
         return None
 
     def _fetch_metadata(self, url: str, video_id: str) -> VideoMetadata:
