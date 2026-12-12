@@ -783,6 +783,13 @@ class BrowserFixtureHandler(BaseHTTPRequestHandler):
             "error_message": _fixture_error_message(),
             "message": _fixture_error_message(),
         }
+        caption = parse_qs(query_string).get("caption", [""])[0]
+        if caption == "multiline":
+            context["description"] = "First line\nSecond line <script>window.captionExecuted = true</script>"
+        elif caption == "same":
+            context["description"] = f"  {_fixture_title()}  "
+        elif caption == "empty":
+            context["description"] = "  "
         if status == "processing":
             with ui_language_scope(ui_language):
                 context["stage_progress"] = _fixture_stage_progress()
