@@ -66,6 +66,43 @@ describe('A7s business events', () => {
     expect(JSON.stringify(w.a7s.mock.calls)).not.toMatch(/private|secret/);
   });
 
+  it('does not report an upload rejected by the server', async () => {
+    const w = await indexPage();
+    w.a7s = vi.fn();
+    await w.checkUploadCapabilities();
+    w.selectUploadFile(new w.File(['audio'], 'private.mp3', { type: 'audio/mp3' }));
+    w.fetch = vi.fn(async () => ({ ok: false, status: 400, json: async () => ({ message: 'rejected' }) }));
+    await w.submitUploadForm(new w.Event('submit', { cancelable: true }));
+    expect(w.a7s).not.toHaveBeenCalled();
+  });
+
+  it.each(['recalibrate', 'resummarize'])('reports %s only after acceptance', (action) => {
+    dom = new JSDOM(`<!doctype html><div id="protectedActionAuthStatus"></div>
+      <dialog id="protectedActionAuthDialog"><form id="protectedActionAuthForm"></form>
+      <input id="protectedActionTokenInput"><button id="protectedActionAuthCancel"></button></dialog>
+      <button id="protectedActionAuthChange"></button><button id="protectedActionAuthClear"></button>
+      <span id="${action}Area"><button id="${action}Btn" data-protected-action="${action}"></button></span>`,
+      { url: 'https://vta.test/view/secret', runScripts: 'outside-only' });
+    const w = dom.window;
+    installI18n(w);
+    w.a7s = vi.fn();
+    const helperStart = transcript.indexOf('function trackA7sEvent');
+    w.eval(transcript.slice(helperStart, transcript.indexOf('document.addEventListener', helperStart)));
+    w.VideoTranscriptAuthStorage = Object.fromEntries(['readAuthToken', 'snapshotAuthToken', 'buildAuthHeaders', 'clearAuthTokenIfMatch', 'writeAuthToken', 'clearAuthToken'].map(key => [key, vi.fn()]));
+    let callbacks;
+    w.VideoTranscriptProtectedAction = { createProtectedActionController: () => ({
+      runProtectedAction: (_name, _token, cb) => { callbacks = cb; return new Promise(() => {}); }
+    }) };
+    const marker = transcript.indexOf('<script src="/static/js/transcript-protected-action.js');
+    const start = transcript.indexOf('<script>', marker) + 8;
+    w.eval(transcript.slice(start, transcript.indexOf('</script>', start)).replace('{{ view_token|tojson }}', '"secret"'));
+    w.document.getElementById(`${action}Btn`).click();
+    expect(w.a7s).not.toHaveBeenCalled();
+    callbacks.onAccepted({ data: { task_id: 'private' } });
+    expect(w.a7s).toHaveBeenCalledWith('reprocess_triggered', { action });
+    expect(JSON.stringify(w.a7s.mock.calls)).not.toMatch(/secret|private/);
+  });
+
   it('records successful copies, sharing and export without copied values', () => {
     dom = new JSDOM(`<!doctype html><button class="quick-copy-btn" data-path="/view/secret?raw=calibrated"></button><button class="share-summary-btn"></button><div class="export-links-content"><a href="/view/secret?page=notes">export</a></div>`, { url: 'https://vta.test/view/secret', runScripts: 'outside-only' });
     const w = dom.window;
