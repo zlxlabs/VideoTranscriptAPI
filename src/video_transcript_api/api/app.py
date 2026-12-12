@@ -8,7 +8,7 @@ from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from ..utils.notifications import init_all_notifiers, shutdown_all_notifiers
@@ -17,6 +17,7 @@ from ..utils.task_status import TaskStatus
 from ..utils.ytdlp import YtdlpConfigBuilder
 from ..llm import set_default_config, log_llm_stats
 from ..llm.llm import log_llm_config_summary
+from .a7s import get_a7s_site_key, inject_a7s_head, register_a7s
 from .context import (
     TASK_WALLCLOCK_EXCEEDED,
     RuntimeContext,
@@ -52,7 +53,16 @@ class NoCacheStaticFiles(StaticFiles):
     """
 
     async def get_response(self, path: str, scope):
+        site_key = get_a7s_site_key() if path in ("index.html", "history.html") else ""
+        if site_key:
+            scope = {**scope, "headers": [
+                (key, value) for key, value in scope["headers"]
+                if key.lower() not in (b"if-none-match", b"if-modified-since")
+            ]}
         response = await super().get_response(path, scope)
+        if site_key and isinstance(response, FileResponse) and response.status_code == 200:
+            html = await asyncio.to_thread(Path(response.path).read_text, encoding="utf-8")
+            return HTMLResponse(inject_a7s_head(html, site_key), headers={"Cache-Control": "no-cache"})
         response.headers["Cache-Control"] = "no-cache"
         return response
 
@@ -433,6 +443,8 @@ def create_app(
             media_type="application/javascript; charset=utf-8",
             headers=headers,
         )
+
+    register_a7s(app)
 
     # 调试中间件：记录 /view/ 请求的详细信息，用于排查外部 AI 工具的访问问题
     @app.middleware("http")

@@ -300,3 +300,41 @@ test('share view without card omits twitter card and og image tags', async ({ pa
   await expect(page.locator('meta[name="twitter:card"]')).toHaveCount(0);
   await expect(page.locator('meta[property="og:image"]')).toHaveCount(0);
 });
+
+test('A7s is disabled by default and can be enabled for all HTML entry pages', async ({ page, request }) => {
+  const entryPaths = [
+    '/',
+    '/add_task_by_web',
+    '/static/history.html',
+    '/view/browser-fixture-view',
+    '/view/browser-fixture-view?page=calibrated',
+  ];
+
+  const a7sSelector =
+    'head script[defer][src="/js/a7s.js"][data-site="s_test_site"][data-api="/api/event"]' +
+    '[data-scroll-depth][data-outbound-links][data-file-downloads][data-form-submissions][data-hash-routing]';
+
+  for (const entryPath of entryPaths) {
+    await page.goto(entryPath);
+    await expect(page.locator('head script[src="/js/a7s.js"]'), entryPath).toHaveCount(0);
+    expect(await page.evaluate(() => typeof (window as unknown as { a7s?: unknown }).a7s)).toBe('undefined');
+  }
+
+  const enable = await request.post(`${baseURL}/__e2e__/a7s`, { data: { site_key: 's_test_site' } });
+  expect(enable.ok()).toBeTruthy();
+  for (const entryPath of entryPaths) {
+    const scriptResponsePromise = page.waitForResponse(
+      (response) =>
+        new URL(response.url()).pathname === '/js/a7s.js' &&
+        response.request().method() === 'GET',
+    );
+    await page.goto(entryPath);
+    const scriptResponse = await scriptResponsePromise;
+    expect(scriptResponse.status(), `${entryPath} /js/a7s.js status`).toBe(200);
+    await expect(page.locator(a7sSelector), `${entryPath} A7s script tag`).toHaveCount(1);
+    const a7sType = await page.evaluate(
+      () => typeof (window as unknown as { a7s?: unknown }).a7s,
+    );
+    expect(a7sType, `${entryPath} window.a7s`).toBe('function');
+  }
+});

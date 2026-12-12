@@ -11,6 +11,7 @@ from urllib.parse import quote, urlencode
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse, Response
 
+from ..a7s import inject_a7s_head, render_a7s_head_snippet
 from ..context import (
     get_cache_manager,
     get_config,
@@ -55,6 +56,7 @@ logger = lazy_resource(get_logger)
 cache_manager = lazy_resource(get_cache_manager)
 templates = get_templates()
 install_i18n(templates.env)
+templates.env.globals["a7s_head_snippet"] = render_a7s_head_snippet
 static_dir = get_static_dir()
 
 
@@ -359,6 +361,8 @@ def _build_page_html(
     )
     html_lang = get_ui_language()
     og_loc = "en" if html_lang == "en" else "zh_CN"
+    a7s_head = render_a7s_head_snippet()
+    a7s_head = "\n" + "\n".join(f"    {line}" for line in a7s_head.splitlines()) if a7s_head else ""
 
     return f"""\
 <!DOCTYPE html>
@@ -374,7 +378,7 @@ def _build_page_html(
     <meta property="og:description" content="{og_desc}">
     <meta property="og:type" content="article">
     <meta property="og:locale" content="{og_loc}">
-    <meta property="og:site_name" content="Video Transcript API">
+    <meta property="og:site_name" content="Video Transcript API">{a7s_head}
     <style>
         body {{
             font-family: -apple-system, BlinkMacSystemFont, "Segoe UI",
@@ -730,7 +734,7 @@ async def add_task_by_web(request: Request):
         index_file = static_dir / "index.html"
         if index_file.exists():
             content = await asyncio.to_thread(index_file.read_text, encoding="utf-8")
-            return HTMLResponse(content=content)
+            return HTMLResponse(content=inject_a7s_head(content))
         else:
             logger.error("Web任务添加页面文件不存在: {}", index_file)
             return HTMLResponse(

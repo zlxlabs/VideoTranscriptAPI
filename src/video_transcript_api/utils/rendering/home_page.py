@@ -117,6 +117,8 @@ _HOME_SKELETON = """\
 
 def render_home_html() -> str:
     """Return the landing page HTML for the current UI language."""
+    from ...api.a7s import inject_a7s_head
+
     html = _HOME_SKELETON
     replacements = (
         ("@@LANG@@", get_language()),
@@ -132,4 +134,4 @@ def render_home_html() -> str:
     )
     for token, value in replacements:
         html = html.replace(token, value, 1)
-    return html
+    return inject_a7s_head(html)
