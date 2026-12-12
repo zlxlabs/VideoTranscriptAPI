@@ -5,8 +5,12 @@ import hashlib
 import json
 import secrets
 import uuid
-from pathlib import Path
 from typing import Any, Callable, Dict, Optional
+
+from ..utils.logging import setup_logger
+from .cleanup import CLEANUP_OUT_OF_ROOT_SKIPPED, resolve_cleanup_owned_path
+
+logger = setup_logger("cache_manager")
 
 
 class _LocalUploadStoreMixin:
@@ -140,19 +144,15 @@ class _LocalUploadStoreMixin:
             if now >= self._upload_key_timestamp(row["idempotency_key"])
             + self._UPLOAD_IDEMPOTENCY_WINDOW
         ]
-        base_dir = Path(temp_dir).resolve()
-        for row in expired:
-            if row["media_path"]:
-                media_path = Path(row["media_path"])
-                resolved_path = media_path.resolve()
-                if not resolved_path.is_relative_to(base_dir):
-                    raise ValueError("receiving upload media path escaped configured temp directory")
-                if media_path.exists() and not media_path.is_file():
-                    raise ValueError("receiving upload media mapping is not a file")
-
+        # #415: a row recorded under a previous storage.temp_dir must not abort
+        # the sweep. media_path is the path the upload writer recorded (absolute,
+        # or relative to the process cwd and already containing the temp-dir
+        # prefix), so ownership is judged against that recorded path, not by
+        # joining it onto temp_dir a second time.
         deleted = 0
         for row in expired:
             retired_path = None
+            owned_path = None
             with self._get_cursor() as cursor:
                 cursor.execute("BEGIN IMMEDIATE")
                 cursor.execute(
@@ -168,16 +168,40 @@ class _LocalUploadStoreMixin:
                     and now >= self._upload_key_timestamp(current["idempotency_key"])
                     + self._UPLOAD_IDEMPOTENCY_WINDOW
                 ):
+                    # Same read as the DELETE: a path that changed after the
+                    # snapshot fails the equality check and is left untouched.
+                    retired_path = current["media_path"]
+                    if retired_path:
+                        owned_path = resolve_cleanup_owned_path(
+                            temp_dir, retired_path, relative_to_root=False
+                        )
+                        if (
+                            owned_path is not None
+                            and owned_path.exists()
+                            and not owned_path.is_file()
+                        ):
+                            raise ValueError(
+                                "receiving upload media mapping is not a file"
+                            )
                     cursor.execute(
                         "DELETE FROM local_uploads WHERE upload_id = ? AND state = 'receiving'",
                         (row["upload_id"],),
                     )
-                    row_deleted = cursor.rowcount
-                    deleted += row_deleted
-                    if row_deleted:
-                        retired_path = current["media_path"]
-            if retired_path:
-                Path(retired_path).unlink(missing_ok=True)
+                    if cursor.rowcount != 1:
+                        retired_path = None
+                        owned_path = None
+                    else:
+                        deleted += 1
+            if not retired_path:
+                continue
+            if owned_path is None:
+                logger.warning(
+                    f"{CLEANUP_OUT_OF_ROOT_SKIPPED}: expired receiving upload "
+                    f"{row['upload_id']} points outside {temp_dir}: "
+                    f"{retired_path}; retiring the row without deleting files"
+                )
+                continue
+            owned_path.unlink(missing_ok=True)
         return deleted
 
     def accept_local_upload(

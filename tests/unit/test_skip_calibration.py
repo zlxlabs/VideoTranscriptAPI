@@ -157,7 +157,11 @@ class TestCoordinatorSkipCalibration:
         with patch("video_transcript_api.llm.coordinator.PlainTextProcessor"), \
              patch("video_transcript_api.llm.coordinator.SpeakerAwareProcessor"), \
              patch("video_transcript_api.llm.coordinator.SummaryProcessor"):
-            c = LLMCoordinator(config_dict=config_dict, cache_dir=str(tmp_path))
+            c = LLMCoordinator(
+                config_dict=config_dict,
+                cache_dir=str(tmp_path),
+                media_cache_manager=object(),
+            )
             yield c
 
     def test_plain_text_route_receives_skip_calibration_flag(self, coordinator):

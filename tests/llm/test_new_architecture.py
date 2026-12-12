@@ -1,6 +1,7 @@
 """测试新架构 LLMCoordinator"""
 
 import unittest
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from video_transcript_api.llm import LLMCoordinator
 
@@ -29,6 +30,7 @@ class TestNewArchitecture(unittest.TestCase):
         coordinator = LLMCoordinator(
             config_dict=self.config_dict,
             cache_dir=self.cache_dir,
+            media_cache_manager=SimpleNamespace(get_speaker_mapping=lambda *a, **k: None, save_speaker_mapping=lambda *a, **k: None),
         )
 
         self.assertIsNotNone(coordinator)
@@ -54,6 +56,7 @@ class TestNewArchitecture(unittest.TestCase):
         coordinator = LLMCoordinator(
             config_dict=self.config_dict,
             cache_dir=self.cache_dir,
+            media_cache_manager=SimpleNamespace(get_speaker_mapping=lambda *a, **k: None, save_speaker_mapping=lambda *a, **k: None),
         )
 
         # 测试短文本（不需要分段）
@@ -104,6 +107,7 @@ class TestNewArchitecture(unittest.TestCase):
         coordinator = LLMCoordinator(
             config_dict=self.config_dict,
             cache_dir=self.cache_dir,
+            media_cache_manager=SimpleNamespace(get_speaker_mapping=lambda *a, **k: None, save_speaker_mapping=lambda *a, **k: None),
         )
 
         # 测试对话列表处理

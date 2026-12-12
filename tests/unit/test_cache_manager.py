@@ -1519,6 +1519,140 @@ class TestLLMStatusColumnMigration:
             cm2.close()
 
 
+class TestViewTokenIssuedSourceBackfill:
+    """Upgrade path for the per-token issuance record.
+
+    A share source is the address recorded when the token was handed out, not
+    an inference over surviving task rows. Tokens issued before that record
+    existed get one backfill from the oldest surviving row.
+    """
+
+    @staticmethod
+    def _legacy_db(tmp_path, rows):
+        db_path = tmp_path / "legacy-issued-source.db"
+        conn = sqlite3.connect(str(db_path))
+        conn.execute(
+            """
+            CREATE TABLE task_status (
+                task_id TEXT PRIMARY KEY,
+                view_token TEXT NOT NULL,
+                url TEXT NOT NULL,
+                platform TEXT,
+                media_id TEXT,
+                status TEXT NOT NULL DEFAULT 'queued',
+                title TEXT
+            )
+            """
+        )
+        conn.executemany(
+            """
+            INSERT INTO task_status
+                (task_id, view_token, url, platform, media_id, status, title)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            rows,
+        )
+        conn.commit()
+        conn.close()
+        return db_path
+
+    @staticmethod
+    def _issued_source(cm, view_token):
+        with cm._get_cursor() as cursor:
+            cursor.execute(
+                "SELECT issued_url FROM view_token_issued_source "
+                "WHERE view_token = ?",
+                (view_token,),
+            )
+            row = cursor.fetchone()
+        return None if row is None else row["issued_url"]
+
+    def test_backfill_uses_oldest_surviving_row_once(self, tmp_path):
+        """Legacy tokens are backfilled from their oldest row, and never again."""
+        db_path = self._legacy_db(
+            tmp_path,
+            [
+                (
+                    "legacy-first",
+                    "view-legacy",
+                    "https://example.com/first",
+                    "youtube",
+                    "legacy-media",
+                    "success",
+                    "First",
+                ),
+                (
+                    "legacy-second",
+                    "view-legacy",
+                    "https://example.com/second",
+                    "youtube",
+                    "legacy-media",
+                    "success",
+                    "Second",
+                ),
+                (
+                    "legacy-blank",
+                    "view-blank",
+                    "",
+                    "generic",
+                    "legacy-blank-media",
+                    "success",
+                    "Blank",
+                ),
+                (
+                    "legacy-blank-sibling",
+                    "view-blank",
+                    "https://example.com/later",
+                    "generic",
+                    "legacy-blank-media",
+                    "success",
+                    "Later",
+                ),
+            ],
+        )
+
+        cm = CacheManager(cache_dir=str(tmp_path / "cache-legacy"), db_path=str(db_path))
+        try:
+            assert self._issued_source(cm, "view-legacy") == "https://example.com/first"
+            # A token whose oldest row carried no address still gets a record,
+            # so its share shows nothing instead of borrowing a sibling
+            # address and a later migration run has nothing left to guess.
+            assert self._issued_source(cm, "view-blank") == ""
+            with cm._get_cursor() as cursor:
+                cursor.execute(
+                    "DELETE FROM task_status "
+                    "WHERE task_id IN ('legacy-first', 'legacy-blank')"
+                )
+        finally:
+            cm.close()
+
+        # Restart: the surviving oldest rows are now the later siblings, but
+        # the backfill already ran and must not rewrite either source.
+        cm = CacheManager(cache_dir=str(tmp_path / "cache-legacy"), db_path=str(db_path))
+        try:
+            assert self._issued_source(cm, "view-legacy") == "https://example.com/first"
+            assert self._issued_source(cm, "view-blank") == ""
+        finally:
+            cm.close()
+
+    def test_first_issuance_wins_over_later_reuse(self, cm):
+        """A new token records its own address; reuse never overwrites it."""
+        owner = cm.create_task(
+            url="https://example.com/owner",
+            platform="youtube",
+            media_id="issued-source-media",
+        )
+        assert self._issued_source(cm, owner["view_token"]) == "https://example.com/owner"
+
+        reuse = cm.create_task(
+            url="https://example.com/sibling",
+            platform="youtube",
+            media_id="issued-source-media",
+        )
+        assert reuse["view_token"] == owner["view_token"]
+        assert self._issued_source(cm, owner["view_token"]) == "https://example.com/owner"
+
+
 class TestUpdateTaskStatusLLMStatusColumns:
     """Tests for update_task_status writing the new calibration_status/summary_status columns."""
 

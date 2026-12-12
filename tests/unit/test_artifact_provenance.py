@@ -46,7 +46,9 @@ def test_coordinator_fingerprints_actual_calibration_and_summary_processor_input
     ), patch("video_transcript_api.llm.coordinator.SummaryProcessor"), patch(
         "video_transcript_api.llm.coordinator.ChaptersProcessor"
     ):
-        coordinator = LLMCoordinator(_config(), str(tmp_path))
+        coordinator = LLMCoordinator(
+            _config(), str(tmp_path), media_cache_manager=object(),
+        )
 
     content = [
         {"speaker": "Speaker1", "text": "  exact input\n", "start_time": 0.0},
@@ -134,7 +136,9 @@ def test_dict_segments_fingerprint_matches_the_list_sent_to_processor(tmp_path):
     ), patch("video_transcript_api.llm.coordinator.SummaryProcessor"), patch(
         "video_transcript_api.llm.coordinator.ChaptersProcessor"
     ):
-        coordinator = LLMCoordinator(_config(), str(tmp_path))
+        coordinator = LLMCoordinator(
+            _config(), str(tmp_path), media_cache_manager=object(),
+        )
     segments = [{"speaker": "S1", "text": "dialog"}]
     coordinator.speaker_aware_processor.process = Mock(
         return_value={

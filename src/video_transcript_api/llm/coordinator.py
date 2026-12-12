@@ -12,7 +12,6 @@ from ..utils.logging import setup_logger
 from ..utils.llm_status import CalibrationStatus, ChaptersStatus, SummaryStatus
 from .core.config import LLMConfig
 from .core.llm_client import LLMClient
-from .core.cache_manager import CacheManager
 from .core.key_info_extractor import KeyInfoExtractor
 from .core.speaker_inferencer import SpeakerInferencer
 from .core.usage_context import set_context
@@ -52,13 +51,16 @@ class LLMCoordinator:
     负责场景路由，统一入口接口，集成两个处理器
     """
 
-    def __init__(self, config_dict: dict, cache_dir: str, media_cache_manager=None):
+    def __init__(self, config_dict: dict, cache_dir: str, media_cache_manager):
         """初始化协调器
 
         Args:
             config_dict: 完整的配置字典
-            cache_dir: 缓存目录路径
+            cache_dir: 调用方仍传入的存储目录。关键信息不再写入该目录。
+            media_cache_manager: 媒体缓存（说话人映射只认这一份）。必传，不得为 None。
         """
+        if media_cache_manager is None:
+            raise TypeError("media_cache_manager is required")
         # 保存完整配置字典
         self.config_dict = config_dict
 
@@ -74,18 +76,15 @@ class LLMCoordinator:
             config=config_dict,  # 传递完整配置，以便读取 JSON 输出模式等设置
         )
 
-        self.cache_manager = CacheManager(cache_dir=cache_dir)
-
         self.key_info_extractor = KeyInfoExtractor(
             llm_client=self.llm_client,
-            cache_manager=self.cache_manager,
             model=self.config.key_info_model or self.config.calibrate_model,
             reasoning_effort=self.config.key_info_reasoning_effort,
         )
 
         self.speaker_inferencer = SpeakerInferencer(
             llm_client=self.llm_client,
-            cache_manager=media_cache_manager or self.cache_manager,
+            cache_manager=media_cache_manager,
             model=self.config.speaker_model or self.config.calibrate_model,
             reasoning_effort=self.config.speaker_reasoning_effort,
             samples_per_speaker=self.config.speaker_samples_per_speaker,

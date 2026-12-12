@@ -115,9 +115,6 @@ class PlainTextProcessor:
             title=title,
             author=author,
             description=description,
-            platform=platform,
-            media_id=media_id,
-            publication_guard=publication_guard,
         )
 
         # 步骤2: 分段

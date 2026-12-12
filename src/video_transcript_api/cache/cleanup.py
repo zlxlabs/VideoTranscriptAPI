@@ -11,6 +11,43 @@ from ..utils.task_status import TaskStatus
 
 logger = setup_logger("cache_manager")
 
+# Grep-able marker for cleanup candidates whose recorded path lives outside the
+# storage root the sweep is currently configured with (#415). Such a candidate
+# is never deleted physically, only retired from the database.
+CLEANUP_OUT_OF_ROOT_SKIPPED = "cleanup-out-of-root-skipped"
+
+
+def resolve_cleanup_owned_path(root, candidate, *, relative_to_root=True):
+    """Return the path a cleanup sweep may delete, or None when it escapes root.
+
+    Both cleanup entry points resolve their candidates through this one rule:
+    ``cleanup_old_cache`` for ``video_cache.files_loc`` (``relative_to_root``
+    True: the writer stored a path relative to ``cache_dir``) and
+    ``cleanup_expired_local_upload_receiving`` for ``local_uploads.media_path``
+    (``relative_to_root`` False: the writer stored the path as recorded,
+    absolute or already relative to the process cwd, including a relative
+    temp-dir prefix). A candidate is owned only when that recorded form stays
+    strictly inside ``root``. The root itself, an empty path, ``.``, an
+    absolute path outside ``root``, or a path containing ``..`` that lands
+    outside ``root`` is ``None``; the caller must not touch the filesystem.
+
+    The returned path is the recorded location, not a symlink target, so
+    callers delete exactly what the database row names. Joining a media_path
+    that already contains the temp-dir prefix onto ``root`` again would look
+    at a doubled path and miss the file the row names.
+    """
+    if candidate is None or candidate == "":
+        return None
+    root_path = Path(root)
+    location = Path(candidate)
+    if relative_to_root and not location.is_absolute():
+        location = root_path / location
+    resolved = location.resolve()
+    resolved_root = root_path.resolve()
+    if resolved == resolved_root or not resolved.is_relative_to(resolved_root):
+        return None
+    return location
+
 
 class _CleanupMixin:
 
@@ -243,7 +280,16 @@ class _CleanupMixin:
                             continue
 
                         files_loc = fresh_row['files_loc']
-                        file_path = self.cache_dir / Path(files_loc)
+                        # #415: files_loc is produced by _get_file_path and is
+                        # normally relative to cache_dir, but a historical row
+                        # may hold an absolute path or one containing '..'.
+                        # Joining it blindly onto cache_dir and feeding the
+                        # result to shutil.rmtree deleted files outside the
+                        # configured cache root. Containment is decided once,
+                        # here, before any filesystem operation.
+                        file_path = resolve_cleanup_owned_path(
+                            self.cache_dir, files_loc, relative_to_root=True
+                        )
 
                         # 引用计数式减法（W3，PR3 review hardening 二轮）：_get_file_path 拼出的目录不含
                         # use_speaker_recognition，同一 (platform, media_id) 的两个变体行（说话人识别开/关）因此天然共享
@@ -282,6 +328,18 @@ class _CleanupMixin:
                         # 若后续没有写入则目录保留，但不影响有效缓存读取。
                         with self._get_cursor() as cursor:
                             cursor.execute("DELETE FROM video_cache WHERE id = ?", (record_id,))
+
+                        if file_path is None:
+                            # Out-of-root files_loc: retire the row so the sweep
+                            # converges, but never delete anything outside the
+                            # configured cache root.
+                            logger.warning(
+                                f"{CLEANUP_OUT_OF_ROOT_SKIPPED}: {platform}/{media_id} "
+                                f"files_loc={files_loc} resolves outside "
+                                f"{self.cache_dir}; DB row retired, files left in place"
+                            )
+                            deleted_count += 1
+                            continue
 
                         if files_loc_shared:
                             logger.info(
@@ -373,6 +431,16 @@ class _CleanupMixin:
         "YYYY-MM-DD HH:MM:SS" 格式；这里用同样格式生成 cutoff 字符串参与
         比较，避免依赖 sqlite3 模块的隐式 datetime adapter（该 adapter 从
         Python 3.12 起已弃用），做法与 AuditLogger.cleanup_old_logs 一致。
+
+        删除与快照的先后是一条不变式，不依赖 repair_task_snapshots 的批次
+        进度：每行的归档、capability 作废、删行都在同一个
+        `_terminal_archive_lock` + `BEGIN IMMEDIATE` 临界区里依次完成，
+        `archive_task_snapshot()` 抛错就让 cache.db 回滚、行原样保留。因此
+        "这一行被删掉"必然蕴含"audit.db 里已经有该任务的快照"，无论修复步骤
+        是否运行过、每轮只补了几批（每轮 500 行上限）。快照存在 audit.db、
+        删行发生在 cache.db，跨库无法在一条 DELETE 里表达"快照已存在"谓词；
+        先查 audit.db 再决定删不删反而把退休正确性重新绑回修复批次的推进。
+        没有 audit_logger 时这里直接抛 RuntimeError，不静默删行。
 
         Args:
             retention_days: 保留天数，早于 (当前 UTC 时间 - retention_days) 的

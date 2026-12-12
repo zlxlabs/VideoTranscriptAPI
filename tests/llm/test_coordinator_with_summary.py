@@ -32,6 +32,7 @@ class TestCoordinatorWithSummary(unittest.TestCase):
         coordinator = LLMCoordinator(
             config_dict=self.config_dict,
             cache_dir=self.cache_dir,
+            media_cache_manager=object(),
         )
 
         self.assertIsNotNone(coordinator.summary_processor)
@@ -40,6 +41,7 @@ class TestCoordinatorWithSummary(unittest.TestCase):
         coordinator = LLMCoordinator(
             config_dict=self.config_dict,
             cache_dir=self.cache_dir,
+            media_cache_manager=object(),
         )
         with patch(
             "video_transcript_api.llm.prompts.localized.get_language",
@@ -94,6 +96,7 @@ class TestCoordinatorWithSummary(unittest.TestCase):
         coordinator = LLMCoordinator(
             config_dict=self.config_dict,
             cache_dir=self.cache_dir,
+            media_cache_manager=object(),
         )
 
         result = coordinator.process(
@@ -143,6 +146,7 @@ class TestCoordinatorWithSummary(unittest.TestCase):
         coordinator = LLMCoordinator(
             config_dict=self.config_dict,
             cache_dir=self.cache_dir,
+            media_cache_manager=object(),
         )
 
         with patch(
@@ -193,6 +197,7 @@ class TestCoordinatorWithSummary(unittest.TestCase):
         coordinator = LLMCoordinator(
             config_dict=self.config_dict,
             cache_dir=self.cache_dir,
+            media_cache_manager=object(),
         )
 
         result = coordinator.process(
@@ -238,6 +243,7 @@ class TestCoordinatorWithSummary(unittest.TestCase):
         coordinator = LLMCoordinator(
             config_dict=self.config_dict,
             cache_dir=self.cache_dir,
+            media_cache_manager=object(),
         )
 
         # Test plain text input
@@ -253,6 +259,7 @@ class TestCoordinatorWithSummary(unittest.TestCase):
         coordinator = LLMCoordinator(
             config_dict=self.config_dict,
             cache_dir=self.cache_dir,
+            media_cache_manager=object(),
         )
 
         # Test dialog list input
