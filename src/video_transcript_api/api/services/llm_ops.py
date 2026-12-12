@@ -46,8 +46,7 @@ from .fast_track import (
     handle_calibration_backfill, is_fast_track_eligible, mark_pending_calibration_status,
 )
 from ...utils.llm_status import (
-    ARTIFACT_VALIDITY_NOT_SATISFIED, ChaptersStatus, LayerValidity, NotesStatus,
-    artifact_layer_validity, calibration_content_fingerprint,
+    ChaptersStatus, NotesStatus, calibration_content_fingerprint,
 )
 from ...i18n import t
 from ...cache.cache_manager import language_mismatched_generation_layers
@@ -65,6 +64,7 @@ from .speaker_refresh import (
 )
 from .llm_persistence import (
     CalibrationPublishDowngrade, _atomic_write_json, _save_llm_results,
+    _should_backfill_summary,
 )
 from .llm_presentation import (
     _build_calibration_warning, _build_result_dict, _generate_title_if_needed,
@@ -407,19 +407,13 @@ def _handle_llm_task(llm_task: dict):
                         platform, media_id,
                         use_speaker_recognition=use_speaker_recognition, exact_variant=True,
                     )
-                    # 总结层是否顺手补跑由唯一判定者按可信终态决定（#442）：
-                    # 用户显式关闭（DISABLED）的层不因文件缺失被重新打开；
-                    # PENDING 占位/失败/无状态才视为需要重做一次。
-                    summary_validity = artifact_layer_validity(
-                        cache_snapshot_for_flags,
-                        layer="summary",
-                        artifact_present="llm_summary" in (cache_snapshot_for_flags or {}),
-                    )
-                    if summary_validity is LayerValidity.REDO:
+                    if _should_backfill_summary(
+                        cache_snapshot_for_flags or {}, calibrate_only=True
+                    ):
                         summary_backfill = True
                         logger.info(
-                            f"{ARTIFACT_VALIDITY_NOT_SATISFIED} task_id={task_id} "
-                            f"layer=summary validity={summary_validity}"
+                            f"recalibrate: llm_summary missing for {task_id}, "
+                            f"auto-backfill enabled"
                         )
                     # R6: recalibrate forces chapters recompute when prior
                     # chapters_status was GENERATED (unlike summary backfill).
