@@ -402,11 +402,7 @@ class DialogRenderer:
         return "normal"
 
     def _render_from_structured_data(
-        self,
-        cache_dir: str,
-        chapters: Optional[List[Dict]] = None,
-        *,
-        structured_data: Optional[Dict[str, Any]] = None,
+        self, cache_dir: str, chapters: Optional[List[Dict]] = None
     ) -> str:
         """从结构化数据渲染 - 最优路径
 
@@ -415,15 +411,12 @@ class DialogRenderer:
             chapters: 可选的章节视图数据（views.py 已判好 jump_ok）。
                 仅 jump_ok 且 start_seg 落在某段 dlg_index 上的章节会在该段
                 前插入 .chapter-anchor 内嵌章节头。
-            structured_data: 可选，resolver 已选定的结构化产物；提供时直接使用，
-                不再从磁盘重读 llm_processed.json。
         """
         try:
-            if structured_data is None:
-                structured_file = os.path.join(cache_dir, "llm_processed.json")
+            structured_file = os.path.join(cache_dir, "llm_processed.json")
 
-                with open(structured_file, "r", encoding="utf-8") as f:
-                    structured_data = json.load(f)
+            with open(structured_file, "r", encoding="utf-8") as f:
+                structured_data = json.load(f)
 
             # 检查数据格式
             if "dialogs" not in structured_data:
@@ -684,61 +677,34 @@ class DialogRenderer:
         cache_dir: str,
         plain_structured_enabled: bool = False,
         chapters: Optional[List[Dict]] = None,
-        *,
-        transcript_source: Optional[str] = None,
-        transcript_text: Optional[str] = None,
-        structured_data: Optional[Dict[str, Any]] = None,
     ) -> Optional[str]:
-        """Render the selected body: structured, calibrated, or original text.
-
-        When ``transcript_source`` is supplied by ``ViewTokenResolver``, render
-        that exact source deterministically without re-running directory
-        strategy or file priority selection.
+        """
+        智能渲染校对文本内容的便捷函数
+        简化版本：直接使用 render_with_cache_analysis
 
         Args:
             cache_dir: 缓存目录路径
             plain_structured_enabled: llm.structured_calibration_for_plain 开关值，
-                仅在未传入 transcript_source 的兼容调用路径中透传给目录策略
+                透传给渲染策略判定（默认 False = 保守忽略 plain_structured 产物）
             chapters: 可选章节视图数据，仅 structured 路径用来插入内嵌章节头
-            transcript_source: resolver 选定的来源类型（structured/calibrated/original）
-            transcript_text: resolver 选定的正文文本
-            structured_data: resolver 选定的结构化对话对象
 
         Returns:
-            str: 渲染后的HTML，无可用内容时返回None
+            str: 渲染后的HTML，如果没有校对文本则返回None
         """
-        if transcript_source is not None:
-            if transcript_source == "structured":
-                if structured_data is not None:
-                    return self._render_from_structured_data(
-                        cache_dir,
-                        chapters=chapters,
-                        structured_data=structured_data,
-                    )
-                if cache_dir and os.path.exists(cache_dir):
-                    return self._render_from_structured_data(
-                        cache_dir, chapters=chapters
-                    )
-                return None
-            if isinstance(transcript_text, str) and transcript_text.strip():
-                return self._render_normal_text(transcript_text)
+        if not cache_dir or not os.path.exists(cache_dir):
+            logger.debug(f"校对文本渲染：缓存目录不存在: {cache_dir}")
             return None
 
-        if not cache_dir or not os.path.exists(cache_dir):
-            logger.debug(f"正文渲染：缓存目录不存在: {cache_dir}")
+        # 检查是否存在校对文本文件
+        calibrated_file = os.path.join(cache_dir, "llm_calibrated.txt")
+        if not os.path.exists(calibrated_file):
+            logger.debug(f"校对文本渲染：校对文本不存在: {calibrated_file}")
             return None
 
         try:
-            calibrated_text: Optional[str] = None
-            calibrated_file = os.path.join(cache_dir, "llm_calibrated.txt")
-            if os.path.exists(calibrated_file):
-                with open(calibrated_file, "r", encoding="utf-8") as f:
-                    calibrated_text = f.read()
-
-            logger.info(f"开始正文渲染: {cache_dir}")
+            logger.info(f"开始校对文本专用渲染: {cache_dir}")
             return self.render_with_cache_analysis(
                 cache_dir,
-                fallback_text=calibrated_text,
                 plain_structured_enabled=plain_structured_enabled,
                 chapters=chapters,
             )
@@ -825,10 +791,6 @@ def render_calibrated_content_smart(
     cache_dir: str,
     plain_structured_enabled: bool = False,
     chapters: Optional[List[Dict]] = None,
-    *,
-    transcript_source: Optional[str] = None,
-    transcript_text: Optional[str] = None,
-    structured_data: Optional[Dict[str, Any]] = None,
 ) -> Optional[str]:
     """
     智能渲染校对文本内容的便捷函数
@@ -836,23 +798,15 @@ def render_calibrated_content_smart(
     Args:
         cache_dir: 缓存目录路径
         plain_structured_enabled: llm.structured_calibration_for_plain 开关值，
-            仅在未传入 transcript_source 的兼容调用路径中透传给目录策略
+            透传给渲染策略判定（默认 False = 保守忽略 plain_structured 产物）
         chapters: 可选章节视图数据，仅 structured 路径用来插入内嵌章节头
-        transcript_source: resolver 选定的来源类型（structured/calibrated/original）
-        transcript_text: resolver 选定的正文文本
-        structured_data: resolver 选定的结构化对话对象
 
     Returns:
-        str: 渲染后的HTML，无可用内容时返回None
+        str: 渲染后的HTML，如果没有校对文本则返回None
     """
     renderer = DialogRenderer()
     return renderer.render_calibrated_content_smart(
-        cache_dir,
-        plain_structured_enabled=plain_structured_enabled,
-        chapters=chapters,
-        transcript_source=transcript_source,
-        transcript_text=transcript_text,
-        structured_data=structured_data,
+        cache_dir, plain_structured_enabled=plain_structured_enabled, chapters=chapters
     )
 
 

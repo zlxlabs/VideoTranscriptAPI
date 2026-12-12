@@ -502,7 +502,6 @@
     {% set notes_length = stats.get('notes_length', 0) if stats else 0 %}
     {% set summary_percentage = (summary_length / original_length * 100)|round(1) if original_length > 0 and summary_length > 0 else 0 %}
     {% set has_readable_notes = notes_html is defined and notes_html %}
-    {% set has_calibrated_content = transcript_source is not defined or transcript_source in ('calibrated', 'structured') %}
     {% set show_summary_stats = original_length > 0 and summary_length > 0 and summary_length != calibrated_length and summary_state != 'skipped_short' %}
     {% if original_length > 0 %}
     <div class="stats-line">
@@ -573,9 +572,8 @@
     {% endif %}
 
     <!-- 一键复制常用链接 -->
-    {% if view_token and (has_calibrated_content or summary_html) %}
+    {% if view_token %}
     <div class="quick-copy-bar">
-        {% if has_calibrated_content %}
         <button class="quick-copy-btn" data-path="/view/{{ view_token }}?raw=calibrated&amp;lang={{ ui_language }}" title="{{ t('web.transcript.copy_raw_title') }}">
             <span class="quick-copy-label">{{ t('web.transcript.copy_raw_label') }}</span>
             <span class="quick-copy-action">{{ t('web.transcript.copy_url') }}</span>
@@ -586,7 +584,6 @@
             <span class="quick-copy-action">{{ t('web.transcript.copy_url') }}</span>
             <span class="quick-copy-desc">{{ t('web.transcript.copy_html_desc') }}</span>
         </button>
-        {% endif %}
         {% if summary_html %}
         <button class="quick-copy-btn share-summary-btn" type="button" title="{{ t('web.transcript.share_title') }}">
             <span class="quick-copy-label">{{ t('web.transcript.share_label') }}</span>
@@ -594,7 +591,7 @@
             <span class="quick-copy-desc">{{ t('web.transcript.share_desc') }}</span>
         </button>
         {% endif %}
-        {% if calibrated_html and has_calibrated_content %}
+        {% if calibrated_html %}
         {% for preset in deep_read_prompt_presets %}
         <button class="quick-copy-btn deep-read-prompt-btn"
                 data-path="/view/{{ view_token }}?raw=calibrated&amp;lang={{ ui_language }}"
@@ -620,10 +617,8 @@
             <div class="export-group">
                 <span class="export-group-label">{{ t('web.transcript.export_raw_group') }}</span>
                 <span class="export-group-items">
-                    {% if has_calibrated_content %}
                     <a href="/view/{{ view_token }}?raw=calibrated&amp;lang={{ ui_language }}" data-a7s-event="export_clicked" data-a7s-prop-format="raw" data-a7s-prop-kind="calibrated" title="{{ t('web.transcript.export_raw_calibrated_title') }}">{{ t('web.transcript.export_calibrated') }}</a>
                     <span class="export-sep">·</span>
-                    {% endif %}
                     <a href="/view/{{ view_token }}?raw=summary&amp;lang={{ ui_language }}" data-a7s-event="export_clicked" data-a7s-prop-format="raw" data-a7s-prop-kind="summary" title="{{ t('web.transcript.export_raw_summary_title') }}">{{ t('web.transcript.export_summary') }}</a>
                     {% if notes_html is defined and notes_html %}
                     <span class="export-sep">·</span>
@@ -637,10 +632,8 @@
             <div class="export-group">
                 <span class="export-group-label">{{ t('web.transcript.export_html_group') }}</span>
                 <span class="export-group-items">
-                    {% if has_calibrated_content %}
                     <a href="/view/{{ view_token }}?page=calibrated&amp;lang={{ ui_language }}" data-a7s-event="export_clicked" data-a7s-prop-format="page" data-a7s-prop-kind="calibrated" title="{{ t('web.transcript.export_page_calibrated_title') }}">{{ t('web.transcript.export_calibrated') }}</a>
                     <span class="export-sep">·</span>
-                    {% endif %}
                     <a href="/view/{{ view_token }}?page=summary&amp;lang={{ ui_language }}" data-a7s-event="export_clicked" data-a7s-prop-format="page" data-a7s-prop-kind="summary" title="{{ t('web.transcript.export_page_summary_title') }}">{{ t('web.transcript.export_summary') }}</a>
                     {% if notes_html is defined and notes_html %}
                     <span class="export-sep">·</span>
@@ -730,10 +723,10 @@
     {% if calibrated_html %}
     <div class="section" id="calibrated-section" data-section="calibrated">
         <div class="section-header">
-            <h2>{% if has_calibrated_content %}{{ t('web.transcript.section_calibrated') }}{% else %}{{ t('web.export.content_transcript') }}{% endif %}</h2>
+            <h2>{{ t('web.transcript.section_calibrated') }}</h2>
             <div class="section-header-actions">
-                <button class="recalibrate-btn copy-content-btn" type="button" data-copy-target="calibrated-content-block" title="{% if has_calibrated_content %}{{ t('web.transcript.copy_calibrated_title') }}{% else %}{{ t('web.transcript.copy_content') }}{% endif %}">{{ t('web.transcript.copy_content') }}</button>
-                {% if view_token and has_calibrated_content %}
+                <button class="recalibrate-btn copy-content-btn" type="button" data-copy-target="calibrated-content-block" title="{{ t('web.transcript.copy_calibrated_title') }}">{{ t('web.transcript.copy_content') }}</button>
+                {% if view_token %}
                 <span id="recalibrateArea">
                     <button class="recalibrate-btn" id="recalibrateBtn" type="button" data-protected-action="recalibrate">{{ t('web.transcript.recalibrate') }}</button>
                 </span>
