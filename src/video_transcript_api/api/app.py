@@ -146,6 +146,36 @@ def fail_inflight_wallclock_exceeded(
     return count
 
 
+async def _run_maintenance_step(runtime, logger, label: str, func, *args, **kwargs):
+    """Run one maintenance step without letting a single failure abort the sweep.
+
+    #415: one historical row whose recorded path lives outside the currently
+    configured storage root used to raise out of the cleanup step, aborting both
+    the rest of the daily sweep and the lifespan startup. Every step that is
+    independent of the others now fails on its own: the failure is logged with
+    the exception type name (so it stays diagnosable and greppable) and the
+    remaining steps still run.
+
+    Deliberately not used for steps whose return value drives control flow,
+    whose failure must suppress a later step, or whose exception must reach
+    the caller. ``repair_task_snapshots`` is the suppression case:
+    ``cleanup_task_status`` deletes the live terminal row once the audit
+    snapshot is the remaining history, so a failed repair skips that deletion
+    instead of being swallowed here. The orphan-recovery retry relies on
+    propagation to keep ``recovery_pending`` set for the next cycle.
+
+    Returns the step's return value, or None when the step failed.
+    """
+    try:
+        return await runtime.run_maintenance(func, *args, **kwargs)
+    except Exception as exc:
+        logger.exception(
+            f"维护步骤失败（已跳过，后续步骤继续）: {label}: "
+            f"{type(exc).__name__}: {exc}"
+        )
+        return None
+
+
 async def _periodic_maintenance(config: dict) -> None:
     """
     每日维护任务：按保留期清理过期缓存、任务状态记录与审计日志，防止磁盘/数据库无限增长。
@@ -166,10 +196,11 @@ async def _periodic_maintenance(config: dict) -> None:
     cutoff 不一致，落在窗口内的记录会出现"缓存判定保留、任务判定删除"，
     打破"task_status 至少活得跟 cache 一样久"的不变式（codex-review R10 #1）。
 
-    repair_task_snapshots（终态审计快照回填）与上面三类"按保留期删除"的
-    清理在语义上互不相关——它只是把已经落终态但尚未生成/归档审计快照的
-    历史行补齐，不受任何保留期开关控制。三个保留期若全部配置为 0（永久
-    保留、都不清理），本函数此前会在下面直接整体 return、连带这个循环体都
+    repair_task_snapshots（终态审计快照回填）不受保留期开关控制，但和
+    cleanup_task_status 不是互相独立的步骤：状态清理会删掉终态行，审计
+    快照是剩下的历史。修复失败时本轮跳过状态清理。
+    三个保留期若全部配置为 0（永久保留、都不清理），本函数此前会在
+    下面直接整体 return、连带这个循环体都
     不会跑，导致 repair 也停摆：真启动时的一次性 _repair_all_task_snapshots
     仍会在 startup_event() 里跑一次，但进程长期运行期间新产生的、需要回填
     快照的终态行会永远等不到下一次周期性修复（本地 Codex review 发现）。
@@ -232,7 +263,10 @@ async def _periodic_maintenance(config: dict) -> None:
             # 新任务无论 rowid 是否复用了旧行释放出来的编号，task_id 都不可能
             # 出现在里面，不会被波及（见 CacheManager.recover_orphaned_tasks
             # 的详细说明）。
-            retired_upload_intents = await runtime.run_maintenance(
+            retired_upload_intents = await _run_maintenance_step(
+                runtime,
+                logger,
+                "cleanup_expired_local_upload_receiving",
                 get_cache_manager().cleanup_expired_local_upload_receiving,
                 storage.get("temp_dir", ""),
                 now=now,
@@ -302,24 +336,54 @@ async def _periodic_maintenance(config: dict) -> None:
                             f"留待下一轮维护重试: {sorted(still_pending)}"
                         )
 
-            repaired = await get_runtime().run_maintenance(
-                get_audit_logger().repair_task_snapshots,
-                get_cache_manager(),
-                500,
-            )
+            snapshot_repair_failed = False
+            try:
+                repaired = await runtime.run_maintenance(
+                    get_audit_logger().repair_task_snapshots,
+                    get_cache_manager(),
+                    500,
+                )
+            except Exception as exc:
+                snapshot_repair_failed = True
+                repaired = None
+                logger.exception(
+                    "维护步骤失败（已跳过，后续步骤继续）: repair_task_snapshots: "
+                    f"{type(exc).__name__}: {exc}"
+                )
             if repaired:
                 logger.info(f"定期修复：检查并归档 {repaired} 条终态任务审计快照")
             if cache_days > 0:
-                deleted = await get_runtime().run_maintenance(
-                    get_cache_manager().cleanup_old_cache, cache_days, now=now
+                deleted = await _run_maintenance_step(
+                    get_runtime(),
+                    logger,
+                    "cleanup_old_cache",
+                    get_cache_manager().cleanup_old_cache,
+                    cache_days,
+                    now=now,
                 )
                 if deleted:
                     logger.info(f"定期清理：删除 {deleted} 条超过 {cache_days} 天的缓存记录")
-            if task_status_days > 0:
+            if snapshot_repair_failed:
+                # 快照存在性不由这一步保证：cleanup_task_status 在删除临界区
+                # 里先 archive_task_snapshot() 再 DELETE task_status（见该方法
+                # 的 "archive -> expire -> delete" 说明），删行必然伴随快照
+                # 落地，与 repair_task_snapshots 是否运行、每轮补了几批无关。
+                # 这里跳过只是不在一轮里叠加第二个 cache.db 写步骤，留待下个
+                # 周期重试。
+                logger.warning(
+                    "snapshot-repair-failed-skip-status-cleanup: "
+                    "repair_task_snapshots failed; skipping cleanup_task_status "
+                    "for this sweep so a failed repair pass is not stacked with "
+                    "an additional cache.db deletion pass"
+                )
+            elif task_status_days > 0:
                 # 公开正文分享链路依赖 task_status；audit history 已改由
                 # audit.db 快照独立保存元数据，不再延长 live view_token 寿命。
                 retention_floor_days = cache_days
-                deleted = await get_runtime().run_maintenance(
+                deleted = await _run_maintenance_step(
+                    get_runtime(),
+                    logger,
+                    "cleanup_task_status",
                     get_cache_manager().cleanup_task_status,
                     task_status_days,
                     retention_floor_days,
@@ -328,7 +392,10 @@ async def _periodic_maintenance(config: dict) -> None:
                 if deleted:
                     logger.info(f"定期清理：删除 {deleted} 条超过 {task_status_days} 天的终态任务状态记录")
             if audit_days > 0:
-                deleted = await get_runtime().run_maintenance(
+                deleted = await _run_maintenance_step(
+                    get_runtime(),
+                    logger,
+                    "cleanup_old_logs",
                     get_audit_logger().cleanup_old_logs,
                     audit_days,
                     get_cache_manager().task_exists,
@@ -336,7 +403,9 @@ async def _periodic_maintenance(config: dict) -> None:
                 if deleted:
                     logger.info(f"定期清理：删除 {deleted} 条超过 {audit_days} 天的审计日志")
         except Exception as exc:
-            logger.exception("定期清理执行失败（下个周期重试）: {}", exc)
+            logger.exception(
+                "定期清理执行失败（下个周期重试）: {}: {}", type(exc).__name__, exc
+            )
         next_daily_sweep = time.monotonic() + 24 * 3600
         await asyncio.sleep(_WALLCLOCK_SWEEP_SECONDS)
 
@@ -491,7 +560,13 @@ def create_app(
         old_files_count = temp_manager.clean_up_old_files()
         if old_files_count > 0:
             logger.info(f"启动时清理了 {old_files_count} 个旧临时文件")
-        retired_upload_intents = await app.state.runtime.run_maintenance(
+        # #415: a single stale row whose recorded path lives outside the current
+        # storage root must not abort the lifespan. The step is isolated so a
+        # failure here is logged with its exception type and startup continues.
+        retired_upload_intents = await _run_maintenance_step(
+            app.state.runtime,
+            logger,
+            "cleanup_expired_local_upload_receiving",
             get_cache_manager().cleanup_expired_local_upload_receiving,
             temp_manager.base_dir,
         )
