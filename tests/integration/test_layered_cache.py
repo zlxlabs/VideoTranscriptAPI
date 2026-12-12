@@ -206,7 +206,13 @@ def test_residual_summary_with_unsatisfied_status_is_requeued(real_cache, patch_
     assert queued["processing_options"]["summarize"] is True
     assert queued["transcript"] == "calibrated text"
     log_info.assert_any_call(
-        f"CACHE-LAYER-UNSATISFIED task_id={task['task_id']} layer=summary status={status}"
+        "artifact-validity-not-satisfied "
+        f"task_id={task['task_id']} layer=summary validity="
+        + (
+            "disabled"
+            if status == SummaryStatus.DISABLED
+            else "redo"
+        )
     )
 
 
@@ -2161,3 +2167,88 @@ class TestFullHitNotificationExceptionDoesNotFailTask:
         assert error_calls == []
         # The terminal notification is the only send path.
         notification_router.notify_task_status.assert_called_once()
+
+
+class TestPendingCalibrationPlaceholderIsNotAHit:
+    """#417: a fast-track PENDING placeholder is not a finished calibration.
+
+    The fast-track round marks calibration_status=pending before it hands the
+    real calibration to the low-priority background queue. Three shapes leave
+    the placeholder behind with nobody left to finish it: the background
+    enqueue was rejected, the background round crashed before publishing, or
+    the queue died with the process. The persisted state is identical in all
+    three (pending, no calibration result), so the cache-hit judge must treat
+    pending as "not satisfied" and a later explicit calibration request must
+    really run the calibration.
+    """
+
+    PENDING_CACHE = {
+        **BASE_CACHE_DATA,
+        "llm_calibrated": "LOCALLY FORMATTED placeholder text",
+        "llm_summary": "cached summary text",
+        "llm_status": {
+            "calibration_status": CalibrationStatus.PENDING,
+            "summary_status": SummaryStatus.GENERATED,
+        },
+    }
+
+    def test_pending_placeholder_requeues_real_calibration(
+        self, monkeypatch, patch_runtime
+    ):
+        # Seed the placeholder exactly like the lost-backfill shape: the
+        # background enqueue really is rejected (queue full) and the pending
+        # status stays on disk.
+        import queue as queue_module
+
+        from video_transcript_api.api.services.fast_track import (
+            enqueue_calibration_backfill,
+        )
+
+        crowded = queue_module.Queue(maxsize=1)
+        crowded.put_nowait({"task_id": "occupant"})
+        assert enqueue_calibration_backfill(crowded, {"task_id": "t-lost"}) is False
+
+        options = {"calibrate": True, "summarize": True, "chapters": False}
+        with patch.object(
+            transcription.logger, "info", wraps=transcription.logger.info
+        ) as log_info:
+            result, queued = _run(
+                monkeypatch, patch_runtime, dict(self.PENDING_CACHE), options
+            )
+
+        assert result["status"] == "success"
+        task, = queued
+        assert task["processing_options"]["calibrate"] is True
+        # The summary layer is genuinely finished: no second LLM call for it.
+        assert task["processing_options"]["summarize"] is False
+        # The unconfirmed placeholder must never be fed back as the input of
+        # the calibration round; the raw transcript is the source of truth.
+        assert task["transcript"] == "RAW uncalibrated transcript"
+        assert any(
+            "artifact-validity-not-satisfied" in str(call.args[0])
+            and "layer=calibration" in str(call.args[0])
+            for call in log_info.call_args_list
+        )
+        # Re-queueing never writes a terminal status (the finished fast-track
+        # task keeps its own terminal row and its single notification).
+        assert [
+            status
+            for _task_id, status, _kwargs in transcription.cache_manager.status_updates
+            if status in (TaskStatus.SUCCESS, TaskStatus.FAILED)
+        ] == []
+
+        # Control in the same scenario: once the calibration really published
+        # FULL, the identical request is a normal full hit.
+        finished_cache = {
+            **BASE_CACHE_DATA,
+            "llm_calibrated": "REAL calibrated text",
+            "llm_summary": "cached summary text",
+            "llm_status": {
+                "calibration_status": CalibrationStatus.FULL,
+                "summary_status": SummaryStatus.GENERATED,
+            },
+        }
+        queued_before = len(queued)
+        result, queued = _run(monkeypatch, patch_runtime, finished_cache, options)
+        assert result["data"]["cached"] is True
+        assert len(queued) == queued_before

@@ -19,12 +19,16 @@ from video_transcript_api.api.services.llm_ops import (
     _prepare_llm_content,
     _build_result_dict,
     _build_calibration_warning,
-    _should_backfill_summary,
     _save_llm_results,
     _restore_cached_summary_for_notification,
     _replace_speaker_labels_in_text,
 )
-from video_transcript_api.utils.llm_status import CalibrationStatus, SummaryStatus
+from video_transcript_api.utils.llm_status import (
+    CalibrationStatus,
+    LayerValidity,
+    SummaryStatus,
+    artifact_layer_validity,
+)
 
 
 class TestPrepareLLMContent:
@@ -279,41 +283,68 @@ class TestBuildCalibrationWarning:
         assert warning == ""
 
 
-class TestShouldBackfillSummary:
-    """Test _should_backfill_summary helper.
+class TestRecalibrateSummaryLayerDecision:
+    """Recalibrate's "should the summary layer run as well" decision.
 
-    Decides whether /api/recalibrate should also re-run summary generation
-    when the cache is missing a usable llm_summary.txt.
+    Replaces the deleted ``_should_backfill_summary`` helper, which answered
+    the question from the presence and size of ``llm_summary.txt`` alone. The
+    answer now comes from the single judge
+    (``utils.llm_status.artifact_layer_validity``), so the same scenarios are
+    pinned against it here -- one per row of the old helper's truth table:
+
+    * a really generated summary is not re-run (was: file exists, non-empty);
+    * a failed summary round is re-run (was: zero-byte placeholder file);
+    * a summary layer with no honest state is re-run (was: file missing);
+    * a summary layer the user switched off stays closed -- #442, a case the
+      old helper could not tell apart from "never generated at all".
+
+    The remaining row of the old truth table ("not a recalibrate round -> never
+    backfill") is a gate at the call site (``llm_ops._handle_llm_task`` only
+    consults the judge inside the calibrate_only branch), covered by
+    tests/integration/test_llm_ops_resummarize.py.
     """
 
-    def test_not_calibrate_only_returns_false(self, tmp_path):
-        """Non calibrate-only path should never trigger backfill."""
-        summary_file = tmp_path / "llm_summary.txt"
-        summary_file.write_text("stale", encoding="utf-8")
-        cache_data = {"file_path": str(tmp_path)}
-        assert _should_backfill_summary(cache_data, calibrate_only=False) is False
+    def test_generated_summary_is_not_rerun(self):
+        assert artifact_layer_validity(
+            {
+                "llm_status": {"summary_status": SummaryStatus.GENERATED},
+                "llm_summary": "real summary text",
+            },
+            layer="summary",
+            artifact_present=True,
+        ) is LayerValidity.SATISFIED
 
-    def test_summary_exists_non_empty_returns_false(self, tmp_path):
-        """Existing non-empty summary should not trigger backfill."""
-        (tmp_path / "llm_summary.txt").write_text("real summary", encoding="utf-8")
-        cache_data = {"file_path": str(tmp_path)}
-        assert _should_backfill_summary(cache_data, calibrate_only=True) is False
+    def test_failed_summary_round_is_rerun(self):
+        # A zero-byte llm_summary.txt used to mean "placeholder, redo it"; the
+        # honest state of that same cache is FAILED.
+        assert artifact_layer_validity(
+            {
+                "llm_status": {"summary_status": SummaryStatus.FAILED},
+                "llm_summary": "",
+            },
+            layer="summary",
+            artifact_present=True,
+        ) is LayerValidity.REDO
 
-    def test_summary_missing_returns_true(self, tmp_path):
-        """Missing summary file should trigger backfill."""
-        cache_data = {"file_path": str(tmp_path)}
-        assert _should_backfill_summary(cache_data, calibrate_only=True) is True
+    def test_summary_layer_without_honest_state_is_rerun(self):
+        assert artifact_layer_validity(
+            {"llm_status": {}, "llm_summary": "legacy summary text"},
+            layer="summary",
+            artifact_present=True,
+        ) is LayerValidity.REDO
 
-    def test_summary_empty_file_returns_true(self, tmp_path):
-        """Zero-byte summary placeholder should trigger backfill."""
-        (tmp_path / "llm_summary.txt").write_text("", encoding="utf-8")
-        cache_data = {"file_path": str(tmp_path)}
-        assert _should_backfill_summary(cache_data, calibrate_only=True) is True
+    def test_summary_layer_without_status_at_all_is_rerun(self):
+        # Legacy cache: no llm_status.json, no artifact read back either.
+        assert artifact_layer_validity(
+            {}, layer="summary", artifact_present=False,
+        ) is LayerValidity.REDO
 
-    def test_no_file_path_returns_false(self):
-        """Cache data without file_path cannot be inspected; be conservative."""
-        assert _should_backfill_summary({}, calibrate_only=True) is False
-        assert _should_backfill_summary({"file_path": None}, calibrate_only=True) is False
+    def test_disabled_summary_layer_stays_closed(self):
+        assert artifact_layer_validity(
+            {"llm_status": {"summary_status": SummaryStatus.DISABLED}},
+            layer="summary",
+            artifact_present=False,
+        ) is LayerValidity.DISABLED
 
 
 class TestSaveLLMResultsSummaryStatus:

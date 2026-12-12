@@ -468,7 +468,9 @@ class TestRecalibrateChaptersSkipGate:
         if old_status is not None:
             llm_status["chapters_status"] = old_status
         mock_cm.get_cache.return_value = {
-            # no file_path -> _should_backfill_summary deterministically False
+            # no summary status in the snapshot -> the summary layer is
+            # judged "redo" (llm_status.artifact_layer_validity); the
+            # chapters gate below is independent of that decision
             "llm_status": llm_status,
             "llm_processed": {
                 "dialogs": [
@@ -564,6 +566,9 @@ class TestRecalibrateChaptersSkipGate:
         captured = self._run_handle_llm_task(monkeypatch, old_status=old_status)
         assert captured["skip_chapters"] is True
         assert captured["timeline_segments"] is None
+        # The summary layer decision is independent of this gate: a snapshot
+        # with no summary status is judged "redo" and gets backfilled (#442).
+        assert captured["skip_summary"] is False
 
     def test_recalibrate_prior_generated_forces_recompute(self, monkeypatch):
         captured = self._run_handle_llm_task(
