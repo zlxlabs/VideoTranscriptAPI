@@ -82,13 +82,12 @@ def _video_cache_changes(connection, *, write):
         _record_change(report, row, "id", normalized_title, normalized_author)
         if write:
             connection.execute(
-                "UPDATE video_cache SET title=?,author=?,description=? WHERE id=?",
-                (
-                    normalized_title,
-                    normalized_author,
-                    normalized_description,
-                    cache_id,
-                ),
+                "UPDATE video_cache SET description=? WHERE id=?",
+                (normalized_description, cache_id),
+            )
+            connection.execute(
+                "UPDATE video_cache SET title=?,author=? WHERE id=?",
+                (normalized_title, normalized_author, cache_id),
             )
     return report, descriptions
 
@@ -238,6 +237,12 @@ def apply_backfill(cache_db, audit_db, backup_dir, *, after_backup=None):
             task_status = _task_status_changes(
                 cache_connection, descriptions, write=True
             )
+        descriptions = {
+            row["id"]: row["description"] or ""
+            for row in cache_connection.execute(
+                "SELECT id,description FROM video_cache"
+            )
+        }
         with closing(_connect(audit_db)) as audit_connection:
             with audit_connection:
                 audit_connection.execute("BEGIN IMMEDIATE")
