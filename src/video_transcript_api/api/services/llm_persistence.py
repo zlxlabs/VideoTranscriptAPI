@@ -326,7 +326,7 @@ def _save_llm_results(
 
         # Compare the actual round input, not the potentially changed cache input.
         if calibrate_requested and stats.get("calibration_status") in (
-            CalibrationStatus.NONE, CalibrationStatus.PARTIAL,
+            None, CalibrationStatus.NONE, CalibrationStatus.PARTIAL,
         ):
             from .transcription_cache_hit import calibration_input_matches_published
 
@@ -338,7 +338,7 @@ def _save_llm_results(
                 previous = (snapshot.get("llm_status") or {}).get("calibration_status")
                 incoming = stats.get("calibration_status")
                 worse = previous == CalibrationStatus.FULL or (
-                    previous == CalibrationStatus.PARTIAL and incoming == CalibrationStatus.NONE
+                    previous == CalibrationStatus.PARTIAL and incoming in (None, CalibrationStatus.NONE)
                 )
                 source = artifact_sources.get("calibration") or {}
                 fingerprint = source.get("source_fingerprint") if isinstance(source, dict) else None
