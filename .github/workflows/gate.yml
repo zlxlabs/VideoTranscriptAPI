@@ -16,7 +16,7 @@ jobs:
   gate:
     uses: zlxlabs/gate/.github/workflows/gate-v2.yml@v2
     with:
-      tier: personal        # personal | internal | saas
+      tier: saas        # personal | internal | saas
       runner: self          # self (self-hosted) | hosted (GitHub free minutes)
       has_ui: true
       design_doc: ""        # e.g. docs/DESIGN.md
