@@ -17,26 +17,34 @@ logger = setup_logger("cache_manager")
 CLEANUP_OUT_OF_ROOT_SKIPPED = "cleanup-out-of-root-skipped"
 
 
-def resolve_cleanup_owned_path(root, candidate):
+def resolve_cleanup_owned_path(root, candidate, *, relative_to_root=True):
     """Return the path a cleanup sweep may delete, or None when it escapes root.
 
     Both cleanup entry points resolve their candidates through this one rule:
-    ``cleanup_old_cache`` for ``video_cache.files_loc`` and
-    ``cleanup_expired_local_upload_receiving`` for ``local_uploads.media_path``.
-    A candidate is owned only when it stays inside ``root`` -- an absolute
-    candidate or one containing ``..`` that lands somewhere else is reported
-    as ``None`` and the caller must not touch the filesystem.
+    ``cleanup_old_cache`` for ``video_cache.files_loc`` (``relative_to_root``
+    True: the writer stored a path relative to ``cache_dir``) and
+    ``cleanup_expired_local_upload_receiving`` for ``local_uploads.media_path``
+    (``relative_to_root`` False: the writer stored the path as recorded,
+    absolute or already relative to the process cwd, including a relative
+    temp-dir prefix). A candidate is owned only when that recorded form stays
+    strictly inside ``root``. The root itself, an empty path, ``.``, an
+    absolute path outside ``root``, or a path containing ``..`` that lands
+    outside ``root`` is ``None``; the caller must not touch the filesystem.
 
     The returned path is the recorded location, not a symlink target, so
-    callers delete exactly what the database row names. Relative candidates are
-    joined onto ``root`` first (an absolute candidate replaces it, which is
-    precisely the case that has to be rejected).
+    callers delete exactly what the database row names. Joining a media_path
+    that already contains the temp-dir prefix onto ``root`` again would look
+    at a doubled path and miss the file the row names.
     """
+    if candidate is None or candidate == "":
+        return None
     root_path = Path(root)
     location = Path(candidate)
-    if not location.is_absolute():
+    if relative_to_root and not location.is_absolute():
         location = root_path / location
-    if not location.resolve().is_relative_to(root_path.resolve()):
+    resolved = location.resolve()
+    resolved_root = root_path.resolve()
+    if resolved == resolved_root or not resolved.is_relative_to(resolved_root):
         return None
     return location
 
@@ -279,7 +287,9 @@ class _CleanupMixin:
                         # result to shutil.rmtree deleted files outside the
                         # configured cache root. Containment is decided once,
                         # here, before any filesystem operation.
-                        file_path = resolve_cleanup_owned_path(self.cache_dir, files_loc)
+                        file_path = resolve_cleanup_owned_path(
+                            self.cache_dir, files_loc, relative_to_root=True
+                        )
 
                         # 引用计数式减法（W3，PR3 review hardening 二轮）：_get_file_path 拼出的目录不含
                         # use_speaker_recognition，同一 (platform, media_id) 的两个变体行（说话人识别开/关）因此天然共享

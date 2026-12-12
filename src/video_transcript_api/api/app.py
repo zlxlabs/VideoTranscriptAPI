@@ -156,9 +156,13 @@ async def _run_maintenance_step(runtime, logger, label: str, func, *args, **kwar
     the exception type name (so it stays diagnosable and greppable) and the
     remaining steps still run.
 
-    Deliberately not used for steps whose return value drives control flow or
-    whose exception must reach the caller (the orphan-recovery retry relies on
-    propagation to keep ``recovery_pending`` set for the next cycle).
+    Deliberately not used for steps whose return value drives control flow,
+    whose failure must suppress a later step, or whose exception must reach
+    the caller. ``repair_task_snapshots`` is the suppression case:
+    ``cleanup_task_status`` deletes the live terminal row once the audit
+    snapshot is the remaining history, so a failed repair skips that deletion
+    instead of being swallowed here. The orphan-recovery retry relies on
+    propagation to keep ``recovery_pending`` set for the next cycle.
 
     Returns the step's return value, or None when the step failed.
     """
@@ -192,10 +196,11 @@ async def _periodic_maintenance(config: dict) -> None:
     cutoff 不一致，落在窗口内的记录会出现"缓存判定保留、任务判定删除"，
     打破"task_status 至少活得跟 cache 一样久"的不变式（codex-review R10 #1）。
 
-    repair_task_snapshots（终态审计快照回填）与上面三类"按保留期删除"的
-    清理在语义上互不相关——它只是把已经落终态但尚未生成/归档审计快照的
-    历史行补齐，不受任何保留期开关控制。三个保留期若全部配置为 0（永久
-    保留、都不清理），本函数此前会在下面直接整体 return、连带这个循环体都
+    repair_task_snapshots（终态审计快照回填）不受保留期开关控制，但和
+    cleanup_task_status 不是互相独立的步骤：状态清理会删掉终态行，审计
+    快照是剩下的历史。修复失败时本轮跳过状态清理。
+    三个保留期若全部配置为 0（永久保留、都不清理），本函数此前会在
+    下面直接整体 return、连带这个循环体都
     不会跑，导致 repair 也停摆：真启动时的一次性 _repair_all_task_snapshots
     仍会在 startup_event() 里跑一次，但进程长期运行期间新产生的、需要回填
     快照的终态行会永远等不到下一次周期性修复（本地 Codex review 发现）。
@@ -331,14 +336,20 @@ async def _periodic_maintenance(config: dict) -> None:
                             f"留待下一轮维护重试: {sorted(still_pending)}"
                         )
 
-            repaired = await _run_maintenance_step(
-                get_runtime(),
-                logger,
-                "repair_task_snapshots",
-                get_audit_logger().repair_task_snapshots,
-                get_cache_manager(),
-                500,
-            )
+            snapshot_repair_failed = False
+            try:
+                repaired = await runtime.run_maintenance(
+                    get_audit_logger().repair_task_snapshots,
+                    get_cache_manager(),
+                    500,
+                )
+            except Exception as exc:
+                snapshot_repair_failed = True
+                repaired = None
+                logger.exception(
+                    "维护步骤失败（已跳过，后续步骤继续）: repair_task_snapshots: "
+                    f"{type(exc).__name__}: {exc}"
+                )
             if repaired:
                 logger.info(f"定期修复：检查并归档 {repaired} 条终态任务审计快照")
             if cache_days > 0:
@@ -352,7 +363,16 @@ async def _periodic_maintenance(config: dict) -> None:
                 )
                 if deleted:
                     logger.info(f"定期清理：删除 {deleted} 条超过 {cache_days} 天的缓存记录")
-            if task_status_days > 0:
+            if snapshot_repair_failed:
+                # cleanup_task_status deletes the live terminal row after the
+                # audit snapshot is the remaining history. A failed repair can
+                # leave that snapshot missing, so this pass must not delete it.
+                logger.warning(
+                    "snapshot-repair-failed-skip-status-cleanup: "
+                    "repair_task_snapshots failed; skipping cleanup_task_status "
+                    "so an unarchived terminal row is not deleted"
+                )
+            elif task_status_days > 0:
                 # 公开正文分享链路依赖 task_status；audit history 已改由
                 # audit.db 快照独立保存元数据，不再延长 live view_token 寿命。
                 retention_floor_days = cache_days
