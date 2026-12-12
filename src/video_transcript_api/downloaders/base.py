@@ -14,16 +14,14 @@ from ..errors import (
     NetworkError,
 )
 from ..utils.logging import setup_logger, load_config, ensure_dir
-from ..utils.outbound_request_policy import (
-    DownloadBudget,
-    DownloadDeadlineExceeded,
-    DownloadSizeLimitExceeded,
-    OutboundRequestRejected,
-    download_to_path,
-    max_download_bytes_from_config,
-)
 
 logger = setup_logger("downloaders")
+
+
+def _should_compare_content_length(response) -> bool:
+    """Whether Content-Length describes the bytes yielded by iter_content."""
+    content_encoding = response.headers.get("Content-Encoding", "")
+    return not content_encoding.strip() or content_encoding.strip().lower() == "identity"
 
 
 def get_temp_manager():
@@ -43,7 +41,8 @@ class BaseDownloader(ABC):
         self.api_key = self.config.get("tikhub", {}).get("api_key")
         self.temp_manager = get_temp_manager()
         # 下载文件大小上限（MB），0 表示不限制；防止超长视频/直播回放填满磁盘
-        self.max_download_bytes = max_download_bytes_from_config(self.config)
+        max_mb = self.config.get("storage", {}).get("max_download_size_mb", 4096)
+        self.max_download_bytes = int(max_mb or 0) * 1024 * 1024
         # 下载请求附加 headers（子类可覆盖，如伪装浏览器 UA 绕过 CDN 对 bot 的 403）
         self.download_headers: Dict[str, str] = {}
         # 实例级缓存（任务生命周期内有效）
@@ -203,38 +202,82 @@ class BaseDownloader(ABC):
         # 每次下载开始时先清零：声明当前任务尚未拿到有效时长信息（issue #155）
         self.last_media_duration = None
         last_error = None
-        # 整次下载（含下面已有的重试与退避）共用同一个绝对截止（#443）
-        budget = DownloadBudget()
 
         for attempt in range(1, max_retries + 1):
-            local_path = None
             try:
                 logger.info(f"downloading file (attempt {attempt}/{max_retries}): {url[:100]}...")
+
+                from ..utils.outbound_request_policy import managed_request
+
+                response = managed_request(
+                    "GET",
+                    url,
+                    headers=self.download_headers or None,
+                    stream=True,
+                    timeout=60,
+                )
+                response.raise_for_status()
+
+                compare_content_length = _should_compare_content_length(response)
+                content_length = response.headers.get("Content-Length")
+                expected_size = int(content_length) if content_length else None
+                if expected_size:
+                    logger.info(f"expected file size: {expected_size / 1024 / 1024:.2f} MB")
+
+                # 大小上限预检：Content-Length 超限直接失败（不重试）
+                if (
+                    compare_content_length
+                    and self.max_download_bytes
+                    and expected_size
+                    and expected_size > self.max_download_bytes
+                ):
+                    logger.error(
+                        f"file size {expected_size / 1024 / 1024:.0f} MB exceeds limit "
+                        f"{self.max_download_bytes / 1024 / 1024:.0f} MB, aborting: {url[:100]}"
+                    )
+                    return None
 
                 ext = os.path.splitext(filename)[1] if "." in filename else ".tmp"
                 local_path = self.temp_manager.create_temp_file(suffix=ext)
 
-                # 响应生命周期、写前字节计数与绝对截止统一在受管出站入口里
-                outcome = download_to_path(
-                    url,
-                    local_path,
-                    budget=budget,
-                    max_bytes=self.max_download_bytes,
-                    headers=self.download_headers or None,
-                    source="base",
-                )
-                logger.info(f"actual file size: {outcome.written / 1024 / 1024:.2f} MB")
+                downloaded_size = 0
+                size_exceeded = False
+                with open(local_path, "wb") as f:
+                    for chunk in response.iter_content(chunk_size=8192):
+                        if chunk:
+                            f.write(chunk)
+                            downloaded_size += len(chunk)
+                            # 流式兜底：服务器未给 Content-Length 时按累计大小截断
+                            if self.max_download_bytes and downloaded_size > self.max_download_bytes:
+                                size_exceeded = True
+                                break
 
-                if outcome.expected is not None and outcome.written != outcome.expected:
+                # 文件句柄关闭后再删除（Windows 不允许删除打开中的文件）
+                if size_exceeded:
+                    self._discard_temp(local_path)
+                    logger.error(
+                        f"download exceeded size limit "
+                        f"{self.max_download_bytes / 1024 / 1024:.0f} MB, aborting: {url[:100]}"
+                    )
+                    return None
+
+                actual_size = os.path.getsize(local_path)
+                logger.info(f"actual file size: {actual_size / 1024 / 1024:.2f} MB")
+
+                if (
+                    compare_content_length
+                    and expected_size is not None
+                    and actual_size != expected_size
+                ):
                     message = (
-                        f"DOWNLOAD_LENGTH_MISMATCH: expected {outcome.expected}, "
-                        f"actual {outcome.written}"
+                        f"DOWNLOAD_LENGTH_MISMATCH: expected {expected_size}, "
+                        f"actual {actual_size}"
                     )
                     logger.error(message)
                     self._discard_temp(local_path)
                     raise DownloadFailedError(message)
 
-                if outcome.written == 0:
+                if actual_size == 0:
                     self._discard_temp(local_path)
                     raise DownloadFailedError(f"downloaded file is 0 bytes: {local_path}")
 
@@ -244,19 +287,6 @@ class BaseDownloader(ABC):
 
                 logger.info(f"file downloaded and validated: {local_path}")
                 return str(local_path)
-
-            except (DownloadSizeLimitExceeded, DownloadDeadlineExceeded):
-                # 体积/时限是永久性终止条件：部分文件已由共享入口删除，不再重试
-                if local_path:
-                    self._discard_temp(local_path)
-                return None
-
-            except OutboundRequestRejected as e:
-                # 目的地被受管出站策略拒绝是永久性错误，重试无意义
-                if local_path:
-                    self._discard_temp(local_path)
-                logger.error(f"download rejected by outbound policy, not retrying: {e}")
-                return None
 
             except InvalidMediaError:
                 # Invalid media is not retryable
@@ -283,18 +313,14 @@ class BaseDownloader(ABC):
                 last_error = DownloadFailedError(f"unexpected error: {e}")
 
             # Clean up on retry — only this download's file, never other tasks'
-            if local_path and os.path.exists(local_path):
-                self._discard_temp(local_path)
-
-            if budget.expired():
-                logger.warning(
-                    f"download-deadline-exceeded source=base url={url[:100]} "
-                    f"attempts={attempt} budget={budget.seconds:.0f}s"
-                )
-                return None
+            try:
+                if "local_path" in locals() and os.path.exists(local_path):
+                    self._discard_temp(local_path)
+            except Exception:
+                pass
 
             if attempt < max_retries:
-                wait = min(2 ** (attempt - 1), max(budget.remaining(), 0.0))
+                wait = 2 ** (attempt - 1)
                 logger.warning(
                     f"download attempt {attempt} failed: {last_error}, retrying in {wait}s"
                 )

@@ -11,9 +11,7 @@ Notification webhooks additionally require an official HTTPS host.
 """
 
 from functools import partial
-import os
 import time
-from typing import NamedTuple, Optional
 from urllib.parse import urljoin, urlparse
 
 import requests
@@ -30,182 +28,12 @@ logger = setup_logger("outbound_request_policy")
 # Same hop budget URLParser already uses for short-link expansion.
 MAX_OUTBOUND_REDIRECTS = 5
 
-# One hostname may resolve to several validated addresses (dual-stack,
-# multi-node DNS). A connection-class failure on one candidate moves on to
-# the next; the cap keeps that from multiplying the caller's own retry loop.
-MAX_PINNED_IP_CANDIDATES = 3
-
 # Official notification hosts. Anything else is refused at send time.
 OFFICIAL_WEBHOOK_HOSTS = frozenset({
     "qyapi.weixin.qq.com",
     "open.feishu.cn",
     "open.larksuite.com",
 })
-
-
-# ---------------------------------------------------------------------------
-# Download write boundary (#443 #454)
-#
-# 一次下载的绝对截止从“下载开始”那一刻起算，建连、等待下一块数据、重定向、
-# 刷新与调用方已有的重试循环全部共用同一个预算；字节上限在字节落盘之前判定。
-# 这两件事只在这里判定一次，下载器不再各自维护一套。
-# ---------------------------------------------------------------------------
-
-# 整次下载的总预算（秒），故意不做按平台的独立配置项。
-DOWNLOAD_DEADLINE_SECONDS = 1800.0
-# 单次连接/单次读空闲的上限；两者都会被剩余预算进一步收紧。
-DOWNLOAD_CONNECT_TIMEOUT_SECONDS = 30.0
-DOWNLOAD_READ_TIMEOUT_SECONDS = 300.0
-DOWNLOAD_CHUNK_SIZE = 1024 * 1024
-# 与 config.example.jsonc 的 storage.max_download_size_mb 默认值一致。
-DEFAULT_MAX_DOWNLOAD_SIZE_MB = 4096
-
-# 失败可见性：被拒绝/中止的下载必须留下可 grep 的短码字面量。
-SIZE_LIMIT_LOG_CODE = "download-size-limit-exceeded"
-DEADLINE_LOG_CODE = "download-deadline-exceeded"
-
-
-class DownloadAbortedError(RuntimeError):
-    """A download was stopped by the shared write boundary."""
-
-
-class DownloadSizeLimitExceeded(DownloadAbortedError):
-    """Writing the next block would pass the configured per-file byte limit."""
-
-
-class DownloadDeadlineExceeded(DownloadAbortedError):
-    """The absolute deadline measured from the download start has passed."""
-
-
-class DownloadOutcome(NamedTuple):
-    """What one managed download actually wrote and what the server declared."""
-
-    written: int
-    expected: Optional[int]
-
-
-def max_download_bytes_from_config(config: Optional[dict]) -> int:
-    """`storage.max_download_size_mb` 的唯一读取点；返回字节数，0 表示不限。"""
-    max_mb = (config or {}).get("storage", {}).get(
-        "max_download_size_mb", DEFAULT_MAX_DOWNLOAD_SIZE_MB
-    )
-    return int(max_mb or 0) * 1024 * 1024
-
-
-def check_written_bytes(source: str, written: int, max_bytes: int) -> None:
-    """字节上限的唯一判定点：超限立即留日志并中止。"""
-    if max_bytes and written > max_bytes:
-        logger.warning(
-            f"{SIZE_LIMIT_LOG_CODE} source={source} written={written} limit={max_bytes}"
-        )
-        raise DownloadSizeLimitExceeded(
-            f"{SIZE_LIMIT_LOG_CODE}: source={source} written={written} limit={max_bytes}"
-        )
-
-
-class DownloadBudget:
-    """一次下载的绝对截止；调用方在开始下载时创建，所有重试/刷新共用。"""
-
-    def __init__(self, seconds: float = DOWNLOAD_DEADLINE_SECONDS):
-        self.seconds = float(seconds)
-        self.deadline = time.monotonic() + self.seconds
-
-    def remaining(self) -> float:
-        return self.deadline - time.monotonic()
-
-    def expired(self) -> bool:
-        return self.remaining() <= 0
-
-    def ensure(self, source: str = "http") -> None:
-        """截止已过就留日志并中止；未过则直接返回。"""
-        if self.expired():
-            logger.warning(
-                f"{DEADLINE_LOG_CODE} source={source} budget={self.seconds:.0f}s"
-            )
-            raise DownloadDeadlineExceeded(
-                f"{DEADLINE_LOG_CODE}: source={source} budget={self.seconds:.0f}s"
-            )
-
-    def request_timeout(self, source: str = "http") -> tuple:
-        """(connect, read) 超时，被剩余预算收紧，因此等待下一块不会越过截止。"""
-        self.ensure(source)
-        remaining = self.remaining()
-        return (
-            min(DOWNLOAD_CONNECT_TIMEOUT_SECONDS, remaining),
-            min(DOWNLOAD_READ_TIMEOUT_SECONDS, remaining),
-        )
-
-
-def _declared_body_length(response) -> Optional[int]:
-    """Content-Length 描述的字节数；编码后的响应体不参与比较。"""
-    content_encoding = response.headers.get("Content-Encoding", "") or ""
-    if content_encoding.strip() and content_encoding.strip().lower() != "identity":
-        return None
-    content_length = response.headers.get("Content-Length")
-    if content_length is None:
-        return None
-    return int(content_length)
-
-
-def _discard_partial_file(path: str, source: str) -> None:
-    """删除中止下载留下的部分文件（可能尚未创建）。"""
-    logger.warning(f"download-partial-file-discarded source={source} path={path}")
-    try:
-        os.unlink(path)
-    except FileNotFoundError:
-        return
-
-
-def download_to_path(
-    url: str,
-    path: str,
-    *,
-    budget: DownloadBudget,
-    max_bytes: int = 0,
-    headers: Optional[dict] = None,
-    source: str = "http",
-) -> DownloadOutcome:
-    """把一次 HTTP 响应体写进 ``path``，全程受字节上限与绝对截止约束。
-
-    这里集中管理响应生命周期（任何退出路径都关闭响应）、写前字节计数和
-    绝对截止；超限或超时立即中止、关闭响应并删除部分文件，然后把
-    ``DownloadSizeLimitExceeded`` / ``DownloadDeadlineExceeded`` 上抛。
-    """
-    written = 0
-    expected: Optional[int] = None
-    try:
-        response = managed_request(
-            "GET",
-            url,
-            headers=headers or None,
-            stream=True,
-            timeout=budget.request_timeout(source),
-        )
-        try:
-            response.raise_for_status()
-            expected = _declared_body_length(response)
-            if expected is not None:
-                check_written_bytes(source, expected, max_bytes)
-            with open(path, "wb") as handle:
-                for chunk in response.iter_content(chunk_size=DOWNLOAD_CHUNK_SIZE):
-                    if not chunk:
-                        continue
-                    check_written_bytes(source, written + len(chunk), max_bytes)
-                    budget.ensure(source)
-                    handle.write(chunk)
-                    written += len(chunk)
-        finally:
-            response.close()
-    except requests.exceptions.Timeout:
-        # 读空闲被剩余预算截断：此时截止已过，按截止中止而不是普通网络超时。
-        if budget.expired():
-            _discard_partial_file(path, source)
-            budget.ensure(source)
-        raise
-    except DownloadAbortedError:
-        _discard_partial_file(path, source)
-        raise
-    return DownloadOutcome(written, expected)
 
 
 class OutboundRequestRejected(URLValidationError):
@@ -263,27 +91,13 @@ def managed_request(method: str, url: str, **kwargs) -> requests.Response:
             settings = session.merge_environment_settings(prepared.url, {}, kwargs.get("stream"), kwargs.get("verify"), kwargs.get("cert"))
             send_kwargs = dict(kwargs)
             send_kwargs.update(settings)
-            adapter = None
+            adapter = PinnedIPHTTPAdapter(hostname=hostname, pinned_ip=ips[0], is_https=scheme == "https", max_retries=retry or 0)
             original_url = prepared.url
-            candidate_ips = ips[:MAX_PINNED_IP_CANDIDATES]
-            response = None
-            for candidate_index, candidate_ip in enumerate(candidate_ips):
-                adapter = PinnedIPHTTPAdapter(hostname=hostname, pinned_ip=candidate_ip, is_https=scheme == "https", max_retries=retry or 0)
-                try:
-                    response = adapter.send(prepared, **send_kwargs)
-                    break
-                except (requests.exceptions.ConnectionError, requests.exceptions.Timeout):
-                    # 连接类失败说明"这个地址连不上"，换下一个已验证候选；
-                    # 全部候选都失败时透传最后一个原始异常。
-                    if candidate_index == len(candidate_ips) - 1:
-                        raise
-                    logger.warning(
-                        f"pinned-ip-connect-failed candidate={candidate_ip} "
-                        f"next={candidate_index + 2}/{len(candidate_ips)}"
-                    )
-                finally:
-                    adapter.close()
-                    prepared.url = original_url
+            try:
+                response = adapter.send(prepared, **send_kwargs)
+            finally:
+                adapter.close()
+            prepared.url = original_url
             if response.raw and getattr(response.raw, "_original_response", None):
                 response.cookies.clear()
                 requests.cookies.extract_cookies_to_jar(response.cookies, prepared, response.raw)
