@@ -10,11 +10,7 @@
 通过 ``from . import transcription as _facade`` 动态读取。
 """
 
-from ...utils.llm_status import (
-    ARTIFACT_VALIDITY_NOT_SATISFIED,
-    LayerValidity,
-    artifact_layer_validity,
-)
+from ...utils.llm_status import CalibrationStatus, SummaryStatus
 from ...utils.task_status import TaskStatus
 from .audio_admission import _extract_speaker_labels
 from .media_metadata import finalize_presentation_metadata
@@ -95,40 +91,64 @@ def _try_handle_cache_hit(
     # 缓存产物只增不减：required = {transcript} ∪ (calibrate→calibrated) ∪
     # (summarize→summary)。transcript 已保证存在（否则不会进到这个分支）。
     #
-    # calibrated / summary 两层「要不要重做」全部交给
-    # utils.llm_status.artifact_layer_validity 这唯一判定者：它只读当前媒体/
-    # 变体的可信终态（llm_status.json）与来源指纹，不看文件是否存在。因此
-    # calibrate=False 轮写出的 disabled 占位文本、全降级 NONE 的兜底原文、
-    # 快轨留下的 PENDING 占位（后台补校对入队失败/崩溃/队列随进程丢失）、
-    # 以及状态文件缺失的半提交产物，都不会再被当成已完成而永久短路（#417）。
-    # DISABLED 与状态缺失在这里都算「不满足」：本轮请求显式要求该层时按用户
-    # 意图真跑一次；recalibrate 语义不同，见 llm_ops 里的调用点。
+    # calibrated 层的"已满足"判定不能只看文件是否存在——如果上一轮请求
+    # calibrate=False，llm_calibrated.txt 仍会被写入（内容是本地格式化的
+    # 原文，calibration_status=disabled），此时若本轮请求 calibrate=True，
+    # 必须视为"缺失"以触发真实校对，而不是把 disabled 占位文本误当成
+    # 已完成的校对结果直接返回。总结层同样不能只看文件：即使状态
+    # 已被撤销或变为 failed，之前写入的 llm_summary.txt 仍可能残留。
+    #
+    # NONE 与 disabled 同理需要排除（codex-review R4 #2）：全降级 NONE 现在
+    # 也会落盘一份兜底格式化文本（见 llm_ops._save_llm_results 的
+    # calibrated_saved），但那是"尝试但完全失败"的产物，不是真正完成的
+    # 校对结果——必须允许后续请求（或 /api/recalibrate）把它当作"缺失"
+    # 触发真实重试，而不是被当成已满足的层直接短路返回，否则一次失败会
+    # 永久锁死在失败状态。
     cached_llm_status = cache_data.get("llm_status") or {}
     cached_calibration_status = cached_llm_status.get("calibration_status")
-    calibration_validity = artifact_layer_validity(
-        cache_data, layer="calibration", artifact_present=has_llm_calibrated,
+    # llm_status.json 是 _save_llm_results 整个多文件落盘序列里最后
+    # 才写入的那一个（校对文本 -> 总结 -> 结构化数据 -> 状态文件），
+    # 天然就是这次 LLM 处理“已完整提交”的标记。中途失败（例如状态
+    # 文件写入本身失败，或更早的某个产物写入失败直接中止了整段
+    # 保存）都会让本轮的 llm_calibrated.txt 停留在磁盘上，却永远等
+    # 不到这份状态文件——has_llm_calibrated=True 但
+    # cached_calibration_status 仍是 None。此前的判定只看文件是否
+    # 存在，会把这种半提交产物（甚至可能是全降级 NONE 的兜底格式化
+    # 原文）误判为“层已满足”，永久跳过重试（本地 codex review 第 16
+    # 轮 Q2）。
+    #
+    # 兼容性说明：llm_status.json（诚实状态模型）晚于
+    # llm_calibrated.txt 落地——在它上线之前保存成功的旧缓存也会
+    # 呈现“calibrated 存在、status 缺失”这同一种文件形状，与半提交
+    # 在磁盘上完全无法区分（没有时间戳/版本标记可用；但上线前的旧
+    # 代码从不会在校对全降级为 NONE 时落盘任何文件，所以旧数据只
+    # 可能是真实的 full/partial 结果，不会是伪装成成功的失败产物）。
+    # 这里没有引入按 llm_processed.json 等尾部产物反推“是不是旧
+    # 数据”的第二套判定——那套推断本身也不可靠（比如从未启用过说话
+    # 人识别的普通任务压根不会有 llm_processed.json 可供参照），
+    # 刻意选择统一保守处理：状态文件缺失一律视为未确认完成，触发
+    # 一次真实重新校对。旧缓存因此最多被重新校对一次，且这一次会
+    # 自然补写 llm_status.json，之后同一媒体的请求即可正常命中——
+    # 是一次性代价，不是数据损坏。
+    calibrated_layer_satisfied = (
+        has_llm_calibrated
+        and cached_calibration_status is not None
+        and cached_calibration_status != CalibrationStatus.DISABLED
+        and cached_calibration_status != CalibrationStatus.NONE
     )
-    calibrated_layer_satisfied = calibration_validity is LayerValidity.SATISFIED
     calibrate_requested = processing_options.get("calibrate", True)
     need_calibrated = calibrate_requested and not calibrated_layer_satisfied
-    if need_calibrated:
-        _facade.logger.info(
-            f"{ARTIFACT_VALIDITY_NOT_SATISFIED} task_id={task_id} "
-            f"layer=calibration validity={calibration_validity}"
-        )
     cached_summary_status = cached_llm_status.get("summary_status")
-    summary_validity = artifact_layer_validity(
-        cache_data,
-        layer="summary",
-        artifact_present=bool(cache_data.get("llm_summary", "").strip()),
-        generation_mismatch="summary" in mismatched_generation_layers,
+    summary_layer_satisfied = (
+        cached_summary_status in (SummaryStatus.GENERATED, SummaryStatus.SKIPPED_SHORT)
+        and "llm_summary" in cache_data
+        and "summary" not in mismatched_generation_layers
     )
-    summary_layer_satisfied = summary_validity is LayerValidity.SATISFIED
     need_summary = processing_options.get("summarize", True) and not summary_layer_satisfied
     if need_summary:
         _facade.logger.info(
-            f"{ARTIFACT_VALIDITY_NOT_SATISFIED} task_id={task_id} "
-            f"layer=summary validity={summary_validity}"
+            "CACHE-LAYER-UNSATISFIED "
+            f"task_id={task_id} layer=summary status={cached_summary_status}"
         )
     # need_chapters：状态敏感（设计 §5.1 / R3）。满足态：
     # - GENERATED 且 llm_chapters.json 存在
