@@ -1,12 +1,10 @@
 """关键信息提取器"""
 
-from contextlib import nullcontext
 from typing import Dict, List, Optional
 from dataclasses import dataclass
 
 from ...utils.logging import setup_logger
 from .llm_client import LLMClient
-from .cache_manager import CacheManager
 from ..prompts.schemas.key_info import (
     KEY_INFO_SCHEMA,
     KEY_INFO_SYSTEM_PROMPT,
@@ -14,6 +12,16 @@ from ..prompts.schemas.key_info import (
 )
 
 logger = setup_logger(__name__)
+
+_KEY_INFO_LIST_FIELDS = (
+    "names",
+    "places",
+    "technical_terms",
+    "brands",
+    "abbreviations",
+    "foreign_terms",
+    "other_entities",
+)
 
 
 @dataclass
@@ -41,16 +49,39 @@ class KeyInfo:
 
     @classmethod
     def from_dict(cls, data: Dict) -> "KeyInfo":
-        """从字典创建"""
-        return cls(
-            names=data.get("names", []),
-            places=data.get("places", []),
-            technical_terms=data.get("technical_terms", []),
-            brands=data.get("brands", []),
-            abbreviations=data.get("abbreviations", []),
-            foreign_terms=data.get("foreign_terms", []),
-            other_entities=data.get("other_entities", []),
-        )
+        """Build KeyInfo from model JSON.
+
+        Each known field must be a list. Only non-empty strings are kept.
+        Other elements are dropped. A non-object payload or a non-list field
+        is a structure error and raises ValueError.
+        """
+        if not isinstance(data, dict):
+            raise ValueError(
+                "key-info-invalid-structure expected an object, "
+                f"got {type(data).__name__}"
+            )
+        cleaned = {}
+        for field in _KEY_INFO_LIST_FIELDS:
+            if field not in data:
+                cleaned[field] = []
+                continue
+            raw = data[field]
+            if not isinstance(raw, list):
+                raise ValueError(
+                    "key-info-invalid-structure "
+                    f"field={field} expected a list, got {type(raw).__name__}"
+                )
+            kept = []
+            for item in raw:
+                if isinstance(item, str) and item:
+                    kept.append(item)
+                    continue
+                logger.warning(
+                    "key-info-invalid-element-dropped "
+                    f"field={field} element={item!r}"
+                )
+            cleaned[field] = kept
+        return cls(**cleaned)
 
     def format_for_prompt(self) -> str:
         """格式化为 prompt 可用的文本
@@ -83,7 +114,6 @@ class KeyInfoExtractor:
     def __init__(
         self,
         llm_client: LLMClient,
-        cache_manager: Optional[CacheManager] = None,
         model: str = "claude-3-5-sonnet",
         reasoning_effort: Optional[str] = None,
     ):
@@ -91,12 +121,10 @@ class KeyInfoExtractor:
 
         Args:
             llm_client: LLM 客户端
-            cache_manager: 缓存管理器（可选）
             model: 使用的模型
             reasoning_effort: reasoning effort 参数
         """
         self.llm_client = llm_client
-        self.cache_manager = cache_manager
         self.model = model
         self.reasoning_effort = reasoning_effort
 
@@ -105,30 +133,17 @@ class KeyInfoExtractor:
         title: str,
         author: str = "",
         description: str = "",
-        platform: str = "",
-        media_id: str = "",
-        publication_guard=nullcontext,
     ) -> KeyInfo:
-        """提取关键信息
+        """提取关键信息（单次任务内，不读写磁盘缓存）
 
         Args:
             title: 视频标题
             author: 作者/频道
             description: 视频描述
-            platform: 平台标识（用于缓存）
-            media_id: 媒体 ID（用于缓存）
 
         Returns:
             KeyInfo 对象
         """
-        # 尝试从缓存获取
-        if self.cache_manager and platform and media_id:
-            cached = self.cache_manager.get_key_info(platform, media_id)
-            if cached:
-                logger.info(f"Retrieved key_info from cache: {platform}/{media_id}")
-                return KeyInfo.from_dict(cached)
-
-        # LLM 提取
         logger.info(f"Extracting key_info using LLM: {title}")
 
         user_prompt = build_key_info_user_prompt(title, author, description)
@@ -143,7 +158,6 @@ class KeyInfoExtractor:
                 task_type="key_info",
             )
 
-            # 解析结果
             key_info = KeyInfo.from_dict(result.structured_output)
 
             logger.info(
@@ -153,7 +167,6 @@ class KeyInfoExtractor:
                 f"{len(key_info.brands)} brands"
             )
 
-            # Debug: 显示详细的提取结果
             logger.debug(f"[KEY_INFO] Extracted details for {title}:")
             logger.debug(f"[KEY_INFO]   Names: {key_info.names}")
             logger.debug(f"[KEY_INFO]   Places: {key_info.places}")
@@ -165,11 +178,6 @@ class KeyInfoExtractor:
 
         except Exception as e:
             logger.error(f"Key_info extraction failed: {e}")
-            # 返回空的关键信息
             return KeyInfo([], [], [], [], [], [], [])
 
-        if self.cache_manager and platform and media_id:
-            with publication_guard():
-                self.cache_manager.save_key_info(platform, media_id, key_info.to_dict())
-            logger.info(f"Key_info cached: {platform}/{media_id}")
         return key_info

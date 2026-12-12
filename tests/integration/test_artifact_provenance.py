@@ -47,7 +47,9 @@ def _coordinator(tmp_path):
     ), patch("video_transcript_api.llm.coordinator.SummaryProcessor"), patch(
         "video_transcript_api.llm.coordinator.ChaptersProcessor"
     ):
-        coordinator = LLMCoordinator(_config(), str(tmp_path))
+        coordinator = LLMCoordinator(
+            _config(), str(tmp_path), media_cache_manager=object(),
+        )
     coordinator.speaker_aware_processor.process = Mock()
     coordinator.plain_text_processor.process = Mock()
     coordinator.summary_processor.process = Mock(

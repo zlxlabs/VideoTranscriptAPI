@@ -213,7 +213,9 @@ def _produce_chapters_product(monkeypatch, cache_dir: Path) -> Dict[str, Any]:
     _write_production_cache(cache_dir)
     seed, seed_kind = _resolve_production_seed(monkeypatch, cache_dir)
 
-    coordinator = LLMCoordinator(_coordinator_config(), str(cache_dir))
+    coordinator = LLMCoordinator(
+        _coordinator_config(), str(cache_dir), media_cache_manager=object(),
+    )
     coordinator.chapters_processor = ChaptersProcessor(
         llm_client=FakeChaptersClient(CHAPTER_OUTLINE),
         config=LLMConfig.from_dict(_coordinator_config()),

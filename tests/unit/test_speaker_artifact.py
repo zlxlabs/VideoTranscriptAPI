@@ -505,21 +505,6 @@ def test_deep_malformed_artifact_falls_back_to_real_inference_not_a_task_failure
     assert result["mapping"] == {"Speaker1": "Alice", "Speaker2": "Bob"}
 
 
-def test_legacy_cache_reader_unwraps_versioned_artifact(tmp_path, monkeypatch):
-    from video_transcript_api.llm.core.cache_manager import CacheManager as LLMCacheManager
-
-    cache = LLMCacheManager(str(tmp_path))
-    artifact_dir = tmp_path / "youtube" / "2026" / "202607" / "media-1"
-    artifact_dir.mkdir(parents=True)
-    (artifact_dir / "speaker_mapping.json").write_text(
-        json.dumps({"schema_version": 1, "result": {"Speaker1": "Alice"}}),
-        encoding="utf-8",
-    )
-    monkeypatch.setattr(cache, "_get_video_cache_dir", lambda *args: artifact_dir)
-
-    assert cache.get_speaker_mapping("youtube", "media-1") == {"Speaker1": "Alice"}
-
-
 def test_numeric_zero_is_a_valid_speaker_id():
     from video_transcript_api.api.services.transcription import _extract_speaker_labels
 
@@ -703,6 +688,7 @@ def test_all_processing_features_disabled_make_zero_llm_calls(tmp_path):
             }
         },
         cache_dir=str(tmp_path),
+        media_cache_manager=SimpleNamespace(get_speaker_mapping=lambda *a, **k: None, save_speaker_mapping=lambda *a, **k: None),
     )
     coordinator.llm_client.call = MagicMock()
 
@@ -736,6 +722,7 @@ def test_infer_speaker_names_alone_still_calls_llm_for_name_inference(tmp_path):
             }
         },
         cache_dir=str(tmp_path),
+        media_cache_manager=SimpleNamespace(get_speaker_mapping=lambda *a, **k: None, save_speaker_mapping=lambda *a, **k: None),
     )
 
     def _fake_llm_call(**kwargs):

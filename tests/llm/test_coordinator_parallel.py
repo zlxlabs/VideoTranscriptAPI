@@ -116,7 +116,11 @@ def _mock_llm_response(*args, **kwargs):
 
 def _make_coordinator():
     with patch("video_transcript_api.llm.core.llm_client.LLMClient.call"):
-        return LLMCoordinator(config_dict=CONFIG_DICT, cache_dir="./test_cache_dir")
+        return LLMCoordinator(
+            config_dict=CONFIG_DICT,
+            cache_dir="./test_cache_dir",
+            media_cache_manager=object(),
+        )
 
 
 def _run_process(coordinator, **overrides):
