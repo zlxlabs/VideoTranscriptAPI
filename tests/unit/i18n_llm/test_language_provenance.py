@@ -360,38 +360,48 @@ def test_generate_notes_allows_language_mismatch(tmp_path, monkeypatch, language
         assert response.code == 202
         queued = llm_queue.get_nowait()
         assert queued["processing_options"]["notes"] is True
+        manager.update_task_status(
+            response.data["task_id"],
+            "success",
+            platform="youtube",
+            media_id="notes-media",
+        )
 
         language_config("zh-CN")
-        with pytest.raises(HTTPException) as exc_info:
-            asyncio.run(
-                tasks_route.generate_notes(
-                    request_body=GenerateNotesRequest(
-                        view_token=task["view_token"]
-                    ),
-                    request=request,
-                    user_info={
-                        "user_id": "notes-owner",
-                        "api_key": "sk-notes",
-                        "wechat_webhook": None,
-                    },
-                )
+        converged = asyncio.run(
+            tasks_route.generate_notes(
+                request_body=GenerateNotesRequest(
+                    view_token=task["view_token"]
+                ),
+                request=request,
+                user_info={
+                    "user_id": "notes-owner",
+                    "api_key": "sk-notes",
+                    "wechat_webhook": None,
+                },
             )
-        assert exc_info.value.status_code == 400
+        )
+        assert converged.code == 200
+        assert converged.data == {
+            "view_token": task["view_token"],
+            "status": "already_exists",
+        }
+        assert llm_queue.empty()
     finally:
         manager.close()
 
 
 def test_read_fresh_notes_status_rejects_invalid_json(tmp_path):
-    from video_transcript_api.api.routes.tasks import _read_fresh_notes_status
+    from video_transcript_api.api.routes.task_convergence import read_fresh_llm_status
 
     (tmp_path / "llm_status.json").write_text("{", encoding="utf-8")
     with pytest.raises(json.JSONDecodeError):
-        _read_fresh_notes_status(str(tmp_path))
+        read_fresh_llm_status(str(tmp_path))
 
 
 def test_read_fresh_notes_status_rejects_non_object(tmp_path):
-    from video_transcript_api.api.routes.tasks import _read_fresh_notes_status
+    from video_transcript_api.api.routes.task_convergence import read_fresh_llm_status
 
     (tmp_path / "llm_status.json").write_text("[]", encoding="utf-8")
     with pytest.raises(ValueError, match="JSON object"):
-        _read_fresh_notes_status(str(tmp_path))
+        read_fresh_llm_status(str(tmp_path))

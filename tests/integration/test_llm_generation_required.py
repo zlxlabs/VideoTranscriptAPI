@@ -37,7 +37,13 @@ def producer(cache, monkeypatch):
     assert cache.update_task_status(task["task_id"], "success", suppress_terminal_notification=True)
     llm_queue = queue.Queue()
     monkeypatch.setattr(context, "get_llm_queue", lambda: llm_queue)
-    monkeypatch.setattr(context, "get_inflight_registry", lambda: MagicMock())
+    from video_transcript_api.api.context import _InflightTaskRegistry
+
+    monkeypatch.setattr(
+        context,
+        "get_inflight_registry",
+        lambda: _InflightTaskRegistry({"transcription": 4, "llm": 4}),
+    )
     monkeypatch.setattr(tasks, "cache_manager", cache)
     monkeypatch.setattr(tasks, "user_manager", MagicMock())
     monkeypatch.setattr(tasks, "audit_logger", MagicMock())

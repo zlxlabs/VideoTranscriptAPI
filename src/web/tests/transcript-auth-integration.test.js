@@ -1,9 +1,13 @@
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { JSDOM } from 'jsdom';
 import { installI18n } from './install-i18n.js';
+
+const require = createRequire(import.meta.url);
+const realProtectedActionApi = require('../static/js/transcript-protected-action.js');
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const templatePath = path.resolve(__dirname, '../templates/transcript.html');
@@ -23,6 +27,8 @@ function createFixture({
   token = 'cached-token',
   withAuth = true,
   withController = true,
+  useRealController = false,
+  fetchImpl = null,
   deferTimers = false,
   chaptersData = JSON.stringify([
     { title: '第一章', start_time: 65 },
@@ -72,13 +78,24 @@ function createFixture({
   };
   let capturedDependencies;
   if (withAuth) dom.window.VideoTranscriptAuthStorage = authStorage;
+  if (fetchImpl) dom.window.fetch = fetchImpl;
   if (withController) {
-    dom.window.VideoTranscriptProtectedAction = {
-      createProtectedActionController: vi.fn((dependencies) => {
-        capturedDependencies = dependencies;
-        return controller;
-      }),
-    };
+    dom.window.VideoTranscriptProtectedAction = useRealController
+      ? {
+          createProtectedActionController: vi.fn((dependencies) => {
+            capturedDependencies = dependencies;
+            return realProtectedActionApi.createProtectedActionController({
+              ...dependencies,
+              fetchImpl: fetchImpl || dom.window.fetch,
+            });
+          }),
+        }
+      : {
+          createProtectedActionController: vi.fn((dependencies) => {
+            capturedDependencies = dependencies;
+            return controller;
+          }),
+        };
   }
   const deferredTimers = [];
   dom.window.setTimeout = (callback) => {
@@ -390,5 +407,102 @@ describe('transcript protected action page adapter', () => {
     expect(area.querySelector('span').textContent).toBe('提交结果不确定，请勿自动重试');
     expect(area.querySelector('span').children).toHaveLength(0);
     expect(area.querySelector('button').disabled).toBe(false);
+  });
+
+  it('formats structured business error details safely while preserving 403/404 and non-JSON fallbacks', async () => {
+    const cases = [
+      {
+        error: Object.assign(new Error('POST HTTP 400'), {
+          status: 400,
+          errorCode: 'notes_transcript_missing',
+          detail: '缓存中没有转录数据，无法生成详细笔记',
+        }),
+        expected: '缓存中没有转录数据，无法生成详细笔记',
+      },
+      {
+        error: Object.assign(new Error('HTTP 409'), {
+          status: 409,
+          errorCode: 'notes_chapters_required',
+          detail: '详细笔记依赖已生成的章节层，请先生成章节后再重试',
+        }),
+        expected: '详细笔记依赖已生成的章节层，请先生成章节后再重试',
+      },
+      {
+        error: Object.assign(new Error('POST HTTP 503'), {
+          status: 503,
+          errorCode: 'task_capacity_reached',
+          detail: '<img src=x onerror=alert(1)> 任务处理已达上限，请稍后重试',
+        }),
+        expected: '<img src=x onerror=alert(1)> 任务处理已达上限，请稍后重试',
+      },
+      {
+        error: Object.assign(new Error('HTTP 403'), {
+          status: 403,
+          errorCode: 'notes_ownership_denied',
+          detail: '无权对该任务生成详细笔记',
+        }),
+        expected: '无权限，访问令牌不会更换。',
+      },
+      {
+        error: Object.assign(new Error('HTTP 404'), {
+          status: 404,
+          errorCode: 'transcript_not_found',
+          detail: '未找到对应的转录数据',
+        }),
+        expected: '未找到转录数据，访问令牌不会更换。',
+      },
+      {
+        error: Object.assign(new Error('HTTP 409'), { status: 409 }),
+        expected: '当前任务状态不允许操作，访问令牌不会更换。',
+      },
+      {
+        error: Object.assign(new Error('POST HTTP 502'), { status: 502 }),
+        expected: 'POST HTTP 502',
+      },
+    ];
+
+    for (const testCase of cases) {
+      const fixture = createFixture();
+      fixture.controller.runProtectedAction.mockRejectedValueOnce(testCase.error);
+      const area = fixture.dom.window.document.querySelector('#generateNotesArea');
+      fixture.dom.window.document.querySelector('#generateNotesBtn').click();
+      await Promise.resolve();
+      await Promise.resolve();
+
+      const statusSpan = area.querySelector('.recalibrate-error');
+      expect(statusSpan).not.toBeNull();
+      expect(statusSpan.textContent).toBe(testCase.expected);
+      expect(statusSpan.children).toHaveLength(0);
+    }
+  });
+
+  it('skips notes skeleton and triggers reload directly when real controller receives already_exists', async () => {
+    const fetchImpl = vi.fn().mockResolvedValueOnce({
+      status: 200,
+      ok: true,
+      json: vi.fn(async () => ({
+        code: 200,
+        message: '详细笔记已存在',
+        data: { view_token: 'view-token-1', status: 'already_exists' },
+      })),
+    });
+    const fixture = createFixture({
+      useRealController: true,
+      fetchImpl,
+      deferTimers: true,
+    });
+    const section = fixture.dom.window.document.querySelector('#notes-generation-section');
+    const content = fixture.dom.window.document.querySelector('#notes-generation-content');
+    const area = fixture.dom.window.document.querySelector('#generateNotesArea');
+
+    fixture.dom.window.document.querySelector('#generateNotesBtn').click();
+    for (let index = 0; index < 10; index += 1) await Promise.resolve();
+
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(content.querySelector('.notes-generation-skeleton')).toBeNull();
+    expect(content.querySelector('#original-notes')).not.toBeNull();
+    expect(section.getAttribute('aria-busy')).toBeNull();
+    expect(area.querySelector('.recalibrate-error')).toBeNull();
+    expect(area.querySelector('.recalibrate-done').textContent).toBe('处理完成，正在刷新...');
   });
 });
