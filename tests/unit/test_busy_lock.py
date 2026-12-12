@@ -89,17 +89,39 @@ def _isolated_busy_lock_posture():
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("raw_value", [None, "", "   "])
+@pytest.mark.parametrize("raw_value", [None, ""])
 def test_startup_posture_missing_or_empty_fails_with_grepable_code(monkeypatch, raw_value):
-    """#425: a missing or blank value must abort startup, never pick a default."""
+    """#425: a missing or empty value must abort startup, never pick a default."""
     if raw_value is None:
         # None means "read the process environment": make it genuinely absent.
         monkeypatch.delenv(busy_lock.LOCK_PATH_ENV, raising=False)
-    with pytest.raises(BusyLockConfigError, match="busy-lock-config-missing"):
+    with pytest.raises(BusyLockConfigError, match="busy-lock-config-missing") as exc_info:
         configure_busy_lock(raw_value)
+    message = str(exc_info.value)
+    # The failure must name both legal choices, not just complain.
+    assert "existing deploy lock file" in message
+    assert "disabled" in message
     assert busy_lock._lock_resolved is False
     with pytest.raises(BusyLockConfigError, match="busy-lock-config-missing"):
         acquire_for_task("task-unresolved")
+
+
+@pytest.mark.parametrize(
+    "raw_value",
+    [" disabled", "disabled ", "Disabled", "DISABLED", "disabled\n", "\tdisabled", "   "],
+)
+def test_startup_posture_rejects_near_miss_disabled_spellings(raw_value):
+    """Only the exact literal opts out; near misses are unusable, not disabled.
+
+    A trimmed or case-folded comparison would silently ship an unprotected
+    admission path for a typo like "Disabled", so every other spelling must
+    abort startup with the grep-able invalid code.
+    """
+    with pytest.raises(BusyLockConfigError, match="busy-lock-config-invalid") as exc_info:
+        configure_busy_lock(raw_value)
+    assert busy_lock._lock_resolved is False
+    message = str(exc_info.value)
+    assert "only the exact literal 'disabled' disables the lock" in message
 
 
 def test_startup_posture_existing_path_admits_under_shared_flock(tmp_path):
@@ -127,23 +149,28 @@ def test_startup_posture_disabled_admits_without_any_fd(tmp_path):
     assert not (tmp_path / "busy.lock").exists()
 
 
-@pytest.mark.parametrize("kind", ["missing", "directory", "unreadable"])
+@pytest.mark.parametrize("kind", ["missing", "directory", "parent-is-a-file"])
 def test_startup_posture_unusable_path_fails_with_grepable_code(tmp_path, kind):
+    """Unusable paths fail startup without relying on permission bits.
+
+    The third case used to chmod a provisioned file to 0o000, which a privileged
+    CI user can still read; a path whose parent is a regular file is unusable for
+    every uid.
+    """
     if kind == "missing":
         path = str(tmp_path / "no-such-dir" / "busy.lock")
     elif kind == "directory":
         path = str(tmp_path / "lock-dir")
         os.makedirs(path)
     else:
-        path = str(tmp_path / "unreadable.lock")
-        _provision(path)
-        os.chmod(path, 0o000)
-    try:
-        with pytest.raises(BusyLockConfigError, match="busy-lock-config-invalid"):
-            configure_busy_lock(path)
-    finally:
-        if kind == "unreadable":
-            os.chmod(path, 0o600)
+        blocker = tmp_path / "not-a-dir"
+        blocker.write_text("x", encoding="utf-8")
+        path = str(blocker / "busy.lock")
+    with pytest.raises(BusyLockConfigError, match="busy-lock-config-invalid") as exc_info:
+        configure_busy_lock(path)
+    message = str(exc_info.value)
+    assert "existing deploy lock file" in message
+    assert "disabled" in message
 
 
 def test_unresolved_posture_never_admits_silently():
@@ -529,6 +556,50 @@ def test_admit_new_task_denied_by_exclusive_holder_keeps_no_slot(tmp_path):
         _release_host_ex(holder)
     assert registry.size("llm") == 0
     assert not _host_ex_blocked(path)
+
+
+def test_admit_new_task_returns_the_slot_when_lock_acquisition_raises(
+    tmp_path, monkeypatch,
+):
+    """#428: an exception mid-admission must not keep the in-flight slot or fd."""
+    from video_transcript_api.api.inflight_registry import (
+        _InflightTaskRegistry,
+        admit_new_task,
+    )
+
+    path = str(tmp_path / "busy.lock")
+    _provision(path)
+    configure_busy_lock(path)
+    registry = _InflightTaskRegistry({"llm": 2})
+    baseline = len(os.listdir("/proc/self/fd"))
+
+    def explode(_task_id):
+        raise RuntimeError("flock infrastructure exploded")
+
+    monkeypatch.setattr(
+        "video_transcript_api.api.inflight_registry.acquire_for_task", explode
+    )
+    with pytest.raises(RuntimeError, match="flock infrastructure exploded"):
+        admit_new_task(registry, "llm", "task-exploded")
+    assert registry.size("llm") == 0, "a raised admission must not keep the slot"
+    assert len(os.listdir("/proc/self/fd")) == baseline
+    assert not _host_ex_blocked(path)
+
+
+def test_admit_new_task_returns_the_slot_when_posture_is_unresolved():
+    """The real exception path (startup never resolved) also frees the slot."""
+    from video_transcript_api.api.inflight_registry import (
+        _InflightTaskRegistry,
+        admit_new_task,
+    )
+
+    _reset_posture()
+    registry = _InflightTaskRegistry({"transcription": 1})
+    with pytest.raises(BusyLockConfigError, match="busy-lock-config-missing"):
+        admit_new_task(registry, "transcription", "task-unresolved")
+    assert registry.size("transcription") == 0
+    # The slot is reusable: the very same registry still admits one task.
+    assert registry.try_register("transcription", "task-after-raise") is True
 
 
 def test_denied_and_rolled_back_admission_leaks_no_fd(tmp_path):

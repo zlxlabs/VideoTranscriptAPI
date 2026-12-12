@@ -85,6 +85,9 @@ def test_busy_lock_posture_missing_or_empty_fails_the_real_lifespan(tmp_path):
         completed = _run_lifespan_probe(tmp_path, busy_lock_value)
         assert completed.returncode != 0
         assert "busy-lock-config-missing" in completed.stderr
+        # The startup failure must name both legal choices, not just complain.
+        assert "existing deploy lock file" in completed.stderr
+        assert "disabled" in completed.stderr
         assert "lifespan-started" not in completed.stdout
 
 
@@ -109,6 +112,16 @@ def test_busy_lock_posture_unusable_path_fails_the_real_lifespan(tmp_path):
     completed = _run_lifespan_probe(tmp_path, str(tmp_path / "missing-dir" / "busy.lock"))
     assert completed.returncode != 0
     assert "busy-lock-config-invalid" in completed.stderr
+    assert "existing deploy lock file" in completed.stderr
+    assert "disabled" in completed.stderr
+
+
+def test_busy_lock_posture_near_miss_spelling_fails_the_real_lifespan(tmp_path):
+    """#425: only the exact literal disables the lock; " disabled" must not."""
+    completed = _run_lifespan_probe(tmp_path, " disabled")
+    assert completed.returncode != 0
+    assert "busy-lock-config-invalid" in completed.stderr
+    assert "lifespan-started" not in completed.stdout
 
 
 def test_context_and_fast_track_import_without_a_cycle():

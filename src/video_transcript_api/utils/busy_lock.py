@@ -55,34 +55,45 @@ def _mount_reason(exc: OSError) -> str:
 def resolve_busy_lock_path(raw_value: str | None) -> str | None:
     """Resolve the tri-state posture; raise when it is unusable.
 
+    Only the exact literal ``disabled`` opts out. Anything else that is not the
+    path of an existing readable regular file is invalid and aborts startup —
+    including near misses such as ``" disabled"``, ``"disabled "``,
+    ``"Disabled"`` or ``"disabled\n"``. Guessing what an operator meant is how
+    an unprotected admission path gets shipped, so the value is compared
+    verbatim and never trimmed.
+
     Returns the lock file path, or None for the explicit ``disabled`` value.
     """
-    value = (raw_value or "").strip()
-    if not value:
+    if raw_value is None or raw_value == "":
         raise BusyLockConfigError(
             f"busy-lock-config-missing: {LOCK_PATH_ENV} is unset or empty; set it "
-            f"to the existing deploy lock file path, or to '{DISABLED_VALUE}' to "
-            "run without deploy mutual exclusion"
+            f"to the path of an existing deploy lock file, or to '{DISABLED_VALUE}' "
+            "to run without deploy mutual exclusion"
         )
-    if value == DISABLED_VALUE:
+    if raw_value == DISABLED_VALUE:
         logger.warning(
             f"busy-lock-disabled: {LOCK_PATH_ENV}=disabled; this instance holds no "
             "deploy busy lock, so deployments cannot exclude its in-flight tasks"
         )
         return None
-    if not os.path.isfile(value):
+    if not os.path.isfile(raw_value):
         raise BusyLockConfigError(
-            f"busy-lock-config-invalid: {LOCK_PATH_ENV}={value} is not an existing "
-            "regular file; provision the deploy lock file before starting"
+            f"busy-lock-config-invalid: {LOCK_PATH_ENV}={raw_value!r} is not an "
+            "existing regular file (only the exact literal "
+            f"'{DISABLED_VALUE}' disables the lock); set it to the path of an "
+            f"existing deploy lock file, or to '{DISABLED_VALUE}' to run without "
+            "deploy mutual exclusion"
         )
     try:
-        os.close(os.open(value, os.O_RDONLY))
+        os.close(os.open(raw_value, os.O_RDONLY))
     except OSError as exc:
         raise BusyLockConfigError(
-            f"busy-lock-config-invalid: {LOCK_PATH_ENV}={value} is not readable "
-            f"({_mount_reason(exc)}: {exc})"
+            f"busy-lock-config-invalid: {LOCK_PATH_ENV}={raw_value!r} is not "
+            f"readable ({_mount_reason(exc)}: {exc}); set it to the path of an "
+            f"existing deploy lock file, or to '{DISABLED_VALUE}' to run without "
+            "deploy mutual exclusion"
         ) from exc
-    return value
+    return raw_value
 
 
 def configure_busy_lock(raw_value: str | None = None) -> str | None:

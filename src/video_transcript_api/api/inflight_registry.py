@@ -259,16 +259,25 @@ def admit_new_task(
 
     转录、重新校对、重新生成总结、详细笔记、上传五个入口都只经这里受理：
     先占登记表名额，再取跨进程共享 flock（#428）。两步共用同一份生命周期，
-    任一步被拒绝都不留下半个受理（名额归还、fd 不开）。
+    任一步被拒绝或抛异常都不留下半个受理——名额归还、fd 不开/已开的关闭。
 
     Returns:
         None 表示受理成功；否则返回调用方应当据此拒绝的 API 错误码——
         这两个码沿用既有对外契约（容量不足 / 部署窗口或锁不可用），
         本函数只做单一判定，不做第二套映射。
+
+    Raises:
+        准入中途的任何异常（启动期配置未解析、flock 基础设施错误）原样上抛，
+        抛出前已归还本次占用的名额与已打开的 fd：异常不能变成容量泄漏。
     """
     if not registry.try_register(kind, task_id):
         return "task_capacity_reached"
-    if acquire_for_task(task_id):
+    try:
+        admitted = acquire_for_task(task_id)
+    except BaseException:
+        release_task_admission(registry, kind, task_id)
+        raise
+    if admitted:
         return None
     registry.release(kind, task_id)
     return "service_busy"
@@ -279,9 +288,10 @@ def release_task_admission(
 ) -> None:
     """Drop a slot taken by admit_new_task together with its busy lock fd.
 
-    只用于「任务从未交给 worker」的回滚路径（拒绝、事务失败、提交失败）。
-    任务一旦交给 worker，登记表名额由 track_future 的完成回调归还、忙锁由
-    终态写入（terminal_status.finalize_terminal_status_and_notify）释放。
+    只用于「任务从未交给 worker」的回滚路径（拒绝、事务失败、提交失败、
+    准入中途抛异常）。任务一旦交给 worker，登记表名额由 track_future 的
+    完成回调归还、忙锁由终态写入
+    （terminal_status.finalize_terminal_status_and_notify）释放。
     """
     registry.release(kind, task_id)
     release_for_task(task_id)
