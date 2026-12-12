@@ -770,41 +770,7 @@
 
 {% block extra_js %}
 <script>
-function trackA7sEvent(name, props) {
-    try {
-        if (typeof window.a7s === 'function') window.a7s(name, props);
-    } catch (_) {}
-}
-
 document.addEventListener('DOMContentLoaded', function() {
-    var copy = window.copyTextToClipboard;
-    var clickedButton = null;
-    var handledClick = null;
-    document.addEventListener('click', function(event) {
-        clickedButton = event.target.closest('button');
-        Promise.resolve().then(function() { clickedButton = null; });
-    }, true);
-    window.copyTextToClipboard = function(text, onDone, onError) {
-        var activeClick = window.event && window.event.type === 'click' ? window.event : null;
-        var button = activeClick && activeClick === handledClick ? null : clickedButton;
-        if (!button && activeClick && activeClick !== handledClick) button = activeClick.target.closest('button');
-        clickedButton = null;
-        if (activeClick) handledClick = activeClick;
-        var target = null;
-        if (button && button.matches('.deep-read-prompt-btn')) target = 'deep_read_prompt';
-        else if (button && button.matches('.copy-content-btn')) {
-            var targets = { 'summary-content-block': 'summary', 'calibrated-content-block': 'calibrated', 'notes-content-block': 'notes' };
-            target = targets[button.dataset.copyTarget];
-        } else if (button && button.matches('.quick-copy-btn[data-path]')) {
-            target = new URL(button.dataset.path, window.location.origin).searchParams.has('raw') ? 'raw_url' : 'html_url';
-        }
-        var share = button && button.matches('.share-summary-btn');
-        copy(text, function() {
-            onDone();
-            if (target) trackA7sEvent('content_copied', { target: target });
-            if (share) trackA7sEvent('summary_shared', { method: 'copy' });
-        }, onError);
-    };
     document.querySelectorAll('.export-links-content a').forEach(function(link) {
         link.addEventListener('click', function(event) {
             var href = link.getAttribute('href');
@@ -1380,6 +1346,7 @@ document.addEventListener('DOMContentLoaded', function() {
             var actionEl = shareButton.querySelector('.quick-copy-action');
             var originalText = actionEl ? actionEl.textContent : '';
             copyTextToClipboard(buildSummaryShareText(), function() {
+                trackA7sEvent('summary_shared', { method: 'copy' });
                 shareButton.classList.add('copied');
                 if (actionEl) actionEl.textContent = window.t('web.copy.copied');
                 window.setTimeout(function() {

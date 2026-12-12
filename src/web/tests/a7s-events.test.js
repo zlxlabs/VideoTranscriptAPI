@@ -7,6 +7,17 @@ const read = (path) => readFileSync(path, 'utf8');
 const app = read('src/web/static/js/app.js');
 const transcript = read('src/web/templates/transcript.html');
 const history = read('src/web/static/history.html');
+const base = read('src/web/templates/base.html');
+const helperStart = base.indexOf('function trackA7sEvent');
+const trackingHelper = base.slice(helperStart, base.indexOf('/**', helperStart));
+const copyStart = base.indexOf('<script>', base.indexOf('<!-- 通用剪贴板复制脚本')) + 8;
+const copyScript = base.slice(copyStart, base.indexOf('</script>', copyStart));
+const shareStart = transcript.indexOf('<script>', transcript.indexOf('{% if view_token and summary_html %}')) + 8;
+const shareScript = transcript.slice(shareStart, transcript.indexOf('</script>', shareStart))
+  .replace("{{ (title or t('web.viewer.transcript_title'))|tojson }}", '"title"')
+  .replace('{{ (url|default(""))|tojson }}', '""')
+  .replace('{{ view_token|tojson }}', '"secret"')
+  .replace('{{ ui_language }}', 'en');
 let dom;
 afterEach(() => { dom?.window.close(); vi.restoreAllMocks(); });
 
@@ -99,7 +110,7 @@ describe('A7s business events', () => {
     dom = new JSDOM('<div class="export-links-content"><a href="/view/secret?raw=notes">export</a></div>', { url: 'https://vta.test/', runScripts: 'outside-only' });
     const w = dom.window;
     w.a7s = vi.fn();
-    w.copyTextToClipboard = vi.fn();
+    w.eval(trackingHelper);
     const start = transcript.indexOf('<script>', transcript.indexOf('{% block extra_js %}')) + 8;
     w.eval(transcript.slice(start, transcript.indexOf('</script>', start)));
     const link = w.document.querySelector('a');
@@ -160,8 +171,7 @@ describe('A7s business events', () => {
     const w = dom.window;
     installI18n(w);
     w.a7s = vi.fn();
-    const helperStart = transcript.indexOf('function trackA7sEvent');
-    w.eval(transcript.slice(helperStart, transcript.indexOf('document.addEventListener', helperStart)));
+    w.eval(trackingHelper);
     w.VideoTranscriptAuthStorage = Object.fromEntries(['readAuthToken', 'snapshotAuthToken', 'buildAuthHeaders', 'clearAuthTokenIfMatch', 'writeAuthToken', 'clearAuthToken'].map(key => [key, vi.fn()]));
     let callbacks;
     w.VideoTranscriptProtectedAction = { createProtectedActionController: () => ({
@@ -177,74 +187,61 @@ describe('A7s business events', () => {
     expect(JSON.stringify(w.a7s.mock.calls)).not.toMatch(/secret|private/);
   });
 
-  it('records successful copies, sharing and export without copied values', () => {
-    dom = new JSDOM(`<!doctype html><button class="quick-copy-btn" data-path="/view/secret?raw=calibrated"></button><button class="share-summary-btn"></button><div class="export-links-content"><a href="/view/secret?page=notes">export</a></div>`, { url: 'https://vta.test/view/secret', runScripts: 'outside-only' });
+  it('reports real button copies and shares, never unrelated clipboard calls', async () => {
+    dom = new JSDOM(`<!doctype html>
+      <button class="quick-copy-btn" data-path="/view/secret?raw=calibrated"><span class="quick-copy-action">copy</span></button>
+      <button class="quick-copy-btn" data-path="/view/secret?page=calibrated"><span class="quick-copy-action">copy</span></button>
+      <button class="quick-copy-btn deep-read-prompt-btn" data-path="/view/secret?raw=calibrated" data-template='"read {url}"'><span class="quick-copy-action">copy</span></button>
+      <button class="share-summary-btn"><span class="quick-copy-action">share</span></button>
+      <button class="copy-content-btn" data-copy-target="summary-content-block">copy</button><div id="summary-content-block"><p>private summary</p></div>
+      <button class="copy-content-btn" data-copy-target="calibrated-content-block">copy</button><div id="calibrated-content-block">private text</div>
+      <button class="copy-content-btn" data-copy-target="notes-content-block">copy</button><div id="notes-content-block">private notes</div>`,
+      { url: 'https://vta.test/view/secret', runScripts: 'outside-only' });
     const w = dom.window;
+    installI18n(w);
     w.a7s = vi.fn();
-    let done;
-    w.copyTextToClipboard = vi.fn((_text, callback) => { done = callback; });
-    const start = transcript.indexOf('<script>', transcript.indexOf('{% block extra_js %}')) + 8;
-    w.eval(transcript.slice(start, transcript.indexOf('</script>', start)));
-    w.document.dispatchEvent(new w.Event('DOMContentLoaded'));
-    w.document.querySelector('.quick-copy-btn').click();
-    w.copyTextToClipboard('secret', () => {});
+    Object.defineProperty(w.navigator, 'clipboard', { value: { writeText: vi.fn(() => Promise.resolve()) } });
+    w.eval(copyScript);
+    w.eval(shareScript);
+    await new Promise(resolve => w.addEventListener('DOMContentLoaded', resolve, { once: true }));
+    await new Promise(resolve => w.copyTextToClipboard('unrelated', resolve));
     expect(w.a7s).not.toHaveBeenCalled();
-    done();
-    expect(w.a7s).toHaveBeenCalledWith('content_copied', { target: 'raw_url' });
-    w.document.querySelector('.share-summary-btn').click();
-    w.copyTextToClipboard('private summary', () => {});
-    done();
-    expect(w.a7s).toHaveBeenCalledWith('summary_shared', { method: 'copy' });
-    const link = w.document.querySelector('a');
-    link.addEventListener('click', e => e.preventDefault());
-    link.click();
-    expect(w.a7s).toHaveBeenCalledWith('export_clicked', { format: 'page', kind: 'notes' });
-    expect(JSON.stringify(w.a7s.mock.calls)).not.toMatch(/secret|private/);
-  });
-
-  it('does not attribute later programmatic copies to an earlier button click', async () => {
-    dom = new JSDOM('<button class="quick-copy-btn" data-path="/view/secret?raw=calibrated"></button><button class="share-summary-btn"></button>',
-      { url: 'https://vta.test/', runScripts: 'outside-only' });
-    const w = dom.window;
-    w.a7s = vi.fn();
-    w.copyTextToClipboard = (_text, done) => done();
-    const start = transcript.indexOf('<script>', transcript.indexOf('{% block extra_js %}')) + 8;
-    w.eval(transcript.slice(start, transcript.indexOf('</script>', start)));
-    w.document.dispatchEvent(new w.Event('DOMContentLoaded'));
-    const copyButton = w.document.querySelector('.quick-copy-btn');
-    copyButton.addEventListener('click', () => {
-      w.copyTextToClipboard('first', () => {});
-      w.copyTextToClipboard('same click', () => {});
-    });
-    copyButton.click();
-    expect(w.a7s).toHaveBeenCalledWith('content_copied', { target: 'raw_url' });
-    w.copyTextToClipboard('second', () => {});
-    expect(w.a7s).toHaveBeenCalledTimes(1);
-    w.document.querySelector('.share-summary-btn').click();
-    await Promise.resolve();
-    w.copyTextToClipboard('third', () => {});
-    expect(w.a7s).toHaveBeenCalledTimes(1);
+    for (const button of w.document.querySelectorAll('button')) {
+      button.click();
+      await Promise.resolve();
+    }
+    const calls = w.a7s.mock.calls.map(([name, props]) => [name, JSON.parse(JSON.stringify(props))]);
+    expect(calls).toEqual([
+      ['content_copied', { target: 'raw_url' }],
+      ['content_copied', { target: 'html_url' }],
+      ['content_copied', { target: 'deep_read_prompt' }],
+      ['summary_shared', { method: 'copy' }],
+      ['content_copied', { target: 'summary' }],
+      ['content_copied', { target: 'calibrated' }],
+      ['content_copied', { target: 'notes' }],
+    ]);
+    await new Promise(resolve => w.copyTextToClipboard('unrelated again', resolve));
+    expect(w.a7s).toHaveBeenCalledTimes(7);
+    expect(JSON.stringify(calls)).not.toMatch(/secret|private/);
   });
 
   it('reports clipboard failures via callback or warning without success events', async () => {
     for (const clipboard of ['rejected', 'missing']) {
-      dom = new JSDOM('<button class="quick-copy-btn" data-path="/view/secret?raw=calibrated"><span class="quick-copy-action">copy</span></button>',
+      dom = new JSDOM('<button class="quick-copy-btn" data-path="/view/secret?raw=calibrated"><span class="quick-copy-action">copy</span></button><button class="share-summary-btn"><span class="quick-copy-action">share</span></button>',
         { url: 'https://vta.test/', runScripts: 'outside-only' });
       const w = dom.window;
+      installI18n(w);
       w.a7s = vi.fn();
       w.console.warn = vi.fn();
       w.document.execCommand = vi.fn(() => false);
       if (clipboard === 'rejected') {
         Object.defineProperty(w.navigator, 'clipboard', { value: { writeText: () => Promise.reject(new Error('denied')) } });
       }
-      const start = transcript.indexOf('<script>', transcript.indexOf('{% block extra_js %}')) + 8;
-      w.eval(transcript.slice(start, transcript.indexOf('</script>', start)));
-      const base = read('src/web/templates/base.html');
-      const marker = base.indexOf('<!-- 通用剪贴板复制脚本');
-      const baseStart = base.indexOf('<script>', marker) + 8;
-      w.eval(base.slice(baseStart, base.indexOf('</script>', baseStart)));
-      w.document.dispatchEvent(new w.Event('DOMContentLoaded'));
+      w.eval(copyScript);
+      w.eval(shareScript);
+      await new Promise(resolve => w.addEventListener('DOMContentLoaded', resolve, { once: true }));
       w.document.querySelector('.quick-copy-btn').click();
+      w.document.querySelector('.share-summary-btn').click();
       const done = vi.fn();
       const onError = vi.fn();
       w.copyTextToClipboard('private', done, onError);
@@ -254,52 +251,18 @@ describe('A7s business events', () => {
       expect(w.console.warn).toHaveBeenCalledWith('copyTextToClipboard failed');
       expect(done).not.toHaveBeenCalled();
       expect(w.a7s).not.toHaveBeenCalled();
+      expect(w.document.querySelector('.quick-copy-btn').classList.contains('copied')).toBe(false);
       w.close();
     }
   });
 
-  it('reports copy and share only when the clipboard or fallback succeeds', async () => {
-    for (const [clipboard, fallback, success] of [
-    ['success', false, true],
-    ['rejected', true, true],
-    ['rejected', false, false],
-    ['missing', false, false],
-    ]) {
-      dom = new JSDOM(`<!doctype html><button class="quick-copy-btn" data-path="/view/secret?raw=calibrated"><span class="quick-copy-action">copy</span></button><button class="share-summary-btn">share</button>`,
-        { url: 'https://vta.test/view/secret', runScripts: 'outside-only' });
-      const w = dom.window;
-      w.a7s = vi.fn();
-      w.document.execCommand = vi.fn(() => fallback);
-      if (clipboard !== 'missing') {
-        Object.defineProperty(w.navigator, 'clipboard', { value: { writeText: vi.fn(() => clipboard === 'success' ? Promise.resolve() : Promise.reject(new Error('denied'))) } });
-      }
-      const start = transcript.indexOf('<script>', transcript.indexOf('{% block extra_js %}')) + 8;
-      w.eval(transcript.slice(start, transcript.indexOf('</script>', start)));
-      const base = read('src/web/templates/base.html');
-      const marker = base.indexOf('<!-- 通用剪贴板复制脚本');
-      const baseStart = base.indexOf('<script>', marker) + 8;
-      w.eval(base.slice(baseStart, base.indexOf('</script>', baseStart)));
-      w.document.dispatchEvent(new w.Event('DOMContentLoaded'));
-      const share = w.document.querySelector('.share-summary-btn');
-      const shareDone = vi.fn();
-      share.addEventListener('click', () => w.copyTextToClipboard('private summary', shareDone));
-      w.document.querySelector('.quick-copy-btn').click();
-      share.click();
-      await Promise.resolve();
-      await Promise.resolve();
-      if (success) {
-        expect(w.a7s).toHaveBeenCalledWith('content_copied', { target: 'raw_url' });
-        expect(w.a7s).toHaveBeenCalledWith('summary_shared', { method: 'copy' });
-        expect(shareDone).toHaveBeenCalledOnce();
-      } else {
-        expect(w.a7s).not.toHaveBeenCalled();
-        expect(shareDone).not.toHaveBeenCalled();
-        expect(w.document.querySelector('.quick-copy-btn').classList.contains('copied')).toBe(false);
-      }
-      expect(w.document.execCommand).toHaveBeenCalledTimes(clipboard === 'success' ? 0 : 2);
-      expect(JSON.stringify(w.a7s.mock.calls)).not.toMatch(/secret|private/);
-      w.close();
-    }
+  it('safely ignores unavailable or blocked analytics', () => {
+    dom = new JSDOM('', { runScripts: 'outside-only' });
+    const w = dom.window;
+    w.eval(trackingHelper);
+    expect(() => w.trackA7sEvent('content_copied', { target: 'summary' })).not.toThrow();
+    w.a7s = () => { throw Error('blocked'); };
+    expect(() => w.trackA7sEvent('summary_shared', { method: 'copy' })).not.toThrow();
   });
 
   it('keeps history analytics isolated when the tracker is missing or blocked', () => {

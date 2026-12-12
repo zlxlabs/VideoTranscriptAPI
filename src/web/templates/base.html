@@ -1297,6 +1297,12 @@
 
     <!-- 通用剪贴板复制脚本（供 URL 复制、正文复制共用） -->
     <script>
+        function trackA7sEvent(name, props) {
+            try {
+                if (typeof window.a7s === 'function') window.a7s(name, props);
+            } catch (_) {}
+        }
+
         /**
          * 降级复制方案：通过隐藏 textarea + execCommand('copy') 实现，
          * 用于 navigator.clipboard 不可用（如非 HTTPS 环境）时的兜底。
@@ -1350,6 +1356,7 @@
                     var originalText = actionEl.textContent;
 
                     copyTextToClipboard(fullUrl, function() {
+                        trackA7sEvent('content_copied', { target: new URL(fullUrl).searchParams.has('raw') ? 'raw_url' : 'html_url' });
                         btn.classList.add('copied');
                         actionEl.textContent = 'Copied!';
                         setTimeout(function() {
@@ -1383,6 +1390,7 @@
                     var originalText = actionEl.textContent;
 
                     copyTextToClipboard(text, function() {
+                        trackA7sEvent('content_copied', { target: 'deep_read_prompt' });
                         btn.classList.add('copied');
                         actionEl.textContent = window.t('web.copy.copied');
                         setTimeout(function() {
@@ -1414,6 +1422,8 @@
                     var originalHtml = btn.innerHTML;
 
                     copyTextToClipboard(text, function() {
+                        var targets = { 'summary-content-block': 'summary', 'calibrated-content-block': 'calibrated', 'notes-content-block': 'notes' };
+                        if (targets[targetId]) trackA7sEvent('content_copied', { target: targets[targetId] });
                         btn.classList.add('copied');
                         btn.textContent = window.t('web.copy.copied_content');
                         setTimeout(function() {
