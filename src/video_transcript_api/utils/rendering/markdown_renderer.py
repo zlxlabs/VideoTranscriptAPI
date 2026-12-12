@@ -1,6 +1,5 @@
 import html as html_stdlib
 import re
-from urllib.parse import urlsplit
 import markdown
 import nh3
 import pymdownx.emoji
@@ -333,8 +332,7 @@ def render_markdown_to_html(markdown_text: str) -> str:
         ], extension_configs={
             'pymdownx.emoji': {
                 'emoji_index': pymdownx.emoji.gemoji,
-                # Unicode text avoids remote emoji images.
-                'emoji_generator': pymdownx.emoji.to_alt,
+                'emoji_generator': pymdownx.emoji.to_svg,
             },
             'codehilite': {
                 'css_class': 'highlight',
@@ -342,73 +340,7 @@ def render_markdown_to_html(markdown_text: str) -> str:
             },
             'tables': {}  # 确保表格扩展正确配置
         })
-        # Angle brackets outside code fences are text, not raw HTML.
-        md.preprocessors.deregister('html_block')
-        md.inlinePatterns.deregister('html')
-
-        class LocalImageTreeprocessor(markdown.treeprocessors.Treeprocessor):
-            def run(self, root):
-                origin_resolved = False
-                origin_key = None
-                for parent in root.iter():
-                    for index in reversed(range(len(parent))):
-                        image = parent[index]
-                        if image.tag != "img":
-                            continue
-                        src = image.get("src", "")
-                        # Classify the address as local (kept) or external (alt text only).
-                        local = False
-                        if not src.startswith("//") and not re.search(r"[\\\x00-\x20\x7f]", src):
-                            try:
-                                parsed = urlsplit(src)
-                                source_port = parsed.port
-                            except ValueError:
-                                # Malformed addresses are external images, not a render failure.
-                                parsed = None
-                            if parsed is not None and not parsed.scheme and not parsed.netloc:
-                                local = True
-                            elif (
-                                parsed is not None
-                                and parsed.scheme in ("http", "https")
-                                and parsed.hostname is not None
-                            ):
-                                if not origin_resolved:
-                                    origin_resolved = True
-                                    try:
-                                        parsed_origin = urlsplit(get_base_url())
-                                        origin_port = parsed_origin.port
-                                    except ValueError:
-                                        # Malformed base URL treats absolute images as external.
-                                        parsed_origin = None
-                                    if (
-                                        parsed_origin is not None
-                                        and parsed_origin.scheme in ("http", "https")
-                                        and parsed_origin.hostname is not None
-                                    ):
-                                        default_port = 443 if parsed_origin.scheme == "https" else 80
-                                        origin_key = (
-                                            parsed_origin.scheme,
-                                            parsed_origin.hostname,
-                                            origin_port if origin_port is not None else default_port,
-                                        )
-                                if origin_key is not None:
-                                    default_port = 443 if parsed.scheme == "https" else 80
-                                    source_key = (
-                                        parsed.scheme,
-                                        parsed.hostname,
-                                        source_port if source_port is not None else default_port,
-                                    )
-                                    local = source_key == origin_key
-                        if not local:
-                            text = image.get("alt", "") + (image.tail or "")
-                            if index:
-                                previous = parent[index - 1]
-                                previous.tail = (previous.tail or "") + text
-                            else:
-                                parent.text = (parent.text or "") + text
-                            parent.remove(image)
-
-        md.treeprocessors.register(LocalImageTreeprocessor(md), "local_images", 15)
+        
         raw_html = md.convert(markdown_text)
 
         # HTML 净化：移除危险标签（script, iframe, object 等），保留安全的格式标签
@@ -424,22 +356,16 @@ def render_markdown_to_html(markdown_text: str) -> str:
                 "a", "img", "span", "div",
                 "details", "summary",
                 "dl", "dt", "dd",
+                "svg", "path",  # emoji SVG
             },
             attributes={
-                "h1": {"class", "id"},
-                "h2": {"class", "id"},
-                "h3": {"class", "id"},
-                "h4": {"class", "id"},
-                "h5": {"class", "id"},
-                "h6": {"class", "id"},
+                "*": {"class", "id"},
                 "a": {"href", "title", "target"},
                 "img": {"src", "alt", "title", "width", "height"},
-                "span": {"class"},
-                "div": {"class"},
-                "code": {"class"},
-                "pre": {"class"},
                 "td": {"colspan", "rowspan", "align"},
                 "th": {"colspan", "rowspan", "align"},
+                "svg": {"viewBox", "xmlns", "width", "height"},
+                "path": {"d", "fill"},
             },
             link_rel="noopener noreferrer",
             url_schemes={"http", "https", "mailto"},
