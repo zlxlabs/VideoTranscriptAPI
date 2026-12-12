@@ -22,6 +22,8 @@ A7S_PROXY_TIMEOUT_SECONDS = 5.0
 A7S_SCRIPT_CACHE_TTL_SECONDS = 3600.0
 A7S_SCRIPT_FAILURE_COOLDOWN_SECONDS = 30.0
 A7S_EVENT_MAX_BODY_BYTES = 64 * 1024
+A7S_EVENT_MAX_CONCURRENCY = 32
+A7S_MAX_INFLIGHT_COLLECT_TASKS = 64
 A7S_SCRIPT_DEGRADED_BODY = "/* a7s unavailable */\n"
 
 _AUTOMATED_UA_RE = re.compile(
@@ -178,6 +180,7 @@ def register_a7s(app: FastAPI) -> None:
     """Register A7s same-origin proxy routes and AI crawler reporting middleware."""
     script_cache: dict[str, Any] = {"body": None, "expires_at": 0.0, "degraded_until": 0.0}
     script_lock = asyncio.Lock()
+    event_inflight = 0
 
     @app.get("/js/a7s.js", include_in_schema=False)
     async def proxy_a7s_script(request: Request) -> Response:
@@ -246,7 +249,7 @@ def register_a7s(app: FastAPI) -> None:
                 )
             except Exception as exc:
                 req_logger.warning(
-                    f"A7S-SCRIPT-PROXY-DEGRADED: {type(exc).__name__}: {exc}"
+                    f"A7S-SCRIPT-PROXY-DEGRADED: {type(exc).__name__}"
                 )
 
             script_cache["degraded_until"] = time.monotonic() + A7S_SCRIPT_FAILURE_COOLDOWN_SECONDS
@@ -259,6 +262,7 @@ def register_a7s(app: FastAPI) -> None:
 
     @app.post("/api/event", include_in_schema=False)
     async def proxy_a7s_event(request: Request) -> Response:
+        nonlocal event_inflight
         if not get_a7s_site_key():
             return Response(status_code=404)
         content_length = request.headers.get("content-length", "")
@@ -280,12 +284,18 @@ def register_a7s(app: FastAPI) -> None:
         content_type = request.headers.get("content-type")
         if content_type:
             forward_headers["Content-Type"] = content_type
-        xff = request.headers.get("x-forwarded-for") or request.headers.get(
-            "cf-connecting-ip"
+        xff = (
+            request.headers.get("x-forwarded-for")
+            or request.headers.get("cf-connecting-ip")
+            or (request.client.host if request.client and request.client.host else "")
         )
         if xff:
             forward_headers["X-Forwarded-For"] = xff
 
+        if event_inflight >= A7S_EVENT_MAX_CONCURRENCY:
+            _resolve_logger(request).warning("A7S-EVENT-PROXY-DROPPED")
+            return Response(status_code=204)
+        event_inflight += 1
         try:
             async with httpx.AsyncClient(timeout=A7S_PROXY_TIMEOUT_SECONDS) as client:
                 upstream = await client.post(
@@ -295,9 +305,11 @@ def register_a7s(app: FastAPI) -> None:
                 )
         except Exception as exc:
             _resolve_logger(request).warning(
-                f"A7S-EVENT-PROXY-FAILED: {type(exc).__name__}: {exc}"
+                f"A7S-EVENT-PROXY-FAILED: {type(exc).__name__}"
             )
             return Response(status_code=204)
+        finally:
+            event_inflight -= 1
 
         if upstream.status_code == 204:
             return Response(status_code=204)
@@ -317,6 +329,9 @@ def register_a7s(app: FastAPI) -> None:
         path = request.url.path
         user_agent = request.headers.get("user-agent", "")
         if is_static_asset_path(path) or not is_automated_user_agent(user_agent):
+            return response
+        if len(_BACKGROUND_TASKS) >= A7S_MAX_INFLIGHT_COLLECT_TASKS:
+            _resolve_logger(request).warning("A7S-COLLECT-DROPPED")
             return response
 
         event: dict[str, Any] = {

@@ -387,6 +387,7 @@ class TestA7sProxyRoutes:
         assert "application/javascript" in resp1.headers["content-type"]
         assert resp1.headers["cache-control"] == "no-store"
         assert any("A7S-SCRIPT-PROXY-DEGRADED" in line for line in warning_logs)
+        assert all("upstream timed out" not in line for line in warning_logs)
 
         # Cooldown returns immediately without another upstream call or warning.
         warning_logs.clear()
@@ -513,7 +514,7 @@ class TestA7sProxyRoutes:
 
         def handler(request: httpx.Request) -> httpx.Response:
             if mode[0] == "ok204":
-                assert "x-forwarded-for" not in request.headers
+                assert request.headers["x-forwarded-for"] == "testclient"
                 return httpx.Response(204)
             raise httpx.ConnectError("connection refused", request=request)
 
@@ -528,9 +529,112 @@ class TestA7sProxyRoutes:
         assert fail_resp.status_code == 204
         assert fail_resp.content == b""
         assert any("A7S-EVENT-PROXY-FAILED" in line for line in warning_logs)
+        assert all("connection refused" not in line for line in warning_logs)
+
+    def test_event_proxy_client_ip_fallback_and_header_precedence(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("A7S_SITE_KEY", "s_test_site")
+        captured = []
+        _patch_upstream_transport(
+            monkeypatch, lambda request: (captured.append(request), httpx.Response(204))[1]
+        )
+        config = _minimal_config(tmp_path)
+        app = create_app(config_loader=lambda: config, start_background=False)
+
+        async def scenario():
+            async with app.router.lifespan_context(app):
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app, client=("198.51.100.7", 1234)),
+                    base_url="http://test",
+                ) as client:
+                    assert (await client.post("/api/event", content=b"{}")).status_code == 204
+                    assert (await client.post("/api/event", headers={"CF-Connecting-IP": "203.0.113.5"})).status_code == 204
+                    assert (await client.post("/api/event", headers={"X-Forwarded-For": "192.0.2.7", "CF-Connecting-IP": "203.0.113.5"})).status_code == 204
+
+        asyncio.run(scenario())
+        assert [req.headers["x-forwarded-for"] for req in captured] == [
+            "198.51.100.7", "203.0.113.5", "192.0.2.7"
+        ]
+
+    def test_event_concurrency_limit_drops_and_recovers_after_failures(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("A7S_SITE_KEY", "s_test_site")
+        config = _minimal_config(tmp_path)
+        app = create_app(config_loader=lambda: config, start_background=False)
+        calls = []
+
+        async def scenario():
+            started = asyncio.Event()
+            release = asyncio.Event()
+
+            async def handler(request):
+                calls.append(request)
+                if len(calls) <= 32:
+                    if len(calls) == 32:
+                        started.set()
+                    await release.wait()
+                    raise httpx.ConnectError("sensitive upstream detail", request=request)
+                return httpx.Response(202)
+
+            _patch_upstream_transport(monkeypatch, handler)
+            async with app.router.lifespan_context(app):
+                with _capture_warning_logs() as logs:
+                    async with httpx.AsyncClient(
+                        transport=httpx.ASGITransport(app=app), base_url="http://test"
+                    ) as client:
+                        tasks = [asyncio.create_task(client.post("/api/event", content=b"{}")) for _ in range(32)]
+                        await asyncio.wait_for(started.wait(), timeout=5)
+                        dropped = await asyncio.wait_for(client.post("/api/event", content=b"{}"), timeout=2)
+                        assert dropped.status_code == 204
+                        assert len(calls) == 32
+                        assert any("A7S-EVENT-PROXY-DROPPED" in line for line in logs)
+                        release.set()
+                        assert all(r.status_code == 204 for r in await asyncio.gather(*tasks))
+                        assert (await client.post("/api/event", content=b"{}")).status_code == 202
+                        assert len(calls) == 33
+                        assert all("sensitive upstream detail" not in line for line in logs)
+
+        asyncio.run(scenario())
 
 
 class TestA7sCrawlerMiddleware:
+    def test_collect_limit_drops_and_recovers(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("A7S_SECRET_KEY", "sk_test_limit")
+        config = _minimal_config(tmp_path)
+        app = create_app(config_loader=lambda: config, start_background=False)
+        calls = []
+
+        async def scenario():
+            started = asyncio.Event()
+            release = asyncio.Event()
+
+            async def handler(request):
+                calls.append(request)
+                if len(calls) == 64:
+                    started.set()
+                await release.wait()
+                return httpx.Response(204)
+
+            _patch_upstream_transport(monkeypatch, handler)
+            async with app.router.lifespan_context(app):
+                with _capture_warning_logs() as logs:
+                    async with httpx.AsyncClient(
+                        transport=httpx.ASGITransport(app=app), base_url="http://test"
+                    ) as client:
+                        for _ in range(64):
+                            assert (await client.get("/robots.txt", headers={"User-Agent": "GPTBot"})).status_code == 200
+                        await asyncio.wait_for(started.wait(), timeout=5)
+                        assert len(a7s._BACKGROUND_TASKS) == 64
+                        assert (await client.get("/robots.txt", headers={"User-Agent": "GPTBot"})).status_code == 200
+                        assert len(a7s._BACKGROUND_TASKS) == len(calls) == 64
+                        assert any("A7S-COLLECT-DROPPED" in line for line in logs)
+                        release.set()
+                        await asyncio.gather(*list(a7s._BACKGROUND_TASKS))
+                        assert not a7s._BACKGROUND_TASKS
+                        assert (await client.get("/robots.txt", headers={"User-Agent": "GPTBot"})).status_code == 200
+                        await asyncio.gather(*list(a7s._BACKGROUND_TASKS))
+                        assert len(calls) == 65
+
+        asyncio.run(scenario())
+
     def test_skips_when_secret_key_missing_or_blank(self, tmp_path: Path, monkeypatch):
         captured: list[httpx.Request] = []
         _patch_upstream_transport(
