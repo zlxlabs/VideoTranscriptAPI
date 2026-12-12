@@ -11,6 +11,35 @@ from ..utils.task_status import TaskStatus
 
 logger = setup_logger("cache_manager")
 
+# Grep-able marker for cleanup candidates whose recorded path lives outside the
+# storage root the sweep is currently configured with (#415). Such a candidate
+# is never deleted physically, only retired from the database.
+CLEANUP_OUT_OF_ROOT_SKIPPED = "cleanup-out-of-root-skipped"
+
+
+def resolve_cleanup_owned_path(root, candidate):
+    """Return the path a cleanup sweep may delete, or None when it escapes root.
+
+    Both cleanup entry points resolve their candidates through this one rule:
+    ``cleanup_old_cache`` for ``video_cache.files_loc`` and
+    ``cleanup_expired_local_upload_receiving`` for ``local_uploads.media_path``.
+    A candidate is owned only when it stays inside ``root`` -- an absolute
+    candidate or one containing ``..`` that lands somewhere else is reported
+    as ``None`` and the caller must not touch the filesystem.
+
+    The returned path is the recorded location, not a symlink target, so
+    callers delete exactly what the database row names. Relative candidates are
+    joined onto ``root`` first (an absolute candidate replaces it, which is
+    precisely the case that has to be rejected).
+    """
+    root_path = Path(root)
+    location = Path(candidate)
+    if not location.is_absolute():
+        location = root_path / location
+    if not location.resolve().is_relative_to(root_path.resolve()):
+        return None
+    return location
+
 
 class _CleanupMixin:
 
@@ -243,7 +272,14 @@ class _CleanupMixin:
                             continue
 
                         files_loc = fresh_row['files_loc']
-                        file_path = self.cache_dir / Path(files_loc)
+                        # #415: files_loc is produced by _get_file_path and is
+                        # normally relative to cache_dir, but a historical row
+                        # may hold an absolute path or one containing '..'.
+                        # Joining it blindly onto cache_dir and feeding the
+                        # result to shutil.rmtree deleted files outside the
+                        # configured cache root. Containment is decided once,
+                        # here, before any filesystem operation.
+                        file_path = resolve_cleanup_owned_path(self.cache_dir, files_loc)
 
                         # 引用计数式减法（W3，PR3 review hardening 二轮）：_get_file_path 拼出的目录不含
                         # use_speaker_recognition，同一 (platform, media_id) 的两个变体行（说话人识别开/关）因此天然共享
@@ -282,6 +318,18 @@ class _CleanupMixin:
                         # 若后续没有写入则目录保留，但不影响有效缓存读取。
                         with self._get_cursor() as cursor:
                             cursor.execute("DELETE FROM video_cache WHERE id = ?", (record_id,))
+
+                        if file_path is None:
+                            # Out-of-root files_loc: retire the row so the sweep
+                            # converges, but never delete anything outside the
+                            # configured cache root.
+                            logger.warning(
+                                f"{CLEANUP_OUT_OF_ROOT_SKIPPED}: {platform}/{media_id} "
+                                f"files_loc={files_loc} resolves outside "
+                                f"{self.cache_dir}; DB row retired, files left in place"
+                            )
+                            deleted_count += 1
+                            continue
 
                         if files_loc_shared:
                             logger.info(

@@ -8,6 +8,11 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
+from ..utils.logging import setup_logger
+from .cleanup import CLEANUP_OUT_OF_ROOT_SKIPPED, resolve_cleanup_owned_path
+
+logger = setup_logger("cache_manager")
+
 
 class _LocalUploadStoreMixin:
 
@@ -140,15 +145,24 @@ class _LocalUploadStoreMixin:
             if now >= self._upload_key_timestamp(row["idempotency_key"])
             + self._UPLOAD_IDEMPOTENCY_WINDOW
         ]
-        base_dir = Path(temp_dir).resolve()
+        # #415: a row recorded under a previous storage.temp_dir must not abort
+        # the sweep. Ownership is decided per candidate up front: an owned path
+        # is the one cleanup may unlink, an out-of-root path is retired from the
+        # database but never deleted, and the loop keeps processing the rest.
+        expired_owned_paths: Dict[str, Optional[Path]] = {}
         for row in expired:
+            owned_path: Optional[Path] = None
             if row["media_path"]:
-                media_path = Path(row["media_path"])
-                resolved_path = media_path.resolve()
-                if not resolved_path.is_relative_to(base_dir):
-                    raise ValueError("receiving upload media path escaped configured temp directory")
-                if media_path.exists() and not media_path.is_file():
+                owned_path = resolve_cleanup_owned_path(temp_dir, row["media_path"])
+                if owned_path is None:
+                    logger.warning(
+                        f"{CLEANUP_OUT_OF_ROOT_SKIPPED}: expired receiving upload "
+                        f"{row['upload_id']} points outside {temp_dir}: "
+                        f"{row['media_path']}; retiring the row without deleting files"
+                    )
+                elif owned_path.exists() and not owned_path.is_file():
                     raise ValueError("receiving upload media mapping is not a file")
+            expired_owned_paths[row["upload_id"]] = owned_path
 
         deleted = 0
         for row in expired:
@@ -177,7 +191,9 @@ class _LocalUploadStoreMixin:
                     if row_deleted:
                         retired_path = current["media_path"]
             if retired_path:
-                Path(retired_path).unlink(missing_ok=True)
+                owned_retired_path = expired_owned_paths.get(row["upload_id"])
+                if owned_retired_path is not None:
+                    owned_retired_path.unlink(missing_ok=True)
         return deleted
 
     def accept_local_upload(
