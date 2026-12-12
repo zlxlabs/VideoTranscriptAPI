@@ -105,8 +105,6 @@ def test_markdown_images_keep_local_and_show_remote_alt(monkeypatch):
     assert "network" in soup.get_text()
     assert "remote &lt;alt&gt;" in html
 
-
-def test_markdown_links_keep_mailto_and_http():
     html = render_markdown_to_html(
         "[mail](mailto:person@example.com) [web](https://example.com)"
     )
