@@ -75,6 +75,7 @@ from .media_metadata import (
     finalize_presentation_metadata,
     generate_media_id_from_url,
     merge_metadata,
+    normalize_presentation_fields,
     verify_token,
 )
 from .transcription_asr_runner import _run_standard_download_and_asr
@@ -560,6 +561,18 @@ def process_transcription(
                 )
                 author = final_metadata.get("author") or ""
                 description = final_metadata.get("description") or ""
+                # issue #484：这条路径不经过 merge_metadata，而 video_title 在
+                # finalize 之前就会被下载失败通知使用，所以先就地归一化；原文
+                # （多行的 override 标题）同样保底进 description。
+                video_title, author, description = normalize_presentation_fields(
+                    video_title, author, description
+                )
+                final_metadata = {
+                    **final_metadata,
+                    "title": video_title,
+                    "author": author,
+                    "description": description,
+                }
                 logger.info(
                     "[元数据合并] 元数据解析失败，保留 metadata_override 非空字段，"
                     "占位符延后至写边界定稿"
