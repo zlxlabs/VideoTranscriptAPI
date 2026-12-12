@@ -93,8 +93,8 @@ describe('A7s business events', () => {
     w.eval(transcript.slice(start, transcript.indexOf('</script>', start)));
     const link = w.document.querySelector('a');
     link.addEventListener('click', event => event.preventDefault(), { capture: true, once: true });
-    link.addEventListener('click', event => event.preventDefault());
     w.document.dispatchEvent(new w.Event('DOMContentLoaded'));
+    link.addEventListener('click', event => event.preventDefault());
     link.click();
     expect(w.a7s).not.toHaveBeenCalled();
     for (const href of ['', 'http://[', 'javascript:alert(1)']) {
