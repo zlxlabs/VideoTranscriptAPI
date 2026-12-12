@@ -258,6 +258,28 @@ class ViewTokenResolver:
         return None
 
     @staticmethod
+    def _structured_transcript(cache_data: Dict[str, Any]) -> Optional[str]:
+        """Flatten structured dialogs for plain-text exports."""
+        processed = cache_data.get("llm_processed")
+        if not isinstance(processed, dict):
+            return None
+        dialogs = processed.get("dialogs")
+        if not isinstance(dialogs, list):
+            return None
+        lines = []
+        for dialog in dialogs:
+            if not isinstance(dialog, dict):
+                continue
+            text = ViewTokenResolver._first_usable_text(
+                dialog.get("text"), dialog.get("content")
+            )
+            if text is None:
+                continue
+            speaker = ViewTokenResolver._first_usable_text(dialog.get("speaker"))
+            lines.append(f"{speaker}: {text}" if speaker else text)
+        return "\n".join(lines) or None
+
+    @staticmethod
     def _cache_has_usable_payload(cache_data: Dict[str, Any]) -> bool:
         """True when cache holds non-empty transcript text or FunASR segments.
 
@@ -268,6 +290,7 @@ class ViewTokenResolver:
         """
         if ViewTokenResolver._first_usable_text(
             cache_data.get("llm_calibrated"),
+            ViewTokenResolver._structured_transcript(cache_data),
             cache_data.get("transcript_data"),
         ):
             return True
@@ -292,11 +315,28 @@ class ViewTokenResolver:
         structured FunASR payload never leaks its repr to the page.
         """
         summary_state, summary = self._resolve_summary_state(task_info, cache_data)
+        if status == "interrupted" and summary_state == SummaryStatus.SKIPPED_SHORT:
+            llm_status = cache_data.get("llm_status") or {}
+            if (
+                not task_info.get("summary_status")
+                and not llm_status.get("summary_status")
+                and not cache_data.get("llm_summary")
+            ):
+                summary_state = None
         notes_state, notes = self._resolve_notes_state(cache_data)
+        calibrated = self._first_usable_text(cache_data.get("llm_calibrated"))
+        structured = self._structured_transcript(cache_data)
         transcript = self._first_usable_text(
-            cache_data.get("llm_calibrated"),
+            calibrated,
+            structured,
             cache_data.get("transcript_data"),
         )
+        if calibrated:
+            transcript_source = "calibrated"
+        elif structured:
+            transcript_source = "structured"
+        else:
+            transcript_source = "original"
         if transcript is None:
             segments = normalize_segments(cache_data.get("transcript_data"))
             transcript = (
@@ -320,6 +360,7 @@ class ViewTokenResolver:
             "notes": notes,
             "notes_state": notes_state,
             "transcript": transcript,
+            "transcript_source": transcript_source,
             "use_speaker_recognition": cache_data.get(
                 "use_speaker_recognition", False
             ),
@@ -331,6 +372,11 @@ class ViewTokenResolver:
         if status == "interrupted":
             payload["interrupted_reason"] = task_info.get("error_message")
             payload["interrupted_at"] = task_info.get("completed_at")
+            if transcript_source == "original":
+                logger.info(
+                    "view-source-fallback-original: "
+                    f"task_id={task_info.get('task_id')}"
+                )
             logger.info(
                 "view token resolved as interrupted: "
                 f"task_id={task_info.get('task_id')} "

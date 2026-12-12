@@ -455,7 +455,44 @@ class TestViewTokenResolver:
 
         assert view_data["status"] == "interrupted"
         assert view_data["transcript"] == "calibrated transcript body"
+        assert view_data["transcript_source"] == "calibrated"
         assert view_data["interrupted_reason"] == reason
+
+    def test_interrupted_unknown_summary_and_original_fallback_are_honest(
+        self, cm, resolver, monkeypatch
+    ):
+        task = _make_failed_task(
+            cm,
+            "vid-interrupted-unknown-summary",
+            "interrupted before summary",
+            save_transcript="long original transcript " * 30,
+        )
+
+        info_messages = []
+        monkeypatch.setattr(
+            "src.video_transcript_api.api.services.view_token_resolver.logger.info",
+            lambda message, *args: info_messages.append(str(message)),
+        )
+        view_data = resolver.get_view_data_by_token(task["view_token"])
+
+        assert view_data["status"] == "interrupted"
+        assert view_data["summary_state"] is None
+        assert view_data["transcript_source"] == "original"
+        assert any(
+            "view-source-fallback-original" in message for message in info_messages
+        )
+
+        cm.save_llm_status(
+            platform="youtube",
+            media_id="vid-interrupted-unknown-summary",
+            use_speaker_recognition=False,
+            expected_files_loc=cm.get_cache(
+                "youtube", "vid-interrupted-unknown-summary", exact_variant=True
+            )["files_loc"],
+            summary_status="skipped_short",
+        )
+        explicit = resolver.get_view_data_by_token(task["view_token"])
+        assert explicit["summary_state"] == "skipped_short"
 
     def test_failed_task_with_empty_transcript_stays_failed(self, cm, resolver):
         """Reverse red: cache hit without body text must stay failed."""
@@ -598,8 +635,40 @@ class TestViewTokenResolver:
         assert view_data["status"] == "interrupted"
         assert "hello from funasr" in view_data["transcript"]
         assert "second paragraph" in view_data["transcript"]
+        assert view_data["transcript_source"] == "original"
         assert "{'" not in view_data["transcript"]
         assert "segments" not in view_data["transcript"]
+
+    def test_failed_structured_dialogs_drive_body_without_calibrated(
+        self, cm, resolver, monkeypatch
+    ):
+        task = _make_failed_task(
+            cm, "vid-interrupted-structured", "interrupted after calibration"
+        )
+
+        def fake_get_cache(**kwargs):
+            return {
+                "title": "FunASR Video",
+                "author": "",
+                "description": "",
+                "file_path": str(cm.cache_dir),
+                "platform": "youtube",
+                "use_speaker_recognition": True,
+                "transcript_data": {"segments": [{"text": "raw original"}]},
+                "llm_processed": {
+                    "dialogs": [
+                        {"speaker": "Alice", "text": "structured calibrated body"}
+                    ]
+                },
+            }
+
+        monkeypatch.setattr(cm, "get_cache", fake_get_cache)
+        view_data = resolver.get_view_data_by_token(task["view_token"])
+
+        assert view_data["status"] == "interrupted"
+        assert view_data["transcript"] == "Alice: structured calibrated body"
+        assert view_data["transcript_source"] == "structured"
+        assert "raw original" not in view_data["transcript"]
 
     @pytest.mark.parametrize(
         "transcript_data",

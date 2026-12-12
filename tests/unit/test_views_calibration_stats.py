@@ -13,6 +13,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import jinja2
+import pytest
 from video_transcript_api.utils.rendering.i18n_jinja import install_i18n
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -145,26 +146,112 @@ class TestDeriveLegacyCalibrationStatus:
         ) == CalibrationStatus.PARTIAL
 
 
-def test_interrupted_view_displays_original_without_calibration(tmp_path):
-    original = "Original interrupted transcript " * 30
-    (tmp_path / "transcript_capswriter.txt").write_text(original, encoding="utf-8")
+def _get_view(view_data, query=""):
     resolver = MagicMock()
-    resolver.get_view_data_by_token.return_value = {
-        "status": "interrupted", "title": "Interrupted", "author": "Author",
-        "url": "https://example.com/video", "transcript": original,
-        "summary": None, "notes": None, "cache_dir": str(tmp_path),
-        "created_at": None, "platform": "youtube", "use_speaker_recognition": False,
-        "llm_config": None,
-    }
+    resolver.get_view_data_by_token.return_value = view_data
     app = FastAPI()
     app.include_router(views_mod.router)
     with patch.object(views_mod, "ViewTokenResolver", return_value=resolver), patch(
-        "video_transcript_api.api.routes.views.get_config", return_value={"web": {}, "llm": {}}
+        "video_transcript_api.api.routes.views.get_config",
+        return_value={"web": {}, "llm": {}},
     ):
-        response = TestClient(app).get("/view/view_interrupted_token")
+        return TestClient(app).get(f"/view/view_test_token{query}")
+
+
+def _funasr_view_data(tmp_path, transcript, transcript_source, status="success"):
+    return {
+        "status": status,
+        "title": "FunASR Video",
+        "author": "Author",
+        "url": "https://example.com/video",
+        "transcript": transcript,
+        "transcript_source": transcript_source,
+        "summary": None,
+        "summary_state": None,
+        "notes": None,
+        "cache_dir": str(tmp_path),
+        "created_at": None,
+        "platform": "youtube",
+        "use_speaker_recognition": True,
+        "llm_config": None,
+    }
+
+
+def _write_funasr_original(tmp_path, text):
+    (tmp_path / "transcript_funasr.json").write_text(
+        json.dumps({"segments": [{"text": text}]}), encoding="utf-8"
+    )
+
+
+def test_funasr_calibrated_only_drives_view_and_exports(tmp_path):
+    calibrated = "FunASR calibrated body without structured JSON"
+    _write_funasr_original(tmp_path, "FunASR original body")
+    (tmp_path / "llm_calibrated.txt").write_text(calibrated, encoding="utf-8")
+    view_data = _funasr_view_data(tmp_path, calibrated, "calibrated")
+
+    page = _get_view(view_data)
+    raw = _get_view(view_data, "?raw=calibrated")
+    html = _get_view(view_data, "?page=calibrated")
+
+    assert page.status_code == 200
+    assert calibrated in page.text
+    assert 'id="calibrated-section"' in page.text
+    assert "No text available" not in page.text
+    assert raw.status_code == 200
+    assert calibrated in raw.text
+    assert "FunASR original body" not in raw.text
+    assert html.status_code == 200
+    assert calibrated in html.text
+
+
+def test_funasr_structured_without_calibrated_drives_view_and_exports(tmp_path):
+    structured_text = "Alice: Structured FunASR calibrated body"
+    _write_funasr_original(tmp_path, "FunASR original body")
+    (tmp_path / "llm_processed.json").write_text(
+        json.dumps({"dialogs": [{"speaker": "Alice", "text": structured_text}]}),
+        encoding="utf-8",
+    )
+    view_data = _funasr_view_data(tmp_path, structured_text, "structured")
+
+    page = _get_view(view_data)
+    raw = _get_view(view_data, "?raw=calibrated")
+
+    assert page.status_code == 200
+    assert structured_text in page.text
+    assert 'class="dialog-container"' in page.text
+    assert raw.status_code == 200
+    assert structured_text in raw.text
+    assert "FunASR original body" not in raw.text
+
+
+@pytest.mark.parametrize("transcript_kind", ["capswriter", "funasr"])
+def test_interrupted_view_displays_original_without_calibration(
+    tmp_path, transcript_kind
+):
+    original = "Original interrupted transcript " * 30
+    if transcript_kind == "funasr":
+        _write_funasr_original(tmp_path, original)
+    else:
+        (tmp_path / "transcript_capswriter.txt").write_text(original, encoding="utf-8")
+    view_data = _funasr_view_data(
+        tmp_path, original, "original", status="interrupted"
+    )
+
+    response = _get_view(view_data)
+    raw = _get_view(view_data, "?raw=calibrated")
+    html = _get_view(view_data, "?page=calibrated")
+
     assert response.status_code == 200
     assert "Original interrupted transcript" in response.text
     assert "No text available" not in response.text
+    assert "原文过短未生成总结" not in response.text
+    assert "?raw=calibrated" not in response.text
+    assert "?page=calibrated" not in response.text
+    assert 'id="recalibrateBtn"' not in response.text
+    assert raw.status_code == 200
+    assert "Original interrupted transcript" in raw.text
+    assert html.status_code == 200
+    assert "Original interrupted transcript" in html.text
 
 
 def test_interrupted_view_route_prepares_success_view(tmp_path):
@@ -181,7 +268,9 @@ def test_interrupted_view_route_prepares_success_view(tmp_path):
         "author": "Author",
         "url": "https://example.com/interrupted",
         "transcript": "calibrated transcript body",
+        "transcript_source": "calibrated",
         "summary": None,
+        "summary_state": None,
         "notes": None,
         "cache_dir": str(tmp_path),
         "interrupted_reason": "orphan recovered after deploy restart",
@@ -205,6 +294,13 @@ def test_interrupted_view_route_prepares_success_view(tmp_path):
     assert resp.status_code == 200
     body = resp.text
     assert "calibrated transcript body" in body
+    assert "original transcript body" not in body
+    assert "?raw=calibrated" in body
+    assert 'id="recalibrateBtn"' in body
+    raw = _get_view(view_data, "?raw=calibrated")
+    assert raw.status_code == 200
+    assert "calibrated transcript body" in raw.text
+    assert "original transcript body" not in raw.text
     assert "转录任务失败，请重新提交" not in body
     assert "该文件已被清理" not in body
     assert "Interrupted Video" in body
