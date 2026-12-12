@@ -359,3 +359,96 @@ class TestFailureVisibility:
     def test_author_marker_emitted_when_changed(self):
         records = self._capture(lambda: normalize_media_author("line one\nline two"))
         assert any("METADATA-AUTHOR-NORMALIZED" in record for record in records)
+
+
+class TestIdempotencyUnderTruncation:
+    """The persist path normalizes twice (merge_metadata -> finalize), so
+    normalize() must be a fixpoint for every input, including inputs whose
+    truncation point lands inside or right next to an inline token."""
+
+    CASES = [
+        # truncation point lands inside a trailing hashtag run
+        "\u8fd9\u662f\u4e00\u6bb5\u5f88\u957f\u7684\u5355\u884c\u6587\u6848\u7528\u4e8e\u6d4b\u8bd5\u622a\u65ad\u8fb9\u754c" * 3
+        + " #\u8bdd\u9898\u6807\u7b7e\u4e00 #\u8bdd\u9898\u6807\u7b7e\u4e8c \u6b63\u6587\u7ee7\u7eed"
+        + "\u7ee7\u7eed" * 20,
+        # truncation point lands inside a URL
+        "A" * 150 + " https://example.com/very/long/path " + "B" * 50,
+        # truncation point lands inside a mention
+        "A" * 150 + " @somebody-long-handle " + "B" * 50,
+        # truncation point right after a hashtag
+        "\u4e2d\u6587\u957f\u6807\u9898" * 30 + " #\u8bdd\u9898",
+        # token right at the boundary, followed by more text
+        "x" * 158 + "#tag more text after the boundary",
+        # long token that alone blows the budget
+        "Short " + "@" + "n" * 300,
+        # CJK text with an inline URL
+        "\u6d4b\u8bd5\u6807\u9898" * 40 + " https://example.com/" + "z" * 100,
+    ]
+
+    @pytest.mark.parametrize("title", CASES)
+    def test_title_is_a_fixpoint(self, title):
+        once = normalize_media_title(title, "")
+        assert normalize_media_title(once[0], once[1]) == once
+
+    @pytest.mark.parametrize("title", CASES)
+    def test_output_stays_within_budget(self, title):
+        normalized, _ = normalize_media_title(title, "")
+        assert display_width_units(normalized) <= TITLE_MAX_UNITS
+        assert "\n" not in normalized
+
+    def test_fixpoint_holds_with_existing_description(self):
+        title = "A" * 150 + " https://example.com/very/long/path " + "B" * 50
+        once = normalize_media_title(title, "existing body")
+        assert normalize_media_title(once[0], once[1]) == once
+
+
+class TestTrailingTokenBoundaries:
+    """Only tokens with a whitespace/start-of-line left boundary are peeled."""
+
+    @pytest.mark.parametrize(
+        "title, expected",
+        [
+            # pure-number hashtag is a numbering, not a topic
+            ("Podcast Episode #12", "Podcast Episode #12"),
+            ("Episode #3", "Episode #3"),
+            # mention glued to a word is not a mention
+            ("Contact me@home", "Contact me@home"),
+            # trailing hashtag with whitespace boundary is still peeled
+            ("\u6807\u9898 #\u8bdd\u9898", "\u6807\u9898"),
+            ("Daily update #one #two", "Daily update"),
+            # '#' with no body is not a hashtag
+            ("Learn C#", "Learn C#"),
+            # mention with whitespace boundary is peeled
+            ("Thanks @someone", "Thanks"),
+            # URL with whitespace boundary is peeled
+            ("Watch https://example.com/x", "Watch"),
+            # in-sentence tokens survive
+            ("contact @someone via #tag now", "contact @someone via #tag now"),
+        ],
+    )
+    def test_token_boundary(self, title, expected):
+        normalized, _ = normalize_media_title(title, "")
+        assert normalized == expected
+        assert normalize_media_title(normalized, "") == (normalized, "")
+
+
+class TestGraphemeEdgeCases:
+    def test_oversized_single_grapheme_is_dropped(self):
+        # one grapheme cluster wider than the whole budget must not be emitted
+        title = "A" + "\u200dB" * 200
+        normalized, _ = normalize_media_title(title, "")
+        assert display_width_units(normalized) <= TITLE_MAX_UNITS
+
+    def test_text_plus_huge_zwj_chain_stays_within_budget(self):
+        title = "Text " + FAMILY_EMOJI * 40
+        normalized, _ = normalize_media_title(title, "")
+        assert display_width_units(normalized) <= TITLE_MAX_UNITS
+
+    def test_regional_indicator_pair_is_not_split(self):
+        # 79 CJK units leave 0.5 units: a flag pair (1.0) cannot fit at all,
+        # and half a flag pair must never be emitted
+        title = "\u4e2d" * 79 + "\U0001F1E8\U0001F1F3" * 3
+        normalized, _ = normalize_media_title(title, "")
+        assert display_width_units(normalized) <= TITLE_MAX_UNITS
+        regional_indicators = [ch for ch in normalized if 0x1F1E6 <= ord(ch) <= 0x1F1FF]
+        assert len(regional_indicators) % 2 == 0

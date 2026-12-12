@@ -29,10 +29,16 @@ AUTHOR_MAX_UNITS: float = 40.0
 _ELLIPSIS = "\u2026"
 _ZWJ = "\u200d"
 
-# 行尾可剥的 token：URL / #话题[#] / @某人。只剥行尾连续的，句中的保留。
-_TRAILING_URL = re.compile(r"(?:https?://|www\.)\S+$")
-_TRAILING_HASHTAG = re.compile(r"#[^\s#]+#?$")
-_TRAILING_MENTION = re.compile(r"@[^\s#@]+$")
+# 行尾可剥的 token：URL / #话题[#] / @某人。左边界必须是行首或空白（
+# `Podcast Episode #12`、`Contact me@home`、`Learn C#` 一律不剥），
+# 纯数字的 `#12` 是编号不是话题，同样不剥。
+_TOKEN_LEFT_BOUNDARY = r"(?:^|\s)"
+_TRAILING_URL = re.compile(_TOKEN_LEFT_BOUNDARY + r"(?:https?://|www\.)\S+$")
+_TRAILING_HASHTAG = re.compile(
+    _TOKEN_LEFT_BOUNDARY + r"#(?=[^\s#]*[^\d\s#])[^\s#]+#?$"
+)
+_TRAILING_MENTION = re.compile(_TOKEN_LEFT_BOUNDARY + r"@[^\s#@]+$")
+_TRAILING_TOKEN_PATTERNS = (_TRAILING_URL, _TRAILING_HASHTAG, _TRAILING_MENTION)
 
 # 句末标点：命中时优先在这里断开，且不补省略号。
 _SENTENCE_END = frozenset("。！？!?；;.…")
@@ -154,7 +160,7 @@ def _strip_trailing_tokens(line: str) -> str:
     """反复剥掉行尾的 URL / ``#话题`` / ``@某人``，句中的保留。"""
     candidate = line.rstrip()
     while candidate:
-        for pattern in (_TRAILING_URL, _TRAILING_HASHTAG, _TRAILING_MENTION):
+        for pattern in _TRAILING_TOKEN_PATTERNS:
             match = pattern.search(candidate)
             if match is not None:
                 candidate = candidate[: match.start()].rstrip()
@@ -206,15 +212,29 @@ def _is_extender(char: str) -> bool:
     return unicodedata.combining(char) != 0 or unicodedata.category(char) in ("Mn", "Me")
 
 
+def _is_regional_indicator(char: str) -> bool:
+    return 0x1F1E6 <= ord(char) <= 0x1F1FF
+
+
 def _grapheme_clusters(text: str) -> list[str]:
-    """粗粒度字形簇切分：不在 ZWJ 序列、组合记号、肤色修饰符中间下刀。
+    """粗粒度字形簇切分：不在 ZWJ 序列、组合记号、肤色修饰符、国旗对中间下刀。
 
     标准库没有 ``\\X``（``regex`` 未在依赖里），这里按 emoji/组合字符的实际形状
     实现，足以保证「不切开 emoji」这一条。
     """
     clusters: list[str] = []
     for char in text:
-        if clusters and (_is_extender(char) or clusters[-1].endswith(_ZWJ)):
+        if clusters and (
+            _is_extender(char) or clusters[-1].endswith(_ZWJ)
+        ):
+            clusters[-1] += char
+        elif (
+            clusters
+            and _is_regional_indicator(char)
+            and len(clusters[-1]) == 1
+            and _is_regional_indicator(clusters[-1])
+        ):
+            # 两个连续的 regional indicator 组成一面国旗，不拆开。
             clusters[-1] += char
         else:
             clusters.append(char)
@@ -233,6 +253,22 @@ def _rewind_to_word_boundary(clusters: list[str], cut: int) -> int:
             kept = display_width_units("".join(clusters[:index]))
             return index if kept >= _MIN_KEEP_UNITS else cut
     return cut
+
+
+def _stabilize_trailing(text: str) -> str:
+    """剥到行尾不再有可剥 token 为止。
+
+    截断可能把切点落在 ``#话题`` / ``@某人`` / URL 内部，得到的半截 token 仍然
+    匹配行尾 token 模式；归一化在生产链路上会连续执行两次（``merge_metadata``
+    → ``finalize_presentation_metadata``），所以这里必须剥到不动点，否则第二次
+    会再剥一次、结果与第一次不同。
+    """
+    current = text.rstrip()
+    while True:
+        stripped = _strip_trailing_tokens(current)
+        if stripped == current:
+            return current
+        current = stripped
 
 
 def _truncate(text: str, max_units: float) -> str:
@@ -256,10 +292,19 @@ def _truncate(text: str, max_units: float) -> str:
             sentence_cut = index
             sentence_total = total
 
+    # 单个字形簇本身就超预算（整簇的 ZWJ 链、国旗堆）：整簇不得入输出。
+    if cut == 0:
+        return ""
+
     if sentence_cut and sentence_total >= _MIN_KEEP_UNITS:
-        return "".join(clusters[:sentence_cut]).rstrip()
+        kept = _stabilize_trailing("".join(clusters[:sentence_cut]))
+        if kept and kept != text:
+            return kept
 
     cut = _rewind_to_word_boundary(clusters, cut)
-    if cut <= 0:
-        cut = 1
-    return "".join(clusters[:cut]).rstrip() + _ELLIPSIS
+    head = _stabilize_trailing("".join(clusters[:cut]))
+    if not head:
+        return ""
+    # 补省略号后再稳定一次：尾部若因加省略号而凑成了新的 token 形状（如
+    # ``C#`` + ``…``），仍然要剥到不动点，否则第二次归一化结果会变。
+    return _stabilize_trailing(head + _ELLIPSIS)
