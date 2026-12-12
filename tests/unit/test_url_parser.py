@@ -486,6 +486,7 @@ class TestURLParserShortURL:
             observed.append(adapter.max_retries)
             response = _redirect("https://example.com")
             response.cookies = requests.cookies.RequestsCookieJar()
+            response.raw = None
             return response
 
         with patch("video_transcript_api.utils.outbound_request_policy._verified_ips", return_value=["1.2.3.4"]), patch(

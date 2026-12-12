@@ -92,10 +92,15 @@ def managed_request(method: str, url: str, **kwargs) -> requests.Response:
             send_kwargs = dict(kwargs)
             send_kwargs.update(settings)
             adapter = PinnedIPHTTPAdapter(hostname=hostname, pinned_ip=ips[0], is_https=scheme == "https", max_retries=retry or 0)
+            original_url = prepared.url
             try:
                 response = adapter.send(prepared, **send_kwargs)
             finally:
                 adapter.close()
+            prepared.url = original_url
+            if response.raw and getattr(response.raw, "_original_response", None):
+                response.cookies.clear()
+                requests.cookies.extract_cookies_to_jar(response.cookies, prepared, response.raw)
             session.cookies.update(response.cookies)
             request_args.pop("params", None)
             if not allow_redirects or not response.is_redirect:

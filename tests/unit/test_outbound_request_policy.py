@@ -5,6 +5,8 @@ fetches, and tenant notification webhooks. Console output is English only.
 """
 
 import asyncio
+from email.message import Message
+from types import SimpleNamespace
 import socket
 import threading
 from unittest.mock import Mock, patch
@@ -54,6 +56,7 @@ def _redirect(location, status_code=302):
     response.status_code = status_code
     response.is_redirect = True
     response.cookies = requests.cookies.RequestsCookieJar()
+    response.raw = None
     response.close = Mock()
     return response
 
@@ -67,6 +70,7 @@ def _ok(body=b"audio-bytes"):
     response.text = body.decode("utf-8", errors="replace")
     response.encoding = "utf-8"
     response.cookies = requests.cookies.RequestsCookieJar()
+    response.raw = None
     response.close = Mock()
     response.raise_for_status = Mock()
     response.iter_content = Mock(return_value=[body])
@@ -405,17 +409,25 @@ def test_redirect_preserves_cookies_and_drops_cross_host_credentials(monkeypatch
     dns = _DnsMap({"a.example": ["1.2.3.4"], "b.example": ["1.2.3.5"]})
     monkeypatch.setattr(socket, "getaddrinfo", dns.getaddrinfo)
     seen = []
+
     def send(self, request, **kwargs):
         seen.append(dict(request.headers))
         if len(seen) == 1:
-            response = _redirect("https://b.example/next")
-            response.cookies.set("session", "value", domain="b.example", path="/")
+            response = _redirect("/next")
+            headers = Message()
+            headers.add_header("Set-Cookie", "session=value; Path=/")
+            response.raw = SimpleNamespace(_original_response=SimpleNamespace(msg=headers))
+            request.url = "https://1.2.3.4/start"
             return response
+        if len(seen) == 2:
+            return _redirect("https://b.example/next")
         return _ok()
+
     monkeypatch.setattr("video_transcript_api.utils.outbound_request_policy.PinnedIPHTTPAdapter.send", send)
-    managed_request("GET", "https://a.example/start", headers={"Authorization": "secret", "Cookie": "private=1"})
-    assert "Authorization" not in seen[1]
+    managed_request("GET", "https://a.example/start", headers={"Authorization": "secret"})
     assert seen[1].get("Cookie") == "session=value"
+    assert "Authorization" not in seen[2]
+    assert "Cookie" not in seen[2]
 
 
 def test_no_redirect_and_rejection_redacts_webhook(monkeypatch, caplog):
