@@ -211,15 +211,7 @@ class UserManager:
     def reload_config(self):
         """Validate then swap; failures preserve the last-known-good map."""
         logger.info("Reloading users configuration")
-        raw = self._read_users_file_bytes()
-        if raw is None:
-            raise UserConfigError("users configuration file not found during reload")
-        validated = self._validate_users_bytes(raw)
-        digest = self._content_digest(raw)
-        with self._lock:
-            self._users_data = validated
-            self._users_digest = digest
-        self._log_notify_profiles()
+        self._reload_if_changed(raise_errors=True)
         return True
 
     def _warn_kept_previous(self, key: Any, reason: str) -> None:
@@ -239,7 +231,7 @@ class UserManager:
             f"path={self.users_config_path} reason={reason}"
         )
 
-    def _reload_if_changed(self) -> None:
+    def _reload_if_changed(self, raise_errors: bool = False) -> None:
         """
         按内容摘要惰性重载 users.json：下一次鉴权即生效，无需重启。
 
@@ -252,32 +244,32 @@ class UserManager:
         不更新已记录的摘要，下一次鉴权会重试。绝不把非法文件或读不到的
         文件当成空表：空表会让多用户模式退回单 token 模式。
         """
-        try:
-            raw = self._read_users_file_bytes()
-        except OSError as exc:
-            with self._lock:
+        with self._lock:
+            try:
+                raw = self._read_users_file_bytes()
+            except OSError as exc:
                 self._warn_kept_previous(
                     f"{type(exc).__name__}:{exc.errno}",
                     f"{type(exc).__name__}: {exc}",
                 )
-            return
-        if raw is None:
-            with self._lock:
-                self._warn_kept_previous(
-                    None,
-                    "UserConfigError: users configuration file not found during reload",
-                )
-            return
-        digest = self._content_digest(raw)
-        if digest == self._users_digest:
-            return
-        with self._lock:
+                if raise_errors:
+                    raise
+                return
+            if raw is None:
+                exc = UserConfigError("users configuration file not found during reload")
+                self._warn_kept_previous(None, f"{type(exc).__name__}: {exc}")
+                if raise_errors:
+                    raise exc
+                return
+            digest = self._content_digest(raw)
             if digest == self._users_digest:
                 return
             try:
                 validated = self._validate_users_bytes(raw)
             except UserConfigError as exc:
                 self._warn_kept_previous(digest, f"{type(exc).__name__}: {exc}")
+                if raise_errors:
+                    raise
                 return
             self._users_data = validated
             self._users_digest = digest
