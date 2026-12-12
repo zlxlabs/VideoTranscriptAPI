@@ -7,6 +7,7 @@ and TextSanitizer (detection, sanitization by text_type, URL protection).
 
 import os
 import pytest
+import requests
 from unittest.mock import patch, MagicMock, mock_open
 
 from src.video_transcript_api.risk_control.sensitive_words_manager import SensitiveWordsManager
@@ -113,7 +114,7 @@ class TestSensitiveWordsManagerLoadWords:
     @patch("requests.get")
     def test_load_words_fallback_to_cache(self, mock_get):
         """When URL download fails, words are loaded from cache."""
-        mock_get.side_effect = Exception("network error")
+        mock_get.side_effect = requests.exceptions.ConnectionError("network error")
 
         manager = self._make_manager(["https://example.com/words.txt"])
 
@@ -126,7 +127,7 @@ class TestSensitiveWordsManagerLoadWords:
     @patch("requests.get")
     def test_load_words_empty_cache_returns_empty_set(self, mock_get):
         """When URL fails and cache is empty, returns empty set."""
-        mock_get.side_effect = Exception("network error")
+        mock_get.side_effect = requests.exceptions.ConnectionError("network error")
 
         manager = self._make_manager(["https://example.com/words.txt"])
 
@@ -161,22 +162,23 @@ class TestSensitiveWordsManagerLoadWords:
 
     @patch("requests.get")
     def test_load_words_partial_url_failure(self, mock_get):
-        """If one URL fails but another succeeds, words from the successful one are used."""
+        """One failed source does not publish the words from the source that succeeded."""
         resp_ok = MagicMock()
         resp_ok.text = "goodword"
         resp_ok.raise_for_status = MagicMock()
 
-        mock_get.side_effect = [Exception("fail"), resp_ok]
+        mock_get.side_effect = [requests.exceptions.ConnectionError("fail"), resp_ok]
 
         manager = self._make_manager([
             "https://example.com/bad.txt",
             "https://example.com/good.txt",
         ])
 
-        with patch.object(manager, "_save_to_cache"):
+        with patch.object(manager, "_save_to_cache") as mock_save:
             result = manager.load_words()
 
-        assert result == {"goodword"}
+        assert result == set()
+        mock_save.assert_not_called()
 
 
 # ---------------------------------------------------------------------------

@@ -9,8 +9,11 @@
 注意：只对即将发送到企业微信的文本进行消敏，不修改数据源
 """
 
+from ..utils.logging import setup_logger
 from .sensitive_words_manager import SensitiveWordsManager
 from .text_sanitizer import TextSanitizer
+
+logger = setup_logger("risk_control")
 
 # 全局实例
 _words_manager = None
@@ -34,13 +37,25 @@ def init_risk_control(config):
     # 初始化敏感词库管理器
     _words_manager = SensitiveWordsManager(risk_config)
     sensitive_words = _words_manager.load_words()
+    if not sensitive_words:
+        # 零词不报告已启用：不完整刷新且没有旧快照，或合法空词表。
+        _text_sanitizer = None
+        logger.warning(
+            "risk-control-word-snapshot-empty: risk control is not active "
+            "because the word snapshot has zero words"
+        )
+        return
 
     # 初始化文本消敏处理器
     _text_sanitizer = TextSanitizer(sensitive_words)
 
 
 def is_enabled():
-    """检查风控模块是否启用"""
+    """风控是否正在执行一份非空的完整词表快照。
+
+    未初始化、配置未开启、合法空词表，以及没有旧快照的不完整刷新，
+    都返回 False。保留下来的非空快照仍返回 True。
+    """
     return _text_sanitizer is not None
 
 
