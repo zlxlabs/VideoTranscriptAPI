@@ -43,9 +43,7 @@ KEY_INFO_SCHEMA = {
     "required": [
         "names", "places", "technical_terms",
         "brands", "abbreviations", "foreign_terms", "other_entities"
-    ],
-    # 严格模式（strict）要求：根对象必须关闭，required 必须列全所有属性。
-    "additionalProperties": False,
+    ]
 }
 
 

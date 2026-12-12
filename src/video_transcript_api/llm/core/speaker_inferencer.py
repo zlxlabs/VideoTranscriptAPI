@@ -497,18 +497,11 @@ class SpeakerInferencer:
                 system_prompt=SPEAKER_INFERENCE_SYSTEM_PROMPT + SPEAKER_DUO_ROLES_INSTRUCTION,
                 user_prompt=user_prompt,
                 response_schema=SPEAKER_MAPPING_SCHEMA,
-                # 动态 map（说话人标签是未知 key）无法满足 strict 契约：
-                # 既不能关对象（additionalProperties 必须是 string/number/
-                # enum 子 schema），也列不全 required。因此本轮显式走兼容
-                # 模式，不依赖按模型名的默认映射，也不在失败后降级重发。
-                force_json_mode="json_object",
                 reasoning_effort=self.reasoning_effort,
                 task_type="speaker_inference",
             )
 
-            raw_mapping = self._usable_speaker_names(
-                result.structured_output.get("speaker_mapping")
-            )
+            raw_mapping = dict(result.structured_output.get("speaker_mapping") or {})
             raw_confidence = result.structured_output.get("confidence")
             raw_candidates = result.structured_output.get("candidates")
 
@@ -1417,35 +1410,6 @@ class SpeakerInferencer:
                 }
 
         return {"mapping": mapping, "meta": meta, "low_confidence": low_confidence}
-
-    @staticmethod
-    def _usable_speaker_names(raw_names: Any) -> Dict[str, str]:
-        """模型边界：只保留可用的说话人名字。
-
-        schema 只承诺每个说话人的名字是 string，模型仍会给出 null / 数字 /
-        对象 / 空串。这些值一旦往上传，会原样进入 meta["name"]，等到落盘时
-        被映射产物的形状校验整份拒掉，本轮退化成 identity fallback（既丢
-        显示名也无法缓存）。因此非字符串、空白字符串一律在这里丢弃，并按
-        「未识别」处理；丢弃路径必须留一条可 grep 的 warning。
-        """
-        if not isinstance(raw_names, dict):
-            logger.warning(
-                "speaker-name-invalid-dropped: speaker_mapping is not an object "
-                f"(type={type(raw_names).__name__}), ignoring every inferred name"
-            )
-            return {}
-
-        usable: Dict[str, str] = {}
-        for speaker, name in raw_names.items():
-            if isinstance(name, str) and name.strip():
-                usable[speaker] = name
-                continue
-            logger.warning(
-                "speaker-name-invalid-dropped: speaker "
-                f"'{speaker}' got an unusable name (type={type(name).__name__}), "
-                "treating it as unrecognised"
-            )
-        return usable
 
     @staticmethod
     def _build_fallback_label(speaker: str, speakers: List[str]) -> str:

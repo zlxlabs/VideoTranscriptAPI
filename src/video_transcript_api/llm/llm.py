@@ -59,17 +59,6 @@ _sync_client: Optional[SyncLLMClient] = None
 # 默认 API 请求超时（秒）
 DEFAULT_LLM_TIMEOUT = 180
 
-# 模型 -> JSON 输出模式的默认映射（唯一定义处，不得在别处再写一份）。
-# DeepSeek / Qwen / GLM 不支持 json_schema，硬发 strict 会直接失败；
-# 其余模型走 strict，能保证 100% 符合 schema。调用方配置里的
-# llm.json_output.mode_by_model 可整体覆盖本默认值。
-DEFAULT_JSON_MODE_BY_MODEL: Dict[str, str] = {
-    "deepseek*": "json_object",
-    "qwen*": "json_object",
-    "glm*": "json_object",
-    "*": "json_schema",
-}
-
 # Guard helpers sit above LLMTruncatedError; the class exists before any call.
 _LLM_TRUNCATED_MESSAGE = "LLM-TRUNCATED: finish_reason=length"
 
@@ -366,7 +355,7 @@ def _get_json_mode_for_model(model_name: str, config: Dict[str, Any]) -> str:
     if not json_output_config.get('enable_fallback', True):
         return "json_schema"
 
-    mode_mapping = json_output_config.get('mode_by_model', DEFAULT_JSON_MODE_BY_MODEL)
+    mode_mapping = json_output_config.get('mode_by_model', {'*': 'json_schema'})
     model_name_lower = model_name.lower()
 
     for pattern, mode in mode_mapping.items():
@@ -619,9 +608,6 @@ def _call_with_json_object_mode(
             messages: List[Dict[str, Any]] = [{"role": "system", "content": system_prompt}]
 
             if attempt > 0 and last_response and last_error:
-                # 自校正轮次必须带上第一次的原始输入与结构说明：只发「上次回答
-                # + 错误」会让模型失去要修正的对象，只能凭空重写一份 JSON。
-                messages.append({"role": "user", "content": enhanced_prompt})
                 messages.append({"role": "assistant", "content": last_response})
                 messages.append({"role": "user", "content": f"Format error: {last_error}\nPlease output correct JSON directly."})
                 logger.warning(f"[{task_type.upper()}] Self-Correction retry {attempt}/{json_object_retries}")
@@ -766,7 +752,9 @@ def call_llm_api(
             max_tokens=max_tokens,
         )
 
-    effective_config = config if config is not None else (_default_config or {})
+    effective_config = config if config is not None else _default_config
+    if effective_config is None:
+        effective_config = {"llm": {"json_output": {"mode_by_model": {"*": "json_schema"}}}}
 
     json_mode = force_json_mode or _get_json_mode_for_model(model, effective_config)
     mode_source = "forced" if force_json_mode else "auto"

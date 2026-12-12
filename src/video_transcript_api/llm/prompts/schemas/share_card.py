@@ -38,8 +38,6 @@ SHARE_CARD_SCHEMA = {
         },
     },
     "required": ["headline", "points"],
-    # 严格模式（strict）要求：根对象必须关闭（additionalProperties: false）。
-    "additionalProperties": False,
 }
 
 SHARE_CARD_SYSTEM_PROMPT = """你是一位社交媒体内容编辑。你的任务是根据一份视频内容的 AI 总结，为分享卡片提炼文案。这份文案会显示在一张信息密集型的分享大图上，读者扫一眼就要知道这期内容讲什么，并被吸引点开。
