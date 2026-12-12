@@ -16,7 +16,7 @@ from video_transcript_api.downloaders.youtube import YoutubeDownloader
 from video_transcript_api.utils.url_parser import URLParser, extract_platform
 
 
-_LOOPBACK = "127." + "0.0.1"
+_LOOPBACK = "127.0.0.1"
 
 _SPOOFED = [
     f"https://{_LOOPBACK}/watch?q=b23.tv",

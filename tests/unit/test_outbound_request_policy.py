@@ -41,10 +41,9 @@ WECHAT_HOOK = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=test"
 FEISHU_HOOK = "https://open.feishu.cn/open-apis/bot/v2/hook/test-key"
 LARK_HOOK = "https://open.larksuite.com/open-apis/bot/v2/hook/test-key"
 
-# 内网地址在运行时拼出来，避免测试源码出现会被公开扫描拦下的字面量。
-_LOOPBACK = "127." + "0.0.1"
-_LINK_LOCAL = "169.254." + "169.254"
-_PRIVATE_V4 = "10." + "0.0.8"
+_LOOPBACK = "127.0.0.1"
+_LINK_LOCAL = "169.254.169.254"
+_PRIVATE_V6 = "fd00::8"
 
 _REAL_GETADDRINFO = socket.getaddrinfo
 
@@ -89,7 +88,7 @@ class _DnsMap:
         if isinstance(outcome, Exception):
             raise outcome
         if isinstance(outcome, list):
-            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, 0)) for ip in outcome]
+            return [(socket.AF_INET6 if ":" in ip else socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, 0, 0, 0) if ":" in ip else (ip, 0)) for ip in outcome]
         return _REAL_GETADDRINFO(host, port, family, type, proto, flags)
 
 
@@ -289,10 +288,10 @@ def test_wechat_send_rechecks_and_refuses_redirect_to_loopback(monkeypatch):
 
 def test_wechat_send_refuses_when_dns_moves_to_private(monkeypatch):
     """DNS that resolves the official host to a private IP is refused at send."""
-    dns = _DnsMap({"qyapi.weixin.qq.com": [_PRIVATE_V4]})
+    dns = _DnsMap({"qyapi.weixin.qq.com": [_PRIVATE_V6]})
     monkeypatch.setattr(socket, "getaddrinfo", dns.getaddrinfo)
     monkeypatch.setattr(
-        "wecom_notifier.platforms.wecom.sender.requests.post",
+        "video_transcript_api.utils.outbound_request_policy.PinnedIPHTTPAdapter.send",
         lambda *a, **k: (_ for _ in ()).throw(AssertionError("post after private dns")),
     )
     notifier = WechatNotifier(webhook=WECHAT_HOOK)
@@ -306,7 +305,7 @@ def test_wechat_send_refuses_on_dns_failure(monkeypatch):
     )
     monkeypatch.setattr(socket, "getaddrinfo", dns.getaddrinfo)
     monkeypatch.setattr(
-        "wecom_notifier.platforms.wecom.sender.requests.post",
+        "video_transcript_api.utils.outbound_request_policy.PinnedIPHTTPAdapter.send",
         lambda *a, **k: (_ for _ in ()).throw(AssertionError("post after dns failure")),
     )
     notifier = WechatNotifier(webhook=WECHAT_HOOK)
@@ -358,7 +357,7 @@ def test_feishu_and_lark_official_hosts_still_send(monkeypatch):
 def test_feishu_refuses_non_official_host(monkeypatch):
     """A webhook host outside the official list is not posted."""
     monkeypatch.setattr(
-        "wecom_notifier.platforms.feishu.sender.requests.post",
+        "video_transcript_api.utils.outbound_request_policy.PinnedIPHTTPAdapter.send",
         lambda *a, **k: (_ for _ in ()).throw(AssertionError("posted unofficial host")),
     )
     channel = FeishuChannel(webhook="https://evil.example/hook")
@@ -429,3 +428,30 @@ def test_no_redirect_and_rejection_redacts_webhook(monkeypatch, caplog):
         managed_request("POST", "http://qyapi.weixin.qq.com/private?key=secret", official_webhook=True)
     assert "secret" not in str(exc.value)
     assert "private" not in str(exc.value)
+
+
+def test_webhook_rechecks_dns_when_queue_sends(monkeypatch):
+    policy = _policy()
+    dns = _DnsMap({"qyapi.weixin.qq.com": ["1.2.3.4"]})
+    monkeypatch.setattr(socket, "getaddrinfo", dns.getaddrinfo)
+    policy.assert_official_webhook(WECHAT_HOOK)
+    dns.mapping["qyapi.weixin.qq.com"] = [_PRIVATE_V6]
+    sender = Mock(timeout=5, secret=None)
+    with patch.object(policy.PinnedIPHTTPAdapter, "send") as send:
+        with pytest.raises(_rejected()):
+            policy.managed_webhook_send(sender, WECHAT_HOOK, {"msgtype": "text"})
+    send.assert_not_called()
+
+
+def test_redirect_307_keeps_body_and_pins_each_hop(monkeypatch):
+    dns = _DnsMap({"a.example": ["1.2.3.4"], "b.example": ["1.2.3.5"]})
+    monkeypatch.setattr(socket, "getaddrinfo", dns.getaddrinfo)
+    seen = []
+    def send(adapter, request, **kwargs):
+        seen.append((adapter._pinned_ip, request.method, request.body, dict(request.headers)))
+        return _redirect("https://b.example/next", 307) if len(seen) == 1 else _ok()
+    monkeypatch.setattr("video_transcript_api.utils.outbound_request_policy.PinnedIPHTTPAdapter.send", send)
+    managed_request("POST", "https://a.example/start", json={"text": "hello"}, headers={"Authorization": "secret"})
+    assert [entry[0] for entry in seen] == ["1.2.3.4", "1.2.3.5"]
+    assert seen[0][1:3] == seen[1][1:3]
+    assert "Authorization" not in seen[1][3]
