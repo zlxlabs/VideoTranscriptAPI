@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
+import video_transcript_api.llm as llm_package
 
 from video_transcript_api.cache.cache_manager import CacheManager
 from video_transcript_api.llm.prompts.schemas.speaker_mapping import SPEAKER_MAPPING_SCHEMA_VERSION
@@ -503,6 +504,49 @@ def test_deep_malformed_artifact_falls_back_to_real_inference_not_a_task_failure
     # inference path (LLM call) must have taken over instead of crashing.
     assert_inference_and_review(llm.call)
     assert result["mapping"] == {"Speaker1": "Alice", "Speaker2": "Bob"}
+
+
+def test_legacy_month_keyed_speaker_cache_is_not_a_mapping_source(tmp_path):
+    """The removed LLM cache read a versioned speaker_mapping.json from its own
+    month-keyed directory (<cache>/youtube/2026/202607/media-1/), separate from
+    the media artifact store. Both the class and its export from the llm package
+    are gone with this card; the media artifact store
+    (cache/speaker_mapping_store.py:122-145) is the only speaker-mapping reader,
+    and it resolves the transcript generation recorded in SQLite. A file left in
+    the legacy month layout must therefore stay untouched and unused, and a
+    mapping must only come from save_speaker_mapping.
+    """
+    assert not hasattr(llm_package, "CacheManager")
+
+    cache = CacheManager(str(tmp_path / "cache"))
+    legacy_dir = cache.cache_dir / "youtube" / "2026" / "202607" / "media-1"
+    legacy_dir.mkdir(parents=True)
+    legacy_file = legacy_dir / "speaker_mapping.json"
+    legacy_file.write_text(
+        json.dumps({"schema_version": 1, "result": {"Speaker1": "Alice"}}),
+        encoding="utf-8",
+    )
+    speakers = ["Speaker1", "Speaker2"]
+    generation = _seed_media(cache)
+    lookup = dict(
+        expected_files_loc=generation, use_speaker_recognition=True,
+        speakers=speakers, input_fingerprint="legacy-fingerprint",
+    )
+
+    assert cache.get_speaker_mapping("youtube", "media-1", **lookup) is None
+    assert legacy_file.exists()
+
+    result = {
+        "mapping": {"Speaker1": "Alice", "Speaker2": "Bob"},
+        "meta": {
+            "Speaker1": {"name": "Alice", "confidence": 0.9},
+            "Speaker2": {"name": "Bob", "confidence": 0.9},
+        },
+        "low_confidence": [],
+    }
+    cache.save_speaker_mapping("youtube", "media-1", result, source="llm", **lookup)
+
+    assert cache.get_speaker_mapping("youtube", "media-1", **lookup) == result
 
 
 def test_numeric_zero_is_a_valid_speaker_id():

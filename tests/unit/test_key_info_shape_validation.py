@@ -110,6 +110,30 @@ def test_extract_drops_invalid_elements_and_keeps_strings(warnings_sink):
     assert "key-info-invalid-element-dropped" not in "\n".join(warnings_sink)
 
 
+def test_extractor_rejects_legacy_positional_arguments():
+    """Removed cache arguments must not bind by position to model or author.
+
+    Before the cache layer was deleted, KeyInfoExtractor took cache_manager as
+    the second positional argument and extract() took platform/media_id after
+    description. A stale positional caller has to fail loudly instead of
+    silently passing a cache object as model.
+    """
+    llm = MagicMock()
+
+    with pytest.raises(TypeError, match="positional"):
+        KeyInfoExtractor(llm, "test-model")
+    with pytest.raises(TypeError, match="positional"):
+        KeyInfoExtractor(llm, None, "test-model")
+
+    extractor = KeyInfoExtractor(llm_client=llm, model="test-model")
+
+    with pytest.raises(TypeError, match="positional"):
+        extractor.extract("Only title", "Author")
+
+    llm.call.return_value = SimpleNamespace(structured_output=_EMPTY_KEY_INFO)
+    assert extractor.extract("Only title").to_dict() == _EMPTY_KEY_INFO
+
+
 def test_non_list_key_info_field_returns_empty_key_info():
     """A field that is not a list fails closed, same as an extraction error."""
     llm = MagicMock()

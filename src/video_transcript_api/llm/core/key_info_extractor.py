@@ -114,10 +114,14 @@ class KeyInfoExtractor:
     def __init__(
         self,
         llm_client: LLMClient,
+        *,
         model: str = "claude-3-5-sonnet",
         reasoning_effort: Optional[str] = None,
     ):
         """初始化关键信息提取器
+
+        构造参数在 llm_client 之后仅限关键字：缓存层删除前 cache_manager 占着
+        第二个位置，旧的位置调用若继续可写就会把缓存对象静默当成 model。
 
         Args:
             llm_client: LLM 客户端
@@ -131,10 +135,15 @@ class KeyInfoExtractor:
     def extract(
         self,
         title: str,
+        *,
         author: str = "",
         description: str = "",
     ) -> KeyInfo:
         """提取关键信息（单次任务内，不读写磁盘缓存）
+
+        除 title 以外的参数仅限关键字：缓存层删除前这里跟过 platform /
+        media_id / publication_guard 三个位置参数，旧的位置调用必须立刻
+        TypeError，不得按位置错位成 author/description。
 
         Args:
             title: 视频标题
