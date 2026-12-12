@@ -74,7 +74,7 @@ def _temporary_config(run_dir: Path, api_port: int, upstream_port: int) -> Path:
     )
     config["wechat"]["webhook"] = ""
     config["feishu"].update(
-        webhook=f"http://127.0.0.1:{upstream_port}/hooks/feishu",
+        webhook="https://open.feishu.cn/open-apis/bot/v2/hook/browser-fixture",
         secret="",
     )
     config["log"].update(
@@ -186,7 +186,7 @@ def main() -> None:
                 "name": "Browser owner",
                 "permissions": ["recalibrate", "delete"],
                 "enabled": True,
-                "feishu_webhook": f"http://127.0.0.1:{upstreams.port}/hooks/feishu",
+                "feishu_webhook": "https://open.feishu.cn/open-apis/bot/v2/hook/browser-fixture",
             }
         }
     }
@@ -196,7 +196,30 @@ def main() -> None:
     _write_ffprobe_observer(run_dir)
 
     from video_transcript_api.api.app import create_app
+    from video_transcript_api.utils import outbound_request_policy
+    import requests
 
+    # Exercise the actual queued payload and policy while delivering its prepared
+    # bytes to the isolated receiver instead of an external notification host.
+    original_verified_ips = outbound_request_policy._verified_ips
+
+    def fixture_verified_ips(url):
+        if url == "https://open.feishu.cn/open-apis/bot/v2/hook/browser-fixture":
+            return ["1.2.3.4"]
+        return original_verified_ips(url)
+
+    def fixture_send(adapter, prepared, **kwargs):
+        assert prepared.url == "https://open.feishu.cn/open-apis/bot/v2/hook/browser-fixture"
+        assert prepared.method == "POST"
+        return requests.post(
+            f"http://127.0.0.1:{upstreams.port}/hooks/feishu",
+            data=prepared.body,
+            headers=prepared.headers,
+            timeout=kwargs.get("timeout"),
+        )
+
+    outbound_request_policy._verified_ips = fixture_verified_ips
+    outbound_request_policy.PinnedIPHTTPAdapter.send = fixture_send
     app = create_app()
     _register_state_inspector(app, run_dir, upstreams)
     api_server = uvicorn.Server(

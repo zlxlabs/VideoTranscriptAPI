@@ -157,7 +157,7 @@ def test_base_content_length_mismatch_fails_and_discards_temp_file(
     downloader.temp_manager = _BaseTempManager(str(tmp_path))
     downloader.max_download_bytes = 0
     monkeypatch.setattr(
-        "video_transcript_api.downloaders.base.requests.get",
+        "video_transcript_api.utils.outbound_request_policy.managed_request",
         lambda *args, **kwargs: _FakeResponse(
             b"short", {"Content-Length": "12", "Content-Encoding": "IdEnTiTy"}
         ),
@@ -194,7 +194,7 @@ def test_base_gzip_length_is_not_compared_to_decoded_bytes(tmp_path, monkeypatch
         },
     )
     monkeypatch.setattr(
-        "video_transcript_api.downloaders.base.requests.get",
+        "video_transcript_api.utils.outbound_request_policy.managed_request",
         lambda *args, **kwargs: response,
     )
     monkeypatch.setattr(downloader, "_validate_media_file", lambda path: True)

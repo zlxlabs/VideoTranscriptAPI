@@ -106,7 +106,7 @@ class TestXiaoyuzhouDownloaderBasic(unittest.TestCase):
             mock_tm = MagicMock()
             mock_tm.create_temp_file.return_value = tmp_path
             with patch(
-                "video_transcript_api.downloaders.base.requests.get",
+                "video_transcript_api.utils.outbound_request_policy.managed_request",
                 return_value=mock_response,
             ) as mock_get, patch(
                 "video_transcript_api.downloaders.base.get_temp_manager",

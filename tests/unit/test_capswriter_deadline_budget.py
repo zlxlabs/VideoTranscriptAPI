@@ -181,7 +181,12 @@ def test_unprobed_download_clears_stale_duration(audio):
     assert downloader.last_media_duration == 600.0
     mock_resp = MagicMock(status_code=403)
     mock_resp.raise_for_status.side_effect = requests.exceptions.HTTPError(response=mock_resp)
-    with patch("requests.get", return_value=mock_resp):
+    # Every media request leaves through the managed outbound entry; stub it so
+    # no real socket or DNS lookup happens.
+    with patch(
+        "video_transcript_api.utils.outbound_request_policy.managed_request",
+        return_value=mock_resp,
+    ):
         assert downloader.download_file("https://example.com/v", "v.mp4") is None
     assert downloader.last_media_duration is None
 

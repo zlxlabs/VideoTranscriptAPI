@@ -60,8 +60,8 @@ class TestYoutubeDownloaderCache:
 
     def test_get_video_info_first_call(self, downloader):
         """Test first call to get_video_info triggers API request and caches result"""
-        url = "https://www.youtube.com/watch?v=test123"
-        video_id = "test123"
+        url = "https://www.youtube.com/watch?v=test1234567"
+        video_id = "test1234567"
 
         # Mock API response
         api_response = {
@@ -94,8 +94,8 @@ class TestYoutubeDownloaderCache:
 
     def test_get_video_info_second_call_uses_cache(self, downloader):
         """Test second call to get_video_info uses cache (no API request)"""
-        url = "https://www.youtube.com/watch?v=test123"
-        video_id = "test123"
+        url = "https://www.youtube.com/watch?v=test1234567"
+        video_id = "test1234567"
 
         # Mock API response
         api_response = {
@@ -129,8 +129,8 @@ class TestYoutubeDownloaderCache:
 
     def test_get_subtitle_reuses_cache(self, downloader):
         """Test _get_subtitle_with_tikhub_api reuses cached video_info"""
-        url = "https://www.youtube.com/watch?v=test123"
-        video_id = "test123"
+        url = "https://www.youtube.com/watch?v=test1234567"
+        video_id = "test1234567"
 
         # Pre-populate cache
         cached_video_info = {
@@ -163,8 +163,8 @@ class TestYoutubeDownloaderCache:
 
     def test_get_subtitle_calls_get_video_info_when_cache_miss(self, downloader):
         """Test _get_subtitle_with_tikhub_api calls get_video_info when cache is empty"""
-        url = "https://www.youtube.com/watch?v=test123"
-        video_id = "test123"
+        url = "https://www.youtube.com/watch?v=test1234567"
+        video_id = "test1234567"
 
         # Cache is empty
         assert video_id not in downloader._cached_video_info
@@ -239,8 +239,8 @@ class TestYoutubeDownloaderCache:
 
     def test_get_video_info_different_videos(self, downloader):
         """Test get_video_info caches multiple videos independently"""
-        video1_url = "https://www.youtube.com/watch?v=video001"
-        video2_url = "https://www.youtube.com/watch?v=video002"
+        video1_url = "https://www.youtube.com/watch?v=video001abc"
+        video2_url = "https://www.youtube.com/watch?v=video002abc"
 
         api_response_1 = {
             "code": 200,
@@ -276,12 +276,12 @@ class TestYoutubeDownloaderCache:
             assert mock_api.call_count == 2
 
             # Verify both are cached
-            assert "video001" in downloader._cached_video_info
-            assert "video002" in downloader._cached_video_info
+            assert "video001abc" in downloader._cached_video_info
+            assert "video002abc" in downloader._cached_video_info
 
             # Verify cached values are correct
-            assert downloader._cached_video_info["video001"]["video_title"] == "Video 1"
-            assert downloader._cached_video_info["video002"]["video_title"] == "Video 2"
+            assert downloader._cached_video_info["video001abc"]["video_title"] == "Video 1"
+            assert downloader._cached_video_info["video002abc"]["video_title"] == "Video 2"
 
 
 if __name__ == "__main__":

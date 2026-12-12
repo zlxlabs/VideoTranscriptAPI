@@ -57,7 +57,7 @@ class TestDownloadRetry:
     """Verify retry behavior in download_file."""
 
     @patch("video_transcript_api.downloaders.base.time.sleep")
-    @patch("video_transcript_api.downloaders.base.requests.get")
+    @patch("video_transcript_api.utils.outbound_request_policy.managed_request")
     def test_retry_on_connection_error(self, mock_get, mock_sleep, mock_downloader):
         """Should retry on ConnectionError."""
         mock_get.side_effect = requests.exceptions.ConnectionError("connection refused")
@@ -70,7 +70,7 @@ class TestDownloadRetry:
         assert mock_sleep.call_count == 2
 
     @patch("video_transcript_api.downloaders.base.time.sleep")
-    @patch("video_transcript_api.downloaders.base.requests.get")
+    @patch("video_transcript_api.utils.outbound_request_policy.managed_request")
     def test_retry_on_timeout(self, mock_get, mock_sleep, mock_downloader):
         """Should retry on Timeout."""
         mock_get.side_effect = requests.exceptions.Timeout("read timed out")
@@ -80,7 +80,7 @@ class TestDownloadRetry:
         assert result is None
         assert mock_get.call_count == 2
 
-    @patch("video_transcript_api.downloaders.base.requests.get")
+    @patch("video_transcript_api.utils.outbound_request_policy.managed_request")
     def test_no_retry_on_403(self, mock_get, mock_downloader):
         """Should NOT retry on HTTP 403 Forbidden."""
         mock_response = MagicMock()
@@ -96,7 +96,7 @@ class TestDownloadRetry:
         assert mock_get.call_count == 1  # No retry
 
     @patch("video_transcript_api.downloaders.base.time.sleep")
-    @patch("video_transcript_api.downloaders.base.requests.get")
+    @patch("video_transcript_api.utils.outbound_request_policy.managed_request")
     def test_retry_on_500(self, mock_get, mock_sleep, mock_downloader):
         """Should retry on HTTP 500 Server Error."""
         mock_response = MagicMock()
@@ -111,7 +111,7 @@ class TestDownloadRetry:
         assert result is None
         assert mock_get.call_count == 2
 
-    @patch("video_transcript_api.downloaders.base.requests.get")
+    @patch("video_transcript_api.utils.outbound_request_policy.managed_request")
     def test_success_on_first_try(self, mock_get, mock_downloader):
         """Should return file path on successful download."""
         mock_response = MagicMock()
@@ -131,7 +131,7 @@ class TestDownloadRetry:
         assert mock_get.call_count == 1
 
     @patch("video_transcript_api.downloaders.base.time.sleep")
-    @patch("video_transcript_api.downloaders.base.requests.get")
+    @patch("video_transcript_api.utils.outbound_request_policy.managed_request")
     def test_success_after_retry(self, mock_get, mock_sleep, mock_downloader):
         """Should succeed after failed attempts."""
         # First call fails, second succeeds
@@ -154,7 +154,7 @@ class TestDownloadRetry:
         assert result == "/tmp/test_file.mp4"
         assert mock_get.call_count == 2
 
-    @patch("video_transcript_api.downloaders.base.requests.get")
+    @patch("video_transcript_api.utils.outbound_request_policy.managed_request")
     def test_no_retry_on_invalid_media(self, mock_get, mock_downloader):
         """Should NOT retry when file is not valid media."""
         mock_response = MagicMock()

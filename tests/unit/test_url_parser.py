@@ -411,7 +411,7 @@ class TestURLParserShortURL:
         with _expansion(
             head_responses=[_redirect("http://127.0.0.1/x")]
         ) as (session, validator):
-            with pytest.raises(ShortURLResolveError, match="SSRF"):
+            with pytest.raises(ShortURLResolveError, match="出站请求策略"):
                 parser.parse("https://b23.tv/MyUUpKI")
 
         # Only the original short link was contacted; 127.0.0.1 never was.
@@ -476,13 +476,24 @@ class TestURLParserShortURL:
 
     def test_dedicated_session_retries_ssl_eof_within_budget(self):
         """The dedicated Session retries SSLEOFError twice and not POST."""
+        import requests
         from video_transcript_api.utils.url_parser import _build_short_url_session
 
         session = _build_short_url_session()
-        try:
-            retry = session.get_adapter("https://b23.tv/x").max_retries
-        finally:
-            session.close()
+        observed = []
+
+        def capture_adapter(adapter, request, **kwargs):
+            observed.append(adapter.max_retries)
+            response = _redirect("https://example.com")
+            response.cookies = requests.cookies.RequestsCookieJar()
+            response.raw = None
+            return response
+
+        with patch("video_transcript_api.utils.outbound_request_policy._verified_ips", return_value=["1.2.3.4"]), patch(
+            "video_transcript_api.utils.outbound_request_policy.PinnedIPHTTPAdapter.send", capture_adapter
+        ):
+            session.head("https://b23.tv/x")
+        retry = observed[0]
 
         assert (retry.total, retry.connect, retry.read) == (2, 2, 1)
         assert retry.backoff_factor == 0.3

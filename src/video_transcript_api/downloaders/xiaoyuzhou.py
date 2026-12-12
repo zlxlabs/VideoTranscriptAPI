@@ -2,11 +2,12 @@ import os
 import re
 import json
 import time
-import requests
 from bs4 import BeautifulSoup
 from .base import BaseDownloader
 from .models import VideoMetadata, DownloadInfo
 from ..utils.logging import setup_logger
+from ..utils.outbound_request_policy import managed_request
+from ..utils.url_parser import _host_matches_suffix
 
 # 创建日志记录器
 logger = setup_logger("xiaoyuzhou_downloader")
@@ -37,7 +38,10 @@ class XiaoyuzhouDownloader(BaseDownloader):
         返回:
             bool: 是否可以处理
         """
-        return "xiaoyuzhoufm.com" in url
+        from urllib.parse import urlparse
+
+        host = (urlparse(url).hostname or "").lower()
+        return _host_matches_suffix(host, "xiaoyuzhoufm.com")
     
     def _extract_episode_id(self, url):
         """
@@ -94,8 +98,10 @@ class XiaoyuzhouDownloader(BaseDownloader):
             logger.info(f"访问小宇宙播客页面: {url}")
             headers = {"User-Agent": USER_AGENT}
             
-            response = requests.get(url, headers=headers, timeout=30)
+            response = managed_request("GET", url, headers=headers, timeout=30)
             response.raise_for_status()
+            # 派生媒体地址在被使用前必须再过一次出站策略；被拒绝即上抛，不直连。
+            self._approved_media_url = None
             response.encoding = 'utf-8'
             
             # 解析HTML
@@ -176,7 +182,13 @@ class XiaoyuzhouDownloader(BaseDownloader):
             
             if not audio_url:
                 logger.error(f"无法从页面中提取音频下载地址: {url}")
-                raise ValueError(f"无法从页面中提取音频下载地址")
+                raise ValueError("无法从页面中提取音频下载地址")
+
+            # 派生媒体地址在真正下载前必须通过出站策略；被拒绝即上抛，不直连。
+            from ..utils.outbound_request_policy import _verified_ips
+
+            _verified_ips(audio_url)
+            self._approved_media_url = audio_url
             
             # 从音频URL提取实际扩展名（小宇宙音频可能是.mp3或.m4a等）
             audio_ext = ".m4a"  # 默认扩展名

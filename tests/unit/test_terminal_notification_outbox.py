@@ -225,6 +225,7 @@ class TestPersistedCompletionRendering:
             lambda: {"feishu": {"webhook": "https://feishu.invalid/hook"}},
         )
         monkeypatch.setattr(channel_module, "_get_global_feishu_notifier", lambda: notifier)
+        monkeypatch.setattr(channel_module, "_webhook_allowed_at_send", lambda _url: True)
         feishu = FeishuChannel()
         router = NotificationRouter.__new__(NotificationRouter)
         router.channels = [feishu]
@@ -274,6 +275,7 @@ class TestSuccessWithoutPersistedResultDegrades:
         monkeypatch.setattr(
             channel_module, "_get_global_feishu_notifier", lambda: notifier,
         )
+        monkeypatch.setattr(channel_module, "_webhook_allowed_at_send", lambda _url: True)
         feishu = FeishuChannel()
         router = NotificationRouter.__new__(NotificationRouter)
         router.channels = [feishu]

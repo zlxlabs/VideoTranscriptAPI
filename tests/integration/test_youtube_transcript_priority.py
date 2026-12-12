@@ -58,7 +58,7 @@ def test_api_server_enabled_success():
     )
 
     # 测试 URL
-    test_url = "https://www.youtube.com/watch?v=test_video_id"
+    test_url = "https://www.youtube.com/watch?v=testvideoid"
 
     # 执行字幕获取
     result = downloader.get_subtitle(test_url)
@@ -103,7 +103,7 @@ def test_api_server_enabled_no_transcript():
     downloader._get_subtitle_result_with_tikhub_api = Mock()
 
     # 测试 URL
-    test_url = "https://www.youtube.com/watch?v=test_video_id"
+    test_url = "https://www.youtube.com/watch?v=testvideoid"
 
     # 执行字幕获取
     result = downloader.get_subtitle(test_url)
@@ -154,7 +154,7 @@ def test_api_server_enabled_failure_fallback_to_tikhub():
     )
 
     # 测试 URL
-    test_url = "https://www.youtube.com/watch?v=test_video_id"
+    test_url = "https://www.youtube.com/watch?v=testvideoid"
 
     # 执行字幕获取
     result = downloader.get_subtitle(test_url)
@@ -195,7 +195,7 @@ def test_api_server_disabled_local_success():
     )
 
     # 测试 URL
-    test_url = "https://www.youtube.com/watch?v=test_video_id"
+    test_url = "https://www.youtube.com/watch?v=testvideoid"
 
     # 执行字幕获取
     result = downloader.get_subtitle(test_url)
@@ -239,7 +239,7 @@ def test_api_server_disabled_local_ip_blocked_fallback_to_tikhub():
     )
 
     # 测试 URL
-    test_url = "https://www.youtube.com/watch?v=test_video_id"
+    test_url = "https://www.youtube.com/watch?v=testvideoid"
 
     # 执行字幕获取
     result = downloader.get_subtitle(test_url)
