@@ -156,6 +156,8 @@ def _resolve_logger(request: Request | None = None) -> Any:
 
 
 async def _read_bounded_response(response: httpx.Response, max_bytes: int) -> bytes | None:
+    if response.headers.get("content-encoding", "").strip().lower() not in ("", "identity"):
+        return None
     try:
         content_length = int(response.headers.get("content-length", ""))
     except ValueError:
@@ -163,7 +165,7 @@ async def _read_bounded_response(response: httpx.Response, max_bytes: int) -> by
     if content_length > max_bytes:
         return None
     body = bytearray()
-    async for chunk in response.aiter_bytes():
+    async for chunk in response.aiter_raw(chunk_size=16384):
         if len(body) + len(chunk) > max_bytes:
             return None
         body.extend(chunk)
@@ -250,7 +252,9 @@ def register_a7s(app: FastAPI) -> None:
                     timeout=A7S_PROXY_TIMEOUT_SECONDS,
                     follow_redirects=True,
                 ) as client:
-                    async with client.stream("GET", A7S_SCRIPT_URL) as upstream:
+                    async with client.stream(
+                        "GET", A7S_SCRIPT_URL, headers={"Accept-Encoding": "identity"}
+                    ) as upstream:
                         body = await _read_bounded_response(upstream, A7S_SCRIPT_MAX_BODY_BYTES)
                         return upstream.status_code, body
 
@@ -305,7 +309,7 @@ def register_a7s(app: FastAPI) -> None:
             if len(body) + len(chunk) > A7S_EVENT_MAX_BODY_BYTES:
                 return Response(status_code=413)
             body.extend(chunk)
-        forward_headers: dict[str, str] = {}
+        forward_headers: dict[str, str] = {"Accept-Encoding": "identity"}
         user_agent = request.headers.get("user-agent")
         if user_agent:
             forward_headers["User-Agent"] = user_agent

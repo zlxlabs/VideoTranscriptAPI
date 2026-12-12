@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import contextmanager
+import gzip
 import json
 import re
 from pathlib import Path
@@ -322,6 +323,40 @@ class TestA7sHelpers:
 
 
 class TestA7sProxyRoutes:
+    @pytest.mark.parametrize("route,marker", [
+        ("/js/a7s.js", "A7S-SCRIPT-PROXY-DEGRADED"),
+        ("/api/event", "A7S-EVENT-PROXY-FAILED"),
+    ])
+    def test_proxy_requests_identity_and_rejects_compressed_upstream(
+        self, app_client, monkeypatch, warning_logs, route, marker
+    ):
+        _app, client = app_client
+        requests = []
+        consumed = []
+        closed = []
+
+        class CompressedStream(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                consumed.append(True)
+                yield gzip.compress(b"x" * 100000)
+
+            async def aclose(self):
+                closed.append(True)
+
+        def handler(request):
+            requests.append(request)
+            return httpx.Response(200, headers={"Content-Encoding": "gzip"}, stream=CompressedStream())
+
+        _patch_upstream_transport(monkeypatch, handler)
+        response = client.get(route) if route == "/js/a7s.js" else client.post(route, content=b"{}")
+        assert response.status_code == (200 if route == "/js/a7s.js" else 204)
+        if route == "/js/a7s.js":
+            assert response.text == a7s.A7S_SCRIPT_DEGRADED_BODY
+        assert requests[0].headers["accept-encoding"] == "identity"
+        assert consumed == []
+        assert closed == [True]
+        assert any(marker in line for line in warning_logs)
+
     @pytest.mark.parametrize("route,limit,marker", [
         ("/js/a7s.js", 256 * 1024, "A7S-SCRIPT-PROXY-DEGRADED"),
         ("/api/event", 64 * 1024, "A7S-EVENT-PROXY-FAILED"),
@@ -336,7 +371,7 @@ class TestA7sProxyRoutes:
 
         class Stream(httpx.AsyncByteStream):
             async def __aiter__(self):
-                for chunk in (b"x" * limit, b"y", b"unread"):
+                for chunk in (b"x" * limit, b"y" * 16384, b"unread"):
                     consumed.append(len(chunk))
                     yield chunk
 
@@ -355,7 +390,7 @@ class TestA7sProxyRoutes:
             assert response.headers["cache-control"] == "no-store"
             assert client.get(route).text == a7s.A7S_SCRIPT_DEGRADED_BODY
         assert any(marker in line for line in warning_logs)
-        assert consumed == ([] if declared_length else [limit, 1])
+        assert consumed == ([] if declared_length else [limit, 16384])
         assert closed == [True]
 
     def test_total_upstream_deadlines_cover_all_three_calls(self, tmp_path, monkeypatch):
@@ -409,7 +444,10 @@ class TestA7sProxyRoutes:
 
         def handler(request: httpx.Request) -> httpx.Response:
             calls.append(request)
-            return httpx.Response(200, content=b"window.__a7s_loaded=1;")
+            return httpx.Response(
+                200, headers={"Content-Encoding": "identity"},
+                stream=httpx.ByteStream(b"window.__a7s_loaded=1;"),
+            )
 
         timeouts = _patch_upstream_transport(monkeypatch, handler)
         monkeypatch.setattr(a7s.time, "monotonic", lambda: clock[0])
@@ -421,6 +459,7 @@ class TestA7sProxyRoutes:
         assert first.headers["cache-control"] == "public, max-age=3600"
         assert len(calls) == 1
         assert str(calls[0].url) == a7s.A7S_SCRIPT_URL
+        assert calls[0].headers["accept-encoding"] == "identity"
         assert timeouts == [a7s.A7S_PROXY_TIMEOUT_SECONDS]
 
         # Within TTL: served from cache without touching upstream.
@@ -448,8 +487,8 @@ class TestA7sProxyRoutes:
             if attempt[0] == 1:
                 raise httpx.ReadTimeout("upstream timed out", request=request)
             if attempt[0] == 2:
-                return httpx.Response(503, text="service unavailable")
-            return httpx.Response(200, content=b"/* recovered */")
+                return httpx.Response(503, stream=httpx.ByteStream(b"service unavailable"))
+            return httpx.Response(200, stream=httpx.ByteStream(b"/* recovered */"))
 
         _patch_upstream_transport(monkeypatch, handler)
         monkeypatch.setattr(a7s.time, "monotonic", lambda: clock[0])
@@ -555,7 +594,7 @@ class TestA7sProxyRoutes:
 
         def handler(request: httpx.Request) -> httpx.Response:
             captured.append(request)
-            return httpx.Response(202, content=b"accepted", headers={"content-type": "text/plain"})
+            return httpx.Response(202, stream=httpx.ByteStream(b"accepted"), headers={"content-type": "text/plain"})
 
         timeouts = _patch_upstream_transport(monkeypatch, handler)
         raw_payload = b'{"n":"pageview","u":"https://sum.zlxlabs.com/","s":"s_test_site"}'
@@ -577,6 +616,7 @@ class TestA7sProxyRoutes:
         assert req.content == raw_payload
         assert req.headers["user-agent"] == "Mozilla/5.0 Chrome/131.0"
         assert req.headers["content-type"] == "text/plain;charset=UTF-8"
+        assert req.headers["accept-encoding"] == "identity"
         assert req.headers["x-forwarded-for"] == "203.0.113.10, 192.0.2.1"
         assert timeouts == [a7s.A7S_PROXY_TIMEOUT_SECONDS]
 
@@ -589,7 +629,7 @@ class TestA7sProxyRoutes:
         def handler(request: httpx.Request) -> httpx.Response:
             if mode[0] == "ok204":
                 assert request.headers["x-forwarded-for"] == "testclient"
-                return httpx.Response(204)
+                return httpx.Response(204, stream=httpx.ByteStream(b""))
             raise httpx.ConnectError("connection refused", request=request)
 
         _patch_upstream_transport(monkeypatch, handler)
@@ -609,7 +649,7 @@ class TestA7sProxyRoutes:
         monkeypatch.setenv("A7S_SITE_KEY", "s_test_site")
         captured = []
         _patch_upstream_transport(
-            monkeypatch, lambda request: (captured.append(request), httpx.Response(204))[1]
+            monkeypatch, lambda request: (captured.append(request), httpx.Response(204, stream=httpx.ByteStream(b"")))[1]
         )
         config = _minimal_config(tmp_path)
         app = create_app(config_loader=lambda: config, start_background=False)
@@ -646,7 +686,7 @@ class TestA7sProxyRoutes:
                         started.set()
                     await release.wait()
                     raise httpx.ConnectError("sensitive upstream detail", request=request)
-                return httpx.Response(202)
+                return httpx.Response(202, stream=httpx.ByteStream(b""))
 
             _patch_upstream_transport(monkeypatch, handler)
             async with app.router.lifespan_context(app):
@@ -690,7 +730,7 @@ class TestA7sCrawlerMiddleware:
                 if len(calls) == 64:
                     started.set()
                 await release.wait()
-                return httpx.Response(204)
+                return httpx.Response(204, stream=httpx.ByteStream(b""))
 
             _patch_upstream_transport(monkeypatch, handler)
             async with app.router.lifespan_context(app):
@@ -718,7 +758,7 @@ class TestA7sCrawlerMiddleware:
         captured: list[httpx.Request] = []
         _patch_upstream_transport(
             monkeypatch,
-            lambda req: (captured.append(req), httpx.Response(204))[1],
+            lambda req: (captured.append(req), httpx.Response(204, stream=httpx.ByteStream(b"")))[1],
         )
         config = _minimal_config(tmp_path)
         app = create_app(config_loader=lambda: config, start_background=False)
@@ -753,8 +793,8 @@ class TestA7sCrawlerMiddleware:
         def handler(request: httpx.Request) -> httpx.Response:
             captured.append(request)
             if str(request.url) == a7s.A7S_SCRIPT_URL:
-                return httpx.Response(200, content=b"/* a7s */")
-            return httpx.Response(204)
+                return httpx.Response(200, stream=httpx.ByteStream(b"/* a7s */"))
+            return httpx.Response(204, stream=httpx.ByteStream(b""))
 
         _patch_upstream_transport(monkeypatch, handler)
         config = _minimal_config(tmp_path)
@@ -875,7 +915,7 @@ class TestA7sCrawlerMiddleware:
                     captured.append(request)
                     started_collect.set()
                     await release_collect.wait()
-                    return httpx.Response(204)
+                    return httpx.Response(204, stream=httpx.ByteStream(b""))
 
             real_async_client = httpx.AsyncClient
 
