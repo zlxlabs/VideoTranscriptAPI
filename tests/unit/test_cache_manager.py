@@ -625,7 +625,7 @@ class TestSaveLLMResultAtomicWrite:
         original_bytes = target.read_bytes()
 
         monkeypatch.setattr(
-            cache_manager_module.json, "dump",
+            cache_manager_module.json, "dumps",
             lambda *a, **k: (_ for _ in ()).throw(RuntimeError("disk full mid-write")),
         )
 
@@ -639,11 +639,11 @@ class TestSaveLLMResultAtomicWrite:
 
         assert ok2 is False
         assert target.read_bytes() == original_bytes, (
-            "a json.dump() failure mid-write must not truncate/corrupt the "
+            "a serialization failure mid-write must not truncate/corrupt the "
             "existing llm_processed.json"
         )
-        assert list(target.parent.glob(".llm_processed.json.*.tmp")) == [], (
-            "no orphaned temp file should be left behind either"
+        assert list(target.parent.glob(".llm_processed.json.*")) == [], (
+            "no orphaned staging file should be left behind either"
         )
 
     def test_calibrated_write_failure_preserves_existing_file(
@@ -669,7 +669,7 @@ class TestSaveLLMResultAtomicWrite:
 
         assert ok is False
         assert target.read_bytes() == original_bytes
-        assert list(target.parent.glob(".llm_calibrated.txt.*.tmp")) == []
+        assert list(target.parent.glob(".llm_calibrated.txt.*")) == []
 
     def test_summary_write_failure_preserves_existing_file(
         self, cm, cache_dir, monkeypatch
@@ -694,7 +694,7 @@ class TestSaveLLMResultAtomicWrite:
 
         assert ok is False
         assert target.read_bytes() == original_bytes
-        assert list(target.parent.glob(".llm_summary.txt.*.tmp")) == []
+        assert list(target.parent.glob(".llm_summary.txt.*")) == []
 
 
 # ---------------------------------------------------------------------------

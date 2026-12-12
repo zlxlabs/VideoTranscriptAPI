@@ -1,10 +1,12 @@
-"""Integration test: llm_status.json is replaced only after artifact writes.
+"""Integration test: a round publishes atomically or not at all.
 
-_save_llm_results rewrites calibrated/summary/structured files and updates
-llm_status.json only when every write in the round succeeded. A later write
-returning False raises and skips that status update. The previous status
-file stays on disk (it is read, not deleted, before the artifact writes).
-A successful round still merges untouched layers from that prior snapshot.
+_save_llm_results writes every artifact of the round into same-directory
+staging names first and only replaces the official files (status file last)
+after the whole round succeeded. A later write returning False raises while
+nothing has been replaced yet, so a reader never sees a mixed version that
+never existed as a coherent result: the official artifacts and llm_status.json
+keep the previous version together. A successful round still merges untouched
+layers from that prior snapshot.
 
 All console output must be in English only (no emoji, no Chinese).
 """
@@ -98,11 +100,13 @@ def _patches(cm, coordinator):
 
 
 class TestWriteAheadInvalidationOnMidRewriteFailure:
-    def test_status_file_survives_when_second_write_fails(self, cm):
-        """calibrated write succeeds, summary write then fails.
+    def test_second_write_failure_keeps_previous_version_only(self, cm):
+        """The calibrated stage succeeds, the summary stage then fails.
 
-        llm_status.json is not deleted before the artifact writes, so the
-        previous status file is still the one on disk when the round raises.
+        Because every artifact is staged before any official file is replaced,
+        the previous calibrated text, summary text and llm_status.json all
+        survive unchanged -- the reader can never observe "new calibrated text
+        + old summary" as a published state.
         """
         generation = _seed_prior_full_result(cm)
         task_id = cm.create_task(
@@ -148,17 +152,10 @@ class TestWriteAheadInvalidationOnMidRewriteFailure:
         assert row["status"] == "failed"
 
         cache_data = cm.get_cache("youtube", "vid1", use_speaker_recognition=False)
-        # Precondition for the bug: the calibrated write DID land, so a naive
-        # "status file left untouched on failure" implementation would keep a
-        # status marker describing a combination ("new calibrated text" +
-        # "old summary text") that was never actually produced as a coherent
-        # result.
-        assert cache_data["llm_calibrated"] == "NEW calibrated text from this round"
+        # The official files keep the previous version -- both of them, so the
+        # pair on disk is still a coherent, previously published result.
+        assert cache_data["llm_calibrated"] == "OLD calibrated text"
         assert cache_data["llm_summary"] == "OLD summary text"
-
-        # Status is replaced only after every artifact write succeeds.
-        # A summary-write failure therefore leaves the previous
-        # llm_status.json in place instead of deleting it first.
         assert cache_data["llm_status"]["calibration_status"] == CalibrationStatus.FULL
         assert cache_data["llm_status"]["summary_status"] == SummaryStatus.GENERATED
 

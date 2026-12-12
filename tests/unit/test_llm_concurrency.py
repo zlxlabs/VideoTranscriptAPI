@@ -26,6 +26,19 @@ class _DummyQueue:
         self.completed += 1
 
 
+class _NoopPublish:
+    """Stand-in publish batch for the in-memory cache double."""
+
+    def staged_sha256(self, filename):
+        return "0" * 64
+
+    def commit(self):
+        return None
+
+    def abort(self):
+        return None
+
+
 class _DummyCacheManager:
     def __init__(self):
         self.saved = []
@@ -68,9 +81,20 @@ class _DummyCacheManager:
         """
         return {}
 
+    @contextmanager
+    def begin_llm_artifact_publish(
+        self, *, platform, media_id, use_speaker_recognition, expected_files_loc,
+    ):
+        """No-op publish batch: _save_llm_results stages the round and commits.
+
+        This fake has no filesystem, so staging nothing and accepting the
+        commit keeps the round's write calls observable in self.saved.
+        """
+        yield _NoopPublish()
+
     def save_llm_result(
         self, *, platform, media_id, use_speaker_recognition, llm_type, content,
-        expected_files_loc,
+        expected_files_loc, publish=None,
     ):
         self.saved.append(
             {
@@ -95,7 +119,7 @@ class _DummyCacheManager:
                          calibration_status=None, calibration_stats=None,
                          summary_status=None, chapters_status=None,
                          expected_files_loc, base_status=None,
-                         clear_fields=None):
+                         clear_fields=None, publish=None):
         """No-op stand-in for the honest-status-model llm_status.json writer.
 
         Intentionally does NOT append to self.saved (that list is asserted

@@ -59,15 +59,14 @@ def _calibration_content_from_cache(cache_data):
     return ""
 
 
-def _calibration_input_still_matches(cache_data, processing_options) -> bool:
-    """已发布校对指纹对不上当前输入时，不能把旧稿当成新输入已校对。
+def calibration_input_fingerprints(cache_data, processing_options) -> list[str]:
+    """当前这份输入在「校对输入指纹」口径下的全部候选值。
 
-    没有校对层指纹的旧缓存仍按 FULL/PARTIAL 判定。请求没写
-    contradiction_scan 时，同时接受静默补校对记下的 False。
+    命中判定与发布保护共用本函数（单一来源）：谁都不能另起一套 envelope 去
+    判断「这是不是同一份输入」，否则同一份输入会在两处得到不同结论。候选
+    多于一个只是因为请求没写 ``contradiction_scan`` 时要接受静默补校对记下的
+    ``False``（见 ``calibration_input_matches_published``）。
     """
-    stored = _stored_calibration_fingerprint(cache_data)
-    if stored is None:
-        return True
     from . import llm_ops as llm_facade
 
     content = _calibration_content_from_cache(cache_data)
@@ -89,19 +88,41 @@ def _calibration_input_still_matches(cache_data, processing_options) -> bool:
         "platform": cache_data.get("platform") or "",
         "media_id": cache_data.get("media_id") or "",
     }
-    for contradiction_scan in scan_values:
-        candidate = {
-            **envelope,
-            "options": {
-                "skip_calibration": False,
-                "infer_speaker_names": infer_speaker_names,
-                "contradiction_scan": contradiction_scan,
-                "selected_models": selected_models,
-            },
-        }
-        if _artifact_input_fingerprint(candidate) == stored:
-            return True
-    return False
+    return [
+        _artifact_input_fingerprint(
+            {
+                **envelope,
+                "options": {
+                    "skip_calibration": False,
+                    "infer_speaker_names": infer_speaker_names,
+                    "contradiction_scan": contradiction_scan,
+                    "selected_models": selected_models,
+                },
+            }
+        )
+        for contradiction_scan in scan_values
+    ]
+
+
+def calibration_input_matches_published(cache_data, processing_options) -> bool:
+    """已发布的校对稿是否对应当前这份输入（唯一口径，两个消费者）。
+
+    消费者：
+    - 缓存命中判定（本模块 ``_try_handle_cache_hit``）：对得上才算
+      FULL/PARTIAL 命中；
+    - 发布保护（``llm_persistence._save_llm_results``）：对得上才把
+      旧稿当作「同一输入下更优的已发布结果」，本轮更差时不覆盖。
+
+    没有校对层指纹的旧缓存视为「同一输入」（旧稿不能因为缺记录就失去保护），
+    与命中侧的兼容口径一致。
+    """
+    if not isinstance(cache_data, dict):
+        # 缓存记录缺失但状态文件存在（旧库/并发清理）：保守地按同一输入处理。
+        return True
+    stored = _stored_calibration_fingerprint(cache_data)
+    if stored is None:
+        return True
+    return stored in calibration_input_fingerprints(cache_data, processing_options)
 
 
 def _try_handle_cache_hit(
@@ -227,7 +248,7 @@ def _try_handle_cache_hit(
             CalibrationStatus.FULL,
             CalibrationStatus.PARTIAL,
         )
-        and _calibration_input_still_matches(cache_data, processing_options)
+        and calibration_input_matches_published(cache_data, processing_options)
     )
     calibrate_requested = processing_options.get("calibrate", True)
     need_calibrated = calibrate_requested and not calibrated_layer_satisfied

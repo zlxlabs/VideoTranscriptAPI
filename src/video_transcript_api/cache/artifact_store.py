@@ -1,6 +1,7 @@
 """Transcript and LLM artifact persistence for :class:`CacheManager`."""
 
 import datetime
+import hashlib
 import json
 import os
 import shutil
@@ -17,6 +18,108 @@ from .variant_isolation import (
 )
 
 logger = setup_logger("cache_manager")
+
+# llm_type -> 正式文件名。暂存与单文件写入共用同一张表，避免两套映射漂移。
+_LLM_ARTIFACT_FILENAMES = {
+    "calibrated": "llm_calibrated.txt",
+    "summary": "llm_summary.txt",
+    "notes": "llm_notes.txt",
+    "structured": "llm_processed.json",
+    "chapters": "llm_chapters.json",
+}
+
+
+class _LlmArtifactPublish:
+    """一轮 LLM 产物的两阶段换版：先全部暂存，写成功后逐个 ``os.replace``。
+
+    发布点一轮要写多个正式文件，``llm_status.json`` 是「本轮已完整提交」的
+    标记（调用方最后暂存、最后换版）。写阶段（序列化/磁盘/类型校验）任何失败
+    都不会碰到正式文件：暂存名 ``.<文件名>.<uuid>.staged`` 由 ``abort`` /
+    ``__exit__`` 删除，产物与状态都保持上一版；只有全部写成功才 ``commit``
+    逐个换版，读取方因此不会看到「新校对文本 + 旧总结/旧结构化」这种从未真实
+    存在过的混合产物，也不会因为先删状态而丢掉已发布结果。换版阶段只剩同目录
+    rename（字节已全部落盘）；彻底消除它需要「版本目录 + 状态指向版本」并让所有
+    读者按指针解析（改磁盘布局，llm_status.json 字段名契约不变），超出本卡范围。
+    磁盘布局不变。
+    """
+
+    def __init__(self, artifact_dir: Path):
+        self._artifact_dir = artifact_dir
+        self._staged: list[tuple[Path, Path]] = []
+        self._staged_sha256: Dict[str, str] = {}
+        self._committed = False
+
+    def _stage_bytes(self, filename: str, data: bytes) -> str:
+        self._artifact_dir.mkdir(parents=True, exist_ok=True)
+        final_path = self._artifact_dir / filename
+        temp_path = final_path.with_name(f".{filename}.{uuid.uuid4().hex}.staged")
+        # 先登记再写：写一半就死（磁盘满、进程被杀）时也能由 abort 清掉残留。
+        self._staged.append((temp_path, final_path))
+        with open(temp_path, "wb") as f:
+            f.write(data)
+        digest = hashlib.sha256(data).hexdigest()
+        self._staged_sha256[filename] = digest
+        return digest
+
+    def stage_text(self, filename: str, content: str) -> str:
+        return self._stage_bytes(filename, content.encode("utf-8"))
+
+    def stage_json(self, filename: str, payload: Dict[str, Any]) -> str:
+        """暂存一份 JSON 产物（序列化格式与换版后的正式文件逐字节一致）。"""
+        return self._stage_bytes(
+            filename,
+            json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8"),
+        )
+
+    def staged_sha256(self, filename: str) -> str:
+        """已暂存文件的 sha256（哈希对象就是即将换版的那份字节）。"""
+        if filename not in self._staged_sha256:
+            raise KeyError(
+                f"artifact {filename} was not staged by this publish round"
+            )
+        return self._staged_sha256[filename]
+
+    def commit(self) -> None:
+        """按暂存顺序逐个换版；中途失败时未换版的暂存文件由 abort 清理。"""
+        while self._staged:
+            temp_path, final_path = self._staged[0]
+            os.replace(temp_path, final_path)
+            self._staged.pop(0)
+        self._committed = True
+
+    def abort(self) -> None:
+        for temp_path, _final_path in self._staged:
+            temp_path.unlink(missing_ok=True)
+        self._staged.clear()
+
+    def __enter__(self) -> "_LlmArtifactPublish":
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback) -> bool:
+        if not self._committed:
+            self.abort()
+        return False
+
+
+def _stage_llm_result(publish: _LlmArtifactPublish, llm_type: str, content: Union[str, Dict]) -> bool:
+    """把一类 LLM 产物暂存到发布批次；类型不符返回 False。"""
+    filename = _LLM_ARTIFACT_FILENAMES.get(llm_type)
+    if filename is None:
+        logger.error(f"未知的 LLM 类型: {llm_type}")
+        return False
+    if llm_type in {"calibrated", "summary", "notes"}:
+        publish.stage_text(filename, content)
+        return True
+    if not isinstance(content, dict):
+        logger.error(f"{llm_type} 类型要求 content 为字典，实际类型: {type(content)}")
+        return False
+    if llm_type == "structured":
+        publish.stage_json(filename, {"format_version": "v3", **content})
+    else:
+        payload = dict(content)
+        payload.setdefault("format_version", "v1")
+        publish.stage_json(filename, payload)
+    return True
 
 
 class _ArtifactStoreMixin:
@@ -403,6 +506,10 @@ class _ArtifactStoreMixin:
     ) -> Dict[str, Any]:
         """Write-ahead 撤销 llm_status.json：删除前先读出旧内容返回给调用方。
 
+        当前状态：发布点已改为 ``begin_llm_artifact_publish`` 的两阶段换版，
+        不再需要在写产物前撤销状态；本方法因此没有生产消费者，保留作为显式的
+        撤销原语（自带专属回归测试），删除属独立清理，不在本卡范围内。
+
         背景（S1，PR3 review hardening）：_save_llm_results 依次重写多个产物
         文件（校对/总结/结构化），只有全部写入都成功才会走到末尾的
         save_llm_status 调用——任意一次 save_llm_result 失败都会直接
@@ -489,9 +596,9 @@ class _ArtifactStoreMixin:
 
         save_llm_status（llm_status.json）与 save_speaker_mapping
         （speaker_mapping.json）此前已经各自实现了等价的 tmp+os.replace
-        原子写，本身没有 bug，这里不做无谓改动——保留它们原有实现，只把
-        新 helper 用在这一轮真正需要修的裸截断写点上，避免无关改动扩大
-        本次修复的影响面。
+        原子写，本身没有 bug，这里不做无谓改动——保留它们原有实现。
+        save_llm_result 现在走 _LlmArtifactPublish（多文件两阶段换版），
+        它的单文件路径就是同一个暂存 + 换版两步，不再经过本 helper。
 
         Args:
             path: 目标文件最终路径
@@ -501,10 +608,9 @@ class _ArtifactStoreMixin:
 
         Raises:
             Exception: write_fn 或 os.replace 失败时原样向上抛出，调用方
-                自行决定如何处理（save_cache/save_llm_result 都已有外层
-                try/except，异常会被捕获记录并转换成失败返回值）。临时
-                文件在 finally 里无条件清理，不会在缓存目录里留下残留
-                .tmp 文件。
+                自行决定如何处理（save_cache 已有外层 try/except，异常会
+                被捕获记录并转换成失败返回值）。临时文件在 finally 里
+                无条件清理，不会在缓存目录里留下残留 .tmp 文件。
         """
         path.parent.mkdir(parents=True, exist_ok=True)
         temp_path = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
@@ -515,13 +621,41 @@ class _ArtifactStoreMixin:
         finally:
             temp_path.unlink(missing_ok=True)
 
+    def begin_llm_artifact_publish(
+        self, platform: str, media_id: str, use_speaker_recognition: bool, *,
+        expected_files_loc: str,
+    ) -> _LlmArtifactPublish:
+        """打开一轮 LLM 产物的两阶段换版批次（见 _LlmArtifactPublish）。
+
+        只解析变体目录、不碰正式文件；调用方把 ``publish`` 传给同一个媒体锁内
+        的 ``save_llm_result`` / ``save_llm_status`` 暂存本轮所有产物，最后
+        ``commit`` 一次性换版。
+
+        Raises:
+            CacheGenerationMismatch: 代次缺失或已被替换。
+            FileNotFoundError: 找不到精确变体缓存目录。
+        """
+        expected_files_loc = require_cache_generation(
+            expected_files_loc, platform, media_id, caller="begin_llm_artifact_publish",
+        )
+        with self.media_lock(platform, media_id):
+            artifact_dir = self._resolve_variant_artifact_dir(
+                platform, media_id, use_speaker_recognition, expected_files_loc=expected_files_loc,
+            )
+        if artifact_dir is None:
+            raise FileNotFoundError(
+                f"exact cache variant not found for {platform}/{media_id}"
+            )
+        return _LlmArtifactPublish(artifact_dir)
+
     def save_llm_result(self,
                         platform: str,
                         media_id: str,
                         use_speaker_recognition: bool,
                         llm_type: str,
                         content: Union[str, Dict], *,
-                        expected_files_loc: str) -> bool:
+                        expected_files_loc: str,
+                        publish: Optional[_LlmArtifactPublish] = None) -> bool:
         """
         保存 LLM 处理结果
 
@@ -529,15 +663,18 @@ class _ArtifactStoreMixin:
             platform: 平台名称
             media_id: 媒体ID
             use_speaker_recognition: 是否使用了说话人识别
-            llm_type: LLM 类型 (calibrated/summary/structured/chapters)
+            llm_type: LLM 类型 (calibrated/summary/notes/structured/chapters)
             content: LLM 处理后的内容
-                - calibrated/summary: 纯文本字符串
+                - calibrated/summary/notes: 纯文本字符串
                 - structured: 结构化数据字典（自动添加 format_version）
                 - chapters: 章节产物字典（format_version / source / chapters）
             expected_files_loc: 任务取得正文时对应的精确变体代次。
+            publish: 本轮多文件发布的暂存批次（``begin_llm_artifact_publish``）。
+                传入时只暂存不换版，由调用方在全部产物写成功后统一 ``commit``；
+                不传时本方法自行完成单文件「暂存 + 立即换版」。
 
         Returns:
-            bool: 是否保存成功
+            bool: 是否保存（或暂存）成功
         """
         expected_files_loc = require_cache_generation(expected_files_loc, platform, media_id, caller="save_llm_result")
         try:
@@ -548,49 +685,20 @@ class _ArtifactStoreMixin:
                 if file_path is None:
                     logger.warning(f"未找到精确变体缓存记录: {platform}/{media_id}")
                     return False
-                return self._save_llm_result_at(
-                    file_path, platform, media_id, llm_type, content,
-                )
+                if publish is None:
+                    with _LlmArtifactPublish(file_path) as single:
+                        if not _stage_llm_result(single, llm_type, content):
+                            return False
+                        single.commit()
+                elif not _stage_llm_result(publish, llm_type, content):
+                    return False
+            logger.info(f"LLM 结果保存成功: {platform}/{media_id}/{llm_type}")
+            return True
         except CacheGenerationMismatch as e:
             logger.error(str(e))
             raise
         except Exception as e:
             logger.error(f"保存 LLM 结果失败: {e}")
-            return False
-
-    def _save_llm_result_at(
-        self, file_path: Path, platform: str, media_id: str,
-        llm_type: str, content: Union[str, Dict],
-    ) -> bool:
-        """Persist one LLM artifact while its caller holds the media lock."""
-        if llm_type in {"calibrated", "summary", "notes"}:
-            filename = {
-                "calibrated": "llm_calibrated.txt",
-                "summary": "llm_summary.txt",
-                "notes": "llm_notes.txt",
-            }[llm_type]
-            self._atomic_write(file_path / filename, lambda f: f.write(content))
-        elif llm_type == "structured":
-            if not isinstance(content, dict):
-                logger.error(f"structured 类型要求 content 为字典，实际类型: {type(content)}")
-                return False
-            payload = {"format_version": "v3", **content}
-            self._atomic_write(
-                file_path / "llm_processed.json",
-                lambda f: json.dump(payload, f, ensure_ascii=False, indent=2),
-            )
-        elif llm_type == "chapters":
-            if not isinstance(content, dict):
-                logger.error(f"chapters 类型要求 content 为字典，实际类型: {type(content)}")
-                return False
-            payload = dict(content)
-            payload.setdefault("format_version", "v1")
-            self._atomic_write(
-                file_path / "llm_chapters.json",
-                lambda f: json.dump(payload, f, ensure_ascii=False, indent=2),
-            )
-        else:
-            logger.error(f"未知的 LLM 类型: {llm_type}")
             return False
         logger.info(f"LLM 结果保存成功: {platform}/{media_id}/{llm_type}")
         return True
@@ -611,6 +719,7 @@ class _ArtifactStoreMixin:
         clear_fields: Optional[Collection[str]] = None,
         *,
         expected_files_loc: str,
+        publish: Optional[_LlmArtifactPublish] = None,
     ) -> Dict[str, Any]:
         """写入/合并 llm_status.json（"诚实状态模型"统一落盘文件）。
 
@@ -637,9 +746,12 @@ class _ArtifactStoreMixin:
             base_status: write-ahead 撤销前读取的完整状态；仅在状态文件不存在时用作基底。
             clear_fields: 本次状态写入时显式删除的顶层字段。
             expected_files_loc: 任务取得正文时对应的精确变体代次。
+            publish: 本轮多文件发布的暂存批次（``begin_llm_artifact_publish``）。
+                传入时只把合并后的快照暂存为 ``llm_status.json``、不换版，由
+                调用方在全部产物写成功后统一 ``commit``；不传时自行原子写入。
 
         Returns:
-            dict: 锁内完成写入后的完整合并快照
+            dict: 锁内合并后的完整状态快照（已写入或已暂存）
         """
         expected_files_loc = require_cache_generation(expected_files_loc, platform, media_id, caller="save_llm_status")
         try:
@@ -705,6 +817,14 @@ class _ArtifactStoreMixin:
                 existing['updated_at'] = datetime.datetime.now(datetime.timezone.utc).strftime(
                     '%Y-%m-%d %H:%M:%S'
                 )
+
+                if publish is not None:
+                    # 发布批次模式：状态快照只暂存、不换版。调用方把本调用放在
+                    # 最后一个产物之后，commit 时它也是最后一个换版的正式文件
+                    # （本轮的提交标记）。
+                    publish.stage_json("llm_status.json", existing)
+                    logger.info(f"llm_status.json 已暂存待换版: {platform}/{media_id}")
+                    return dict(existing)
 
                 # 原子写入：先写同目录下的临时文件再 os.replace 原地替换，
                 # 避免并发读者（get_cache 等）在写入过程中读到半截 JSON。

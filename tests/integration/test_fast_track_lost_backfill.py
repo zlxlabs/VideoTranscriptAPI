@@ -12,7 +12,6 @@ The original fast-track task stays SUCCESS and its notification stays unique.
 Disk is the publish boundary. Console output is ASCII English only.
 """
 
-import inspect
 import json
 import re
 from pathlib import Path
@@ -23,8 +22,13 @@ import pytest
 
 import video_transcript_api.api.services.llm_ops as hit_llm_ops
 import video_transcript_api.api.services.transcription as transcription
+from src.video_transcript_api.api.processing_options import normalize_processing_options
 from src.video_transcript_api.api.services import llm_ops
 from src.video_transcript_api.api.services.fast_track import PrioritizedLLMQueue
+from src.video_transcript_api.api.services.transcription_cache_hit import (
+    calibration_input_fingerprints,
+    calibration_input_matches_published,
+)
 from src.video_transcript_api.cache.cache_manager import CacheManager
 from src.video_transcript_api.llm.coordinator import LLMCoordinator
 from src.video_transcript_api.utils.llm_status import CalibrationStatus
@@ -409,7 +413,25 @@ class TestLostBackfillDoesNotSatisfyCalibration:
         response, later, _notifier, _new_task = _request_calibration_again(cm, monkeypatch)
         _assert_real_calibration_queued(response, later)
 
-    def test_pending_helper_is_not_a_satisfied_calibration_status(self):
-        """The satisfaction predicate must reject PENDING by name, not only by accident."""
-        source = inspect.getsource(transcription._try_handle_cache_hit)
-        assert "CalibrationStatus.PENDING" in source
+    def test_pending_round_cannot_satisfy_the_hit_judgment(self, cm, tmp_path, monkeypatch):
+        """A PENDING round's stored fingerprint never matches the hit judgment.
+
+        The placeholder round is produced with calibration skipped, so the
+        calibration-input fingerprint the hit judgment recomputes for this
+        cache can never equal what the pending round recorded: pending stays
+        unsatisfied even through the fingerprint path, not only by status name.
+        """
+        queue = PrioritizedLLMQueue(maxsize=8)
+        _run_fast_track(cm, tmp_path, queue=queue)
+        assert _read_status(cm)["calibration_status"] == CalibrationStatus.PENDING
+        snapshot = cm.get_cache(
+            PLATFORM, MEDIA_ID, use_speaker_recognition=True, exact_variant=True,
+        )
+        options = normalize_processing_options(
+            {"calibrate": True, "summarize": False, "chapters": False}
+        )
+        stored = snapshot["llm_status"]["artifact_provenance"]["layers"]["calibration"][
+            "source_fingerprint"
+        ]
+        assert stored not in calibration_input_fingerprints(snapshot, options)
+        assert calibration_input_matches_published(snapshot, options) is False

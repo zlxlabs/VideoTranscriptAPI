@@ -4,8 +4,13 @@ A later calibration round must not replace a published FULL or PARTIAL
 artifact with a worse result (NONE, or PARTIAL over FULL) when the input
 fingerprint still matches. The task and its notification must record this
 round as failed. First-run placeholders and strictly better results still
-replace. Status is written only after every artifact write of the round
-succeeds.
+replace. Publication is two-phase: every artifact and the status file are
+staged first and only committed (os.replace) after the whole round wrote
+successfully, so a mid-round failure leaves the previous version intact.
+
+The "same input" judgment is not re-implemented here: it is the same
+predicate the cache-hit path uses (transcription_cache_hit), so fixtures seed
+the published fingerprint with that predicate's own candidate values.
 
 Disk is the publish boundary: tests use a real CacheManager temp dir and
 the real _save_llm_results / _handle_llm_task path, then read file bytes.
@@ -21,6 +26,11 @@ import pytest
 from loguru import logger as loguru_logger
 
 from src.video_transcript_api.api.services import llm_ops
+from src.video_transcript_api.api.processing_options import normalize_processing_options
+from src.video_transcript_api.api.services.transcription_cache_hit import (
+    calibration_input_fingerprints,
+)
+from src.video_transcript_api.cache import artifact_store
 from src.video_transcript_api.cache.cache_manager import CacheManager
 from src.video_transcript_api.utils.llm_status import (
     CalibrationStatus,
@@ -42,8 +52,10 @@ NEW_NONE_STRUCTURED = {
     "dialogs": [{"id": 1, "text": "NEW fallback dialog"}],
     "speaker_mapping": {"S1": "Placeholder"},
 }
-FINGERPRINT_A = "a" * 64
+# A fabricated fingerprint that no recomputed input can produce: it stands
+# for "the published draft was made from a different input".
 FINGERPRINT_B = "b" * 64
+DEFAULT_OPTIONS = {"calibrate": True, "summarize": False, "chapters": False}
 
 
 @pytest.fixture
@@ -111,7 +123,22 @@ def _provenance(status, fingerprint):
     }
 
 
-def _seed_published(cm, generation, status, *, fingerprint=FINGERPRINT_A, speaker=False):
+def _input_fingerprint(cm, *, speaker=False, options=None):
+    """The calibration input fingerprint the hit judgment computes right now.
+
+    Both the hit judgment and the publish guard call the same predicate, so a
+    fixture that wants "same input" must seed exactly these candidate values.
+    """
+    snapshot = cm.get_cache(
+        PLATFORM, MEDIA_ID, use_speaker_recognition=speaker, exact_variant=True,
+    )
+    normalized = normalize_processing_options(options or DEFAULT_OPTIONS)
+    return calibration_input_fingerprints(snapshot, normalized)[0]
+
+
+def _seed_published(cm, generation, status, *, fingerprint=None, speaker=False):
+    if fingerprint is None:
+        fingerprint = _input_fingerprint(cm, speaker=speaker)
     assert cm.save_llm_result(
         platform=PLATFORM,
         media_id=MEDIA_ID,
@@ -162,7 +189,7 @@ def _bytes(cm, name, *, speaker=False):
     return (_artifact_dir(cm, speaker=speaker) / name).read_bytes()
 
 
-def _result_dict(generation, calibration_status, *, fingerprint=FINGERPRINT_A, text=NEW_NONE_TEXT, structured=None):
+def _result_dict(generation, calibration_status, *, fingerprint, text=NEW_NONE_TEXT, structured=None):
     return {
         "expected_files_loc": generation,
         "校对文本": text,
@@ -191,7 +218,13 @@ def _result_dict(generation, calibration_status, *, fingerprint=FINGERPRINT_A, t
 
 def _save(cm, generation, calibration_status, *, speaker=False, **kwargs):
     structured = kwargs.pop("structured", None)
-    result = _result_dict(generation, calibration_status, structured=structured, **kwargs)
+    fingerprint = kwargs.pop("fingerprint", None)
+    if fingerprint is None:
+        fingerprint = _input_fingerprint(cm, speaker=speaker)
+    result = _result_dict(
+        generation, calibration_status,
+        fingerprint=fingerprint, structured=structured, **kwargs,
+    )
     with patch.object(llm_ops, "cache_manager", cm):
         return llm_ops._save_llm_results(
             task_id="monotonic-task",
@@ -297,24 +330,28 @@ class TestFingerprintAndOrder:
     def test_input_change_allows_none_to_replace_full(self, cm):
         """A published FULL draft does not prove a new input is calibrated."""
         generation = _seed_transcript(cm)
-        _seed_published(cm, generation, CalibrationStatus.FULL, fingerprint=FINGERPRINT_A)
+        # The published draft was produced from a different input: no candidate
+        # fingerprint of the current input can equal this one.
+        _seed_published(cm, generation, CalibrationStatus.FULL, fingerprint=FINGERPRINT_B)
         effective = _save(
             cm,
             generation,
             CalibrationStatus.NONE,
-            fingerprint=FINGERPRINT_B,
             text="fallback for the new input",
         )
         assert _bytes(cm, "llm_calibrated.txt") == b"fallback for the new input"
         status = json.loads(_status_bytes(cm))
         assert status["calibration_status"] == CalibrationStatus.NONE
         layers = status["artifact_provenance"]["layers"]
-        assert layers["calibration"]["source_fingerprint"] == FINGERPRINT_B
+        assert layers["calibration"]["source_fingerprint"] == _input_fingerprint(cm)
         assert effective["calibration_status"] == CalibrationStatus.NONE
 
-    def test_missing_published_fingerprint_does_not_block_rewrite(self, cm):
+    @pytest.mark.parametrize("prior", [CalibrationStatus.FULL, CalibrationStatus.PARTIAL])
+    def test_legacy_published_draft_without_fingerprint_is_protected(self, cm, prior):
+        """A published FULL/PARTIAL without source provenance counts as the same
+        input: the missing record must not strip the draft of its protection."""
         generation = _seed_transcript(cm)
-        _seed_published(cm, generation, CalibrationStatus.FULL)
+        _seed_published(cm, generation, prior)
         snapshot = cm.get_cache(
             PLATFORM, MEDIA_ID, use_speaker_recognition=False, exact_variant=True,
         )
@@ -322,11 +359,14 @@ class TestFingerprintAndOrder:
         payload = json.loads(status_path.read_text(encoding="utf-8"))
         payload.pop("artifact_provenance", None)
         status_path.write_text(json.dumps(payload), encoding="utf-8")
+        before_text = _bytes(cm, "llm_calibrated.txt")
+        before_status = _status_bytes(cm)
 
-        _save(cm, generation, CalibrationStatus.NONE, text="rewrite without fingerprint")
-        assert _bytes(cm, "llm_calibrated.txt") == b"rewrite without fingerprint"
-        status = json.loads(_status_bytes(cm))
-        assert status["calibration_status"] == CalibrationStatus.NONE
+        with pytest.raises(llm_ops.CalibrationPublishDowngrade):
+            _save(cm, generation, CalibrationStatus.NONE, text="rewrite without fingerprint")
+
+        assert _bytes(cm, "llm_calibrated.txt") == before_text
+        assert _status_bytes(cm) == before_status
 
     def test_success_then_failed_round_keeps_published_bytes(self, cm):
         generation = _seed_transcript(cm, speaker=True)
@@ -377,13 +417,15 @@ class TestFingerprintAndOrder:
         assert _bytes(cm, "llm_calibrated.txt") == current_text
         assert _status_bytes(cm) == current_status
 
-    def test_mid_write_failure_leaves_previous_status_file(self, cm):
-        """Artifacts are written before status; a mid-write failure must not
-        delete the previous llm_status.json (write artifacts first, then swap status).
-        """
+    def test_mid_write_failure_keeps_previous_version_consistent(self, cm):
+        """Every artifact is staged before anything is replaced: a mid-round
+        write failure leaves the published text, structured data and status
+        untouched (no half-written mix, and no staged leftovers)."""
         generation = _seed_transcript(cm)
-        _seed_published(cm, generation, CalibrationStatus.NONE, fingerprint=FINGERPRINT_A)
+        _seed_published(cm, generation, CalibrationStatus.NONE)
         # Same rank, so this round is allowed to rewrite the text.
+        before_text = _bytes(cm, "llm_calibrated.txt")
+        before_structured = _bytes(cm, "llm_processed.json")
         before_status = _status_bytes(cm)
         real_save = cm.save_llm_result
 
@@ -417,7 +459,7 @@ class TestFingerprintAndOrder:
                         "artifact_sources": {
                             "calibration": {
                                 "recipe_version": "calibration-v1",
-                                "source_fingerprint": FINGERPRINT_A,
+                                "source_fingerprint": _input_fingerprint(cm),
                                 "generation_kind": "formatted_fallback",
                             }
                         },
@@ -428,12 +470,46 @@ class TestFingerprintAndOrder:
                     },
                 )
 
-        # Calibrated text of this round may already be on disk, but the
-        # previous status file must still be the one that was published.
-        assert _bytes(cm, "llm_calibrated.txt") == b"partially written"
+        # Nothing reached its official name: the published version is intact.
+        assert _bytes(cm, "llm_calibrated.txt") == before_text
+        assert _bytes(cm, "llm_processed.json") == before_structured
         assert _status_bytes(cm) == before_status
-        status = json.loads(_status_bytes(cm))
-        assert status["calibration_status"] == CalibrationStatus.NONE
+        assert not list(_artifact_dir(cm).glob("*.staged"))
+
+
+class TestAtomicSwap:
+    def test_status_stage_failure_publishes_no_artifact(self, cm, monkeypatch):
+        """llm_status.json is staged last: if it cannot be written, no artifact
+        of this round may be replaced either (all-or-nothing publish)."""
+        generation = _seed_transcript(cm, speaker=True)
+        _seed_published(cm, generation, CalibrationStatus.FULL, speaker=True)
+        before_text = _bytes(cm, "llm_calibrated.txt", speaker=True)
+        before_structured = _bytes(cm, "llm_processed.json", speaker=True)
+        before_status = _bytes(cm, "llm_status.json", speaker=True)
+
+        original_dumps = artifact_store.json.dumps
+
+        def fail_status(payload, *args, **kwargs):
+            if isinstance(payload, dict) and "updated_at" in payload:
+                raise RuntimeError("status staging failed")
+            return original_dumps(payload, *args, **kwargs)
+
+        monkeypatch.setattr(artifact_store.json, "dumps", fail_status)
+        with pytest.raises(RuntimeError, match="status staging failed"):
+            _save(
+                cm,
+                generation,
+                CalibrationStatus.FULL,
+                speaker=True,
+                text="BETTER text that must not be published alone",
+                structured={"dialogs": [{"id": 1, "text": "BETTER dialog"}], "speaker_mapping": {"S1": "Alice"}},
+            )
+        monkeypatch.undo()
+
+        assert _bytes(cm, "llm_calibrated.txt", speaker=True) == before_text
+        assert _bytes(cm, "llm_processed.json", speaker=True) == before_structured
+        assert _bytes(cm, "llm_status.json", speaker=True) == before_status
+        assert not list(_artifact_dir(cm, speaker=True).glob("*.staged"))
 
 
 class TestPipelineNotifiesFailure:
@@ -450,6 +526,12 @@ class TestPipelineNotifiesFailure:
         cm.update_task_status(task_id, TaskStatus.CALIBRATING)
         router = NotificationSpy()
         coordinator = MagicMock()
+        # The publish guard reuses the hit judgment's fingerprint, which mixes in
+        # the coordinator's selected models: the stub must report the same config
+        # the fixture seeded with.
+        coordinator.config.get_models.return_value = (
+            llm_ops.llm_coordinator.config.get_models()
+        )
         coordinator.process.return_value = {
             "calibrated_text": "fallback that must not publish",
             "summary_text": None,
@@ -466,7 +548,7 @@ class TestPipelineNotifiesFailure:
             "artifact_sources": {
                 "calibration": {
                     "recipe_version": "calibration-v1",
-                    "source_fingerprint": FINGERPRINT_A,
+                    "source_fingerprint": _input_fingerprint(cm, speaker=True),
                     "generation_kind": "formatted_fallback",
                 }
             },

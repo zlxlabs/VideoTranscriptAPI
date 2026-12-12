@@ -152,13 +152,18 @@ def _report(cache_dir):
     )
 
 
-@pytest.mark.parametrize(
-    "has_source,file_exists",
-    [(False, False), (False, True), (True, False), (True, True)],
-)
-def test_only_a_valid_source_requires_readable_saved_bytes(
+@pytest.mark.parametrize("has_source,file_exists", [(False, False), (False, True), (True, True), (True, False)])
+def test_only_a_valid_source_records_readable_published_bytes(
     artifact_store, monkeypatch, has_source, file_exists,
 ):
+    """A calibration source record exists only with the sha256 of the bytes
+    actually published, or is absent.
+
+    Provenance hashes the staged bytes of the publish batch, so an artifact
+    write that reports success without staging anything cannot be recorded as
+    a readable result: the round aborts before publishing (KeyError from the
+    publish batch) instead of vouching for bytes nobody can read.
+    """
     cache, _coordinator = artifact_store
     published = cache.save_cache(
         platform=PLATFORM, url=f"https://example.invalid/{MEDIA_ID}", media_id=MEDIA_ID,
@@ -166,9 +171,6 @@ def test_only_a_valid_source_requires_readable_saved_bytes(
     )
     leaf = Path(cache.get_cache(PLATFORM, MEDIA_ID, use_speaker_recognition=False)["file_path"])
     proxy = Mock(wraps=cache)
-    proxy.get_cache.return_value = cache.get_cache(
-        PLATFORM, MEDIA_ID, use_speaker_recognition=False,
-    ) if has_source else None
     proxy.save_llm_result.side_effect = (
         cache.save_llm_result if file_exists else lambda **kwargs: True
     )
@@ -193,24 +195,24 @@ def test_only_a_valid_source_requires_readable_saved_bytes(
         "calibrate_only": False,
     }
     if has_source and not file_exists:
-        with pytest.raises(FileNotFoundError):
+        with pytest.raises(KeyError, match="was not staged by this publish round"):
             llm_ops._save_llm_results(**save_args)
-    else:
-        llm_ops._save_llm_results(**save_args)
-    assert proxy.get_cache.call_count == int(has_source)
-    assert proxy.save_llm_status.called is (not (has_source and not file_exists))
+        assert proxy.save_llm_status.called is False
+        assert not (leaf / "llm_calibrated.txt").exists()
+        return
+    llm_ops._save_llm_results(**save_args)
+    assert proxy.save_llm_status.called is True
+    status = cache.get_cache(
+        PLATFORM, MEDIA_ID, use_speaker_recognition=False,
+    )["llm_status"]
+    assert status["calibration_status"] == CalibrationStatus.FULL
     if not has_source:
-        status = cache.get_cache(
-            PLATFORM, MEDIA_ID, use_speaker_recognition=False,
-        )["llm_status"]
-        assert status["calibration_status"] == CalibrationStatus.FULL
         assert "artifact_provenance" not in status
-    elif file_exists:
-        record = cache.get_cache(PLATFORM, MEDIA_ID, use_speaker_recognition=False)[
-            "llm_status"]["artifact_provenance"]["layers"]["calibration"]
-        assert record["output_sha256"] == hashlib.sha256(
-            (leaf / "llm_calibrated.txt").read_bytes()
-        ).hexdigest()
+        return
+    record = status["artifact_provenance"]["layers"]["calibration"]
+    assert record["output_sha256"] == hashlib.sha256(
+        (leaf / "llm_calibrated.txt").read_bytes()
+    ).hexdigest()
 
 
 def test_real_coordinator_files_and_cli_verify_final_restored_bytes_and_layer_updates(
