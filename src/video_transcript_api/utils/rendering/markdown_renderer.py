@@ -348,7 +348,8 @@ def render_markdown_to_html(markdown_text: str) -> str:
 
         class LocalImageTreeprocessor(markdown.treeprocessors.Treeprocessor):
             def run(self, root):
-                origin = None
+                origin_resolved = False
+                origin_key = None
                 for parent in root.iter():
                     for index in reversed(range(len(parent))):
                         image = parent[index]
@@ -357,7 +358,7 @@ def render_markdown_to_html(markdown_text: str) -> str:
                         src = image.get("src", "")
                         # Classify the address as local (kept) or external (alt text only).
                         local = False
-                        if not re.search(r"[\\\x00-\x20\x7f]", src):
+                        if not src.startswith("//") and not re.search(r"[\\\x00-\x20\x7f]", src):
                             try:
                                 parsed = urlsplit(src)
                                 source_port = parsed.port
@@ -366,19 +367,38 @@ def render_markdown_to_html(markdown_text: str) -> str:
                                 parsed = None
                             if parsed is not None and not parsed.scheme and not parsed.netloc:
                                 local = True
-                            elif parsed is not None:
-                                if origin is None:
-                                    origin = urlsplit(get_base_url())
-                                # Scheme-less "//host/path" keeps the base scheme.
-                                if not parsed.scheme or parsed.scheme == origin.scheme:
-                                    default_port = 443 if origin.scheme == "https" else 80
-                                    origin_port = origin.port if origin.port is not None else default_port
-                                    source_port = source_port if source_port is not None else default_port
-                                    local = (
-                                        parsed.hostname is not None
-                                        and parsed.hostname == origin.hostname
-                                        and source_port == origin_port
+                            elif (
+                                parsed is not None
+                                and parsed.scheme in ("http", "https")
+                                and parsed.hostname is not None
+                            ):
+                                if not origin_resolved:
+                                    origin_resolved = True
+                                    try:
+                                        parsed_origin = urlsplit(get_base_url())
+                                        origin_port = parsed_origin.port
+                                    except ValueError:
+                                        # Malformed base URL treats absolute images as external.
+                                        parsed_origin = None
+                                    if (
+                                        parsed_origin is not None
+                                        and parsed_origin.scheme in ("http", "https")
+                                        and parsed_origin.hostname is not None
+                                    ):
+                                        default_port = 443 if parsed_origin.scheme == "https" else 80
+                                        origin_key = (
+                                            parsed_origin.scheme,
+                                            parsed_origin.hostname,
+                                            origin_port if origin_port is not None else default_port,
+                                        )
+                                if origin_key is not None:
+                                    default_port = 443 if parsed.scheme == "https" else 80
+                                    source_key = (
+                                        parsed.scheme,
+                                        parsed.hostname,
+                                        source_port if source_port is not None else default_port,
                                     )
+                                    local = source_key == origin_key
                         if not local:
                             text = image.get("alt", "") + (image.tail or "")
                             if index:

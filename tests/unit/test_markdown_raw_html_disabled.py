@@ -7,6 +7,7 @@ sanitizer remains the last boundary.
 All console output must be in English only (no emoji, no Chinese).
 """
 
+import pytest
 from bs4 import BeautifulSoup
 
 from video_transcript_api.utils.rendering.markdown_renderer import (
@@ -101,6 +102,7 @@ def test_markdown_images_keep_local_and_show_remote_alt(monkeypatch):
                         lambda: "https://site.example:443/app/view?lang=en")
     source = ('![local](/images/a.png) ![relative](images/b.png) '
               '![same](https://SITE.example/images/c.png) '
+              '![scheme](http://site.example/images/h.png) '
               '![port](https://site.example:444/images/d.png) '
               '![remote <alt>](https://cdn.example/a.png) '
               '![network](//cdn.example/a.png)')
@@ -109,6 +111,7 @@ def test_markdown_images_keep_local_and_show_remote_alt(monkeypatch):
     assert [image.get("src") for image in soup.find_all("img")] == [
         "/images/a.png", "images/b.png", "https://SITE.example/images/c.png"
     ]
+    assert "scheme" in soup.get_text()
     assert "remote <alt>" in soup.get_text()
     assert "network" in soup.get_text()
     assert "port" in soup.get_text()
@@ -132,18 +135,47 @@ def test_malformed_image_url_renders_alt_text_instead_of_failing(monkeypatch):
     assert "broken &lt;port&gt;" in html
 
 
-def test_protocol_relative_image_uses_base_scheme_for_origin(monkeypatch):
+def test_protocol_relative_image_renders_alt_text_as_external(monkeypatch):
     monkeypatch.setattr("video_transcript_api.utils.rendering.markdown_renderer.get_base_url",
                         lambda: "https://site.example/app/view")
-    source = ('![same](//SITE.example/images/e.png) '
+    source = ('![same <alt>](//SITE.example/images/e.png) '
               '![other](//cdn.example/a.png) '
-              '![port](//site.example:444/images/f.png)')
+              '![port](//site.example:444/images/f.png) '
+              '![triple](///site.example/images/g.png)')
     html = render_markdown_to_html(source)
     soup = BeautifulSoup(html, "html.parser")
-    assert [image.get("src") for image in soup.find_all("img")] == [
-        "//SITE.example/images/e.png"
-    ]
+    assert soup.find("img") is None
     text = soup.get_text()
-    assert "same" not in text
+    assert "same <alt>" in text
     assert "other" in text
     assert "port" in text
+    assert "triple" in text
+    assert "same &lt;alt&gt;" in html
+
+
+@pytest.mark.parametrize(
+    "bad_base_url",
+    [
+        "https://[::1",
+        "https://site.example:bad/app",
+    ],
+)
+def test_malformed_base_url_treats_absolute_images_as_external(monkeypatch, bad_base_url):
+    monkeypatch.setattr(
+        "video_transcript_api.utils.rendering.markdown_renderer.get_base_url",
+        lambda: bad_base_url,
+    )
+    source = (
+        '![local](/images/a.png) '
+        '![abs <alt>](https://site.example/images/b.png) '
+        '![proto](//site.example/images/c.png) '
+        '**bold**'
+    )
+    html = render_markdown_to_html(source)
+    soup = BeautifulSoup(html, "html.parser")
+    assert [image.get("src") for image in soup.find_all("img")] == ["/images/a.png"]
+    assert soup.find("strong") is not None
+    text = soup.get_text()
+    assert "abs <alt>" in text
+    assert "proto" in text
+    assert "abs &lt;alt&gt;" in html

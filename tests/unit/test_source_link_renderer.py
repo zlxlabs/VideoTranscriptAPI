@@ -54,52 +54,82 @@ def test_empty_source_renders_nothing():
     assert render_source_link_html(None, "Open source") == ""
 
 
+def _seed_view_task(
+    cache: CacheManager,
+    source_url: str,
+    status: str,
+    media_id: str,
+) -> str:
+    task_info = cache.create_task(
+        url=source_url,
+        platform="youtube",
+        media_id=media_id,
+    )
+    if status == "success":
+        cache.save_cache(
+            platform="youtube",
+            url=source_url,
+            media_id=media_id,
+            use_speaker_recognition=False,
+            transcript_data="fixture transcript",
+            transcript_type="capswriter",
+            title="Source link fixture",
+        )
+        cache.update_task_status(
+            task_info["task_id"],
+            "success",
+            platform="youtube",
+            media_id=media_id,
+            title="Source link fixture",
+        )
+        cache_data = cache.get_cache(platform="youtube", media_id=media_id)
+        cache_dir = Path(cache_data["file_path"])
+        (cache_dir / "llm_summary.txt").write_text(
+            "vector<int> stays in the export",
+            encoding="utf-8",
+        )
+    elif status == "failed":
+        cache.update_task_status(
+            task_info["task_id"],
+            "failed",
+            platform="youtube",
+            media_id=media_id,
+            title="Source link fixture",
+            error_message="fixture failed",
+        )
+    elif status == "file_cleaned":
+        cache.update_task_status(
+            task_info["task_id"],
+            "success",
+            platform="youtube",
+            media_id=media_id,
+            title="Source link fixture",
+        )
+    elif status == "processing":
+        cache.update_task_status(
+            task_info["task_id"],
+            "processing",
+            platform="youtube",
+            media_id=media_id,
+            title="Source link fixture",
+        )
+    else:
+        raise ValueError(f"unsupported fixture status: {status}")
+    return task_info["view_token"]
+
+
 @pytest.fixture
 def view_client(tmp_path, monkeypatch):
     cache = CacheManager(str(tmp_path / "cache"))
-    task_info = cache.create_task(
-        url=HTTP_SOURCE,
-        platform="youtube",
-        media_id="source-link-fixture",
-    )
-    cache.save_cache(
-        platform="youtube",
-        url=HTTP_SOURCE,
-        media_id="source-link-fixture",
-        use_speaker_recognition=False,
-        transcript_data="fixture transcript",
-        transcript_type="capswriter",
-        title="Source link fixture",
-    )
-    cache.update_task_status(
-        task_info["task_id"],
-        "success",
-        platform="youtube",
-        media_id="source-link-fixture",
-        title="Source link fixture",
-    )
-    cache_data = cache.get_cache(platform="youtube", media_id="source-link-fixture")
-    cache_dir = Path(cache_data["file_path"])
-    (cache_dir / "llm_summary.txt").write_text(
-        "vector<int> stays in the export",
-        encoding="utf-8",
-    )
+    token = _seed_view_task(cache, HTTP_SOURCE, "success", "source-link-fixture")
 
     monkeypatch.setattr(views_routes, "cache_manager", cache)
     app = FastAPI()
     app.include_router(views_routes.router)
     client = TestClient(app)
-    yield client, cache, task_info["view_token"]
+    yield client, cache, token
     client.close()
     cache.close()
-
-
-def _set_task_url(cache: CacheManager, task_id: str, url: str) -> None:
-    with cache._get_cursor() as cursor:
-        cursor.execute(
-            "UPDATE task_status SET url = ? WHERE task_id = ?",
-            (url, task_id),
-        )
 
 
 def _source_anchors(html: str):
@@ -133,32 +163,31 @@ def test_page_export_http_source_is_clickable_and_keeps_angle_brackets(view_clie
 
 
 @pytest.mark.parametrize("source_url", NON_HTTP_SOURCES)
-@pytest.mark.parametrize("status,path", [
-    ("success", ""),
-    ("failed", ""),
-    ("file_cleaned", ""),
-    ("processing", ""),
+@pytest.mark.parametrize("status,marker", [
+    ("success", "floating-toc.css"),
+    ("failed", "status-error"),
+    ("file_cleaned", "status-cleaned"),
+    ("processing", "status-processing"),
 ])
 def test_view_templates_omit_href_for_non_http_source(
-    view_client, source_url, status, path
+    view_client, source_url, status, marker
 ):
-    client, cache, token = view_client
-    task = cache.get_task_by_view_token(token)
-    _set_task_url(cache, task["task_id"], source_url)
-    cache.update_task_status(task["task_id"], status)
-    response = client.get(f"/view/{token}{path}")
+    client, cache, _token = view_client
+    token = _seed_view_task(cache, source_url, status, f"non-http-{status}")
+    response = client.get(f"/view/{token}")
     assert response.status_code == 200
+    assert marker in response.text
     assert "content-security-policy" in {name.lower() for name in response.headers}
-    assert "href" not in response.text.lower() or _source_anchors(response.text) == []
+    assert _source_anchors(response.text) == []
     assert source_url in BeautifulSoup(response.text, "html.parser").get_text()
 
 
 @pytest.mark.parametrize("source_url", NON_HTTP_SOURCES)
 def test_page_export_omits_href_for_non_http_source(view_client, source_url):
-    client, cache, token = view_client
-    task = cache.get_task_by_view_token(token)
-    _set_task_url(cache, task["task_id"], source_url)
+    client, cache, _token = view_client
+    token = _seed_view_task(cache, source_url, "success", "non-http-export")
     response = client.get(f"/view/{token}", params={"page": "summary"})
     assert response.status_code == 200
+    assert "content-security-policy" in {name.lower() for name in response.headers}
     assert _source_anchors(response.text) == []
     assert source_url in BeautifulSoup(response.text, "html.parser").get_text()
