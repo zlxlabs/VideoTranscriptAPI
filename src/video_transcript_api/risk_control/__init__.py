@@ -27,34 +27,40 @@ def init_risk_control(config):
     Args:
         config: 配置字典
     """
-    global _words_manager, _text_sanitizer
+    global _words_manager
 
     risk_config = config.get("risk_control", {})
 
     if not risk_config.get("enabled", False):
         return
 
-    # 重新初始化时把进程内已有快照交给新管理器。刷新失败会留住这份词，
-    # 而不是用空集覆盖正在生效的消敏器。
-    previous_words = (
-        set(_words_manager.sensitive_words) if _words_manager is not None else set()
-    )
-    manager = SensitiveWordsManager(risk_config)
-    if previous_words:
-        manager.sensitive_words = previous_words
-    _words_manager = manager
-    sensitive_words = manager.load_words()
+    # 词库管理器按缓存路径进程内单实例：重新初始化拿到的是同一个对象，
+    # 它自己留着正在生效的快照，刷新失败不会用空集覆盖消敏器。
+    _words_manager = SensitiveWordsManager(risk_config)
+    sensitive_words = _words_manager.load_words()
     if not sensitive_words:
         # 零词不报告已启用：不完整刷新且没有旧快照，或合法空词表。
-        _text_sanitizer = None
         logger.warning(
             "risk-control-word-snapshot-empty: risk control is not active "
             "because the word snapshot has zero words"
         )
-        return
 
-    # 初始化文本消敏处理器
-    _text_sanitizer = TextSanitizer(sensitive_words)
+
+def _live_sanitizer():
+    """按词库管理器当前生效的词集给出消敏器。
+
+    管理器每次发布都换成新的词集对象，所以用对象身份判断是否需要重建：
+    发布后第一次取用时重建一次，之后复用。这样后续刷新成功会自动恢复消敏，
+    不需要重启进程。
+    """
+    global _text_sanitizer
+
+    words = _words_manager.get_words() if _words_manager is not None else set()
+    if not words:
+        return None
+    if _text_sanitizer is None or _text_sanitizer.sensitive_words is not words:
+        _text_sanitizer = TextSanitizer(words)
+    return _text_sanitizer
 
 
 def is_enabled():
@@ -63,7 +69,7 @@ def is_enabled():
     未初始化、配置未开启、合法空词表，以及没有旧快照的不完整刷新，
     都返回 False。保留下来的非空快照仍返回 True。
     """
-    return _text_sanitizer is not None
+    return _live_sanitizer() is not None
 
 
 def sanitize_text(text: str, text_type: str = "general") -> dict:
@@ -85,14 +91,15 @@ def sanitize_text(text: str, text_type: str = "general") -> dict:
             "sanitized_text": str       # 消敏后的文本
         }
     """
-    if not is_enabled():
+    sanitizer = _live_sanitizer()
+    if sanitizer is None:
         return {
             "has_sensitive": False,
             "sensitive_words": [],
             "sanitized_text": text
         }
 
-    return _text_sanitizer.sanitize(text, text_type)
+    return sanitizer.sanitize(text, text_type)
 
 
 __all__ = [

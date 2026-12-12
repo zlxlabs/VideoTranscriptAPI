@@ -6,23 +6,78 @@
 2. 合并所有词库并去重
 3. 仅在全部来源成功后原子发布快照（内存与磁盘同时换）
 4. 部分来源失败或写盘失败时保留上一份完整快照
+
+发布者唯一：本类按缓存路径在进程内只有一个实例
+（risk_control.init_risk_control 与 llm._build_sensitive_detector 拿到
+的是同一个对象），所以实例上的发布锁覆盖全部发布路径，内存快照也只有
+一份。跨进程只有一个刷新者（API 服务进程）是缓存文件不被并发替换的前提，
+其他进程只读缓存。
 """
 
 import os
+import stat
 import tempfile
 import threading
 
 import requests
-from typing import Optional, Set
+from typing import Dict, Optional, Set, Tuple
 from ..utils.logging import setup_logger
 
 logger = setup_logger("sensitive_words_manager")
 
 _SNAPSHOT_MARK = "# vta-wordlist-snapshot 1"
 _SNAPSHOT_SOURCE_PREFIX = "# source "
+_DEFAULT_CACHE_FILE = "./data/risk_control/sensitive_words.txt"
 
 
-class SensitiveWordsManager:
+def _configured_urls(config: dict) -> list:
+    """配置里的词库来源清单。"""
+    return list(config.get("sensitive_word_urls", []))
+
+
+def _cache_identity(config: dict) -> str:
+    """发布者身份的判据：缓存文件路径。"""
+    return os.path.abspath(config.get("cache_file", _DEFAULT_CACHE_FILE))
+
+
+def _default_file_mode() -> int:
+    """按当前 umask 得到一个新建文件应有的权限（0o666 & ~umask）。"""
+    current_umask = os.umask(0)
+    os.umask(current_umask)
+    return 0o666 & ~current_umask
+
+
+class _WordlistOwnerMeta(type):
+    """按缓存路径保证进程内只有一个词库管理器实例。
+
+    两个构造点（风控模块初始化、LLM 敏感词检测器）用同一份配置构造，
+    第二个构造点拿到的就是第一个实例；配置里的来源清单不同则留一条
+    warning，首次构造的配置继续生效。
+    """
+
+    _registry: Dict[str, Tuple["SensitiveWordsManager", list]] = {}
+    _registry_lock = threading.Lock()
+
+    def __call__(cls, config: dict):
+        identity = _cache_identity(config)
+        urls = _configured_urls(config)
+        with cls._registry_lock:
+            owner = cls._registry.get(identity)
+            if owner is not None:
+                instance, owner_urls = owner
+                if owner_urls != urls:
+                    logger.warning(
+                        "wordlist-manager-reused-with-other-sources "
+                        f"path={identity} configured_sources={len(urls)} "
+                        f"active_sources={len(owner_urls)}"
+                    )
+                return instance
+            instance = super().__call__(config)
+            cls._registry[identity] = (instance, urls)
+            return instance
+
+
+class SensitiveWordsManager(metaclass=_WordlistOwnerMeta):
     """敏感词库管理器"""
 
     def __init__(self, config: dict):
@@ -32,8 +87,8 @@ class SensitiveWordsManager:
         Args:
             config: 风控配置字典
         """
-        self.urls = config.get("sensitive_word_urls", [])
-        self.cache_file = config.get("cache_file", "./data/risk_control/sensitive_words.txt")
+        self.urls = _configured_urls(config)
+        self.cache_file = config.get("cache_file", _DEFAULT_CACHE_FILE)
         self.sensitive_words: Set[str] = set()
         self._publish_lock = threading.Lock()
 
@@ -138,8 +193,8 @@ class SensitiveWordsManager:
     def _save_to_cache(self, words: Set[str]) -> bool:
         """把完整词表原子写入缓存。
 
-        先写同目录临时文件，写完后用 os.replace 替换正式文件。
-        写入或替换失败时删掉临时文件，正式文件保持不变。
+        先写同目录临时文件，写完把临时文件权限对齐旧快照后用 os.replace
+        替换正式文件。写入或替换失败时删掉临时文件，正式文件保持不变。
 
         Args:
             words: 敏感词集合
@@ -151,15 +206,20 @@ class SensitiveWordsManager:
         temporary_path = None
         try:
             os.makedirs(directory, exist_ok=True)
-            descriptor, temporary_path = tempfile.mkstemp(
+            handle = tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=directory,
                 prefix=".wordlist-",
                 suffix=".tmp",
-                dir=directory,
+                delete=False,
             )
-            with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            temporary_path = handle.name
+            with handle:
                 handle.write(self._snapshot_text(words))
                 handle.flush()
                 os.fsync(handle.fileno())
+            os.chmod(temporary_path, self._target_file_mode())
             os.replace(temporary_path, self.cache_file)
             temporary_path = None
         except OSError as exc:
@@ -183,6 +243,13 @@ class SensitiveWordsManager:
             f"Successfully saved {len(words)} words to cache: {self.cache_file}"
         )
         return True
+
+    def _target_file_mode(self) -> int:
+        """临时文件最终的权限：沿用旧快照权限，没有旧快照时按 umask 默认值。"""
+        try:
+            return stat.S_IMODE(os.stat(self.cache_file).st_mode)
+        except FileNotFoundError:
+            return _default_file_mode()
 
     def _retain_previous_snapshot(self, refresh_failed: bool) -> None:
         """刷新未发布时保留已经生效的完整快照。"""
@@ -245,6 +312,21 @@ class SensitiveWordsManager:
             logger.warning(
                 "wordlist-cache-unmarked ignored cache without integrity marker "
                 f"path={self.cache_file}"
+            )
+            return set()
+
+        # 快照自描述：记录的来源清单必须与当前配置一致，否则这份缓存
+        # 对应的是另一套来源，不能当作完整快照。
+        recorded_sources = {
+            line[len(_SNAPSHOT_SOURCE_PREFIX):].strip()
+            for line in lines[1:]
+            if line.startswith(_SNAPSHOT_SOURCE_PREFIX)
+        }
+        if recorded_sources != set(self.urls):
+            logger.warning(
+                "wordlist-cache-unmarked ignored cache built from other sources "
+                f"path={self.cache_file} recorded_sources={len(recorded_sources)} "
+                f"configured_sources={len(self.urls)}"
             )
             return set()
 

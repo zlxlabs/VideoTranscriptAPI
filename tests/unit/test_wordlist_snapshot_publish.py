@@ -6,6 +6,8 @@ fixture files.
 """
 
 import os
+import stat
+import tempfile
 import threading
 from pathlib import Path
 
@@ -41,6 +43,13 @@ def _reset_risk_control() -> None:
     risk_control._text_sanitizer = None
 
 
+def _active_words() -> set:
+    """Words the risk_control module is sanitizing with right now."""
+    if risk_control._words_manager is None:
+        return set()
+    return risk_control._words_manager.get_words()
+
+
 class _LocalSources:
     """Serve two on-disk word lists, with per-URL failure and text overrides."""
 
@@ -66,11 +75,14 @@ class _LocalSources:
 
 
 class _MidWriteFailure:
-    """File object whose write raises after the destination has been opened."""
+    """Temporary file whose write puts one byte on disk and then fails."""
 
     def __init__(self, raw, attempts: dict):
         self._raw = raw
         self._attempts = attempts
+
+    def __getattr__(self, name):
+        return getattr(self._raw, name)
 
     def write(self, data: str) -> int:
         self._attempts["writes"] += 1
@@ -87,6 +99,16 @@ class _MidWriteFailure:
     def __exit__(self, exc_type, exc, tb) -> bool:
         self._raw.close()
         return False
+
+
+def _mid_write_failure_factory(attempts: dict):
+    """Build a tempfile.NamedTemporaryFile replacement that fails mid-write."""
+    real_named_temp = tempfile.NamedTemporaryFile
+
+    def factory(*args, **kwargs):
+        return _MidWriteFailure(real_named_temp(*args, **kwargs), attempts)
+
+    return factory
 
 
 @pytest.fixture
@@ -146,7 +168,7 @@ def test_full_success_then_source_failures_keep_published_snapshot(wordlist_dir,
     assert f"# source {SOURCE_B}\n".encode("utf-8") in published
     assert SYNTHETIC.encode("utf-8") + b"\n" in published
     assert risk_control.is_enabled() is True
-    assert SYNTHETIC in risk_control._text_sanitizer.sensitive_words
+    assert SYNTHETIC in _active_words()
     detected = risk_control.sanitize_text(f"leak {SYNTHETIC} now")
     assert detected["has_sensitive"] is True
     assert SYNTHETIC in detected["sensitive_words"]
@@ -160,8 +182,8 @@ def test_full_success_then_source_failures_keep_published_snapshot(wordlist_dir,
     assert cache.read_bytes() == published
     assert b"partialonly" not in cache.read_bytes()
     assert risk_control.is_enabled() is True
-    assert SYNTHETIC in risk_control._text_sanitizer.sensitive_words
-    assert "partialonly" not in risk_control._text_sanitizer.sensitive_words
+    assert SYNTHETIC in _active_words()
+    assert "partialonly" not in _active_words()
     assert risk_control.sanitize_text("partialonly")["has_sensitive"] is False
     kept = risk_control.sanitize_text(f"leak {SYNTHETIC} now")
     assert kept["has_sensitive"] is True
@@ -173,7 +195,7 @@ def test_full_success_then_source_failures_keep_published_snapshot(wordlist_dir,
         risk_control.init_risk_control(_config(cache))
 
     assert cache.read_bytes() == published
-    assert SYNTHETIC in risk_control._text_sanitizer.sensitive_words
+    assert SYNTHETIC in _active_words()
     assert risk_control.sanitize_text(f"leak {SYNTHETIC} now")["has_sensitive"] is True
     _assert_incomplete(warnings)
 
@@ -192,25 +214,11 @@ def test_mid_write_failure_does_not_leave_partial_cache(wordlist_dir, warnings):
     sources.set_text(SOURCE_A, "brandnewword\nalsoword\n")
     sources.set_text(SOURCE_B, "brandnewword\nalsoword\n")
     attempts = {"writes": 0, "bytes_written": 0}
-    real_open = open
-    real_fdopen = os.fdopen
-
-    def crashing_open(file, mode="r", *args, **kwargs):
-        handle = real_open(file, mode, *args, **kwargs)
-        if "w" in mode and os.path.abspath(str(file)) == os.path.abspath(cache):
-            return _MidWriteFailure(handle, attempts)
-        return handle
-
-    def crashing_fdopen(fd, mode="r", *args, **kwargs):
-        handle = real_fdopen(fd, mode, *args, **kwargs)
-        if "w" in mode:
-            return _MidWriteFailure(handle, attempts)
-        return handle
 
     warnings.clear()
     with patch("requests.get", side_effect=sources.get), patch(
-        "builtins.open", crashing_open
-    ), patch("os.fdopen", crashing_fdopen):
+        "tempfile.NamedTemporaryFile", _mid_write_failure_factory(attempts)
+    ):
         second = manager.load_words()
 
     sanitizer = TextSanitizer(second)
@@ -251,7 +259,7 @@ def test_first_start_total_failure_does_not_report_enabled(wordlist_dir, warning
 
     assert risk_control.is_enabled() is False
     assert not cache.exists()
-    assert risk_control._text_sanitizer is None
+    assert _active_words() == set()
     _assert_incomplete(warnings)
 
 
@@ -320,20 +328,13 @@ def test_temp_cleanup_failure_reports_original_save_error(wordlist_dir, warnings
     sources.set_text(SOURCE_A, "brandnewword\n")
     sources.set_text(SOURCE_B, "brandnewword\n")
     attempts = {"writes": 0, "bytes_written": 0}
-    real_fdopen = os.fdopen
-
-    def crashing_fdopen(fd, mode="r", *args, **kwargs):
-        handle = real_fdopen(fd, mode, *args, **kwargs)
-        if "w" in mode:
-            return _MidWriteFailure(handle, attempts)
-        return handle
 
     def broken_unlink(path):
         raise OSError("unlink denied")
 
     warnings.clear()
     with patch("requests.get", side_effect=sources.get), patch(
-        "os.fdopen", crashing_fdopen
+        "tempfile.NamedTemporaryFile", _mid_write_failure_factory(attempts)
     ), patch("os.unlink", broken_unlink):
         second = manager.load_words()
 
@@ -419,7 +420,7 @@ def test_legacy_cache_without_marker_is_not_complete(wordlist_dir, warnings):
     text = f"see {SYNTHETIC} legacyword"
     result = risk_control.sanitize_text(text)
     assert risk_control.is_enabled() is False
-    assert risk_control._text_sanitizer is None
+    assert _active_words() == set()
     assert result["has_sensitive"] is False
     assert result["sanitized_text"] == text
     assert any(UNMARKED in line for line in warnings)
@@ -449,7 +450,7 @@ def test_failed_reinit_keeps_in_process_snapshot(wordlist_dir):
     cache, sources = wordlist_dir
     with patch("requests.get", side_effect=sources.get):
         risk_control.init_risk_control(_config(cache))
-    assert SYNTHETIC in risk_control._text_sanitizer.sensitive_words
+    assert SYNTHETIC in _active_words()
     cache.unlink()
     sources.fail(SOURCE_A)
     sources.fail(SOURCE_B)
@@ -457,5 +458,107 @@ def test_failed_reinit_keeps_in_process_snapshot(wordlist_dir):
         risk_control.init_risk_control(_config(cache))
 
     assert risk_control.is_enabled() is True
-    assert SYNTHETIC in risk_control._text_sanitizer.sensitive_words
+    assert SYNTHETIC in _active_words()
     assert risk_control.sanitize_text(f"leak {SYNTHETIC}")["has_sensitive"] is True
+
+
+def test_one_manager_instance_is_shared_by_every_publisher(wordlist_dir):
+    """Both construction points get the same manager, so one lock owns publishing."""
+    cache, sources = wordlist_dir
+    sources.fail(SOURCE_A)
+    sources.fail(SOURCE_B)
+    with patch("requests.get", side_effect=sources.get):
+        risk_control.init_risk_control(_config(cache))
+    assert risk_control.is_enabled() is False
+
+    other_publisher = SensitiveWordsManager(_config(cache)["risk_control"])
+    assert other_publisher is risk_control._words_manager
+
+    sources.down.clear()
+    with patch("requests.get", side_effect=sources.get):
+        published = other_publisher.load_words()
+
+    assert SYNTHETIC in published
+    assert risk_control.is_enabled() is True
+    assert SYNTHETIC in _active_words()
+    assert risk_control.sanitize_text(f"leak {SYNTHETIC} now")["has_sensitive"] is True
+
+
+def test_legacy_cache_reenabled_after_successful_refresh(wordlist_dir, warnings):
+    """An unmarked legacy cache stays disabled only until the next complete refresh."""
+    cache, sources = wordlist_dir
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    cache.write_text(f"{SYNTHETIC}\nlegacyword\n", encoding="utf-8")
+    sources.fail(SOURCE_A)
+    sources.fail(SOURCE_B)
+    with patch("requests.get", side_effect=sources.get):
+        risk_control.init_risk_control(_config(cache))
+
+    assert risk_control.is_enabled() is False
+    assert _active_words() == set()
+    assert any(UNMARKED in line for line in warnings)
+
+    sources.down.clear()
+    with patch("requests.get", side_effect=sources.get):
+        risk_control._words_manager.load_words()
+
+    assert cache.read_text(encoding="utf-8").startswith(SNAPSHOT_MARK + "\n")
+    assert risk_control.is_enabled() is True
+    assert SYNTHETIC in _active_words()
+    assert risk_control.sanitize_text(f"leak {SYNTHETIC}")["has_sensitive"] is True
+
+
+def test_snapshot_from_other_sources_is_not_a_complete_snapshot(wordlist_dir, warnings):
+    """A snapshot recording a different source manifest does not count as complete."""
+    cache, sources = wordlist_dir
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    cache.write_text(
+        f"{SNAPSHOT_MARK}\n# source https://fixtures.invalid/old-list.txt\n"
+        f"{SYNTHETIC}\nlegacyword\n",
+        encoding="utf-8",
+    )
+    sources.fail(SOURCE_A)
+    sources.fail(SOURCE_B)
+    with patch("requests.get", side_effect=sources.get):
+        risk_control.init_risk_control(_config(cache))
+
+    assert risk_control.is_enabled() is False
+    assert _active_words() == set()
+    # 未发布新快照，磁盘上仍是那份来源不符的旧文件。
+    assert cache.read_text(encoding="utf-8").startswith(SNAPSHOT_MARK + "\n")
+    assert SYNTHETIC in cache.read_text(encoding="utf-8")
+    assert any(UNMARKED in line for line in warnings)
+    assert risk_control.sanitize_text(f"see {SYNTHETIC}")["has_sensitive"] is False
+
+
+def test_replace_keeps_the_previous_cache_mode(wordlist_dir):
+    """Atomic replacement keeps the permissions of the snapshot it replaces."""
+    cache, sources = wordlist_dir
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    cache.write_text(
+        f"{SNAPSHOT_MARK}\n# source {SOURCE_A}\n# source {SOURCE_B}\noldword\n",
+        encoding="utf-8",
+    )
+    os.chmod(cache, 0o640)
+    manager = SensitiveWordsManager(_config(cache)["risk_control"])
+
+    with patch("requests.get", side_effect=sources.get):
+        manager.load_words()
+
+    assert stat.S_IMODE(cache.stat().st_mode) == 0o640
+    assert SYNTHETIC in cache.read_text(encoding="utf-8")
+
+
+def test_new_cache_uses_the_umask_default_mode(wordlist_dir):
+    """A fresh cache file gets the umask default mode, not mkstemp's 0o600."""
+    cache, sources = wordlist_dir
+    previous_umask = os.umask(0o027)
+    try:
+        manager = SensitiveWordsManager(_config(cache)["risk_control"])
+        with patch("requests.get", side_effect=sources.get):
+            manager.load_words()
+    finally:
+        os.umask(previous_umask)
+
+    assert stat.S_IMODE(cache.stat().st_mode) == 0o640
+    assert SYNTHETIC in cache.read_text(encoding="utf-8")

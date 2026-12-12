@@ -449,6 +449,7 @@ class TestRiskControlModuleAPI:
         """init_risk_control with enabled=True should create manager and sanitizer."""
         mock_instance = MagicMock()
         mock_instance.load_words.return_value = {"badword"}
+        mock_instance.get_words.return_value = {"badword"}
         MockManager.return_value = mock_instance
 
         from src.video_transcript_api.risk_control import init_risk_control, is_enabled
@@ -463,6 +464,7 @@ class TestRiskControlModuleAPI:
         """sanitize_text should delegate to TextSanitizer when enabled."""
         mock_instance = MagicMock()
         mock_instance.load_words.return_value = {"forbidden"}
+        mock_instance.get_words.return_value = {"forbidden"}
         MockManager.return_value = mock_instance
 
         from src.video_transcript_api.risk_control import init_risk_control, sanitize_text
@@ -486,6 +488,7 @@ class TestRiskControlModuleAPI:
         """sanitize_text should pass text_type to TextSanitizer."""
         mock_instance = MagicMock()
         mock_instance.load_words.return_value = {"secret"}
+        mock_instance.get_words.return_value = {"secret"}
         MockManager.return_value = mock_instance
 
         from src.video_transcript_api.risk_control import init_risk_control, sanitize_text
