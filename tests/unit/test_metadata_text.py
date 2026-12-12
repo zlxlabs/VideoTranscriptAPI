@@ -1,22 +1,25 @@
-"""标题/作者写入边界归一化的单元测试（issue #484）。
+"""写入边界归一化的不变式测试（issue #484）。
 
-Covers:
-- display_width_units 的度量口径；
-- normalize_media_title 的表驱动用例（多行、行尾话题/提及/URL、超长中英文、
-  ZWJ emoji 不被切开、只含话题/表情、幂等）；
-- 原文保底语义（空 description、已包含原文不重复、合并顺序）；
-- normalize_media_author 的单行化与限宽；
-- 属性断言（不含换行/控制字符、标题 <=80、作者 <=40、改动即留原文）；
-- 跨边界：MRA fixture -> MediaResolverDownloader -> merge_metadata ->
-  finalize_presentation_metadata。
+测试按模块 docstring 里的不变式编号组织，类名对应编号：
 
-All console output must be in English only (no emoji, no Chinese).
+- I1 单行 / I2 限宽 / I3 簇完整 / I4 不动点 / I5 原文保留
+- I6 合规输入不变 / I7 生产入口
+- I8 编辑接口见 ``tests/unit/test_edit_metadata.py::TestSingleLineRejected``
+
+本卡收口决策：VTA 只守格式底线，话题/提及/URL 的语义清洗归上游
+MediaResolverAPI#104，所以行尾话题会留在标题里（``#话题`` 不被剥离）。
+
+All console output must be in English only (no emoji, no Chinese in asserts
+messages).
 """
 
 import json
+import random
+import unicodedata
 from pathlib import Path
 
 import pytest
+import regex
 
 from video_transcript_api.api.services.transcription import (
     finalize_presentation_metadata,
@@ -40,22 +43,61 @@ FIXTURE = (
 
 FAMILY_EMOJI = "\U0001F468\u200D\U0001F469\u200D\U0001F467\u200D\U0001F466"
 PARTY_EMOJI = "\U0001F389"
+FLAG_CN = "\U0001F1E8\U0001F1F3"
+# U+1100..U+1163 + U+11AB: decomposed Hangul syllable (jamo sequence)
+JAMO = "\u1100\u1161\u11ab"
 
-WECHAT_FIRST_LINE = "\u4e0a\u96c6\uff5c\u9648\u5a67\u970fx\u5c0f\u9e7fx\u738b\u8d8a\uff1a\u4eba\u751f\u53ea\u5c5e\u4e8e\u81ea\u5df1"
+WECHAT_FIRST_LINE = "上集｜陈婧霏x小鹿x王越：人生只属于自己"
 WECHAT_TAGS = [
-    "#\u676d\u5dde\u4e07\u8c61\u57ce",
-    "#\u9999\u6e2f\u6545\u5bab\u6587\u5316\u535a\u7269\u9986",
-    "#\u4e07\u8c61\u5728\u7ecf\u7eac\u4e4b\u95f4",
-    "#\u4eba\u95f4\u4e07\u8c61\u4eba\u6587\u64ad\u5ba2",
-    "#\u676d\u5dde\u4e07\u8c61\u57ce16\u5468\u5e74",
-    "#\u9648\u5a67\u970f",
-    "#\u5c0f\u9e7f",
-    "#\u738b\u8d8a",
+    "#杭州万象城",
+    "#香港故宫文化博物馆",
+    "#万象在经纬之间",
+    "#人间万象人文播客",
+    "#杭州万象城16周年",
+    "#陈婧霏",
+    "#小鹿",
+    "#王越",
 ]
+
+# 生成器必须覆盖的形态（收口反馈点名）：多行、行尾/行内 #话题、#12.、
+# 标题#话题#、me@home、URL、超长单行（中/英）、开头长串表情再接正文、ZWJ 链、
+# 国旗、分解韩文、首尾空白与纯空白 description。
+GENERATED_TITLES = [
+    "A headline\nbody line two\nthird line",
+    "Daily update #one #two",
+    "标题 #话题",
+    "Episode #12.",
+    "标题#话题#",
+    "Contact me@home",
+    "Watch https://example.com/clip?id=1",
+    "这是一段非常长的中文单行标题" * 12,
+    "This is a very long English headline about podcasting and city life " * 5,
+    PARTY_EMOJI * 60 + "正文随后",
+    "Text " + FAMILY_EMOJI * 40,
+    "中" * 79 + FLAG_CN * 3,
+    JAMO * 60,
+    "  padded title  ",
+    "\n\n  \t\nReal Title\nmore",
+    "",
+    "   ",
+]
+
+GENERATED_DESCRIPTIONS = ["", "   ", " existing body ", "\n leading newline", "已有描述\n第二行"]
 
 
 def _load_wechat_fixture() -> dict:
     return json.loads(FIXTURE.read_text(encoding="utf-8"))
+
+
+def _clusters(text: str) -> list[str]:
+    return regex.findall(r"\X", text)
+
+
+def _is_cluster_prefix(prefix: str, whole: str) -> bool:
+    """``prefix`` 是否恰好是 ``whole`` 的字形簇前缀（I3 的判据）。"""
+    whole_clusters = _clusters(whole)
+    prefix_clusters = _clusters(prefix)
+    return whole_clusters[: len(prefix_clusters)] == prefix_clusters
 
 
 class _FakeResolverClient:
@@ -81,147 +123,228 @@ class TestDisplayWidthUnits:
         assert display_width_units("abcde") == 2.5
 
     def test_cjk_counts_full(self):
-        # U+4E2D / U+6587 are East_Asian_Width=W
-        assert display_width_units("\u4e2d\u6587") == 2.0
+        assert display_width_units("中文") == 2.0
 
     def test_combining_mark_counts_zero(self):
-        # "e" + U+0301 COMBINING ACUTE ACCENT
         assert display_width_units("e\u0301") == 0.5
 
     def test_zwj_sequence_counts_bases_only(self):
-        # four wide emoji + three zero-width joiners
         assert display_width_units(FAMILY_EMOJI) == 4.0
 
 
-class TestNormalizeMediaTitleTable:
+class TestI1SingleLine:
     @pytest.mark.parametrize(
-        "title, description, expected",
-        [
-            # multi-line: first line with letters/digits wins, rest goes to description
-            ("A headline\nbody line two", "", "A headline"),
-            # leading blank / empty lines are skipped
-            ("\n\n  \nReal Title\nmore", "", "Real Title"),
-            # trailing hashtags (with and without closing '#') are peeled off
-            ("Daily update #one #two #three", "", "Daily update"),
-            ("Sale #deal#", "", "Sale"),
-            # trailing mention
-            ("Thanks for watching @someone", "", "Thanks for watching"),
-            # trailing bare URL
-            ("Watch this https://example.com/clip?id=1", "", "Watch this"),
-            ("Watch this www.example.com/clip", "", "Watch this"),
-            # in-sentence mention / hashtag is kept
-            ("contact @someone via #tag now", "", "contact @someone via #tag now"),
-            # control characters removed, newline family unified
-            ("A\x07B", "", "AB"),
-            ("A\r\nB", "", "A"),
-            ("A\u2028B", "", "A"),
-            # only hashtags / only emoji / only url -> empty title, fallback upstream
-            ("#one #two", "", ""),
-            (PARTY_EMOJI * 5, "", ""),
-            ("https://example.com/only-url", "", ""),
-            # blank input
-            ("   \n\n", "", ""),
-            # whitespace runs collapse
-            ("Hello    world", "", "Hello world"),
-            # already-short single-line title is untouched (idempotent)
-            ("Short Title", "", "Short Title"),
-        ],
+        "separator",
+        ["\n", "\r", "\v", "\f", "\u0085", "\u2028", "\u2029"],
     )
-    def test_title(self, title, description, expected):
-        normalized, _ = normalize_media_title(title, description)
-        assert normalized == expected
-        # idempotent: running again on the output changes nothing
-        assert normalize_media_title(normalized, _) == (normalized, _)
+    def test_no_line_separator_survives(self, separator):
+        normalized, _ = normalize_media_title(f"First{separator}Second", "")
+        assert normalized == "First"
 
+    @pytest.mark.parametrize("control", ["\x00", "\x07", "\x1b", "\x7f", "\x9b"])
+    def test_no_control_char_survives(self, control):
+        normalized, _ = normalize_media_title(f"Ti{control}tle", "")
+        assert normalized == "Title"
 
-class TestNormalizeMediaTitleTruncation:
-    def test_long_cjk_truncated_with_ellipsis(self):
-        title = "\u8fd9\u662f\u4e00\u4e2a\u975e\u5e38\u957f\u7684\u4e2d\u6587\u6807\u9898" * 15
+    def test_author_is_single_line(self):
+        assert normalize_media_author("line one\nline two") == "line one line two"
+        assert "\u2028" not in normalize_media_author("a\u2028b")
+
+    @pytest.mark.parametrize("title", GENERATED_TITLES)
+    def test_generated_titles_are_single_line(self, title):
         normalized, _ = normalize_media_title(title, "")
+        assert not (set(normalized) & {"\n", "\r", "\v", "\f", "\x85", "\u2028", "\u2029"})
+        assert all(
+            unicodedata.category(char) not in ("Cc", "Zl", "Zp") for char in normalized
+        ), repr(normalized)
+        assert normalize_media_author(title) is not None
+
+
+class TestI2DisplayWidth:
+    def test_long_cjk_truncated(self):
+        normalized, _ = normalize_media_title("这是一段非常长的中文单行标题" * 12, "")
         assert display_width_units(normalized) <= TITLE_MAX_UNITS
         assert normalized.endswith("\u2026")
 
     def test_long_english_breaks_on_word_boundary(self):
-        title = "This is a very long English headline about podcasting and city life " * 4
+        title = "This is a very long English headline about podcasting and city life " * 5
         normalized, _ = normalize_media_title(title, "")
         assert display_width_units(normalized) <= TITLE_MAX_UNITS
-        assert normalized.endswith("\u2026")
-
         kept = normalized[:-1]
         assert title.startswith(kept)
-        # the cut must not sit inside a word: the source has a space right after
         assert title[len(kept)] == " "
         assert not kept.endswith(" ")
+
+    def test_oversized_single_cluster_is_dropped(self):
+        normalized, _ = normalize_media_title("A" + "\u200dB" * 200, "")
+        assert display_width_units(normalized) <= TITLE_MAX_UNITS
+
+    def test_long_author_truncated(self):
+        author = normalize_media_author("作者" + "很长的名字" * 20)
+        assert display_width_units(author) <= AUTHOR_MAX_UNITS
+        assert author.endswith("\u2026")
+
+    @pytest.mark.parametrize("title", GENERATED_TITLES)
+    def test_generated_titles_fit_budget(self, title):
+        normalized, _ = normalize_media_title(title, "")
+        assert display_width_units(normalized) <= TITLE_MAX_UNITS
+
+    @pytest.mark.parametrize("title", GENERATED_TITLES)
+    def test_generated_authors_fit_budget(self, title):
+        assert display_width_units(normalize_media_author(title)) <= AUTHOR_MAX_UNITS
 
     def test_sentence_end_preferred_without_ellipsis(self):
         sentence = (
             "First sentence keeps going for a while so that it alone nearly "
             "fills the whole width budget. "
         )
-        title = sentence + ("tail words that keep going " * 12)
-        normalized, _ = normalize_media_title(title, "")
+        normalized, _ = normalize_media_title(sentence + "tail words that keep going " * 12, "")
         assert display_width_units(normalized) <= TITLE_MAX_UNITS
         assert normalized == sentence.strip()
         assert not normalized.endswith("\u2026")
 
-    def test_zwj_emoji_cluster_is_not_split(self):
-        title = "\u5bb6\u5ead" + FAMILY_EMOJI * 30
+
+class TestI3ClusterIntegrity:
+    def test_zwj_family_emoji_not_split(self):
+        title = "家庭" + FAMILY_EMOJI * 30
         normalized, _ = normalize_media_title(title, "")
+        kept = normalized[:-1] if normalized.endswith("\u2026") else normalized
+        assert _is_cluster_prefix(kept, title)
+        assert not kept.endswith("\u200D")
+
+    def test_flag_pair_not_split(self):
+        title = "中" * 79 + FLAG_CN * 3
+        normalized, _ = normalize_media_title(title, "")
+        kept = normalized[:-1] if normalized.endswith("\u2026") else normalized
+        assert _is_cluster_prefix(kept, title)
+        regional_indicators = [ch for ch in normalized if 0x1F1E6 <= ord(ch) <= 0x1F1FF]
+        assert len(regional_indicators) % 2 == 0
+
+    def test_decomposed_hangul_not_split(self):
+        title = "제목" + JAMO * 60
+        normalized, _ = normalize_media_title(title, "")
+        kept = normalized[:-1] if normalized.endswith("\u2026") else normalized
+        assert _is_cluster_prefix(kept, title)
         assert display_width_units(normalized) <= TITLE_MAX_UNITS
-        assert normalized.endswith("\u2026")
 
-        body = normalized[:-1]
-        assert not body.endswith("\u200d")
-        # every ZWJ sequence that survived is complete (no dangling joiner)
-        assert body.count("\u200d") % 3 == 0
-        assert "\u200d\U0001F389" not in body
+    @pytest.mark.parametrize(
+        "title",
+        [
+            "家庭" + FAMILY_EMOJI * 30,
+            "中" * 79 + FLAG_CN * 3,
+            "제목" + JAMO * 60,
+            PARTY_EMOJI * 60 + "正文随后",
+            "Text " + FAMILY_EMOJI * 40,
+        ],
+    )
+    def test_kept_text_is_a_cluster_prefix(self, title):
+        normalized, _ = normalize_media_title(title, "")
+        kept = normalized[:-1] if normalized.endswith("\u2026") else normalized
+        assert _is_cluster_prefix(kept, title)
 
 
-class TestNormalizeMediaTitlePreservation:
-    def test_original_written_when_description_empty(self):
-        title = "Line one\nline two #tag"
+class TestI4Fixpoint:
+    @pytest.mark.parametrize("title", GENERATED_TITLES)
+    @pytest.mark.parametrize("description", GENERATED_DESCRIPTIONS)
+    def test_title_and_description_are_fixpoints(self, title, description):
+        once = normalize_media_title(title, description)
+        assert normalize_media_title(once[0], once[1]) == once
+
+    @pytest.mark.parametrize("author", GENERATED_TITLES)
+    def test_author_is_fixpoint(self, author):
+        once = normalize_media_author(author)
+        assert normalize_media_author(once) == once
+
+    def test_random_inputs_are_fixpoints(self):
+        alphabet = [
+            "中", "文", "A", "b", " ", "#", "@", "话题", "http://x.y/z", FLAG_CN,
+            "\u200d", PARTY_EMOJI, "\u2026", "\n", "\u2028", "1", ".", "#12.", "me@home", "C#",
+            FAMILY_EMOJI, JAMO, "\t", "   ",
+        ]
+        rng = random.Random(20261212)
+        for _ in range(300):
+            title = "".join(rng.choice(alphabet) for _ in range(rng.randint(0, 40)))
+            description = rng.choice(GENERATED_DESCRIPTIONS)
+            once = normalize_media_title(title, description)
+            assert normalize_media_title(once[0], once[1]) == once
+            assert display_width_units(once[0]) <= TITLE_MAX_UNITS
+
+    def test_production_combination_is_stable(self):
+        """merge_metadata → finalize 的输出再喂一次，结果不变（I4 后半）。"""
+        url = "https://weixin.qq.com/sph/AOzokRxWHz"
+        data = _load_wechat_fixture()["data"]
+        first = _merge_and_finalize(data, url)
+        second = finalize_presentation_metadata(
+            downloader=None,
+            url=url,
+            metadata_override=None,
+            title=first[0],
+            author=first[1],
+            description=first[2],
+        )
+        assert second == first
+
+
+class TestI5OriginalPreserved:
+    def test_original_written_verbatim_when_description_empty(self):
+        title = "  Line one\nline two #tag  "
         normalized, description = normalize_media_title(title, "")
-        assert normalized == "Line one"
+        assert normalized == "  Line one"
         assert description == title
 
-    def test_original_prepended_when_description_present(self):
+    def test_original_prepended_before_existing_description(self):
         title = "Line one\nline two"
-        normalized, description = normalize_media_title(title, "existing body")
+        normalized, description = normalize_media_title(title, "existing body ")
         assert normalized == "Line one"
-        assert description == "Line one\nline two\n\nexisting body"
+        assert description == "Line one\nline two\n\nexisting body "
 
-    def test_no_duplicate_when_description_already_contains_original(self):
+    def test_no_duplicate_when_description_contains_original_verbatim(self):
         title = "Line one\nline two"
-        original_description = "Line one\nline two is the full caption."
-        normalized, description = normalize_media_title(title, original_description)
+        description_in = "Line one\nline two is the full caption."
+        normalized, description = normalize_media_title(title, description_in)
         assert normalized == "Line one"
-        assert description == original_description
-        assert description.count("Line one") == 1
+        assert description == description_in
 
-    def test_no_duplicate_when_description_matches_after_whitespace_squash(self):
+    def test_whitespace_only_description_is_kept_verbatim(self):
         title = "Line one\nline two"
-        squashed_description = "Line   one line   two"
-        normalized, description = normalize_media_title(title, squashed_description)
+        normalized, description = normalize_media_title(title, "   ")
         assert normalized == "Line one"
-        assert description == squashed_description
+        assert description == "Line one\nline two\n\n   "
 
-    def test_untouched_title_leaves_description_alone(self):
-        normalized, description = normalize_media_title("Short Title", "keep me")
-        assert normalized == "Short Title"
-        assert description == "keep me"
+    @pytest.mark.parametrize("description", GENERATED_DESCRIPTIONS)
+    @pytest.mark.parametrize("title", GENERATED_TITLES)
+    def test_input_description_is_substring_of_output(self, title, description):
+        _, output_description = normalize_media_title(title, description)
+        assert description in output_description
 
-    def test_trailing_whitespace_stripped_from_preserved_original(self):
-        normalized, description = normalize_media_title("A headline\nbody\n\n", "")
-        assert normalized == "A headline"
-        assert description == "A headline\nbody"
+
+class TestI6CompliantInputUnchanged:
+    @pytest.mark.parametrize(
+        "title",
+        [
+            "Short Title",
+            "已经合规的单行标题",
+            "A headline with  double spaces",
+            "  padded title  ",
+            PARTY_EMOJI + " 标题",
+            "标题 " + FAMILY_EMOJI,
+            "x" * 159,
+            "中" * 80,
+        ],
+    )
+    def test_compliant_title_untouched(self, title):
+        normalized, description = normalize_media_title(title, "  keep me  ")
+        assert normalized == title
+        assert description == "  keep me  "
+
+    def test_compliant_author_untouched(self):
+        assert normalize_media_author("Some Author") == "Some Author"
+        assert normalize_media_author("作者名") == "作者名"
 
 
 class TestNormalizeMediaAuthor:
     def test_short_author_untouched(self):
         assert normalize_media_author("Some Author") == "Some Author"
-
-    def test_multiline_author_flattened(self):
-        assert normalize_media_author("line one\nline two") == "line one line two"
 
     def test_control_chars_removed(self):
         assert normalize_media_author("A\x07B") == "AB"
@@ -229,55 +352,51 @@ class TestNormalizeMediaAuthor:
     def test_tab_becomes_single_space(self):
         assert normalize_media_author("A\tB") == "A B"
 
-    def test_long_author_truncated(self):
-        author = normalize_media_author(
-            "\u4f5c\u8005" + "\u5f88\u957f\u7684\u540d\u5b57" * 20
-        )
-        assert display_width_units(author) <= AUTHOR_MAX_UNITS
-        assert author.endswith("\u2026")
-
     def test_blank_author_stays_blank(self):
         assert normalize_media_author("   \n ") == ""
         assert normalize_media_author("") == ""
 
 
-class TestProperties:
-    @pytest.mark.parametrize(
-        "title",
-        [
-            "plain",
-            "multi\nline\ntext",
-            "trailing #tag @mention https://example.com/x",
-            "\u4e2d\u6587\u6807\u9898" * 40,
-            "English words " * 40,
-            FAMILY_EMOJI * 10 + "\u6d4b\u8bd5" + FAMILY_EMOJI * 10,
-            "\x00\x01weird\x02input\x03",
-            PARTY_EMOJI * 3,
-            "",
-        ],
-    )
-    def test_title_invariants(self, title):
-        normalized, description = normalize_media_title(title, "")
-        assert "\n" not in normalized
-        assert "\r" not in normalized
-        assert display_width_units(normalized) <= TITLE_MAX_UNITS
-        if normalized != title:
-            squashed_original = " ".join(title.split())
-            squashed_description = " ".join(description.split())
-            assert squashed_original in squashed_description
-            assert description.count(title.strip()) <= 1
-        assert normalize_media_title(normalized, description) == (normalized, description)
+class TestI7ProductionEntry:
+    """MRA fixture → downloader → merge_metadata → finalize_presentation_metadata.
 
-    @pytest.mark.parametrize(
-        "author",
-        ["a", "Some Author", "line1\nline2", "x" * 300, "\u4f5c\u8005" * 100, ""],
-    )
-    def test_author_invariants(self, author):
-        normalized = normalize_media_author(author)
-        assert "\n" not in normalized
-        assert "\r" not in normalized
-        assert display_width_units(normalized) <= AUTHOR_MAX_UNITS
-        assert normalize_media_author(normalized) == normalized
+    断言打在 finalize_presentation_metadata 的返回值上（不是 save_cache 参数）：
+    finalize 是该写入边界上最后一个纯函数出口，缓存写入链路上的每个调用方都直接
+    使用它的返回值。
+    """
+
+    def test_resolver_caption_normalized_end_to_end(self):
+        data = _load_wechat_fixture()["data"]
+        title, author, description = _merge_and_finalize(
+            data, "https://weixin.qq.com/sph/AOzokRxWHz"
+        )
+        assert title == WECHAT_FIRST_LINE
+        assert author == "人间万象播客"
+        assert description == data["title"]
+        for tag in WECHAT_TAGS:
+            assert tag in description
+
+    def test_description_override_keeps_original_caption(self):
+        data = _load_wechat_fixture()["data"]
+        url = "https://weixin.qq.com/sph/AOzokRxWHz"
+        merged = _merged_metadata(data, url)
+        title, _author, description = finalize_presentation_metadata(
+            downloader=None,
+            url=url,
+            metadata_override={"description": "Operator picked this summary"},
+            title=merged["title"],
+            author=merged["author"],
+            description=merged["description"],
+        )
+        assert title == WECHAT_FIRST_LINE
+        assert "Operator picked this summary" in description
+        assert data["title"] in description
+
+    def test_downloader_stays_raw(self):
+        data = _load_wechat_fixture()["data"]
+        downloader = _build_downloader(data)
+        metadata = downloader.get_metadata("https://weixin.qq.com/sph/AOzokRxWHz")
+        assert metadata.title == data["title"]
 
 
 class TestWechatChannelsCaption:
@@ -291,47 +410,6 @@ class TestWechatChannelsCaption:
             assert tag in description
         assert len(WECHAT_TAGS) == 8
         assert normalize_media_title(normalized, description) == (normalized, description)
-
-
-class TestCrossBoundary:
-    """MRA fixture -> downloader.parse -> merge_metadata -> finalize."""
-
-    def test_resolver_caption_is_normalized_end_to_end(self):
-        body = _load_wechat_fixture()
-        data = body["data"]
-
-        downloader = MediaResolverDownloader()
-        downloader._resolver_netloc = "resolver.local:8000"
-        downloader._resolver_api_key = "secret-key"
-        downloader.client = _FakeResolverClient(data)
-
-        url = "https://weixin.qq.com/sph/AOzokRxWHz"
-        metadata = downloader.get_metadata(url)
-        assert metadata.title == data["title"]  # downloader stays raw on purpose
-
-        parsed_metadata = {
-            "video_id": metadata.video_id,
-            "video_title": metadata.title,
-            "title": metadata.title,
-            "author": metadata.author,
-            "description": metadata.description,
-            "platform": metadata.platform,
-        }
-        merged = merge_metadata(parsed_metadata, None, url)
-        assert "\n" not in merged["title"]
-        assert merged["title"] == WECHAT_FIRST_LINE
-
-        title, author, description = finalize_presentation_metadata(
-            downloader=None,
-            url=url,
-            metadata_override=None,
-            title=merged["title"],
-            author=merged["author"],
-            description=merged["description"],
-        )
-        assert title == WECHAT_FIRST_LINE
-        assert author == "\u4eba\u95f4\u4e07\u8c61\u64ad\u5ba2"
-        assert description == data["title"]
 
 
 class TestFailureVisibility:
@@ -361,94 +439,39 @@ class TestFailureVisibility:
         assert any("METADATA-AUTHOR-NORMALIZED" in record for record in records)
 
 
-class TestIdempotencyUnderTruncation:
-    """The persist path normalizes twice (merge_metadata -> finalize), so
-    normalize() must be a fixpoint for every input, including inputs whose
-    truncation point lands inside or right next to an inline token."""
-
-    CASES = [
-        # truncation point lands inside a trailing hashtag run
-        "\u8fd9\u662f\u4e00\u6bb5\u5f88\u957f\u7684\u5355\u884c\u6587\u6848\u7528\u4e8e\u6d4b\u8bd5\u622a\u65ad\u8fb9\u754c" * 3
-        + " #\u8bdd\u9898\u6807\u7b7e\u4e00 #\u8bdd\u9898\u6807\u7b7e\u4e8c \u6b63\u6587\u7ee7\u7eed"
-        + "\u7ee7\u7eed" * 20,
-        # truncation point lands inside a URL
-        "A" * 150 + " https://example.com/very/long/path " + "B" * 50,
-        # truncation point lands inside a mention
-        "A" * 150 + " @somebody-long-handle " + "B" * 50,
-        # truncation point right after a hashtag
-        "\u4e2d\u6587\u957f\u6807\u9898" * 30 + " #\u8bdd\u9898",
-        # token right at the boundary, followed by more text
-        "x" * 158 + "#tag more text after the boundary",
-        # long token that alone blows the budget
-        "Short " + "@" + "n" * 300,
-        # CJK text with an inline URL
-        "\u6d4b\u8bd5\u6807\u9898" * 40 + " https://example.com/" + "z" * 100,
-    ]
-
-    @pytest.mark.parametrize("title", CASES)
-    def test_title_is_a_fixpoint(self, title):
-        once = normalize_media_title(title, "")
-        assert normalize_media_title(once[0], once[1]) == once
-
-    @pytest.mark.parametrize("title", CASES)
-    def test_output_stays_within_budget(self, title):
-        normalized, _ = normalize_media_title(title, "")
-        assert display_width_units(normalized) <= TITLE_MAX_UNITS
-        assert "\n" not in normalized
-
-    def test_fixpoint_holds_with_existing_description(self):
-        title = "A" * 150 + " https://example.com/very/long/path " + "B" * 50
-        once = normalize_media_title(title, "existing body")
-        assert normalize_media_title(once[0], once[1]) == once
+# ---------------------------------------------------------------------------
+# helpers
+# ---------------------------------------------------------------------------
 
 
-class TestTrailingTokenBoundaries:
-    """Only tokens with a whitespace/start-of-line left boundary are peeled."""
+def _build_downloader(data: dict) -> MediaResolverDownloader:
+    downloader = MediaResolverDownloader()
+    downloader._resolver_netloc = "resolver.local:8000"
+    downloader._resolver_api_key = "secret-key"
+    downloader.client = _FakeResolverClient(data)
+    return downloader
 
-    @pytest.mark.parametrize(
-        "title, expected",
-        [
-            # pure-number hashtag is a numbering, not a topic
-            ("Podcast Episode #12", "Podcast Episode #12"),
-            ("Episode #3", "Episode #3"),
-            # mention glued to a word is not a mention
-            ("Contact me@home", "Contact me@home"),
-            # trailing hashtag with whitespace boundary is still peeled
-            ("\u6807\u9898 #\u8bdd\u9898", "\u6807\u9898"),
-            ("Daily update #one #two", "Daily update"),
-            # '#' with no body is not a hashtag
-            ("Learn C#", "Learn C#"),
-            # mention with whitespace boundary is peeled
-            ("Thanks @someone", "Thanks"),
-            # URL with whitespace boundary is peeled
-            ("Watch https://example.com/x", "Watch"),
-            # in-sentence tokens survive
-            ("contact @someone via #tag now", "contact @someone via #tag now"),
-        ],
+
+def _merged_metadata(data: dict, url: str) -> dict:
+    metadata = _build_downloader(data).get_metadata(url)
+    parsed_metadata = {
+        "video_id": metadata.video_id,
+        "video_title": metadata.title,
+        "title": metadata.title,
+        "author": metadata.author,
+        "description": metadata.description,
+        "platform": metadata.platform,
+    }
+    return merge_metadata(parsed_metadata, None, url)
+
+
+def _merge_and_finalize(data: dict, url: str) -> tuple[str, str, str]:
+    merged = _merged_metadata(data, url)
+    return finalize_presentation_metadata(
+        downloader=None,
+        url=url,
+        metadata_override=None,
+        title=merged["title"],
+        author=merged["author"],
+        description=merged["description"],
     )
-    def test_token_boundary(self, title, expected):
-        normalized, _ = normalize_media_title(title, "")
-        assert normalized == expected
-        assert normalize_media_title(normalized, "") == (normalized, "")
-
-
-class TestGraphemeEdgeCases:
-    def test_oversized_single_grapheme_is_dropped(self):
-        # one grapheme cluster wider than the whole budget must not be emitted
-        title = "A" + "\u200dB" * 200
-        normalized, _ = normalize_media_title(title, "")
-        assert display_width_units(normalized) <= TITLE_MAX_UNITS
-
-    def test_text_plus_huge_zwj_chain_stays_within_budget(self):
-        title = "Text " + FAMILY_EMOJI * 40
-        normalized, _ = normalize_media_title(title, "")
-        assert display_width_units(normalized) <= TITLE_MAX_UNITS
-
-    def test_regional_indicator_pair_is_not_split(self):
-        # 79 CJK units leave 0.5 units: a flag pair (1.0) cannot fit at all,
-        # and half a flag pair must never be emitted
-        title = "\u4e2d" * 79 + "\U0001F1E8\U0001F1F3" * 3
-        normalized, _ = normalize_media_title(title, "")
-        assert display_width_units(normalized) <= TITLE_MAX_UNITS
-        regional_indicators = [ch for ch in normalized if 0x1F1E6 <= ord(ch) <= 0x1F1FF]
-        assert len(regional_indicators) % 2 == 0

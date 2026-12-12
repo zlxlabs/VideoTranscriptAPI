@@ -1,21 +1,38 @@
 """标题/作者在写入边界的归一化（issue #484）。
 
 背景：视频号 / Twitter / TikTok 的解析结果会把**整段多行文案**当标题原样入库，
-查看页大标题、通知标题、历史列表因此被撑满。本模块只做文本变换：
+查看页大标题、通知标题、历史列表因此被撑满。本模块只守**格式底线**：单行、
+限宽、不切开字形簇、幂等、原文无损。话题 / 提及 / URL 的语义清洗归上游
+MediaResolverAPI#104，本模块**有意不做**（标题里保留行尾话题是接受的行为）。
 
-* :func:`normalize_media_title` —— 把标题归一化成单行短标题，被归一化改掉的
-  原文无损写进 ``description``；
-* :func:`normalize_media_author` —— 把作者归一化成单行、限宽；
-* :func:`display_width_units` —— 显示宽度度量（东亚全角算 1，其余算 0.5，
-  组合字符与零宽连接符算 0）。
+不变式（测试按编号组织，类名对应编号）：
+
+* **I1 单行** —— 输出标题/作者不含任何 Unicode 换行/段分隔
+  （``\\n \\r \\v \\f \\x85 \\u2028 \\u2029``）与控制字符。
+* **I2 限宽** —— 标题 ``display_width_units ≤ 80``、作者 ``≤ 40``，对任意输入
+  （含超长 ZWJ 链、国旗、分解韩文音节）都成立。
+* **I3 簇完整** —— 截断只在 ``regex`` ``\\X`` 字形簇边界下刀，不切开任何簇。
+* **I4 不动点** —— ``normalize(normalize(x)) == normalize(x)``（标题与
+  description 两个返回值）；生产组合 ``merge_metadata → finalize_presentation_metadata``
+  再执行一次结果不变。
+* **I5 原文保留** —— 标题被改动时，完整原标题（不 strip）是输出 description 的
+  逐字子串；输入 description（含首尾空白、纯空白）也是输出 description 的逐字子串。
+* **I6 合规输入不变** —— 已满足 I1/I2 的 ``(title, description)`` 逐字不变
+  （含 description 首尾空白）。
+* **I7 生产入口** —— 从 MRA fixture 走 ``merge_metadata → finalize_presentation_metadata``，
+  在"仅提供 description override"的变体下，最终 description 同时含所选 description
+  与原多行标题。
+* **I8 编辑接口** —— ``EditMetadataRequest`` 对 Cc / Zl / Zp 字符返回 422
+  （见 ``api/routes/metadata.py``，本模块不参与）。
 
 调用点只有元数据写入边界（``api/services/media_metadata.py`` 的
 ``merge_metadata`` / ``finalize_presentation_metadata``），渲染层不再做二次
 兜底。模块是纯函数集合：不读配置、不做 IO，离线存量修复脚本可以直接复用。
 """
 
-import re
 import unicodedata
+
+import regex
 
 from .logging import setup_logger
 
@@ -29,16 +46,9 @@ AUTHOR_MAX_UNITS: float = 40.0
 _ELLIPSIS = "\u2026"
 _ZWJ = "\u200d"
 
-# 行尾可剥的 token：URL / #话题[#] / @某人。左边界必须是行首或空白（
-# `Podcast Episode #12`、`Contact me@home`、`Learn C#` 一律不剥），
-# 纯数字的 `#12` 是编号不是话题，同样不剥。
-_TOKEN_LEFT_BOUNDARY = r"(?:^|\s)"
-_TRAILING_URL = re.compile(_TOKEN_LEFT_BOUNDARY + r"(?:https?://|www\.)\S+$")
-_TRAILING_HASHTAG = re.compile(
-    _TOKEN_LEFT_BOUNDARY + r"#(?=[^\s#]*[^\d\s#])[^\s#]+#?$"
-)
-_TRAILING_MENTION = re.compile(_TOKEN_LEFT_BOUNDARY + r"@[^\s#@]+$")
-_TRAILING_TOKEN_PATTERNS = (_TRAILING_URL, _TRAILING_HASHTAG, _TRAILING_MENTION)
+# 完整 Unicode 字形簇（Grapheme Cluster Boundary，UAX #29）：I3 的切分只认它，
+# 手写的近似实现（ZWJ/组合记号/国旗/韩文音节子集）会持续漏规则。
+_CLUSTER = regex.compile(r"\X")
 
 # 句末标点：命中时优先在这里断开，且不补省略号。
 _SENTENCE_END = frozenset("。！？!?；;.…")
@@ -46,7 +56,8 @@ _SENTENCE_END = frozenset("。！？!?；;.…")
 # 断句/词边界回退的最小保留宽度：比这更短的断点丢内容太多，不如直接补省略号。
 _MIN_KEEP_UNITS: float = TITLE_MAX_UNITS / 2
 
-# 分隔符统一：换行族 -> "\n"，制表符 -> 空格（直接删掉会把两个词粘成一个）。
+# 分隔符统一：换行族 -> "\n"（切行用），制表符 -> 空格（直接删掉会把两个词粘成
+# 一个）。其余控制字符由 ``_strip_control_chars`` 删除。
 _SEPARATOR_UNIFICATION = {
     ord("\r"): "\n",
     ord("\v"): "\n",
@@ -86,14 +97,10 @@ def display_width_units(text: str) -> float:
 def normalize_media_title(title: str, description: str) -> tuple[str, str]:
     """Return (normalized_title, description_with_original_preserved).
 
-    规则见 design.md「方案要点」2：统一换行 → 去控制字符 → 切行 → 剥行尾
-    ``#话题`` / ``@某人`` / URL → 取第一条含字母数字或 CJK 的行 → 压空白 →
-    超宽才截断（优先句末标点、否则补 ``…``）。
-
-    标题一旦被改动，原始标题（保留换行）会被写进 description：description 为空
-    时直接落原文，已有内容且不包含原文时以 ``原文 + "\\n\\n" + 原 description``
-    合并；已包含原文时不重复写入。整段只剩话题/表情/URL 时标题返回空字符串，
-    交给上层的 ``extract_filename_from_url`` / ``"Untitled"`` 兜底。
+    取第一条"截断后仍含字母或数字"的行（纯表情/标点行跳过，全不合格返回空串
+    交上层兜底），超宽才截断（优先句末标点、否则补 ``…``）。标题被改动时，完整
+    原标题（不 strip）写进 description（I5），description 已逐字包含原标题时
+    不重复写入。
     """
     if not isinstance(title, str):
         return "", _as_text(description)
@@ -116,7 +123,7 @@ def normalize_media_author(author: str) -> str:
     if not isinstance(author, str):
         return ""
 
-    flat = _squash(_strip_control_chars(_unify_separators(author)))
+    flat = " ".join(_strip_control_chars(_unify_separators(author)).split())
     if not flat:
         return ""
     truncated = _truncate(flat, AUTHOR_MAX_UNITS)
@@ -146,99 +153,34 @@ def _strip_control_chars(text: str) -> str:
     )
 
 
-def _squash(text: str) -> str:
-    """连续空白压成一个半角空格并去掉两端空白。"""
-    return " ".join(text.split())
-
-
-def _has_meaningful_char(text: str) -> bool:
+def _has_alnum(text: str) -> bool:
     """含字母、数字或 CJK（``str.isalnum`` 对 CJK 为真）才算有内容。"""
     return any(char.isalnum() for char in text)
-
-
-def _strip_trailing_tokens(line: str) -> str:
-    """反复剥掉行尾的 URL / ``#话题`` / ``@某人``，句中的保留。"""
-    candidate = line.rstrip()
-    while candidate:
-        for pattern in _TRAILING_TOKEN_PATTERNS:
-            match = pattern.search(candidate)
-            if match is not None:
-                candidate = candidate[: match.start()].rstrip()
-                break
-        else:
-            break
-    return candidate
 
 
 def _normalize_title_text(title: str) -> str:
     unified = _strip_control_chars(_unify_separators(title))
     for line in unified.split("\n"):
-        candidate = _squash(_strip_trailing_tokens(line))
-        if not _has_meaningful_char(candidate):
-            continue
-        return _truncate(candidate, TITLE_MAX_UNITS)
+        truncated = _truncate(line, TITLE_MAX_UNITS)
+        if _has_alnum(truncated):
+            return truncated
     return ""
 
 
 def _preserve_original(original: str, normalized: str, description: str) -> str:
+    """I5：标题被改动时，完整原标题（不 strip）逐字保留在 description 里。"""
     text = _as_text(description)
     if normalized == original:
         return text
-
-    preserved = original.strip()
-    if not preserved:
+    if text == "":
+        return original
+    if original in text:
         return text
-    if not text.strip():
-        return preserved
-    if _contains_text(text, preserved):
-        return text
-    return preserved + "\n\n" + text.strip()
-
-
-def _contains_text(container: str, needle: str) -> bool:
-    squashed_needle = _squash(needle)
-    return bool(squashed_needle) and squashed_needle in _squash(container)
-
-
-def _is_extender(char: str) -> bool:
-    """字形簇内的「附加」字符：ZWJ、变体选择符、肤色修饰符、组合记号。"""
-    if char == _ZWJ:
-        return True
-    code = ord(char)
-    if 0xFE00 <= code <= 0xFE0F or 0xE0100 <= code <= 0xE01EF:
-        return True
-    if 0x1F3FB <= code <= 0x1F3FF:
-        return True
-    return unicodedata.combining(char) != 0 or unicodedata.category(char) in ("Mn", "Me")
-
-
-def _is_regional_indicator(char: str) -> bool:
-    return 0x1F1E6 <= ord(char) <= 0x1F1FF
+    return original + "\n\n" + text
 
 
 def _grapheme_clusters(text: str) -> list[str]:
-    """粗粒度字形簇切分：不在 ZWJ 序列、组合记号、肤色修饰符、国旗对中间下刀。
-
-    标准库没有 ``\\X``（``regex`` 未在依赖里），这里按 emoji/组合字符的实际形状
-    实现，足以保证「不切开 emoji」这一条。
-    """
-    clusters: list[str] = []
-    for char in text:
-        if clusters and (
-            _is_extender(char) or clusters[-1].endswith(_ZWJ)
-        ):
-            clusters[-1] += char
-        elif (
-            clusters
-            and _is_regional_indicator(char)
-            and len(clusters[-1]) == 1
-            and _is_regional_indicator(clusters[-1])
-        ):
-            # 两个连续的 regional indicator 组成一面国旗，不拆开。
-            clusters[-1] += char
-        else:
-            clusters.append(char)
-    return clusters
+    return _CLUSTER.findall(text)
 
 
 def _rewind_to_word_boundary(clusters: list[str], cut: int) -> int:
@@ -255,23 +197,8 @@ def _rewind_to_word_boundary(clusters: list[str], cut: int) -> int:
     return cut
 
 
-def _stabilize_trailing(text: str) -> str:
-    """剥到行尾不再有可剥 token 为止。
-
-    截断可能把切点落在 ``#话题`` / ``@某人`` / URL 内部，得到的半截 token 仍然
-    匹配行尾 token 模式；归一化在生产链路上会连续执行两次（``merge_metadata``
-    → ``finalize_presentation_metadata``），所以这里必须剥到不动点，否则第二次
-    会再剥一次、结果与第一次不同。
-    """
-    current = text.rstrip()
-    while True:
-        stripped = _strip_trailing_tokens(current)
-        if stripped == current:
-            return current
-        current = stripped
-
-
 def _truncate(text: str, max_units: float) -> str:
+    """I2/I3：只在字形簇边界下刀，输出宽度对任意输入都 ≤ ``max_units``。"""
     if display_width_units(text) <= max_units:
         return text
 
@@ -297,14 +224,10 @@ def _truncate(text: str, max_units: float) -> str:
         return ""
 
     if sentence_cut and sentence_total >= _MIN_KEEP_UNITS:
-        kept = _stabilize_trailing("".join(clusters[:sentence_cut]))
-        if kept and kept != text:
-            return kept
+        return "".join(clusters[:sentence_cut]).rstrip()
 
     cut = _rewind_to_word_boundary(clusters, cut)
-    head = _stabilize_trailing("".join(clusters[:cut]))
+    head = "".join(clusters[:cut]).rstrip()
     if not head:
         return ""
-    # 补省略号后再稳定一次：尾部若因加省略号而凑成了新的 token 形状（如
-    # ``C#`` + ``…``），仍然要剥到不动点，否则第二次归一化结果会变。
-    return _stabilize_trailing(head + _ELLIPSIS)
+    return head + _ELLIPSIS
