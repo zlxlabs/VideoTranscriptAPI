@@ -20,6 +20,9 @@ from ..utils.ytdlp import YtdlpConfigBuilder
 
 # 创建日志记录器
 logger = setup_logger("youtube_downloader")
+
+# YouTube 视频 ID 只接受 11 位字母、数字、下划线、连字符，全匹配。
+_YOUTUBE_VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
 # 创建调试目录
 DEBUG_DIR = create_debug_dir()
 
@@ -195,7 +198,12 @@ class YoutubeDownloader(BaseDownloader):
         返回:
             bool: 是否可以处理
         """
-        return "youtube.com" in url or "youtu.be" in url
+        from urllib.parse import urlparse
+
+        from ..utils.url_parser import _host_matches_suffix
+
+        host = (urlparse(url).hostname or "").lower()
+        return _host_matches_suffix(host, "youtube.com") or _host_matches_suffix(host, "youtu.be")
     
     def _extract_video_id(self, url):
         """
@@ -210,30 +218,28 @@ class YoutubeDownloader(BaseDownloader):
         # 纯函数、无 I/O：短链展开只发生在 URLParser 受理边界（issue #463），
         # youtu.be 的 ID 就在路径里，直接字符串提取。
         # 从URL中提取视频ID
-        if "youtube.com/watch" in url:
-            # 形如 https://www.youtube.com/watch?v=VIDEO_ID
-            match = re.search(r'v=([^&]+)', url)
-            if match:
-                return match.group(1)
-        elif "youtube.com/shorts/" in url:
-            # 形如 https://www.youtube.com/shorts/VIDEO_ID
-            match = re.search(r'/shorts/([^?&/]+)', url)
-            if match:
-                video_id = match.group(1)
-                logger.info(f"从YouTube Shorts URL中提取到视频ID: {video_id}")
-                return video_id
-        elif "youtube.com/live/" in url:
-            # 形如 https://www.youtube.com/live/VIDEO_ID
-            match = re.search(r'/live/([^?&/]+)', url)
-            if match:
-                video_id = match.group(1)
-                logger.info(f"从YouTube Live URL中提取到视频ID: {video_id}")
-                return video_id
-        elif "youtu.be/" in url:
-            # 形如 https://youtu.be/VIDEO_ID
-            match = re.search(r'youtu\.be/([^?&]+)', url)
-            if match:
-                return match.group(1)
+        from urllib.parse import parse_qs, urlparse
+
+        from ..utils.url_parser import _host_matches_suffix
+
+        parsed = urlparse(url)
+        host = (parsed.hostname or "").lower()
+        candidate = None
+        if _host_matches_suffix(host, "youtube.com"):
+            path = parsed.path or ""
+            if path.startswith("/watch"):
+                values = parse_qs(parsed.query).get("v") or []
+                candidate = values[0] if values else None
+            else:
+                for prefix in ("/shorts/", "/live/", "/embed/"):
+                    if path.startswith(prefix):
+                        candidate = path[len(prefix):].split("/", 1)[0]
+                        break
+        elif _host_matches_suffix(host, "youtu.be"):
+            candidate = (parsed.path or "").lstrip("/").split("/", 1)[0]
+
+        if candidate and _YOUTUBE_VIDEO_ID_RE.fullmatch(candidate):
+            return candidate
 
         logger.error(f"无法从URL中提取Youtube视频ID: {url}")
         raise ValueError(f"无法从URL中提取Youtube视频ID: {url}")

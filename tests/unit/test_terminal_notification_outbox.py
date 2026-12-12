@@ -42,7 +42,7 @@ def _new_task(cm, url="https://example.com/v1", submitted_by=None):
     return cm.create_task(
         url=url,
         submitted_by=submitted_by,
-        notify_targets={"feishu": "hook"},
+        notify_targets={"feishu": "https://open.feishu.cn/hook"},
     )["task_id"]
 
 
@@ -55,7 +55,7 @@ def _bind_declared_targets(monkeypatch):
     user_manager.get_user_by_id = lambda _uid: {
         "user_id": "outbox-user", "is_legacy": False,
         "wechat_webhook": "https://qyapi.weixin.qq.com/outbox-w",
-        "feishu_webhook": "https://feishu.invalid/outbox-f",
+        "feishu_webhook": "https://open.feishu.cn/outbox-f",
     }
     runtime = type("RT", (), {})()
     runtime.user_manager = user_manager
@@ -222,7 +222,7 @@ class TestPersistedCompletionRendering:
         notifier = MagicMock()
         monkeypatch.setattr(
             channel_module, "load_config",
-            lambda: {"feishu": {"webhook": "https://feishu.invalid/hook"}},
+            lambda: {"feishu": {"webhook": "https://open.feishu.cn/hook"}},
         )
         monkeypatch.setattr(channel_module, "_get_global_feishu_notifier", lambda: notifier)
         feishu = FeishuChannel()
@@ -238,7 +238,7 @@ class TestPersistedCompletionRendering:
             terminal_snapshot={"result": {"内容总结": "brief", "stats": {}}},
             cache_manager=cm,
             router=router,
-            webhooks={"feishu": "https://feishu.invalid/hook"},
+            webhooks={"feishu": "https://open.feishu.cn/hook"},
         ) is True
 
         assert notifier.send_card.call_count == 2
@@ -269,7 +269,7 @@ class TestSuccessWithoutPersistedResultDegrades:
         notifier = MagicMock()
         monkeypatch.setattr(
             channel_module, "load_config",
-            lambda: {"feishu": {"webhook": "https://feishu.invalid/hook"}},
+            lambda: {"feishu": {"webhook": "https://open.feishu.cn/hook"}},
         )
         monkeypatch.setattr(
             channel_module, "_get_global_feishu_notifier", lambda: notifier,
@@ -377,7 +377,7 @@ class TestSuccessWithoutPersistedResultDegrades:
                 terminal_snapshot={"use_speaker_recognition": False},
                 cache_manager=cm,
                 router=router,
-                webhooks={"feishu": "https://feishu.invalid/hook"},
+                webhooks={"feishu": "https://open.feishu.cn/hook"},
             ) is True
         finally:
             loguru_logger.remove(sink_id)
@@ -535,7 +535,7 @@ class TestSuccessNotificationOrder:
             },
             "calibrate_only": calibrate_only,
             "notification_channel": "feishu",
-            "notification_webhooks": {"feishu": "hook"},
+            "notification_webhooks": {"feishu": "https://open.feishu.cn/hook"},
             "perf_tracker": tracker,
         })
         result_dict = {"skip_summary": False, "stats": {}, "models_used": {}}
@@ -571,7 +571,7 @@ class TestSuccessNotificationOrder:
         router.send_long_text.assert_not_called()
         kwargs = router.notify_task_status.call_args.kwargs
         assert kwargs["channel_name"] is None
-        assert kwargs["webhooks"] == {"feishu": "hook"}
+        assert kwargs["webhooks"] == {"feishu": "https://open.feishu.cn/hook"}
         assert kwargs["completion_body"] is not None
         assert kwargs["completion_receipt"].startswith("✅ [#")
         assert "总结和校对：" not in kwargs["completion_body"]

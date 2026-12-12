@@ -47,7 +47,7 @@ def test_api_server_success_returns_subtitle_result():
     downloader._youtube_api_client = Mock()
     downloader._youtube_api_client.fetch_transcript_result = Mock(return_value=expected)
 
-    result = downloader.get_subtitle_result("https://www.youtube.com/watch?v=test")
+    result = downloader.get_subtitle_result("https://www.youtube.com/watch?v=testvideoid")
 
     assert result is expected
     downloader._youtube_api_client.fetch_transcript_result.assert_called_once()
@@ -74,7 +74,7 @@ def test_api_server_empty_text_but_nonempty_segments_is_still_valid_subtitle():
     downloader._youtube_api_client.fetch_transcript_result = Mock(return_value=all_digit_result)
     downloader._get_subtitle_result_with_tikhub_api = Mock()
 
-    result = downloader.get_subtitle_result("https://www.youtube.com/watch?v=test")
+    result = downloader.get_subtitle_result("https://www.youtube.com/watch?v=testvideoid")
 
     assert result is all_digit_result
     assert result.text == ""
@@ -94,7 +94,7 @@ def test_api_server_empty_text_and_no_segments_still_treated_as_no_subtitle():
     downloader._youtube_api_client.fetch_transcript_result = Mock(return_value=empty_result)
     downloader._get_subtitle_result_with_tikhub_api = Mock()
 
-    result = downloader.get_subtitle_result("https://www.youtube.com/watch?v=test")
+    result = downloader.get_subtitle_result("https://www.youtube.com/watch?v=testvideoid")
 
     assert result is None
     assert not downloader._get_subtitle_result_with_tikhub_api.called
@@ -108,7 +108,7 @@ def test_api_server_no_transcript_returns_none_without_tikhub_fallback():
     downloader._youtube_api_client.fetch_transcript_result = Mock(return_value=None)
     downloader._get_subtitle_result_with_tikhub_api = Mock()
 
-    result = downloader.get_subtitle_result("https://www.youtube.com/watch?v=test")
+    result = downloader.get_subtitle_result("https://www.youtube.com/watch?v=testvideoid")
 
     assert result is None
     assert not downloader._get_subtitle_result_with_tikhub_api.called
@@ -124,7 +124,7 @@ def test_api_server_failure_falls_back_to_tikhub_result():
     tikhub_result = SubtitleResult(text="from tikhub", segments=None)
     downloader._get_subtitle_result_with_tikhub_api = Mock(return_value=tikhub_result)
 
-    result = downloader.get_subtitle_result("https://www.youtube.com/watch?v=test")
+    result = downloader.get_subtitle_result("https://www.youtube.com/watch?v=testvideoid")
 
     assert result is tikhub_result
 
@@ -141,7 +141,7 @@ def test_local_success_returns_subtitle_result():
     expected = SubtitleResult(text="local text", segments=[{"start_time": 0.0, "end_time": 1.0, "text": "local text"}])
     downloader._fetch_youtube_transcript_result = Mock(return_value=expected)
 
-    result = downloader.get_subtitle_result("https://www.youtube.com/watch?v=test")
+    result = downloader.get_subtitle_result("https://www.youtube.com/watch?v=testvideoid")
 
     assert result is expected
 
@@ -166,7 +166,7 @@ def test_local_empty_text_but_nonempty_segments_is_still_valid_subtitle():
     downloader._fetch_youtube_transcript_result = Mock(return_value=all_digit_result)
     downloader._get_subtitle_result_with_tikhub_api = Mock()
 
-    result = downloader.get_subtitle_result("https://www.youtube.com/watch?v=test")
+    result = downloader.get_subtitle_result("https://www.youtube.com/watch?v=testvideoid")
 
     assert result is all_digit_result
     assert not downloader._get_subtitle_result_with_tikhub_api.called
@@ -181,7 +181,7 @@ def test_local_ip_blocked_falls_back_to_tikhub_result():
     tikhub_result = SubtitleResult(text="from tikhub after ip block", segments=None)
     downloader._get_subtitle_result_with_tikhub_api = Mock(return_value=tikhub_result)
 
-    result = downloader.get_subtitle_result("https://www.youtube.com/watch?v=test")
+    result = downloader.get_subtitle_result("https://www.youtube.com/watch?v=testvideoid")
 
     assert result is tikhub_result
 
@@ -194,7 +194,7 @@ def test_local_transcripts_disabled_returns_none():
     downloader._fetch_youtube_transcript_result = Mock(return_value="TRANSCRIPTS_DISABLED")
     downloader._get_subtitle_result_with_tikhub_api = Mock()
 
-    result = downloader.get_subtitle_result("https://www.youtube.com/watch?v=test")
+    result = downloader.get_subtitle_result("https://www.youtube.com/watch?v=testvideoid")
 
     assert result is None
     assert not downloader._get_subtitle_result_with_tikhub_api.called
@@ -218,11 +218,11 @@ def test_get_subtitle_end_to_end_unchanged_while_get_subtitle_result_carries_seg
         FakeSnippet("world", 1.0, 1.0),
     ])
 
-    text = downloader.get_subtitle("https://www.youtube.com/watch?v=test")
+    text = downloader.get_subtitle("https://www.youtube.com/watch?v=testvideoid")
     assert text == "Hello world"
     assert isinstance(text, str)
 
-    result = downloader.get_subtitle_result("https://www.youtube.com/watch?v=test")
+    result = downloader.get_subtitle_result("https://www.youtube.com/watch?v=testvideoid")
     assert isinstance(result, SubtitleResult)
     assert result.text == text
     assert result.segments == [
@@ -249,7 +249,7 @@ def test_get_subtitle_api_server_all_numeric_srt_empty_text_with_segments():
     )
     downloader._get_subtitle_result_with_tikhub_api = Mock()
 
-    result = downloader.get_subtitle("https://www.youtube.com/watch?v=test")
+    result = downloader.get_subtitle("https://www.youtube.com/watch?v=testvideoid")
 
     assert result is None
     assert not downloader._get_subtitle_result_with_tikhub_api.called
@@ -263,5 +263,5 @@ def test_get_subtitle_api_server_all_numeric_srt_empty_text_with_segments():
             segments=[{"start_time": 1.0, "end_time": 2.0, "text": "42"}],
         )
     )
-    result_with_segments = downloader.get_subtitle("https://www.youtube.com/watch?v=test")
+    result_with_segments = downloader.get_subtitle("https://www.youtube.com/watch?v=testvideoid")
     assert result_with_segments == ""

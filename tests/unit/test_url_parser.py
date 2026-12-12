@@ -411,7 +411,7 @@ class TestURLParserShortURL:
         with _expansion(
             head_responses=[_redirect("http://127.0.0.1/x")]
         ) as (session, validator):
-            with pytest.raises(ShortURLResolveError, match="SSRF"):
+            with pytest.raises(ShortURLResolveError, match="出站请求策略"):
                 parser.parse("https://b23.tv/MyUUpKI")
 
         # Only the original short link was contacted; 127.0.0.1 never was.

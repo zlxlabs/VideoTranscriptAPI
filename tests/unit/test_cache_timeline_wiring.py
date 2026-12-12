@@ -150,7 +150,7 @@ class TestCacheTimelineRoundTrip:
 
         result = cm.save_cache(
             platform="youtube",
-            url="https://www.youtube.com/watch?v=t1yt",
+            url="https://www.youtube.com/watch?v=t1ytvideoid",
             media_id="t1yt",
             use_speaker_recognition=False,
             transcript_data=subtitle_result.text,
@@ -314,7 +314,7 @@ class TestGetSubtitleDelegation:
         )
         downloader.get_subtitle_result = Mock(return_value=expected)
 
-        text = downloader.get_subtitle("https://www.youtube.com/watch?v=abc12345678")
+        text = downloader.get_subtitle("https://www.youtube.com/watch?v=abc1234567a")
 
         assert text == "delegated text"
         downloader.get_subtitle_result.assert_called_once()
@@ -323,7 +323,7 @@ class TestGetSubtitleDelegation:
         downloader = YoutubeDownloader()
         downloader.get_subtitle_result = Mock(return_value=None)
 
-        text = downloader.get_subtitle("https://www.youtube.com/watch?v=abc12345678")
+        text = downloader.get_subtitle("https://www.youtube.com/watch?v=abc1234567a")
 
         assert text is None
 
@@ -342,11 +342,11 @@ class TestGetSubtitleDelegation:
         )
         downloader._fetch_youtube_transcript_result = Mock(return_value=expected)
 
-        text = downloader.get_subtitle("https://www.youtube.com/watch?v=test")
+        text = downloader.get_subtitle("https://www.youtube.com/watch?v=testvideoid")
         assert text == "Hello world"
         assert isinstance(text, str)
 
-        result = downloader.get_subtitle_result("https://www.youtube.com/watch?v=test")
+        result = downloader.get_subtitle_result("https://www.youtube.com/watch?v=testvideoid")
         assert result.text == text
         assert result.segments is not None
 

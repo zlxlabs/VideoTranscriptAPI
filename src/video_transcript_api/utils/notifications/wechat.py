@@ -225,13 +225,30 @@ class WechatNotifier:
         else:
             sanitized_content = content
 
-        # 使用 wecom-notifier 发送（完全异步模式）
+        # 发送时重新校验官方主机并确认解析地址不是内网；被拒绝不回退直连。
+        from ..outbound_request_policy import (
+            OutboundRequestRejected,
+            assert_official_webhook,
+        )
+
         try:
-            result = self.notifier.send_markdown(
-                webhook_url=self.webhook,
-                content=sanitized_content,
-                async_send=True
-            )
+            assert_official_webhook(self.webhook)
+        except OutboundRequestRejected:
+            logger.warning("outbound-request-rejected webhook send skipped")
+            return False
+
+        # 使用 wecom-notifier 发送（完全异步模式）。发送库内部的 post 被包一层，
+        # 跳到非官方主机的响应不会被跟随。
+        from ..outbound_request_policy import guarded_requests_post
+        import wecom_notifier.platforms.wecom.sender as _wecom_sender
+
+        try:
+            with guarded_requests_post(_wecom_sender.requests):
+                result = self.notifier.send_markdown(
+                    webhook_url=self.webhook,
+                    content=sanitized_content,
+                    async_send=True
+                )
 
             # 完全异步：不等待结果，让消息在后台自动完成
             # wecom-notifier 会自动处理：
