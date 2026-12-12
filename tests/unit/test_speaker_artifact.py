@@ -519,6 +519,7 @@ def test_legacy_month_keyed_speaker_cache_is_not_a_mapping_source(tmp_path):
     assert not hasattr(llm_package, "CacheManager")
 
     cache = CacheManager(str(tmp_path / "cache"))
+    generation = _seed_media(cache)
     month = datetime.datetime.now()
     legacy_dir = cache.cache_dir / "youtube" / month.strftime("%Y") / month.strftime("%Y%m") / "media-1"
     legacy_dir.mkdir(parents=True)
@@ -534,7 +535,6 @@ def test_legacy_month_keyed_speaker_cache_is_not_a_mapping_source(tmp_path):
         encoding="utf-8",
     )
     speakers = ["Speaker1", "Speaker2"]
-    generation = _seed_media(cache)
     lookup = dict(
         expected_files_loc=generation, use_speaker_recognition=True,
         speakers=speakers, input_fingerprint="legacy-fingerprint",
