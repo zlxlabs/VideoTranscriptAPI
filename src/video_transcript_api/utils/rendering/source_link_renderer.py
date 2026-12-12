@@ -14,7 +14,10 @@ def is_http_source_url(source_url: object) -> bool:
     """Return True when source_url is an absolute http or https URL."""
     if not isinstance(source_url, str) or not source_url:
         return False
-    parsed = urlsplit(source_url)
+    try:
+        parsed = urlsplit(source_url)
+    except ValueError:
+        return False
     return parsed.scheme.lower() in _ALLOWED_SOURCE_SCHEMES and bool(parsed.netloc)
 
 

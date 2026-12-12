@@ -41,7 +41,7 @@ def test_http_source_renders_clickable_anchor():
     assert anchor.get_text() == "Open source"
 
 
-@pytest.mark.parametrize("source_url", NON_HTTP_SOURCES)
+@pytest.mark.parametrize("source_url", NON_HTTP_SOURCES + ("http://[::1",))
 def test_non_http_source_renders_plain_text_without_href(source_url):
     html = render_source_link_html(source_url, "Open source")
     assert "<a" not in html.lower()
