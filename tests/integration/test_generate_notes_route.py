@@ -5,6 +5,7 @@ All console output must stay ASCII-only.
 
 import asyncio
 import queue
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
@@ -313,11 +314,22 @@ def test_generate_notes_rechecks_status_after_inflight_task_completes(
         inflight_task_id = original_find(cursor, view_token)
         if not completion_injected:
             assert inflight_task_id == first_response.data["task_id"]
+            files_loc = notes_cache.get_cache(
+                "youtube", "notes-media", exact_variant=True
+            )["files_loc"]
+            notes_cache.save_llm_result(
+                platform="youtube",
+                media_id="notes-media",
+                use_speaker_recognition=False,
+                expected_files_loc=files_loc,
+                llm_type="notes",
+                content="notes completed during admission",
+            )
             notes_cache.save_llm_status(
                 platform="youtube",
                 media_id="notes-media",
                 use_speaker_recognition=False,
-                expected_files_loc=notes_cache.get_cache("youtube", "notes-media", exact_variant=True)["files_loc"],
+                expected_files_loc=files_loc,
                 notes_status=NotesStatus.GENERATED,
             )
             notes_cache.update_task_status(
@@ -413,3 +425,83 @@ def test_generate_notes_coalesces_inflight_task_created_during_admission(
     audit_calls = tasks_route.audit_logger.log_api_call.call_args_list
     assert audit_calls[-1].kwargs["status_code"] == 202
     assert audit_calls[-1].kwargs["task_id"] == racing_task_id
+
+
+@pytest.mark.parametrize("artifact_text", [None, "", "   \n\t"])
+def test_generate_notes_regenerates_when_notes_artifact_missing_or_blank(
+    notes_cache, monkeypatch, artifact_text,
+):
+    """generated status without a non-empty llm_notes.txt must enqueue a retry."""
+    task = _seed_notes_source(notes_cache, notes_status=NotesStatus.GENERATED)
+    generation = notes_cache.get_cache(
+        "youtube", "notes-media", exact_variant=True
+    )["files_loc"]
+    notes_path = Path(notes_cache.cache_dir) / generation / "llm_notes.txt"
+    assert notes_path.is_file()
+    if artifact_text is None:
+        notes_path.unlink()
+    else:
+        notes_path.write_text(artifact_text, encoding="utf-8")
+
+    tasks_route, llm_queue = _configure_notes_route(notes_cache, monkeypatch)
+    with notes_cache._get_cursor() as cursor:
+        cursor.execute(
+            "SELECT COUNT(*) FROM task_status WHERE view_token = ?",
+            (task["view_token"],),
+        )
+        task_count_before = cursor.fetchone()[0]
+
+    response = _call_generate_notes(tasks_route, task["view_token"])
+
+    with notes_cache._get_cursor() as cursor:
+        cursor.execute(
+            "SELECT COUNT(*) FROM task_status WHERE view_token = ?",
+            (task["view_token"],),
+        )
+        task_count_after = cursor.fetchone()[0]
+
+    assert response.code == 202
+    assert response.data.get("status") != "already_exists"
+    assert response.data.get("coalesced") is not True
+    assert response.data["task_id"]
+    assert task_count_after == task_count_before + 1
+    assert llm_queue.qsize() == 1
+
+
+def test_generate_notes_attaches_inflight_task_ahead_of_existing_notes(
+    notes_cache, monkeypatch,
+):
+    """A live notes task wins over an already-written llm_notes.txt."""
+    task = _seed_notes_source(notes_cache)
+    tasks_route, llm_queue = _configure_notes_route(notes_cache, monkeypatch)
+    first_response = _call_generate_notes(tasks_route, task["view_token"])
+    assert first_response.code == 202
+
+    generation = notes_cache.get_cache(
+        "youtube", "notes-media", exact_variant=True
+    )["files_loc"]
+    notes_cache.save_llm_result(
+        platform="youtube",
+        media_id="notes-media",
+        use_speaker_recognition=False,
+        expected_files_loc=generation,
+        llm_type="notes",
+        content="stale notes still on disk",
+    )
+    notes_cache.save_llm_status(
+        platform="youtube",
+        media_id="notes-media",
+        use_speaker_recognition=False,
+        expected_files_loc=generation,
+        notes_status=NotesStatus.GENERATED,
+    )
+
+    second_response = _call_generate_notes(tasks_route, task["view_token"])
+
+    assert second_response.code == 202
+    assert second_response.data == {
+        "task_id": first_response.data["task_id"],
+        "view_token": task["view_token"],
+        "coalesced": True,
+    }
+    assert llm_queue.qsize() == 1

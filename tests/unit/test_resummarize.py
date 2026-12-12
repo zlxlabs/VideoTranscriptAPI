@@ -308,6 +308,52 @@ class TestResummarizeRoute:
         finally:
             cache_manager.close()
 
+    def test_existing_summary_yields_to_inflight_summary_task(
+        self, tmp_path, monkeypatch,
+    ):
+        """A live summary task wins over an already-written llm_summary.txt."""
+        from video_transcript_api.cache.cache_manager import CacheManager
+        from video_transcript_api.utils.llm_status import SummaryStatus
+
+        cache_manager = CacheManager(str(tmp_path / "cache"))
+        try:
+            view_token = self._seed_original_task(cache_manager, with_calibrated=True)
+            client, llm_queue = self._build_client(cache_manager, monkeypatch)
+            first = client.post("/api/resummarize", json={"view_token": view_token})
+            assert first.status_code == 200
+            first_task_id = first.json()["data"]["task_id"]
+            generation = cache_manager.get_cache(
+                "youtube", "abc123", exact_variant=True
+            )["files_loc"]
+            cache_manager.save_llm_result(
+                platform="youtube",
+                media_id="abc123",
+                use_speaker_recognition=False,
+                expected_files_loc=generation,
+                llm_type="summary",
+                content="stale summary still on disk",
+            )
+            cache_manager.save_llm_status(
+                platform="youtube",
+                media_id="abc123",
+                use_speaker_recognition=False,
+                expected_files_loc=generation,
+                summary_status=SummaryStatus.GENERATED,
+            )
+
+            second = client.post("/api/resummarize", json={"view_token": view_token})
+
+            assert second.status_code == 200
+            assert second.json()["code"] == 202
+            assert second.json()["data"] == {
+                "task_id": first_task_id,
+                "view_token": view_token,
+                "coalesced": True,
+            }
+            assert llm_queue.qsize() == 1
+        finally:
+            cache_manager.close()
+
     def test_resummarize_rechecks_status_during_admission_and_releases_slot(
         self, tmp_path, monkeypatch,
     ):
@@ -481,6 +527,12 @@ class TestResummarizeRoute:
             assert mismatch_body["data"].get("coalesced") is not True
             assert llm_queue.qsize() == 1
             llm_queue.get_nowait()
+            cache_manager.update_task_status(
+                mismatch_body["data"]["task_id"],
+                "success",
+                platform="youtube",
+                media_id="abc123",
+            )
 
             config["language"] = "zh-CN"
             matched_resp = client.post("/api/resummarize", json={"view_token": view_token})

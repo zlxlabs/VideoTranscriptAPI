@@ -360,6 +360,12 @@ def test_generate_notes_allows_language_mismatch(tmp_path, monkeypatch, language
         assert response.code == 202
         queued = llm_queue.get_nowait()
         assert queued["processing_options"]["notes"] is True
+        manager.update_task_status(
+            response.data["task_id"],
+            "success",
+            platform="youtube",
+            media_id="notes-media",
+        )
 
         language_config("zh-CN")
         converged = asyncio.run(

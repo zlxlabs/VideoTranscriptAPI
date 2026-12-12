@@ -129,14 +129,14 @@ def read_fresh_llm_status(cache_dir: str | None) -> dict[str, Any] | None:
     return status_payload
 
 
-def read_fresh_summary_text(cache_dir: str | None) -> str:
-    """Read llm_summary.txt from the cache directory; missing file returns empty string."""
+def read_fresh_artifact_text(cache_dir: str | None, filename: str) -> str:
+    """Read a text artifact from the cache directory; missing file returns empty string."""
     if not cache_dir:
-        raise ValueError("Summary cache directory is unavailable")
-    summary_file = Path(cache_dir) / "llm_summary.txt"
-    if not summary_file.exists():
+        raise ValueError("LLM cache directory is unavailable")
+    artifact_file = Path(cache_dir) / filename
+    if not artifact_file.exists():
         return ""
-    return summary_file.read_text(encoding="utf-8")
+    return artifact_file.read_text(encoding="utf-8")
 
 
 def _has_language_mismatch(cache_data: dict[str, Any], layer: str) -> bool:
@@ -149,9 +149,10 @@ def _has_language_mismatch(cache_data: dict[str, Any], layer: str) -> bool:
 
 
 def is_notes_already_generated(cache_data: dict[str, Any]) -> bool:
-    """Return whether detailed notes are already generated for the active language."""
-    llm_status = cache_data.get("llm_status") or {}
-    if llm_status.get("notes_status") != NotesStatus.GENERATED:
+    """Return whether non-empty notes are already generated for the active language."""
+    existing_notes = (cache_data.get("llm_notes") or "").strip()
+    notes_status = (cache_data.get("llm_status") or {}).get("notes_status")
+    if not existing_notes or notes_status != NotesStatus.GENERATED:
         return False
     return not _has_language_mismatch(cache_data, "notes")
 
@@ -184,7 +185,13 @@ def _is_fresh_layer_generated(layer: ConvergenceLayer, cache_file_path: str | No
         "file_path": cache_file_path,
     }
     if layer == "summary":
-        fresh_cache["llm_summary"] = read_fresh_summary_text(cache_file_path)
+        fresh_cache["llm_summary"] = read_fresh_artifact_text(
+            cache_file_path, "llm_summary.txt"
+        )
+    else:
+        fresh_cache["llm_notes"] = read_fresh_artifact_text(
+            cache_file_path, "llm_notes.txt"
+        )
     return _is_layer_already_generated(layer, fresh_cache)
 
 
@@ -270,21 +277,13 @@ def check_fast_path_convergence(
     start_time: datetime.datetime,
     logger: Any,
 ) -> TranscribeResponse | None:
-    """Return an immediate convergence response when the layer is ready or in-flight."""
-    label = _LAYER_LABELS[layer]
-    if _is_layer_already_generated(layer, cache_data):
-        logger.info(f"{label}产物已存在，幂等收敛返回 already_exists: {view_token}")
-        return log_and_build_already_exists_response(
-            audit_logger=audit_logger,
-            api_key=api_key,
-            user_id=user_id,
-            endpoint=endpoint,
-            request=request,
-            start_time=start_time,
-            view_token=view_token,
-            message=_ALREADY_EXISTS_MESSAGES[layer],
-        )
+    """Return an immediate convergence response when the layer is in-flight or ready.
 
+    Attach an in-flight task before reporting a ready artifact. Otherwise a
+    regeneration already running would be hidden behind the previous snapshot
+    and the caller would stop polling.
+    """
+    label = _LAYER_LABELS[layer]
     try:
         with cache_manager._get_cursor() as cursor:
             inflight_task_id = _find_inflight_layer_task(layer, cursor, view_token)
@@ -308,6 +307,19 @@ def check_fast_path_convergence(
             view_token=view_token,
             task_id=inflight_task_id,
             message=_COALESCED_MESSAGES[layer],
+        )
+
+    if _is_layer_already_generated(layer, cache_data):
+        logger.info(f"{label}产物已存在，幂等收敛返回 already_exists: {view_token}")
+        return log_and_build_already_exists_response(
+            audit_logger=audit_logger,
+            api_key=api_key,
+            user_id=user_id,
+            endpoint=endpoint,
+            request=request,
+            start_time=start_time,
+            view_token=view_token,
+            message=_ALREADY_EXISTS_MESSAGES[layer],
         )
     return None
 
