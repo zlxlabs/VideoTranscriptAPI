@@ -3,6 +3,14 @@
  * 负责URL提取、本地存储、API调用等核心功能
  */
 
+function trackA7sEvent(name, props) {
+    try {
+        if (typeof window.a7s === 'function') window.a7s(name, props);
+    } catch (_) {}
+}
+
+const initialShareSearch = typeof window !== 'undefined' ? window.location.search : '';
+
 // 应用配置
 const APP_CONFIG = {
     STORAGE_KEYS: {
@@ -1107,6 +1115,11 @@ async function submitTranscription(event) {
         const response = await APIManager.submitTranscription(selectedURL, useSpeakerRecognition, wechatWebhook);
         
         if (response.code === 202 && response.data && response.data.task_id) {
+            const sharedUrl = window.PWAShare && window.PWAShare.getSharedUrl(initialShareSearch);
+            trackA7sEvent('task_submitted', {
+                source: sharedUrl && sharedUrl === selectedURL ? 'share_target' : 'url',
+                speaker_recognition: Boolean(useSpeakerRecognition)
+            });
             const taskData = {
                 task_id: response.data.task_id,
                 view_token: response.data.view_token,
@@ -1609,6 +1622,11 @@ async function submitUploadForm(event) {
             UIManager.showStatus('loading', window.t('web.js.uploading'), window.t('web.js.uploading_hint'));
             try {
                 receipt = await APIManager.submitUpload(fileSnapshot, intentSnapshot.idempotencyKey, metadataSnapshot);
+                if (receipt.state === 'accepted') {
+                    trackA7sEvent('local_upload_submitted', {
+                        speaker_recognition: Boolean(metadataSnapshot.processing_options.infer_speaker_names)
+                    });
+                }
             } catch (postErr) {
                 const isClientRejection = postErr.status && postErr.status >= 400 && postErr.status < 500;
                 if (isClientRejection) {

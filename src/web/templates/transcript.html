@@ -769,6 +769,48 @@
 {% endblock %}
 
 {% block extra_js %}
+<script>
+function trackA7sEvent(name, props) {
+    try {
+        if (typeof window.a7s === 'function') window.a7s(name, props);
+    } catch (_) {}
+}
+
+document.addEventListener('DOMContentLoaded', function() {
+    var copy = window.copyTextToClipboard;
+    var clickedButton = null;
+    document.addEventListener('click', function(event) {
+        clickedButton = event.target.closest('button');
+    }, true);
+    window.copyTextToClipboard = function(text, onDone) {
+        var button = clickedButton;
+        var target = null;
+        if (button && button.matches('.deep-read-prompt-btn')) target = 'deep_read_prompt';
+        else if (button && button.matches('.copy-content-btn')) {
+            var targets = { 'summary-content-block': 'summary', 'calibrated-content-block': 'calibrated', 'notes-content-block': 'notes' };
+            target = targets[button.dataset.copyTarget];
+        } else if (button && button.matches('.quick-copy-btn[data-path]')) {
+            target = new URL(button.dataset.path, window.location.origin).searchParams.has('raw') ? 'raw_url' : 'html_url';
+        }
+        var share = button && button.matches('.share-summary-btn');
+        copy(text, function() {
+            onDone();
+            if (target) trackA7sEvent('content_copied', { target: target });
+            if (share) trackA7sEvent('summary_shared', { method: 'copy' });
+        });
+    };
+    document.querySelectorAll('.export-links-content a').forEach(function(link) {
+        link.addEventListener('click', function() {
+            var params = new URL(link.href).searchParams;
+            var format = params.has('raw') ? 'raw' : 'page';
+            var kind = params.get(format);
+            if (['calibrated', 'summary', 'notes', 'transcript'].includes(kind)) {
+                trackA7sEvent('export_clicked', { format: format, kind: kind });
+            }
+        });
+    });
+});
+</script>
 <script src="/static/js/floating-toc.js?v={{ asset_v }}"></script>
 {% if view_token %}
 <script src="/static/js/transcript-protected-action.js?v={{ asset_v }}"></script>
@@ -1193,7 +1235,9 @@
                 elements.button.textContent = definition.running;
                 var callbacks = actionName === 'generate_notes'
                     ? createNotesGenerationCallbacks(elements, originalLabel)
-                    : null;
+                    : { onAccepted: function() {
+                        trackA7sEvent('reprocess_triggered', { action: actionName });
+                    } };
                 var actionPromise = callbacks
                     ? controller.runProtectedAction(actionName, transcriptViewToken, callbacks)
                     : controller.runProtectedAction(actionName, transcriptViewToken);
