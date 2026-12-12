@@ -708,6 +708,61 @@ class TestA7sProxyRoutes:
 
         asyncio.run(scenario())
 
+    def test_event_limit_applies_before_body_and_releases_after_413(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("A7S_SITE_KEY", "s_test_site")
+        monkeypatch.setattr(a7s, "A7S_EVENT_MAX_CONCURRENCY", 2)
+        calls = []
+        _patch_upstream_transport(
+            monkeypatch,
+            lambda req: (calls.append(req), httpx.Response(202, stream=httpx.ByteStream(b"")))[1],
+        )
+        config = _minimal_config(tmp_path)
+        app = create_app(config_loader=lambda: config, start_background=False)
+
+        async def scenario():
+            started = asyncio.Event()
+            release = asyncio.Event()
+            starts = []
+            dropped_stream_read = []
+
+            async def slow_body():
+                starts.append(True)
+                if len(starts) == 2:
+                    started.set()
+                yield b"x"
+                await release.wait()
+                yield b"y"
+
+            async def oversized_body():
+                yield b"x" * (64 * 1024 + 1)
+
+            async def dropped_body():
+                dropped_stream_read.append(True)
+                yield b"x"
+
+            async with app.router.lifespan_context(app):
+                with _capture_warning_logs() as logs:
+                    async with httpx.AsyncClient(
+                        transport=httpx.ASGITransport(app=app), base_url="http://test"
+                    ) as client:
+                        assert (await client.post("/api/event", content=b"x" * (64 * 1024 + 1))).status_code == 413
+                        assert (await client.post("/api/event", content=oversized_body())).status_code == 413
+                        tasks = [asyncio.create_task(client.post("/api/event", content=slow_body())) for _ in range(2)]
+                        await asyncio.wait_for(started.wait(), timeout=2)
+                        oversized = await asyncio.wait_for(
+                            client.post("/api/event", content=b"x" * (64 * 1024 + 1)), timeout=2
+                        )
+                        dropped = await asyncio.wait_for(client.post("/api/event", content=dropped_body()), timeout=2)
+                        assert oversized.status_code == dropped.status_code == 204
+                        assert dropped_stream_read == []
+                        assert calls == []
+                        assert any("A7S-EVENT-PROXY-DROPPED" in line for line in logs)
+                        release.set()
+                        assert all(response.status_code == 202 for response in await asyncio.gather(*tasks))
+                        assert len(calls) == 2
+
+        asyncio.run(scenario())
+
 
 class TestA7sCrawlerMiddleware:
     def test_collect_redirect_is_logged_as_failure(self, monkeypatch, warning_logs):

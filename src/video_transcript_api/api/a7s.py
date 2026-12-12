@@ -297,70 +297,70 @@ def register_a7s(app: FastAPI) -> None:
         nonlocal event_inflight
         if not get_a7s_site_key():
             return Response(status_code=404)
-        content_length = request.headers.get("content-length", "")
-        try:
-            declared_length = int(content_length)
-        except ValueError:
-            declared_length = 0
-        if declared_length > A7S_EVENT_MAX_BODY_BYTES:
-            return Response(status_code=413)
-        body = bytearray()
-        async for chunk in request.stream():
-            if len(body) + len(chunk) > A7S_EVENT_MAX_BODY_BYTES:
-                return Response(status_code=413)
-            body.extend(chunk)
-        forward_headers: dict[str, str] = {"Accept-Encoding": "identity"}
-        user_agent = request.headers.get("user-agent")
-        if user_agent:
-            forward_headers["User-Agent"] = user_agent
-        content_type = request.headers.get("content-type")
-        if content_type:
-            forward_headers["Content-Type"] = content_type
-        xff = (
-            request.headers.get("x-forwarded-for")
-            or request.headers.get("cf-connecting-ip")
-            or (request.client.host if request.client and request.client.host else "")
-        )
-        if xff:
-            forward_headers["X-Forwarded-For"] = xff
-
         if event_inflight >= A7S_EVENT_MAX_CONCURRENCY:
             _resolve_logger(request).warning("A7S-EVENT-PROXY-DROPPED")
             return Response(status_code=204)
         event_inflight += 1
-
-        async def forward_event() -> tuple[int, str | None, bytes | None]:
-            async with httpx.AsyncClient(timeout=A7S_PROXY_TIMEOUT_SECONDS) as client:
-                async with client.stream(
-                    "POST", A7S_EVENT_URL, content=bytes(body), headers=forward_headers
-                ) as upstream:
-                    response_body = await _read_bounded_response(
-                        upstream, A7S_EVENT_MAX_RESPONSE_BYTES
-                    )
-                    return upstream.status_code, upstream.headers.get("content-type"), response_body
-
         try:
-            status_code, media_type, response_body = await asyncio.wait_for(
-                forward_event(), timeout=A7S_PROXY_TIMEOUT_SECONDS
+            content_length = request.headers.get("content-length", "")
+            try:
+                declared_length = int(content_length)
+            except ValueError:
+                declared_length = 0
+            if declared_length > A7S_EVENT_MAX_BODY_BYTES:
+                return Response(status_code=413)
+            body = bytearray()
+            async for chunk in request.stream():
+                if len(body) + len(chunk) > A7S_EVENT_MAX_BODY_BYTES:
+                    return Response(status_code=413)
+                body.extend(chunk)
+            forward_headers: dict[str, str] = {"Accept-Encoding": "identity"}
+            user_agent = request.headers.get("user-agent")
+            if user_agent:
+                forward_headers["User-Agent"] = user_agent
+            content_type = request.headers.get("content-type")
+            if content_type:
+                forward_headers["Content-Type"] = content_type
+            xff = (
+                request.headers.get("x-forwarded-for")
+                or request.headers.get("cf-connecting-ip")
+                or (request.client.host if request.client and request.client.host else "")
             )
-        except Exception as exc:
-            _resolve_logger(request).warning(
-                f"A7S-EVENT-PROXY-FAILED: {type(exc).__name__}"
+            if xff:
+                forward_headers["X-Forwarded-For"] = xff
+
+            async def forward_event() -> tuple[int, str | None, bytes | None]:
+                async with httpx.AsyncClient(timeout=A7S_PROXY_TIMEOUT_SECONDS) as client:
+                    async with client.stream(
+                        "POST", A7S_EVENT_URL, content=bytes(body), headers=forward_headers
+                    ) as upstream:
+                        response_body = await _read_bounded_response(
+                            upstream, A7S_EVENT_MAX_RESPONSE_BYTES
+                        )
+                        return upstream.status_code, upstream.headers.get("content-type"), response_body
+
+            try:
+                status_code, media_type, response_body = await asyncio.wait_for(
+                    forward_event(), timeout=A7S_PROXY_TIMEOUT_SECONDS
+                )
+            except Exception as exc:
+                _resolve_logger(request).warning(
+                    f"A7S-EVENT-PROXY-FAILED: {type(exc).__name__}"
+                )
+                return Response(status_code=204)
+
+            if response_body is None:
+                _resolve_logger(request).warning("A7S-EVENT-PROXY-FAILED: response too large")
+                return Response(status_code=204)
+            if status_code == 204:
+                return Response(status_code=204)
+            return Response(
+                content=response_body,
+                status_code=status_code,
+                media_type=media_type,
             )
-            return Response(status_code=204)
         finally:
             event_inflight -= 1
-
-        if response_body is None:
-            _resolve_logger(request).warning("A7S-EVENT-PROXY-FAILED: response too large")
-            return Response(status_code=204)
-        if status_code == 204:
-            return Response(status_code=204)
-        return Response(
-            content=response_body,
-            status_code=status_code,
-            media_type=media_type,
-        )
 
     @app.middleware("http")
     async def report_a7s_ai_crawler(request: Request, call_next):
