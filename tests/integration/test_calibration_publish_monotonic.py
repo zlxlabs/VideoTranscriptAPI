@@ -368,6 +368,8 @@ class TestFingerprintAndOrder:
     def test_round_input_differs_from_cached_input(self, cm):
         generation = _seed_transcript(cm)
         _seed_published(cm, generation, CalibrationStatus.FULL)
+        with pytest.raises(llm_ops.CalibrationPublishDowngrade):
+            _save(cm, generation, CalibrationStatus.NONE)
         _save(cm, generation, CalibrationStatus.NONE, fingerprint=FINGERPRINT_B,
               text="different round input")
         assert _bytes(cm, "llm_calibrated.txt") == b"different round input"
