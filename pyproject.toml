@@ -25,6 +25,7 @@ dependencies = [
     "pymdown-extensions>=10.0.0",
     "pypinyin>=0.55.0",
     "python-multipart>=0.0.6",
+    "regex>=2026.12.10",
     "requests>=2.32.2",
     "rich>=10.0.0",
     "sounddevice>=0.5.3",
