@@ -12,6 +12,7 @@ Notification webhooks additionally require an official HTTPS host.
 
 from functools import partial
 import os
+import socket
 import tempfile
 import time
 from typing import NamedTuple, Optional
@@ -160,6 +161,7 @@ def download_to_path(
     max_bytes: int = 0,
     headers: Optional[dict] = None,
     source: str = "http",
+    trusted_origin: Optional[str] = None,
 ) -> DownloadOutcome:
     """把一次 HTTP 响应体写进 ``path``，全程受字节上限与绝对截止约束。
 
@@ -177,6 +179,7 @@ def download_to_path(
             headers=headers or None,
             stream=True,
             timeout=budget.request_timeout(source),
+            trusted_origin=trusted_origin,
         )
         try:
             response.raise_for_status()
@@ -185,7 +188,19 @@ def download_to_path(
                 check_written_bytes(source, expected, max_bytes)
             fd, temporary_path = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(path)), prefix=".download-")
             with os.fdopen(fd, "wb") as handle:
-                for chunk in response.iter_content(chunk_size=DOWNLOAD_CHUNK_SIZE):
+                chunks = iter(response.iter_content(chunk_size=DOWNLOAD_CHUNK_SIZE))
+                while True:
+                    remaining = budget.remaining()
+                    if remaining <= 0:
+                        budget.ensure(source)
+                    read_timeout = min(DOWNLOAD_READ_TIMEOUT_SECONDS, remaining)
+                    raw = getattr(response, "raw", None)
+                    if raw is not None:
+                        raw._fp.fp.raw._sock.settimeout(read_timeout)
+                    try:
+                        chunk = next(chunks)
+                    except StopIteration:
+                        break
                     if not chunk:
                         continue
                     check_written_bytes(source, written + len(chunk), max_bytes)
@@ -231,12 +246,32 @@ def _scheme_and_host(url: str) -> tuple:
     return scheme, hostname
 
 
-def _verified_ips(url: str) -> list:
-    """Run the shared validator. DNS failure is a refusal, not a fallback."""
-    try:
-        _checked, ips = validate_url_safe_with_ips(url)
-    except URLValidationError:
-        _reject(url, "destination validation failed")
+def _origin(url: str) -> tuple:
+    """Return the scheme, case-insensitive host and effective port."""
+    parsed = urlparse(url)
+    scheme = (parsed.scheme or "").lower()
+    port = parsed.port
+    if port is None:
+        port = 443 if scheme == "https" else 80 if scheme == "http" else None
+    return scheme, (parsed.hostname or "").lower(), port
+
+
+def _verified_ips(url: str, trusted_origin: Optional[str] = None) -> list:
+    """Resolve and validate a destination, or resolve an exact trusted origin."""
+    if trusted_origin is not None and _origin(url) == _origin(trusted_origin):
+        parsed = urlparse(url)
+        try:
+            addr_infos = socket.getaddrinfo(
+                parsed.hostname, _origin(url)[2], socket.AF_UNSPEC, socket.SOCK_STREAM
+            )
+        except socket.gaierror:
+            _reject(url, "dns resolution failed")
+        ips = list(dict.fromkeys(info[4][0] for info in addr_infos))
+    else:
+        try:
+            _checked, ips = validate_url_safe_with_ips(url)
+        except URLValidationError:
+            _reject(url, "destination validation failed")
     if not ips:
         _reject(url, "dns resolution failed")
     return list(ips)
@@ -247,6 +282,7 @@ def managed_request(method: str, url: str, **kwargs) -> requests.Response:
     allow_redirects = kwargs.pop("allow_redirects", True)
     retry = kwargs.pop("retry", None)
     official_webhook = kwargs.pop("official_webhook", False)
+    trusted_origin = kwargs.pop("trusted_origin", None)
     headers = requests.structures.CaseInsensitiveDict(kwargs.pop("headers", {}) or {})
     cookies = kwargs.pop("cookies", None)
     current = url
@@ -258,7 +294,7 @@ def managed_request(method: str, url: str, **kwargs) -> requests.Response:
             scheme, hostname = _scheme_and_host(current)
             if official_webhook and (scheme != "https" or hostname.lower() not in OFFICIAL_WEBHOOK_HOSTS):
                 _reject(current, "webhook destination is not an official https host")
-            ips = _verified_ips(current)
+            ips = _verified_ips(current, trusted_origin=trusted_origin)
             prepared = session.prepare_request(requests.Request(method.upper(), current, headers=headers, **request_args))
             settings = session.merge_environment_settings(prepared.url, {}, kwargs.get("stream"), kwargs.get("verify"), kwargs.get("cert"))
             send_kwargs = dict(kwargs)

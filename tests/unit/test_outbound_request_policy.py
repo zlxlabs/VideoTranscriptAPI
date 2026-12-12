@@ -619,6 +619,41 @@ def test_download_stops_when_slow_blocks_pass_the_absolute_deadline(
     assert any("download-deadline-exceeded" in message for message in warnings)
 
 
+def test_slow_stream_sets_each_socket_read_timeout_and_bounds_total_time(
+    tmp_path, monkeypatch
+):
+    policy = _policy()
+    budget = policy.DownloadBudget(seconds=0.05)
+    target = tmp_path / "audio.bin"
+    response = _StreamResponse([b"1234", b"5678", b"90ab"], pause=0.03)
+    socket_timeouts = []
+    socket = SimpleNamespace(
+        settimeout=lambda seconds: socket_timeouts.append(seconds)
+    )
+    response.raw = SimpleNamespace(
+        _fp=SimpleNamespace(
+            fp=SimpleNamespace(raw=SimpleNamespace(_sock=socket))
+        )
+    )
+    _install_stream(monkeypatch, response)
+
+    started = time.monotonic()
+    with pytest.raises(policy.DownloadDeadlineExceeded):
+        policy.download_to_path(
+            "https://cdn.example/audio.bin", str(target), budget=budget, max_bytes=0
+        )
+    elapsed = time.monotonic() - started
+
+    assert len(socket_timeouts) >= 2
+    assert all(0 < timeout <= policy.DOWNLOAD_READ_TIMEOUT_SECONDS for timeout in socket_timeouts)
+    assert socket_timeouts[1] < socket_timeouts[0]
+    # A chunk already being read can finish, but no additional full read timeout
+    # can be added after the absolute budget has been consumed.
+    assert elapsed <= budget.seconds + max(socket_timeouts) + 0.05
+    assert response.closed is True
+    assert not target.exists()
+
+
 def test_worker_thread_can_start_the_next_download_after_a_deadline_abort(
     tmp_path, monkeypatch
 ):

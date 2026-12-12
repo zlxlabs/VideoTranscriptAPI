@@ -11,6 +11,7 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
+from urllib.parse import urljoin
 
 import requests
 
@@ -551,7 +552,7 @@ class YouTubeApiClient:
             DownloadSizeLimitExceeded: 超出字节上限（部分文件已删除）
             DownloadDeadlineExceeded: 超出下载总截止（部分文件已删除）
         """
-        full_url = f"{self.base_url}{file_url}"
+        full_url = urljoin(f"{self.base_url}/", file_url)
 
         # 从 URL 提取文件名
         filename = Path(file_url).name
@@ -582,6 +583,7 @@ class YouTubeApiClient:
                 budget=DownloadBudget(),
                 max_bytes=max_bytes,
                 source="youtube-api",
+                trusted_origin=self.base_url,
             )
             file_size = outcome.written
             logger.info(

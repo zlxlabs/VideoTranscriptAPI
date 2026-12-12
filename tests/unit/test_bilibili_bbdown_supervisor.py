@@ -464,3 +464,32 @@ def test_oversized_bbdown_output_aborts_and_removes_partial_files(supervisor):
     assert process.terminated is True
     assert not supervisor.temp_manager.attempt_dirs[0].exists()
     assert any("download-size-limit-exceeded" in message for message in logged)
+
+
+def test_finished_bbdown_output_is_rechecked_before_success(supervisor):
+    """A final output published after the last monitor snapshot is still bounded."""
+    clock = FakeClock()
+    process = FakeProcess([0])
+    supervisor.max_download_bytes = 8
+    supervisor._validate_media_file = Mock(return_value=True)
+    supervisor._build_bbdown_result = Mock(
+        return_value={"video_title": "unexpected", "local_file": "unexpected"}
+    )
+    logged = []
+
+    def publish_final_media(temp_dir):
+        final_file = Path(temp_dir) / "finished.m4a"
+        final_file.write_bytes(b"x" * 16)
+        return [str(final_file)]
+
+    supervisor._bbdown_media_files = publish_final_media
+    with patch(
+        "video_transcript_api.utils.outbound_request_policy.logger.warning",
+        side_effect=lambda message, *a, **k: logged.append(str(message)),
+    ):
+        with pytest.raises(ValueError, match="stage=size_limit_exceeded"):
+            _run_with_fakes(supervisor, [process], clock)
+
+    supervisor._build_bbdown_result.assert_not_called()
+    assert not supervisor.temp_manager.attempt_dirs[0].exists()
+    assert any("download-size-limit-exceeded" in message for message in logged)

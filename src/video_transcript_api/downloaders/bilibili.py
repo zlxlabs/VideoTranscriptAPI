@@ -399,20 +399,29 @@ class BilibiliDownloader(BaseDownloader):
                         stage = "media_missing"
                     else:
                         latest_file = max(media_files, key=os.path.getmtime)
-                        if os.path.getsize(latest_file) <= 0:
-                            stage = "media_empty"
-                        elif not self._validate_media_file(latest_file):
-                            stage = "media_invalid"
-                        else:
-                            result = self._build_bbdown_result(latest_file, video_id)
-                            attempt_succeeded = True
-                            shutil.rmtree(temp_dir, ignore_errors=True)
-                            self._untrack_bbdown_temp_dir(temp_dir)
-                            logger.info(
-                                f"成功使用BBDown下载Bilibili视频: ID={bv_id}, "
-                                f"标题={result['video_title']}"
+                        final_size = os.path.getsize(latest_file)
+                        try:
+                            # 进程退出后的最终发布可能晚于监视快照，成功前再查一次。
+                            check_written_bytes(
+                                "bbdown", final_size, self.max_download_bytes
                             )
-                            return result
+                        except DownloadSizeLimitExceeded:
+                            stage = "size_limit_exceeded"
+                        else:
+                            if final_size <= 0:
+                                stage = "media_empty"
+                            elif not self._validate_media_file(latest_file):
+                                stage = "media_invalid"
+                            else:
+                                result = self._build_bbdown_result(latest_file, video_id)
+                                attempt_succeeded = True
+                                shutil.rmtree(temp_dir, ignore_errors=True)
+                                self._untrack_bbdown_temp_dir(temp_dir)
+                                logger.info(
+                                    f"成功使用BBDown下载Bilibili视频: ID={bv_id}, "
+                                    f"标题={result['video_title']}"
+                                )
+                                return result
             except Exception as exc:
                 stage = f"launch_or_monitor_error:{type(exc).__name__}"
                 output_tail.append(str(exc)[-_BBDOWN_OUTPUT_TAIL_LINE_CHARS:])
