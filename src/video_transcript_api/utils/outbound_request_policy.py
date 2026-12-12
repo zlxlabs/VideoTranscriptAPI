@@ -78,6 +78,7 @@ def managed_request(method: str, url: str, **kwargs) -> requests.Response:
     headers = requests.structures.CaseInsensitiveDict(kwargs.pop("headers", {}) or {})
     cookies = kwargs.pop("cookies", None)
     current = url
+    request_args = {key: kwargs.pop(key) for key in ("json", "data", "params", "files", "auth") if key in kwargs}
     with requests.Session() as session:
         if cookies:
             session.cookies.update(cookies)
@@ -86,7 +87,6 @@ def managed_request(method: str, url: str, **kwargs) -> requests.Response:
             if official_webhook and (scheme != "https" or hostname.lower() not in OFFICIAL_WEBHOOK_HOSTS):
                 _reject(current, "webhook destination is not an official https host")
             ips = _verified_ips(current)
-            request_args = {key: kwargs.pop(key) for key in ("json", "data", "params", "files", "auth") if key in kwargs}
             prepared = session.prepare_request(requests.Request(method.upper(), current, headers=headers, **request_args))
             settings = session.merge_environment_settings(prepared.url, {}, kwargs.get("stream"), kwargs.get("verify"), kwargs.get("cert"))
             send_kwargs = dict(kwargs)
@@ -97,6 +97,7 @@ def managed_request(method: str, url: str, **kwargs) -> requests.Response:
             finally:
                 adapter.close()
             session.cookies.update(response.cookies)
+            request_args.pop("params", None)
             if not allow_redirects or not response.is_redirect:
                 return response
             if hop == MAX_OUTBOUND_REDIRECTS:
@@ -105,10 +106,13 @@ def managed_request(method: str, url: str, **kwargs) -> requests.Response:
             old = urlparse(current)
             new = urlparse(target)
             if (old.scheme, old.hostname, old.port) != (new.scheme, new.hostname, new.port):
+                request_args.pop("auth", None)
                 for name in ("Authorization", "Cookie", "Proxy-Authorization"):
                     headers.pop(name, None)
             if response.status_code in (301, 302, 303) and method.upper() not in ("GET", "HEAD"):
                 method = "GET"
+                for key in ("json", "data", "files"):
+                    request_args.pop(key, None)
                 for name in ("Content-Length", "Content-Type", "Transfer-Encoding"):
                     headers.pop(name, None)
             if kwargs.get("stream"):

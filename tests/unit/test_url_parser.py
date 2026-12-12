@@ -479,15 +479,19 @@ class TestURLParserShortURL:
         from video_transcript_api.utils.url_parser import _build_short_url_session
 
         session = _build_short_url_session()
+        observed = []
+
+        def capture_adapter(adapter, request, **kwargs):
+            observed.append(adapter.max_retries)
+            response = _redirect("https://example.com")
+            response.cookies = requests.cookies.RequestsCookieJar()
+            return response
+
         with patch("video_transcript_api.utils.outbound_request_policy._verified_ips", return_value=["1.2.3.4"]), patch(
-            "video_transcript_api.utils.outbound_request_policy.PinnedIPHTTPAdapter.send", return_value=_redirect("https://example.com")
-        ), patch(
-            "video_transcript_api.utils.outbound_request_policy.PinnedIPHTTPAdapter.close"
-        ), patch(
-            "video_transcript_api.utils.outbound_request_policy.PinnedIPHTTPAdapter.__init__", return_value=None
-        ) as init:
+            "video_transcript_api.utils.outbound_request_policy.PinnedIPHTTPAdapter.send", capture_adapter
+        ):
             session.head("https://b23.tv/x")
-        retry = init.call_args.kwargs["max_retries"]
+        retry = observed[0]
 
         assert (retry.total, retry.connect, retry.read) == (2, 2, 1)
         assert retry.backoff_factor == 0.3
