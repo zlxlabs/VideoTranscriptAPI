@@ -617,6 +617,12 @@ if (typeof window.applyI18n === 'function') {
 }
 const t = window.t;
 
+function trackA7sEvent(name, props) {
+    try {
+        if (typeof window.a7s === 'function') window.a7s(name, props);
+    } catch (_) {}
+}
+
 // ===================== 状态 =====================
 const STORAGE_KEY_READ  = () => `vta_read_${getMasked()}`;
 const STORAGE_KEY_ALIAS = () => `vta_webhook_alias_${getMasked()}`;
@@ -1292,6 +1298,9 @@ async function fetchHistory(requestGeneration = privateRequestGeneration) {
 
         renderPagination();
         updateUnreadBadge(res.data.items);
+        trackA7sEvent('history_queried', {
+            has_filter: Boolean(source || startDate || endDate || webhook || platform || author || status || q || isReadFiltered)
+        });
     } catch(e) {
         if (requestGeneration !== privateRequestGeneration || e.name === 'AbortError') return;
         if (e.message !== '401') showError(t('web.history.network_error'));
@@ -1493,7 +1502,9 @@ function openTask(viewToken, rowEl) {
     const dot = rowEl.querySelector('.read-dot');
     if (dot) dot.remove();
     updateUnreadBadgeFromDOM();
-    window.open(`/view/${viewToken}`, '_blank');
+    if (window.open(`/view/${viewToken}`, '_blank')) {
+        trackA7sEvent('transcript_opened', { from: 'history' });
+    }
 }
 
 // ===================== 摘要预览 =====================

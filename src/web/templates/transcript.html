@@ -609,30 +609,30 @@
             <div class="export-group">
                 <span class="export-group-label">{{ t('web.transcript.export_raw_group') }}</span>
                 <span class="export-group-items">
-                    <a href="/view/{{ view_token }}?raw=calibrated&amp;lang={{ ui_language }}" title="{{ t('web.transcript.export_raw_calibrated_title') }}">{{ t('web.transcript.export_calibrated') }}</a>
+                    <a href="/view/{{ view_token }}?raw=calibrated&amp;lang={{ ui_language }}" data-a7s-event="export_clicked" data-a7s-prop-format="raw" data-a7s-prop-kind="calibrated" title="{{ t('web.transcript.export_raw_calibrated_title') }}">{{ t('web.transcript.export_calibrated') }}</a>
                     <span class="export-sep">·</span>
-                    <a href="/view/{{ view_token }}?raw=summary&amp;lang={{ ui_language }}" title="{{ t('web.transcript.export_raw_summary_title') }}">{{ t('web.transcript.export_summary') }}</a>
+                    <a href="/view/{{ view_token }}?raw=summary&amp;lang={{ ui_language }}" data-a7s-event="export_clicked" data-a7s-prop-format="raw" data-a7s-prop-kind="summary" title="{{ t('web.transcript.export_raw_summary_title') }}">{{ t('web.transcript.export_summary') }}</a>
                     {% if notes_html is defined and notes_html %}
                     <span class="export-sep">·</span>
-                    <a href="/view/{{ view_token }}?raw=notes&amp;lang={{ ui_language }}" title="{{ t('web.transcript.export_raw_notes_title') }}">{{ t('web.transcript.export_notes') }}</a>
+                    <a href="/view/{{ view_token }}?raw=notes&amp;lang={{ ui_language }}" data-a7s-event="export_clicked" data-a7s-prop-format="raw" data-a7s-prop-kind="notes" title="{{ t('web.transcript.export_raw_notes_title') }}">{{ t('web.transcript.export_notes') }}</a>
                     {% endif %}
                     <span class="export-sep">·</span>
-                    <a href="/view/{{ view_token }}?raw=transcript&amp;lang={{ ui_language }}" title="{{ t('web.transcript.export_raw_transcript_title') }}">{{ t('web.transcript.export_transcript') }}</a>
+                    <a href="/view/{{ view_token }}?raw=transcript&amp;lang={{ ui_language }}" data-a7s-event="export_clicked" data-a7s-prop-format="raw" data-a7s-prop-kind="transcript" title="{{ t('web.transcript.export_raw_transcript_title') }}">{{ t('web.transcript.export_transcript') }}</a>
                 </span>
                 <span class="export-hint">{{ t('web.transcript.export_raw_hint') }}</span>
             </div>
             <div class="export-group">
                 <span class="export-group-label">{{ t('web.transcript.export_html_group') }}</span>
                 <span class="export-group-items">
-                    <a href="/view/{{ view_token }}?page=calibrated&amp;lang={{ ui_language }}" title="{{ t('web.transcript.export_page_calibrated_title') }}">{{ t('web.transcript.export_calibrated') }}</a>
+                    <a href="/view/{{ view_token }}?page=calibrated&amp;lang={{ ui_language }}" data-a7s-event="export_clicked" data-a7s-prop-format="page" data-a7s-prop-kind="calibrated" title="{{ t('web.transcript.export_page_calibrated_title') }}">{{ t('web.transcript.export_calibrated') }}</a>
                     <span class="export-sep">·</span>
-                    <a href="/view/{{ view_token }}?page=summary&amp;lang={{ ui_language }}" title="{{ t('web.transcript.export_page_summary_title') }}">{{ t('web.transcript.export_summary') }}</a>
+                    <a href="/view/{{ view_token }}?page=summary&amp;lang={{ ui_language }}" data-a7s-event="export_clicked" data-a7s-prop-format="page" data-a7s-prop-kind="summary" title="{{ t('web.transcript.export_page_summary_title') }}">{{ t('web.transcript.export_summary') }}</a>
                     {% if notes_html is defined and notes_html %}
                     <span class="export-sep">·</span>
-                    <a href="/view/{{ view_token }}?page=notes&amp;lang={{ ui_language }}" title="{{ t('web.transcript.export_page_notes_title') }}">{{ t('web.transcript.export_notes') }}</a>
+                    <a href="/view/{{ view_token }}?page=notes&amp;lang={{ ui_language }}" data-a7s-event="export_clicked" data-a7s-prop-format="page" data-a7s-prop-kind="notes" title="{{ t('web.transcript.export_page_notes_title') }}">{{ t('web.transcript.export_notes') }}</a>
                     {% endif %}
                     <span class="export-sep">·</span>
-                    <a href="/view/{{ view_token }}?page=transcript&amp;lang={{ ui_language }}" title="{{ t('web.transcript.export_page_transcript_title') }}">{{ t('web.transcript.export_transcript') }}</a>
+                    <a href="/view/{{ view_token }}?page=transcript&amp;lang={{ ui_language }}" data-a7s-event="export_clicked" data-a7s-prop-format="page" data-a7s-prop-kind="transcript" title="{{ t('web.transcript.export_page_transcript_title') }}">{{ t('web.transcript.export_transcript') }}</a>
                 </span>
                 <span class="export-hint">{{ t('web.transcript.export_html_hint') }}</span>
             </div>
@@ -1195,7 +1195,9 @@
                 elements.button.textContent = definition.running;
                 var callbacks = actionName === 'generate_notes'
                     ? createNotesGenerationCallbacks(elements, originalLabel)
-                    : null;
+                    : { onAccepted: function() {
+                        trackA7sEvent('reprocess_triggered', { action: actionName });
+                    } };
                 var actionPromise = callbacks
                     ? controller.runProtectedAction(actionName, transcriptViewToken, callbacks)
                     : controller.runProtectedAction(actionName, transcriptViewToken);
@@ -1325,11 +1327,22 @@
     function installSummaryShareClick() {
         var shareButton = document.querySelector('.share-summary-btn');
         if (!shareButton) return;
-        shareButton.addEventListener('click', function() {
+        shareButton.addEventListener('click', async function() {
             if (shareButton.classList.contains('copied')) return;
             var actionEl = shareButton.querySelector('.quick-copy-action');
             var originalText = actionEl ? actionEl.textContent : '';
+            var text = buildSummaryShareText();
+            if (typeof navigator.share === 'function') {
+                try {
+                    await navigator.share({ text: text });
+                    trackA7sEvent('summary_shared', { method: 'web_share' });
+                    return;
+                } catch (error) {
+                    if (error && error.name === 'AbortError') return;
+                }
+            }
             copyTextToClipboard(buildSummaryShareText(), function() {
+                trackA7sEvent('summary_shared', { method: 'copy' });
                 shareButton.classList.add('copied');
                 if (actionEl) actionEl.textContent = window.t('web.copy.copied');
                 window.setTimeout(function() {

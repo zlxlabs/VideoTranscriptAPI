@@ -36,7 +36,21 @@ test.afterEach(async ({ page }) => {
   }
 });
 
-test('submission page sends selected URL and shows the accepted task', async ({ page }) => {
+async function enableA7s(page: Page, request: import('@playwright/test').APIRequestContext) {
+  const response = await request.post(`${baseURL}/__e2e__/a7s`, { data: { site_key: 's_test_site' } });
+  expect(response.ok()).toBeTruthy();
+  await page.route('**/js/a7s.js', (route) => route.fulfill({ status: 200, contentType: 'application/javascript', body: '' }));
+}
+
+async function expectA7s(page: Page, name: string, props: Record<string, unknown>) {
+  await expect.poll(() => page.evaluate(() => {
+    const a7s = (window as unknown as { a7s: { q?: IArguments[] } }).a7s;
+    return (a7s.q || []).map((args) => Array.from(args));
+  })).toContainEqual([name, props]);
+}
+
+test('submission page sends selected URL and shows the accepted task', async ({ page, request: api }) => {
+  await enableA7s(page, api);
   await page.goto('/add_task_by_web');
   await expect(page.getByRole('heading', { name: '视频转录服务' })).toBeVisible();
   await page.locator('#advanced-toggle').click();
@@ -53,27 +67,48 @@ test('submission page sends selected URL and shows the accepted task', async ({ 
     use_speaker_recognition: false,
   });
   await expect(page.locator('#status-content')).toContainText('任务提交成功！');
+  await expectA7s(page, 'task_submitted', { source: 'url', speaker_recognition: false });
   await expect(page.locator('#status-content a[href="/view/browser-fixture-view"]')).toBeVisible();
 });
 
-test('history query renders a seeded task and opening it marks it read', async ({ page }) => {
+test('history query renders a seeded task and opening it marks it read', async ({ page, request }) => {
+  await enableA7s(page, request);
   await page.goto('/static/history.html');
   await page.locator('#apiKeyInput').fill('browser-fixture-token');
   await page.locator('#historyQueryBtn').click();
   const row = page.locator('.task-row[data-vt="browser-fixture-view"]');
   await expect(row.locator('.task-title')).toHaveText('浏览器回归历史样本');
+  await expectA7s(page, 'history_queried', { has_filter: true });
   await expect(row.locator('.read-dot')).toHaveCount(1);
 
   const popupPromise = page.waitForEvent('popup');
   await row.click();
   const popup = await popupPromise;
+  await expectA7s(page, 'transcript_opened', { from: 'history' });
   await expect(popup.locator('h1')).toHaveText('浏览器回归示例');
   await expect(row).toHaveClass(/read/);
   await expect(row.locator('.read-dot')).toHaveCount(0);
 });
 
-test('public reading page displays transcript and opens a working text export', async ({ page }) => {
+test('public reading page displays transcript and opens a working text export', async ({ page, request }) => {
+  await enableA7s(page, request);
+  await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
   await page.goto('/view/browser-fixture-view');
+  await page.locator('.quick-copy-btn:not(.deep-read-prompt-btn)[data-path*="?raw="]').click();
+  await expectA7s(page, 'content_copied', { target: 'raw_url' });
+  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toContain('/view/browser-fixture-view?raw=calibrated');
+  await page.evaluate(() => new Promise<void>((resolve) => {
+    (window as unknown as { copyTextToClipboard: (text: string, done: () => void) => void }).copyTextToClipboard('unrelated', resolve);
+  }));
+  const copyEvents = await page.evaluate(() => ((window as unknown as { a7s: { q: IArguments[] } }).a7s.q || []).filter((args) => args[0] === 'content_copied').length);
+  expect(copyEvents).toBe(1);
+  await page.evaluate(() => { Object.defineProperty(navigator, 'share', { configurable: true, value: () => Promise.resolve() }); });
+  await page.locator('.share-summary-btn').click();
+  await expectA7s(page, 'summary_shared', { method: 'web_share' });
+  await page.evaluate(() => { Object.defineProperty(navigator, 'share', { configurable: true, value: () => Promise.reject(new DOMException('cancelled', 'AbortError')) }); });
+  await page.locator('.share-summary-btn').click();
+  const shareEvents = await page.evaluate(() => ((window as unknown as { a7s: { q: IArguments[] } }).a7s.q || []).filter((args) => args[0] === 'summary_shared').length);
+  expect(shareEvents).toBe(1);
   const ossBar = page.locator('.oss-bar');
   await expect(ossBar).toBeVisible();
   await expect(ossBar.locator('a[href="https://github.com/zlxlabs/VideoTranscriptAPI"]')).toBeVisible();
@@ -92,6 +127,20 @@ test('public reading page displays transcript and opens a working text export', 
   await exportMenu.locator('summary').click();
   const rawExport = page.getByTitle('导出校对文本（纯文本）');
   await expect(rawExport).toHaveAttribute('href', '/view/browser-fixture-view?raw=calibrated&lang=zh-CN');
+  for (const format of ['raw', 'page']) {
+    for (const kind of ['calibrated', 'summary', 'transcript']) {
+      const link = page.locator(`.export-links-content a[href*="?${format}=${kind}"]`);
+      await expect(link).toHaveAttribute('data-a7s-event', 'export_clicked');
+      await expect(link).toHaveAttribute('data-a7s-prop-format', format);
+      await expect(link).toHaveAttribute('data-a7s-prop-kind', kind);
+    }
+    const notes = page.locator(`.export-links-content a[href*="?${format}=notes"]`);
+    if (await notes.count()) {
+      await expect(notes).toHaveAttribute('data-a7s-event', 'export_clicked');
+      await expect(notes).toHaveAttribute('data-a7s-prop-format', format);
+      await expect(notes).toHaveAttribute('data-a7s-prop-kind', 'notes');
+    }
+  }
   await rawExport.click();
   await expect(page.locator('body')).toContainText('隔离浏览器夹具中的正文，验证公开阅读与导出。');
 

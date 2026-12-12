@@ -3,6 +3,16 @@
  * 负责URL提取、本地存储、API调用等核心功能
  */
 
+function trackA7sEvent(name, props) {
+    try {
+        if (typeof window.a7s === 'function') window.a7s(name, props);
+    } catch (_) {}
+}
+
+const initialShareSearch = typeof window !== 'undefined' && window.location && typeof window.location.search === 'string' ? window.location.search : '';
+let sharePrefillPending = Boolean(initialShareSearch);
+let sharePrefillActive = false;
+
 // 应用配置
 const APP_CONFIG = {
     STORAGE_KEYS: {
@@ -1075,6 +1085,8 @@ async function submitTranscription(event) {
     const useSpeakerRecognition = document.getElementById('speaker-recognition').checked;
     const wechatWebhook = document.getElementById('wechat-webhook').value.trim();
     const originalText = document.getElementById('share-content').value.trim();
+    const sharedUrl = sharePrefillActive && window.PWAShare && window.PWAShare.getSharedUrl(initialShareSearch);
+    const source = sharedUrl && sharedUrl === selectedURL ? 'share_target' : 'url';
 
     if (!selectedURL) {
         const inputFeedback = document.getElementById('input-feedback');
@@ -1107,6 +1119,12 @@ async function submitTranscription(event) {
         const response = await APIManager.submitTranscription(selectedURL, useSpeakerRecognition, wechatWebhook);
         
         if (response.code === 202 && response.data && response.data.task_id) {
+            trackA7sEvent('task_submitted', {
+                source: source,
+                speaker_recognition: Boolean(useSpeakerRecognition)
+            });
+            sharePrefillActive = false;
+            sharePrefillPending = false;
             const taskData = {
                 task_id: response.data.task_id,
                 view_token: response.data.view_token,
@@ -1373,6 +1391,10 @@ function clearUploadFile() {
  * 切换转录模式 (url / upload)
  */
 function switchMode(mode) {
+    if (mode !== currentMode) {
+        sharePrefillActive = false;
+        sharePrefillPending = false;
+    }
     currentMode = mode;
     if (typeof document !== 'undefined') {
         const urlTab = document.getElementById('mode-tab-url');
@@ -1609,6 +1631,11 @@ async function submitUploadForm(event) {
             UIManager.showStatus('loading', window.t('web.js.uploading'), window.t('web.js.uploading_hint'));
             try {
                 receipt = await APIManager.submitUpload(fileSnapshot, intentSnapshot.idempotencyKey, metadataSnapshot);
+                if (receipt.state === 'accepted') {
+                    trackA7sEvent('local_upload_submitted', {
+                        speaker_recognition: Boolean(metadataSnapshot.processing_options.infer_speaker_names)
+                    });
+                }
             } catch (postErr) {
                 const isClientRejection = postErr.status && postErr.status >= 400 && postErr.status < 500;
                 if (isClientRejection) {
@@ -1728,7 +1755,12 @@ function initializePage() {
     // 绑定事件监听器
     const textarea = document.getElementById('share-content');
     textarea.value = ''; // 确保初始为空
-    textarea.addEventListener('input', () => handleTextInput(textarea));
+    textarea.addEventListener('input', (event) => {
+        const sharedUrl = sharePrefillPending && window.PWAShare && window.PWAShare.getSharedUrl(initialShareSearch);
+        sharePrefillActive = Boolean(!event.isTrusted && sharedUrl && textarea.value === sharedUrl && window.location.search === initialShareSearch);
+        sharePrefillPending = false;
+        handleTextInput(textarea);
+    });
     
     // 空输入时不占用首屏空间
     const previewContainer = document.getElementById('url-preview');
