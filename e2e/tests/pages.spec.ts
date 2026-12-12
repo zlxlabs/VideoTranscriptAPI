@@ -300,3 +300,33 @@ test('share view without card omits twitter card and og image tags', async ({ pa
   await expect(page.locator('meta[name="twitter:card"]')).toHaveCount(0);
   await expect(page.locator('meta[property="og:image"]')).toHaveCount(0);
 });
+
+test('all HTML entry pages render A7s head tags and initialize window.a7s without errors', async ({ page }) => {
+  const entryPaths = [
+    '/',
+    '/add_task_by_web',
+    '/static/history.html',
+    '/view/browser-fixture-view',
+    '/view/browser-fixture-view?page=calibrated',
+  ];
+
+  const a7sSelector =
+    'head script[defer][src="/js/a7s.js"][data-site="s_mfa4276k"][data-api="/api/event"]' +
+    '[data-scroll-depth][data-outbound-links][data-file-downloads][data-form-submissions][data-hash-routing]';
+
+  for (const entryPath of entryPaths) {
+    const scriptResponsePromise = page.waitForResponse(
+      (response) =>
+        new URL(response.url()).pathname === '/js/a7s.js' &&
+        response.request().method() === 'GET',
+    );
+    await page.goto(entryPath);
+    const scriptResponse = await scriptResponsePromise;
+    expect(scriptResponse.status(), `${entryPath} /js/a7s.js status`).toBe(200);
+    await expect(page.locator(a7sSelector), `${entryPath} A7s script tag`).toHaveCount(1);
+    const a7sType = await page.evaluate(
+      () => typeof (window as unknown as { a7s?: unknown }).a7s,
+    );
+    expect(a7sType, `${entryPath} window.a7s`).toBe('function');
+  }
+});

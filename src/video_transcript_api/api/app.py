@@ -17,6 +17,7 @@ from ..utils.task_status import TaskStatus
 from ..utils.ytdlp import YtdlpConfigBuilder
 from ..llm import set_default_config, log_llm_stats
 from ..llm.llm import log_llm_config_summary
+from .a7s import register_a7s
 from .context import (
     TASK_WALLCLOCK_EXCEEDED,
     RuntimeContext,
@@ -433,6 +434,8 @@ def create_app(
             media_type="application/javascript; charset=utf-8",
             headers=headers,
         )
+
+    register_a7s(app)
 
     # 调试中间件：记录 /view/ 请求的详细信息，用于排查外部 AI 工具的访问问题
     @app.middleware("http")

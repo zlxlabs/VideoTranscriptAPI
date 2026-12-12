@@ -1,0 +1,291 @@
+"""A7s analytics integration: same-origin proxy routes and AI crawler reporting."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import re
+import time
+from typing import Any
+
+import httpx
+from fastapi import FastAPI, Request
+from fastapi.responses import Response
+
+from .context import get_logger
+
+A7S_HEAD_SNIPPET = (
+    '<script>window.a7s=window.a7s||function(){(window.a7s.q=window.a7s.q||[]).push(arguments)};</script>\n'
+    '<script defer data-site="s_mfa4276k" data-api="/api/event" '
+    'data-scroll-depth data-outbound-links data-file-downloads '
+    'data-form-submissions data-hash-routing src="/js/a7s.js"></script>'
+)
+
+A7S_SCRIPT_URL = "https://a7s.ai/js/a7s.js"
+A7S_EVENT_URL = "https://a7s.ai/api/event"
+A7S_COLLECT_URL = "https://a7s.ai/api/collect"
+
+A7S_PROXY_TIMEOUT_SECONDS = 5.0
+A7S_SCRIPT_CACHE_TTL_SECONDS = 3600.0
+A7S_SCRIPT_DEGRADED_BODY = "/* a7s unavailable */\n"
+
+_AUTOMATED_UA_RE = re.compile(
+    r"bot|crawl|spider|slurp|scrap|fetch|preview|headless|python|curl|wget|"
+    r"http-?client|okhttp|axios|undici|go-http|java/|ChatGPT|OpenAI|Claude|"
+    r"Anthropic|Perplexity|GoogleOther|Bytespider|meta-external|Mistral|"
+    r"cohere|DeepSeek",
+    re.IGNORECASE,
+)
+
+_STATIC_ASSET_EXTENSIONS = (
+    ".js",
+    ".mjs",
+    ".css",
+    ".map",
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".gif",
+    ".webp",
+    ".avif",
+    ".svg",
+    ".ico",
+    ".woff",
+    ".woff2",
+    ".ttf",
+    ".mp4",
+    ".webm",
+)
+
+_SKIPPED_EXACT_PATHS = frozenset({"/js/a7s.js", "/api/event"})
+
+# Strong references for fire-and-forget collect tasks so GC cannot drop them
+# before completion.
+_BACKGROUND_TASKS: set[asyncio.Task[Any]] = set()
+
+
+def is_automated_user_agent(ua: str) -> bool:
+    """Return True if the User-Agent matches A7s automated/AI crawler patterns."""
+    if not ua:
+        return False
+    return bool(_AUTOMATED_UA_RE.search(ua))
+
+
+def is_static_asset_path(path: str) -> bool:
+    """Return True if the request path should be excluded from crawler reporting."""
+    clean_path = path.split("?", 1)[0]
+    if clean_path in _SKIPPED_EXACT_PATHS:
+        return True
+    if clean_path.startswith("/static/"):
+        return True
+    return clean_path.lower().endswith(_STATIC_ASSET_EXTENSIONS)
+
+
+def _extract_client_ip(request: Request) -> str:
+    cf_ip = request.headers.get("cf-connecting-ip", "").strip()
+    if cf_ip:
+        return cf_ip
+    xff = request.headers.get("x-forwarded-for", "")
+    if xff:
+        first_ip = xff.split(",", 1)[0].strip()
+        if first_ip:
+            return first_ip
+    if request.client and request.client.host:
+        return request.client.host
+    return ""
+
+
+def _build_full_url(request: Request) -> str:
+    raw_proto = request.headers.get("x-forwarded-proto", "")
+    proto = raw_proto.split(",", 1)[0].strip().lower() if raw_proto else ""
+    if proto not in ("http", "https"):
+        proto = ""
+    host = request.headers.get("host", "").strip()
+    if proto or host:
+        scheme = proto or request.url.scheme or "http"
+        netloc = host or request.url.netloc
+        return str(request.url.replace(scheme=scheme, netloc=netloc))
+    return str(request.url)
+
+
+def _is_valid_signature_agent(value: str) -> bool:
+    return bool(
+        value
+        and len(value) <= 256
+        and all(ord(ch) >= 0x20 and ord(ch) != 0x7F for ch in value)
+    )
+
+
+def _resolve_logger(request: Request | None = None) -> Any:
+    if request is not None:
+        runtime = getattr(request.app.state, "runtime", None)
+        runtime_logger = getattr(runtime, "logger", None)
+        if runtime_logger is not None:
+            return runtime_logger
+    return get_logger()
+
+
+async def _send_collect_event(
+    secret_key: str,
+    payload: dict[str, Any],
+    req_logger: Any,
+) -> None:
+    try:
+        async with httpx.AsyncClient(timeout=A7S_PROXY_TIMEOUT_SECONDS) as client:
+            upstream = await client.post(
+                A7S_COLLECT_URL,
+                json=payload,
+                headers={
+                    "Authorization": f"Bearer {secret_key}",
+                    "Content-Type": "application/json",
+                },
+            )
+        if upstream.status_code >= 400:
+            req_logger.warning(
+                f"A7S-COLLECT-FAILED: upstream status={upstream.status_code}"
+            )
+    except Exception as exc:
+        req_logger.warning(f"A7S-COLLECT-FAILED: {type(exc).__name__}: {exc}")
+
+
+def register_a7s(app: FastAPI) -> None:
+    """Register A7s same-origin proxy routes and AI crawler reporting middleware."""
+    script_cache: dict[str, Any] = {"body": None, "expires_at": 0.0}
+    script_lock = asyncio.Lock()
+
+    @app.get("/js/a7s.js", include_in_schema=False)
+    async def proxy_a7s_script(request: Request) -> Response:
+        now = time.monotonic()
+        cached_body = script_cache["body"]
+        if cached_body is not None and now < script_cache["expires_at"]:
+            return Response(
+                content=cached_body,
+                status_code=200,
+                media_type="application/javascript",
+                headers={
+                    "Cache-Control": f"public, max-age={int(A7S_SCRIPT_CACHE_TTL_SECONDS)}"
+                },
+            )
+
+        req_logger = _resolve_logger(request)
+        async with script_lock:
+            now = time.monotonic()
+            cached_body = script_cache["body"]
+            if cached_body is not None and now < script_cache["expires_at"]:
+                return Response(
+                    content=cached_body,
+                    status_code=200,
+                    media_type="application/javascript",
+                    headers={
+                        "Cache-Control": f"public, max-age={int(A7S_SCRIPT_CACHE_TTL_SECONDS)}"
+                    },
+                )
+
+            try:
+                async with httpx.AsyncClient(
+                    timeout=A7S_PROXY_TIMEOUT_SECONDS,
+                    follow_redirects=True,
+                ) as client:
+                    upstream = await client.get(A7S_SCRIPT_URL)
+                if upstream.status_code == 200 and upstream.content:
+                    script_cache["body"] = upstream.content
+                    script_cache["expires_at"] = (
+                        time.monotonic() + A7S_SCRIPT_CACHE_TTL_SECONDS
+                    )
+                    return Response(
+                        content=upstream.content,
+                        status_code=200,
+                        media_type="application/javascript",
+                        headers={
+                            "Cache-Control": f"public, max-age={int(A7S_SCRIPT_CACHE_TTL_SECONDS)}"
+                        },
+                    )
+                req_logger.warning(
+                    "A7S-SCRIPT-PROXY-DEGRADED: upstream status="
+                    f"{upstream.status_code} length={len(upstream.content)}"
+                )
+            except Exception as exc:
+                req_logger.warning(
+                    f"A7S-SCRIPT-PROXY-DEGRADED: {type(exc).__name__}: {exc}"
+                )
+
+            return Response(
+                content=A7S_SCRIPT_DEGRADED_BODY,
+                status_code=200,
+                media_type="application/javascript",
+                headers={"Cache-Control": "no-store"},
+            )
+
+    @app.post("/api/event", include_in_schema=False)
+    async def proxy_a7s_event(request: Request) -> Response:
+        body = await request.body()
+        forward_headers: dict[str, str] = {}
+        user_agent = request.headers.get("user-agent")
+        if user_agent:
+            forward_headers["User-Agent"] = user_agent
+        content_type = request.headers.get("content-type")
+        if content_type:
+            forward_headers["Content-Type"] = content_type
+        xff = request.headers.get("x-forwarded-for") or request.headers.get(
+            "cf-connecting-ip"
+        )
+        if xff:
+            forward_headers["X-Forwarded-For"] = xff
+
+        try:
+            async with httpx.AsyncClient(timeout=A7S_PROXY_TIMEOUT_SECONDS) as client:
+                upstream = await client.post(
+                    A7S_EVENT_URL,
+                    content=body,
+                    headers=forward_headers,
+                )
+        except Exception as exc:
+            _resolve_logger(request).warning(
+                f"A7S-EVENT-PROXY-FAILED: {type(exc).__name__}: {exc}"
+            )
+            return Response(status_code=204)
+
+        if upstream.status_code == 204:
+            return Response(status_code=204)
+        return Response(
+            content=upstream.content,
+            status_code=upstream.status_code,
+            media_type=upstream.headers.get("content-type"),
+        )
+
+    @app.middleware("http")
+    async def report_a7s_ai_crawler(request: Request, call_next):
+        response = await call_next(request)
+        secret_key = os.environ.get("A7S_SECRET_KEY", "").strip()
+        if not secret_key:
+            return response
+
+        path = request.url.path
+        user_agent = request.headers.get("user-agent", "")
+        if is_static_asset_path(path) or not is_automated_user_agent(user_agent):
+            return response
+
+        event: dict[str, Any] = {
+            "t": int(time.time()),
+            "u": _build_full_url(request),
+            "ua": user_agent,
+            "ip": _extract_client_ip(request),
+            "r": request.headers.get("referer", ""),
+            "st": response.status_code,
+        }
+        raw_sig_agent = request.headers.get("signature-agent")
+        if raw_sig_agent is not None:
+            sig_agent = raw_sig_agent.strip(" ")
+            if _is_valid_signature_agent(sig_agent):
+                event["sa"] = sig_agent
+
+        task = asyncio.create_task(
+            _send_collect_event(
+                secret_key,
+                {"events": [event]},
+                _resolve_logger(request),
+            )
+        )
+        _BACKGROUND_TASKS.add(task)
+        task.add_done_callback(_BACKGROUND_TASKS.discard)
+        return response
