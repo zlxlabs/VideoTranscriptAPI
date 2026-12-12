@@ -240,7 +240,8 @@ def test_finalize_keeps_already_normalized_fields_untouched():
     assert (title, author, description) == ("Short Title", "Some Author", "existing body")
 
 
-def test_finalize_falls_back_to_filename_when_title_is_only_hashtags():
+def test_finalize_keeps_hashtag_only_title_as_is():
+    """收口决策 1：VTA 不做话题语义清洗，含字母的 "#one #two" 按普通行处理。"""
     title, author, description = finalize_presentation_metadata(
         downloader=None,
         url="https://example.com/path/fallback_name.mp4",
@@ -249,6 +250,21 @@ def test_finalize_falls_back_to_filename_when_title_is_only_hashtags():
         author="a",
         description="",
     )
+    assert title == "#one #two"
+    assert author == "a"
+    assert description == ""
+
+
+def test_finalize_falls_back_to_filename_when_title_has_no_letters_digits():
+    """决策 3：只有表情的标题（无字母/数字）交给文件名兜底。"""
+    title, author, description = finalize_presentation_metadata(
+        downloader=None,
+        url="https://example.com/path/fallback_name.mp4",
+        metadata_override=None,
+        title="\U0001F389\U0001F389",
+        author="a",
+        description="",
+    )
     assert title == "fallback_name"
     assert author == "a"
-    assert description == "#one #two"
+    assert description == "\U0001F389\U0001F389"
