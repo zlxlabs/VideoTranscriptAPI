@@ -15,9 +15,7 @@ from typing import Any, Callable, Optional
 
 from ..processing_options import normalize_processing_options
 from ...utils.llm_status import (
-    CalibrationStatus,
-    calibration_content_fingerprint,
-    transcript_source_fingerprint,
+    CalibrationStatus, calibration_content_fingerprint,
 )
 from ...utils.logging import setup_logger
 
@@ -28,10 +26,8 @@ logger = setup_logger(__name__)
 PRIORITY_SHUTDOWN = 100
 PRIORITY_NORMAL = 0
 PRIORITY_BACKFILL = 10
-CALIBRATION_BACKFILL_INFLIGHT_PREFIX = "calibration-backfill:"
 
 __all__ = [
-    "CALIBRATION_BACKFILL_INFLIGHT_PREFIX",
     "PRIORITY_SHUTDOWN",
     "PRIORITY_NORMAL",
     "PRIORITY_BACKFILL",
@@ -123,9 +119,6 @@ def build_backfill_llm_task(
     options["chapters"] = plain_structured_active
     task["processing_options"] = options
     task["calibration_backfill"] = True
-    task["inflight_task_id"] = (
-        f"{CALIBRATION_BACKFILL_INFLIGHT_PREFIX}{task.get('task_id')}"
-    )
     task["queue_priority"] = PRIORITY_BACKFILL
     task["calibrate_only"] = True
     task["recompute_chapters_on_backfill"] = plain_structured_active
@@ -211,14 +204,6 @@ def handle_calibration_backfill(
             llm_task, llm_task["transcript"], use_speaker_recognition
         )
         round_content_fingerprint = calibration_content_fingerprint(llm_task["transcript"])
-        round_source = (
-            llm_task.get("transcription_data")
-            if use_speaker_recognition
-            else llm_task["transcript"]
-        )
-        round_transcript_source_fingerprint = transcript_source_fingerprint(
-            round_source
-        )
         plain_structured_active = (
             not use_speaker_recognition and isinstance(content, list)
         )
@@ -259,7 +244,6 @@ def handle_calibration_backfill(
             **build_result_dict(coordinator_result),
             "expected_files_loc": expected_files_loc,
             "calibration_content_fingerprint": round_content_fingerprint,
-            "transcript_source_fingerprint": round_transcript_source_fingerprint,
         }
         effective_status = publish_inflight_result(
             cache_manager,

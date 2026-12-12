@@ -2,6 +2,7 @@
 
 包含：
 - `_atomic_write_json`：tmp + os.replace 的原子 JSON 写
+- `_should_backfill_summary`：recalibrate 是否顺手补跑 summary
 - `_save_llm_results`：分层缓存保护下的产物落盘与诚实状态合并
 
 被测试 monkeypatch 的门面属性（cache_manager / logger /
@@ -47,6 +48,36 @@ def _atomic_write_json(path: Path, data: dict) -> None:
         os.replace(temp_path, path)
     finally:
         temp_path.unlink(missing_ok=True)
+
+
+def _should_backfill_summary(cache_data: dict, calibrate_only: bool) -> bool:
+    """判断是否需要在 recalibrate 流程里顺手补跑一次 summary。
+
+    触发条件：仅校对模式，且缓存目录里的 llm_summary.txt 缺失或为空字节。
+    空文件视为历史遗留占位，同样需要补跑。
+
+    Args:
+        cache_data: cache_manager.get_cache(...) 返回的数据字典
+        calibrate_only: 是否仅校对（recalibrate）流程
+
+    Returns:
+        True 表示应当补跑 summary，False 表示保留现状
+    """
+    if not calibrate_only:
+        return False
+
+    file_path = cache_data.get("file_path") if cache_data else None
+    if not file_path:
+        return False
+
+    summary_file = Path(file_path) / "llm_summary.txt"
+    if not summary_file.exists():
+        return True
+
+    try:
+        return summary_file.stat().st_size == 0
+    except OSError:
+        return True
 
 
 def _save_llm_results(
@@ -115,9 +146,6 @@ def _save_llm_results(
     if not isinstance(artifact_sources, dict):
         artifact_sources = {}
     round_content_fingerprint = result_dict.get("calibration_content_fingerprint")
-    round_transcript_source_fingerprint = result_dict.get(
-        "transcript_source_fingerprint"
-    )
     calibrate_success = result_dict.get("calibrate_success", True)
     summary_success = result_dict.get("summary_success", True)
 
@@ -690,21 +718,12 @@ def _save_llm_results(
                 requested_model = source.get("requested_model")
                 if isinstance(requested_model, str) and requested_model:
                     record["requested_model"] = requested_model
-                if layer == "calibration":
-                    if (
-                        isinstance(round_content_fingerprint, str)
-                        and re.fullmatch(r"[0-9a-f]{64}", round_content_fingerprint) is not None
-                    ):
-                        record["content_fingerprint"] = round_content_fingerprint
-                    if (
-                        isinstance(round_transcript_source_fingerprint, str)
-                        and re.fullmatch(
-                            r"[0-9a-f]{64}", round_transcript_source_fingerprint
-                        ) is not None
-                    ):
-                        record["transcript_source_fingerprint"] = (
-                            round_transcript_source_fingerprint
-                        )
+                if (
+                    layer == "calibration"
+                    and isinstance(round_content_fingerprint, str)
+                    and re.fullmatch(r"[0-9a-f]{64}", round_content_fingerprint) is not None
+                ):
+                    record["content_fingerprint"] = round_content_fingerprint
                 return record
 
             if calibrated_saved:
