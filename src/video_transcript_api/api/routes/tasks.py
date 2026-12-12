@@ -20,6 +20,7 @@ from ..context import (
 from . import task_convergence
 from .audit import check_view_token_ownership
 from .task_status_view import get_task_status_impl
+from ..inflight_registry import admit_new_task, release_task_admission
 from ..services.transcription import (
     GenerateNotesRequest,
     RecalibrateRequest,
@@ -30,7 +31,6 @@ from ..services.transcription import (
     verify_token,
 )
 from ..services.view_token_resolver import ViewTokenResolver
-from ...utils.busy_lock import acquire_for_task, release_for_task
 from ...utils.llm_status import ChaptersStatus
 from ...cache.variant_isolation import generation_from_exact_snapshot
 from ...utils.notifications import get_notification_router
@@ -219,28 +219,25 @@ async def transcribe_video(
     # concurrent.queue_size）。
     task_id = cache_manager.generate_task_id()
     inflight_registry = get_inflight_registry()
-    if not inflight_registry.try_register("transcription", task_id):
+    # 准入即持锁（#428）：登记表名额与忙锁在同一处判定，所有新任务入口
+    # 共用 admit_new_task；任一步被拒都不落库、不入队。
+    denial = admit_new_task(inflight_registry, "transcription", task_id)
+    if denial == "task_capacity_reached":
         logger.warning("在途转录任务已达受理上限，拒绝任务: {}", url)
         raise ApiError(503, "task_capacity_reached")
+    if denial == "service_busy":
+        # Fail-closed admission：部署排他锁在持，或锁基础设施不可用，对调用方
+        # 同一拒绝路径。
+        logger.warning("busy lock denied, reject transcription task: {}", url)
+        raise ApiError(503, "service_busy")
 
-    # 登记表配额从这里开始"归属"这次 HTTP 请求，直到下面 put_nowait 成功
-    # 把任务交给消费者（之后由 track_future 的完成回调注销，见
-    # process_task_queue::run_and_finalize 提交处 runtime.track_future(
-    # future, task_id=task_id) 的调用）——中途任何异常都必须在最下面的
-    # finally 里释放，否则这个名额永久占用、无法被后续请求复用。
-    registration_owned = True
-    lock_held_for_lifecycle = False
+    # 登记名额与忙锁从这里开始"归属"这次 HTTP 请求，直到下面 put_nowait
+    # 成功把任务交给消费者（之后登记表名额由 track_future 的完成回调注销、
+    # 忙锁由终态写入释放）——中途任何异常都必须在最下面的 finally 里一起
+    # 回滚，否则名额与 fd 永久占用。
+    admission_owned = True
     try:
         try:
-            if not acquire_for_task(task_id):
-                # Fail-closed admission：False 既可能是部署排他锁在持，也可能是
-                # 锁基础设施故障（BusyLock 拒绝新任务），对调用方同一拒绝路径。
-                logger.warning(
-                    "deployment in progress or lock unavailable, "
-                    "reject transcription task: {}",
-                    url,
-                )
-                raise ApiError(503, "service_busy")
             notification_webhooks = resolve_notify_targets(user_info, request_body)
             task_info = cache_manager.create_task(
                 task_id=task_id,
@@ -286,8 +283,7 @@ async def transcribe_video(
                     # 已经把准入容量提前到"受理位"，队列自身的 maxsize 只是
                     # 保留的第二道防线（本地 codex review 第 12 轮 P1）。
                     task_queue.put_nowait(task)
-                    registration_owned = False
-                    lock_held_for_lifecycle = True
+                    admission_owned = False
                     logger.info(f"任务已加入队列: {task_id}, URL: {url}")
                 except asyncio.QueueFull:
                     logger.warning("任务队列已满，拒绝任务: {}, task_id={}", url, task_id)
@@ -417,10 +413,8 @@ async def transcribe_video(
             logger.exception("提交转录任务失败: {}", exc)
             raise ApiError(500, "transcription_submission_failed", error=str(exc))
     finally:
-        if registration_owned:
-            inflight_registry.release("transcription", task_id)
-        if not lock_held_for_lifecycle:
-            release_for_task(task_id)
+        if admission_owned:
+            release_task_admission(inflight_registry, "transcription", task_id)
 
 
 @router.get("/task/{task_id}", response_model=TranscribeResponse)
@@ -577,15 +571,19 @@ async def recalibrate(
 
     task_id = cache_manager.generate_task_id()
     inflight_registry = get_inflight_registry()
-    if not inflight_registry.try_register("llm", task_id):
+    # 准入即持锁（#428）：名额与忙锁同一次判定、同一段生命周期。
+    denial = admit_new_task(inflight_registry, "llm", task_id)
+    if denial == "task_capacity_reached":
         logger.warning("在途 LLM 任务已达受理上限，拒绝重新校对任务: {}", view_token)
         raise ApiError(503, "task_capacity_reached")
+    if denial == "service_busy":
+        logger.warning("busy lock denied, reject recalibrate task: {}", view_token)
+        raise ApiError(503, "service_busy")
 
-    # 登记表配额从这里开始"归属"这次 HTTP 请求，直到下面 llm_queue.
-    # put_nowait 成功把任务交给消费者（之后由 track_future 的完成回调
-    # 注销，见 llm_ops.process_llm_queue 提交处 runtime.track_future(
-    # future, kind="llm", task_id=...) 的调用）——中途任何异常都必须在
-    # 最下面的 finally 里释放，否则这个名额永久占用、无法被后续请求复用。
+    # 名额与忙锁从这里开始"归属"这次 HTTP 请求，直到下面 llm_queue.
+    # put_nowait 成功把任务交给消费者（之后名额由 track_future 的完成回调
+    # 注销、忙锁由终态写入释放）——中途任何异常都必须在最下面的 finally
+    # 里一起回滚，否则名额与 fd 永久占用。
     registration_owned = True
     try:
         try:
@@ -752,7 +750,7 @@ async def recalibrate(
         )
     finally:
         if registration_owned:
-            inflight_registry.release("llm", task_id)
+            release_task_admission(inflight_registry, "llm", task_id)
 
 
 @router.post("/resummarize", response_model=TranscribeResponse)
@@ -876,8 +874,10 @@ async def resummarize(
             request=request,
             start_time=start_time,
             logger=logger,
-            try_register=lambda: inflight_registry.try_register("llm", task_id),
-            release_registration=lambda: inflight_registry.release("llm", task_id),
+            admit=lambda: admit_new_task(inflight_registry, "llm", task_id),
+            release_registration=lambda: release_task_admission(
+                inflight_registry, "llm", task_id
+            ),
         )
         if converged_response is not None:
             return converged_response
@@ -1011,7 +1011,7 @@ async def resummarize(
         )
     finally:
         if registration_owned:
-            inflight_registry.release("llm", task_id)
+            release_task_admission(inflight_registry, "llm", task_id)
 
 
 @router.post("/generate_notes", response_model=TranscribeResponse)
@@ -1120,8 +1120,10 @@ async def generate_notes(
             request=request,
             start_time=start_time,
             logger=logger,
-            try_register=lambda: inflight_registry.try_register("llm", task_id),
-            release_registration=lambda: inflight_registry.release("llm", task_id),
+            admit=lambda: admit_new_task(inflight_registry, "llm", task_id),
+            release_registration=lambda: release_task_admission(
+                inflight_registry, "llm", task_id
+            ),
         )
         if converged_response is not None:
             return converged_response
@@ -1199,4 +1201,4 @@ async def generate_notes(
         )
     finally:
         if registration_owned:
-            inflight_registry.release("llm", task_id)
+            release_task_admission(inflight_registry, "llm", task_id)

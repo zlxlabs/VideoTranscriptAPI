@@ -96,6 +96,16 @@ docker compose up -d --build
 
 > **注意**：CapsWriter ASR Server（协议 v2）与 FunASR 需单独部署，配置中的服务地址不能用 `localhost`，需改为宿主机 IP 或 `host.docker.internal`。协议说明见 [CapsWriter ASR 协议 v2](https://github.com/zlxlabs/CapsWriter-ASR-Server/blob/master/docs/reference/protocol.md)。
 
+**忙锁配置 `VTA_BUSY_LOCK_PATH`（启动前必须显式选择一项）**：服务侧在每个新任务准入时对部署锁文件持共享 flock（部署脚本对同一文件取排他锁，用于避开在飞任务），该配置在**启动时只解析一次**，三态语义：
+
+| 值 | 行为 |
+| --- | --- |
+| 可访问的既有锁文件路径（如 `/app/.deploy-state/busy.lock`） | 启动成功，准入时对该文件持共享 flock |
+| 字面 `disabled` | 启动成功并记一条 `busy-lock-disabled` warning，不参与部署互斥 |
+| 未设置 / 空值 / 路径不存在或不可读 | **启动失败**（`busy-lock-config-missing` / `busy-lock-config-invalid`），进程不接请求 |
+
+服务侧永不自建锁文件或目录（自建文件落在容器层时与宿主部署锁不同 inode，互斥会静默失效）：锁文件由部署侧预建。`docker/docker-compose.yml`（公开开发用）显式选择 `disabled`；`docker/docker-compose.deploy.yml`（生产种子）显式指向挂载进容器的 `/app/.deploy-state/busy.lock`。不使用 Docker 直接裸跑时同样必须显式设置该变量，例如 `VTA_BUSY_LOCK_PATH=disabled uv run python main.py --start`。
+
 ---
 
 ## 最小配置

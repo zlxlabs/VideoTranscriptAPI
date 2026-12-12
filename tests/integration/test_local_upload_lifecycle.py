@@ -40,7 +40,7 @@ def lifecycle_client(tmp_path, monkeypatch):
     user = dict(OWNER)
     llm_queue = queue.Queue()
     registry = SimpleNamespace(
-        try_register=lambda *_args: True,
+        admit=lambda *_args: None,
         release=lambda *_args: None,
     )
     audit_stub = SimpleNamespace(
@@ -173,7 +173,7 @@ def test_http_upload_acceptance_notifies_independent_public_capability(lifecycle
     temp_manager = TempFileManager(str(cache.cache_dir.parent / "accepted-temp"))
     task_queue = asyncio.Queue(maxsize=2)
     registry = SimpleNamespace(
-        try_register=lambda *_args: True,
+        admit=lambda *_args: None,
         release=lambda *_args: None,
     )
     reservations = []
@@ -281,7 +281,7 @@ def test_upload_notification_exception_keeps_acceptance_and_receipt(
     temp_manager = TempFileManager(str(cache.cache_dir.parent / "notification-failure-temp"))
     task_queue = asyncio.Queue(maxsize=2)
     registry = SimpleNamespace(
-        try_register=lambda *_args: True,
+        admit=lambda *_args: None,
         release=lambda *_args: None,
     )
     runtime = SimpleNamespace(

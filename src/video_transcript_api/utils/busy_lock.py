@@ -1,17 +1,23 @@
-"""Deploy busy lock: each in-flight transcription task holds a shared flock.
+"""Deploy busy lock: each accepted task holds a shared flock on the deploy lock.
 
-The deploy script takes an exclusive flock on the same bind-mounted file.
-This module only does non-blocking shared admission against an EXISTING
-lock file: the service never creates the lock file or its directory. A
-self-created file would land on the container layer with a different inode
-than the host deploy lock, silently voiding mutual exclusion — equivalent
-to fail-open. Provisioning is the deployment side's job (host deploy
-script / first-manual-deploy ``touch busy.lock``).
+The deploy script takes an exclusive flock on the same bind-mounted file. This
+module only does non-blocking shared admission against an EXISTING lock file:
+the service never creates the lock file or its directory. A self-created file
+would land on the container layer with a different inode than the host deploy
+lock, silently voiding mutual exclusion — equivalent to fail-open. Provisioning
+is the deployment side's job (host deploy script / first-manual-deploy ``touch
+busy.lock``).
 
-Fail-closed: when the lock file is missing, not a regular file, or flock
-itself fails (permission problems), the instance disables itself, logs one
-grep-able BUSY LOCK WARN, and admission DENIES new tasks — a broken lock
-must never degrade into an unprotected admission path.
+Startup posture is a tri-state resolved exactly once (#425, see
+``configure_busy_lock``): ``VTA_BUSY_LOCK_PATH`` names an existing readable
+regular file, or the exact literal ``disabled``, or the process must not start.
+There is no implicit default path and no empty-value fallback: a missing or
+blank value is a provisioning error, not an invitation to guess.
+
+Fail-closed at runtime: when a previously usable lock file disappears, stops
+being a regular file, or flock itself fails (permission problems), the instance
+disables itself, logs one grep-able BUSY LOCK WARN, and admission DENIES new
+tasks — a broken lock must never degrade into an unprotected admission path.
 """
 from __future__ import annotations
 
@@ -25,11 +31,88 @@ from .logging import setup_logger
 
 logger = setup_logger("busy_lock")
 
-# 覆盖口仅给无 /app 挂载的沙箱/开发环境（集成实验 local_upload_capacity.py、本地调试）
-# 显式 opt-in；生产不设置，走默认路径，deploy.yml 双闸对账的就是这个真实路径。
-# 契约：锁文件由部署侧预建（部署脚本/首次人工部署 touch busy.lock），服务侧永不自建——
-# 自建文件落在容器层时与宿主部署锁不同 inode，互斥静默失效，等价 fail-open。
-BUSY_LOCK_PATH = os.environ.get("VTA_BUSY_LOCK_PATH") or "/app/.deploy-state/busy.lock"
+LOCK_PATH_ENV = "VTA_BUSY_LOCK_PATH"
+DISABLED_VALUE = "disabled"
+
+
+class BusyLockConfigError(RuntimeError):
+    """Startup-time busy lock posture is unusable; the process must not serve."""
+
+
+# 启动期解析出的唯一一份判定状态（进程级）。None 表示显式 disabled；
+# _lock_resolved=False 表示还没有人解析过——准入一律 fail fast，绝不静默放行。
+_lock_path: str | None = None
+_lock_resolved = False
+
+
+def _mount_reason(exc: OSError) -> str:
+    """Coarse mount/permission bucket for the one-shot warn line."""
+    if exc.errno in (errno.EACCES, errno.EPERM):
+        return "permission denied"
+    return "deploy-state mount/filesystem problem"
+
+
+def resolve_busy_lock_path(raw_value: str | None) -> str | None:
+    """Resolve the tri-state posture; raise when it is unusable.
+
+    Returns the lock file path, or None for the explicit ``disabled`` value.
+    """
+    value = (raw_value or "").strip()
+    if not value:
+        raise BusyLockConfigError(
+            f"busy-lock-config-missing: {LOCK_PATH_ENV} is unset or empty; set it "
+            f"to the existing deploy lock file path, or to '{DISABLED_VALUE}' to "
+            "run without deploy mutual exclusion"
+        )
+    if value == DISABLED_VALUE:
+        logger.warning(
+            f"busy-lock-disabled: {LOCK_PATH_ENV}=disabled; this instance holds no "
+            "deploy busy lock, so deployments cannot exclude its in-flight tasks"
+        )
+        return None
+    if not os.path.isfile(value):
+        raise BusyLockConfigError(
+            f"busy-lock-config-invalid: {LOCK_PATH_ENV}={value} is not an existing "
+            "regular file; provision the deploy lock file before starting"
+        )
+    try:
+        os.close(os.open(value, os.O_RDONLY))
+    except OSError as exc:
+        raise BusyLockConfigError(
+            f"busy-lock-config-invalid: {LOCK_PATH_ENV}={value} is not readable "
+            f"({_mount_reason(exc)}: {exc})"
+        ) from exc
+    return value
+
+
+def configure_busy_lock(raw_value: str | None = None) -> str | None:
+    """Resolve and remember the posture — the single startup entry (#425).
+
+    ``raw_value`` defaults to the process environment. Startup code calls this
+    once; a BusyLockConfigError propagates and aborts the lifespan so a
+    misconfigured deployment never serves traffic.
+    """
+    global _lock_path, _lock_resolved
+    if raw_value is None:
+        raw_value = os.environ.get(LOCK_PATH_ENV)
+    path = resolve_busy_lock_path(raw_value)
+    _lock_path = path
+    _lock_resolved = True
+    return path
+
+
+def configured_busy_lock_path() -> str | None:
+    """Return the resolved posture; None means explicitly disabled.
+
+    Raises BusyLockConfigError when startup never resolved anything: admission
+    must not invent a posture.
+    """
+    if not _lock_resolved:
+        raise BusyLockConfigError(
+            "busy-lock-config-missing: busy lock posture was never resolved; the "
+            f"process lifespan must call configure_busy_lock() with {LOCK_PATH_ENV}"
+        )
+    return _lock_path
 
 
 class BusyLock:
@@ -44,7 +127,7 @@ class BusyLock:
 
     _warned_paths: set[str] = set()
 
-    def __init__(self, path: str = BUSY_LOCK_PATH):
+    def __init__(self, path: str):
         self.path = path
         self._fd: Optional[int] = None
         self._disabled = False
@@ -59,13 +142,6 @@ class BusyLock:
             return
         self._warned_paths.add(self.path)
         logger.warning("BUSY LOCK WARN: " + message)
-
-    @staticmethod
-    def _os_error_reason(exc: OSError) -> str:
-        """Coarse mount/permission bucket for the one-shot warn line."""
-        if exc.errno in (errno.EACCES, errno.EPERM):
-            return "permission denied"
-        return "deploy-state mount/filesystem problem"
 
     def acquire(self) -> bool:
         """Non-blocking shared flock admission.
@@ -109,7 +185,7 @@ class BusyLock:
             else:
                 self._warn(
                     f"cannot initialize {self.path} "
-                    f"({self._os_error_reason(exc)}: {exc}); "
+                    f"({_mount_reason(exc)}: {exc}); "
                     "admission now denies new tasks until it is fixed"
                 )
             return False
@@ -128,7 +204,7 @@ class BusyLock:
                 self._disabled = True
                 self._warn(
                     f"cannot acquire {self.path} "
-                    f"({self._os_error_reason(exc)}: {exc}); "
+                    f"({_mount_reason(exc)}: {exc}); "
                     "admission now denies new tasks until it is fixed"
                 )
                 os.close(fd)
@@ -152,8 +228,15 @@ _held_locks_guard = threading.Lock()
 
 
 def acquire_for_task(task_id: str, path: str | None = None) -> bool:
-    """Open a dedicated fd and hold shared flock until release_for_task."""
-    lock = BusyLock(path or BUSY_LOCK_PATH)
+    """Open a dedicated fd and hold shared flock until release_for_task.
+
+    ``path`` is the test/integration seam; production callers rely on the
+    startup-resolved posture (explicitly disabled admits without any fd).
+    """
+    target = configured_busy_lock_path() if path is None else path
+    if target is None:
+        return True
+    lock = BusyLock(target)
     if not lock.acquire():
         return False
     with _held_locks_guard:

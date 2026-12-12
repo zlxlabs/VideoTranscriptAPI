@@ -32,12 +32,16 @@ def _minimal_config(tmp_path: Path) -> dict:
     }
 
 
-def _run_import(script: str) -> subprocess.CompletedProcess[str]:
+def _run_import(
+    script: str, extra_env: dict[str, str] | None = None
+) -> subprocess.CompletedProcess[str]:
     env = {
         "PATH": os.environ.get("PATH", ""),
         "PYTHONPATH": str(PROJECT_ROOT / "src"),
         "PYTHONDONTWRITEBYTECODE": "1",
     }
+    if extra_env is not None:
+        env.update(extra_env)
     return subprocess.run(
         [sys.executable, "-c", script],
         cwd=PROJECT_ROOT,
@@ -46,6 +50,65 @@ def _run_import(script: str) -> subprocess.CompletedProcess[str]:
         text=True,
         check=False,
     )
+
+
+def _run_lifespan_probe(
+    tmp_path: Path, busy_lock_value: str | None
+) -> subprocess.CompletedProcess[str]:
+    """Start the real FastAPI lifespan (create_app + TestClient) in a bare process.
+
+    ``busy_lock_value`` None means the variable is absent from the child env.
+    """
+    import json
+
+    config_file = tmp_path / "probe-config.json"
+    config_file.write_text(json.dumps(_minimal_config(tmp_path)), encoding="utf-8")
+    script = (
+        "import json\n"
+        "from fastapi.testclient import TestClient\n"
+        "from video_transcript_api.api.app import create_app\n"
+        f"config = json.loads(open({str(config_file)!r}).read())\n"
+        "app = create_app(config_loader=lambda: config, start_background=False)\n"
+        "with TestClient(app) as client:\n"
+        "    assert client.get('/livez').status_code == 200\n"
+        "print('lifespan-started')\n"
+    )
+    extra_env = {"VTAPI_CONFIG": str(config_file)}
+    if busy_lock_value is not None:
+        extra_env["VTA_BUSY_LOCK_PATH"] = busy_lock_value
+    return _run_import(script, extra_env)
+
+
+def test_busy_lock_posture_missing_or_empty_fails_the_real_lifespan(tmp_path):
+    """#425: no implicit lock path -- an unset or blank value aborts startup."""
+    for busy_lock_value in (None, ""):
+        completed = _run_lifespan_probe(tmp_path, busy_lock_value)
+        assert completed.returncode != 0
+        assert "busy-lock-config-missing" in completed.stderr
+        assert "lifespan-started" not in completed.stdout
+
+
+def test_busy_lock_posture_existing_path_starts_the_real_lifespan(tmp_path):
+    lock_path = tmp_path / ".deploy-state" / "busy.lock"
+    lock_path.parent.mkdir(parents=True)
+    lock_path.touch()
+    completed = _run_lifespan_probe(tmp_path, str(lock_path))
+    assert completed.returncode == 0, completed.stderr
+    assert "lifespan-started" in completed.stdout
+
+
+def test_busy_lock_posture_disabled_starts_and_warns_once(tmp_path):
+    completed = _run_lifespan_probe(tmp_path, "disabled")
+    assert completed.returncode == 0, completed.stderr
+    assert "lifespan-started" in completed.stdout
+    combined = completed.stdout + completed.stderr
+    assert combined.count("busy-lock-disabled") == 1
+
+
+def test_busy_lock_posture_unusable_path_fails_the_real_lifespan(tmp_path):
+    completed = _run_lifespan_probe(tmp_path, str(tmp_path / "missing-dir" / "busy.lock"))
+    assert completed.returncode != 0
+    assert "busy-lock-config-invalid" in completed.stderr
 
 
 def test_context_and_fast_track_import_without_a_cycle():

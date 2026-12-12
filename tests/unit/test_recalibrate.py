@@ -1549,6 +1549,21 @@ class TestSaveLLMResultsSpeakerNameRefresh:
         mock_cm.invalidate_speaker_mapping.assert_not_called()
 
 
+def _deploy_lock_blocked(path) -> bool:
+    """Cross-process probe: True when a shared holder exists on ``path``."""
+    import fcntl
+    import os
+
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    finally:
+        os.close(fd)
+    return False
+
+
 class TestRecalibrateRouteTaskStatusRow:
     """POST /api/recalibrate creates a new task_status row via a raw INSERT
     that bypasses cache_manager.create_task(). gate review found that INSERT
@@ -1612,6 +1627,59 @@ class TestRecalibrateRouteTaskStatusRow:
 
         app.dependency_overrides[verify_token] = _fake_verify_token
         return TestClient(app)
+
+    def test_recalibrate_entry_holds_and_releases_the_deploy_busy_lock(
+        self, tmp_path, monkeypatch,
+    ):
+        """#428: a deploy exclusive lock denies recalibration without inserting
+        a task row, an accepted task blocks the deploy lock, and the terminal
+        write releases the shared flock."""
+        import fcntl
+        import os
+
+        from video_transcript_api.api.services.terminal_status import (
+            finalize_terminal_status_and_notify,
+        )
+        from video_transcript_api.cache.cache_manager import CacheManager
+        from video_transcript_api.utils.busy_lock import configure_busy_lock
+        from video_transcript_api.utils.task_status import TaskStatus
+
+        lock_path = tmp_path / "busy.lock"
+        lock_path.touch()
+        configure_busy_lock(str(lock_path))
+        cache_manager = CacheManager(str(tmp_path / "cache"))
+        try:
+            view_token = self._seed_original_task(cache_manager)
+            client = self._build_client(cache_manager, monkeypatch)
+
+            holder = os.open(lock_path, os.O_RDONLY)
+            try:
+                fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                denied = client.post(
+                    "/api/recalibrate", json={"view_token": view_token}
+                )
+            finally:
+                fcntl.flock(holder, fcntl.LOCK_UN)
+                os.close(holder)
+            assert denied.status_code == 503
+            with cache_manager._get_cursor() as cursor:
+                cursor.execute("SELECT COUNT(*) FROM task_status")
+                assert cursor.fetchone()[0] == 1, "denial must not insert a row"
+
+            accepted = client.post("/api/recalibrate", json={"view_token": view_token})
+            assert accepted.json()["code"] == 202
+            task_id = accepted.json()["data"]["task_id"]
+            assert _deploy_lock_blocked(str(lock_path))
+
+            finalize_terminal_status_and_notify(
+                task_id,
+                TaskStatus.SUCCESS,
+                cache_manager=cache_manager,
+                suppress_terminal_notification=True,
+            )
+            assert not _deploy_lock_blocked(str(lock_path))
+        finally:
+            cache_manager.close()
 
     def test_recalibrate_persists_submitted_by_and_processing_options(
         self, tmp_path, monkeypatch,

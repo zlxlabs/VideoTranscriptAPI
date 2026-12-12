@@ -79,7 +79,7 @@ def namespace_client(tmp_path, monkeypatch):
     monkeypatch.setenv("VTA_UPLOADS_ENABLED", "true")
     lock_path = tmp_path / "busy.lock"
     lock_path.touch()
-    monkeypatch.setattr(busy_lock, "BUSY_LOCK_PATH", str(lock_path))
+    busy_lock.configure_busy_lock(str(lock_path))
     runtime = RuntimeContext(_config(tmp_path))
     runtime.start()
     runtime.audit_logger.close()

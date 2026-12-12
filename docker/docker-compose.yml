@@ -9,6 +9,12 @@ services:
     container_name: video-transcript-api
     environment:
       - TZ=Asia/Shanghai
+      # 忙锁三态必须在启动前显式选择一项（#425）：可访问的既有锁文件路径 /
+      # 字面 disabled / 缺失、空或坏路径则启动失败。本文件是公开开发用
+      # compose，不挂载 .deploy-state，因此显式选择 disabled（放行，不参与
+      # 部署互斥）；生产用 docker/docker-compose.deploy.yml 显式指向挂载进
+      # 容器的那个锁文件。
+      - VTA_BUSY_LOCK_PATH=disabled
     # 部署环境值只经 env_file 注入 os.environ，不随 config/data 卷恢复。
     # VTA_UPLOADS_ENABLED 缺失、空值或非精确小写 true 时保持关闭；不得为诊断而开启。
     # 可观测 DSN 也只经 env_file 注入；缺 ops.env 仍可启动，DSN 绝不写入 config.jsonc。

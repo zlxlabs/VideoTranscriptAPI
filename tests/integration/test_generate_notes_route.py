@@ -28,6 +28,21 @@ def notes_cache(tmp_path):
     manager.close()
 
 
+def _deploy_lock_blocked(path) -> bool:
+    """Cross-process probe: True when a shared holder exists on ``path``."""
+    import fcntl
+    import os
+
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    finally:
+        os.close(fd)
+    return False
+
+
 def _seed_notes_source(
     cache_manager,
     *,
@@ -151,6 +166,52 @@ def _call_generate_notes(tasks_route, view_token, **request_fields):
             },
         )
     )
+
+
+def test_generate_notes_entry_holds_and_releases_the_deploy_busy_lock(
+    notes_cache, monkeypatch, tmp_path,
+):
+    """#428: the notes entry shares the transcription flock contract: a deploy
+    window denies admission without enqueuing, an accepted task blocks the
+    deploy exclusive lock, and the terminal write releases it."""
+    import fcntl
+    import os
+
+    from video_transcript_api.api.services.terminal_status import (
+        finalize_terminal_status_and_notify,
+    )
+    from video_transcript_api.utils.busy_lock import configure_busy_lock
+    from video_transcript_api.utils.task_status import TaskStatus
+
+    lock_path = tmp_path / "busy.lock"
+    lock_path.touch()
+    configure_busy_lock(str(lock_path))
+    task = _seed_notes_source(notes_cache)
+    tasks_route, llm_queue = _configure_notes_route(notes_cache, monkeypatch)
+
+    holder = os.open(lock_path, os.O_RDONLY)
+    try:
+        fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(HTTPException) as exc_info:
+            _call_generate_notes(tasks_route, task["view_token"])
+    finally:
+        fcntl.flock(holder, fcntl.LOCK_UN)
+        os.close(holder)
+    assert exc_info.value.status_code == 503
+    assert exc_info.value.error_code == "service_busy"
+    assert llm_queue.empty()
+
+    response = _call_generate_notes(tasks_route, task["view_token"])
+    assert response.code == 202
+    assert _deploy_lock_blocked(lock_path)
+
+    finalize_terminal_status_and_notify(
+        response.data["task_id"],
+        TaskStatus.SUCCESS,
+        cache_manager=notes_cache,
+        suppress_terminal_notification=True,
+    )
+    assert not _deploy_lock_blocked(lock_path)
 
 
 def test_generate_notes_enqueues_notes_only_task(notes_cache, monkeypatch):
