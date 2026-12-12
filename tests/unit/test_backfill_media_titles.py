@@ -110,12 +110,16 @@ def _digests(cache_db, audit_db):
     return [hashlib.sha256(path.read_bytes()).digest() for path in (cache_db, audit_db)]
 
 
+def _report(result):
+    return json.loads(result.stdout[result.stdout.index("{\n") :])
+
+
 def test_preview_is_read_only_and_reports_all_tables(tmp_path):
     cache_db, audit_db = _seed_databases(tmp_path)
     before = _digests(cache_db, audit_db)
 
     result = _run(cache_db, audit_db)
-    report = json.loads(result.stdout)
+    report = _report(result)
 
     assert report["changed"] == 3
     assert report["skipped_unpreserved"] == 3
@@ -162,8 +166,8 @@ def test_apply_backs_up_updates_and_is_idempotent(tmp_path):
     backup_dir = tmp_path / "backup"
     backup_dir.mkdir()
 
-    applied = json.loads(
-        _run(cache_db, audit_db, "--apply", "--backup-dir", str(backup_dir)).stdout
+    applied = _report(
+        _run(cache_db, audit_db, "--apply", "--backup-dir", str(backup_dir))
     )
 
     assert applied["changed"] == 3
@@ -205,7 +209,7 @@ def test_apply_backs_up_updates_and_is_idempotent(tmp_path):
             "SELECT title FROM task_audit_snapshots WHERE task_id='task'"
         ).fetchone()[0] == ORIGINAL
 
-    again = json.loads(_run(cache_db, audit_db).stdout)
+    again = _report(_run(cache_db, audit_db))
     assert again["changed"] == 0
 
 
