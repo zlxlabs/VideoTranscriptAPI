@@ -123,12 +123,13 @@ describe('A7s business events', () => {
     expect(JSON.stringify(w.a7s.mock.calls)).not.toMatch(/secret|private/);
   });
 
-  it.each([
-    ['clipboard success', 'success', false, true],
-    ['clipboard rejection with successful fallback', 'rejected', true, true],
-    ['clipboard rejection with failed fallback', 'rejected', false, false],
-    ['unavailable clipboard with failed fallback', 'missing', false, false],
-  ])('%s reports only actual copies and shares', async (_label, clipboard, fallback, success) => {
+  it('reports copy and share only when the clipboard or fallback succeeds', async () => {
+    for (const [clipboard, fallback, success] of [
+    ['success', false, true],
+    ['rejected', true, true],
+    ['rejected', false, false],
+    ['missing', false, false],
+    ]) {
     dom = new JSDOM(`<!doctype html><button class="quick-copy-btn" data-path="/view/secret?raw=calibrated"><span class="quick-copy-action">copy</span></button><button class="share-summary-btn">share</button>`,
       { url: 'https://vta.test/view/secret', runScripts: 'outside-only' });
     const w = dom.window;
@@ -162,6 +163,8 @@ describe('A7s business events', () => {
     }
     expect(w.document.execCommand).toHaveBeenCalledTimes(clipboard === 'success' ? 0 : 2);
     expect(JSON.stringify(w.a7s.mock.calls)).not.toMatch(/secret|private/);
+    w.close();
+    }
   });
 
   it('keeps history analytics isolated when the tracker is missing or blocked', () => {
