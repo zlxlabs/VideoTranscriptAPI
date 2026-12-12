@@ -64,12 +64,7 @@ describe('A7s business events', () => {
     await w.submitUploadForm(new w.Event('submit', { cancelable: true }));
     expect(w.a7s).toHaveBeenCalledWith('local_upload_submitted', { speaker_recognition: false });
     expect(JSON.stringify(w.a7s.mock.calls)).not.toMatch(/private|secret/);
-  });
-
-  it('does not report an upload rejected by the server', async () => {
-    const w = await indexPage();
-    w.a7s = vi.fn();
-    await w.checkUploadCapabilities();
+    w.a7s.mockClear();
     w.selectUploadFile(new w.File(['audio'], 'private.mp3', { type: 'audio/mp3' }));
     w.fetch = vi.fn(async () => ({ ok: false, status: 400, json: async () => ({ message: 'rejected' }) }));
     await w.submitUploadForm(new w.Event('submit', { cancelable: true }));
