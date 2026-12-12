@@ -226,14 +226,14 @@ describe('A7s business events', () => {
   });
 
   it('reports clipboard failures via callback or warning without success events', async () => {
-    for (const clipboard of ['rejected', 'missing']) {
+    for (const [clipboard, fallback] of [['rejected', false], ['missing', false], ['rejected', true]]) {
       dom = new JSDOM('<button class="quick-copy-btn" data-path="/view/secret?raw=calibrated"><span class="quick-copy-action">copy</span></button><button class="share-summary-btn"><span class="quick-copy-action">share</span></button>',
         { url: 'https://vta.test/', runScripts: 'outside-only' });
       const w = dom.window;
       installI18n(w);
       w.a7s = vi.fn();
       w.console.warn = vi.fn();
-      w.document.execCommand = vi.fn(() => false);
+      w.document.execCommand = vi.fn(() => fallback);
       if (clipboard === 'rejected') {
         Object.defineProperty(w.navigator, 'clipboard', { value: { writeText: () => Promise.reject(new Error('denied')) } });
       }
@@ -247,11 +247,19 @@ describe('A7s business events', () => {
       w.copyTextToClipboard('private', done, onError);
       await Promise.resolve();
       await Promise.resolve();
-      expect(onError).toHaveBeenCalledOnce();
-      expect(w.console.warn).toHaveBeenCalledWith('copyTextToClipboard failed');
-      expect(done).not.toHaveBeenCalled();
-      expect(w.a7s).not.toHaveBeenCalled();
-      expect(w.document.querySelector('.quick-copy-btn').classList.contains('copied')).toBe(false);
+      if (fallback) {
+        expect(onError).not.toHaveBeenCalled();
+        expect(w.console.warn).not.toHaveBeenCalled();
+        expect(done).toHaveBeenCalledOnce();
+        expect(w.a7s).toHaveBeenCalledWith('content_copied', { target: 'raw_url' });
+        expect(w.a7s).toHaveBeenCalledWith('summary_shared', { method: 'copy' });
+      } else {
+        expect(onError).toHaveBeenCalledOnce();
+        expect(w.console.warn).toHaveBeenCalledWith('copyTextToClipboard failed');
+        expect(done).not.toHaveBeenCalled();
+        expect(w.a7s).not.toHaveBeenCalled();
+        expect(w.document.querySelector('.quick-copy-btn').classList.contains('copied')).toBe(false);
+      }
       w.close();
     }
   });
