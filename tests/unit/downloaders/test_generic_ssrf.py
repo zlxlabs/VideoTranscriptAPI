@@ -116,6 +116,27 @@ def _redirect_response(location):
     return resp
 
 
+class _WireLog:
+    """Snapshot request.url/Host at send time.
+
+    The managed outbound entry restores the PreparedRequest URL right after
+    the send finishes, so ``response.request.url`` stays the human-readable
+    URL rather than the pinned address. An assertion made on the request
+    object afterwards therefore cannot observe the pinned form -- it has to
+    be captured while the request is on the wire.
+    """
+
+    def __init__(self, responder):
+        self._responder = responder
+        self.urls = []
+        self.hosts = []
+
+    def __call__(self, request, **kwargs):
+        self.urls.append(request.url)
+        self.hosts.append(request.headers.get("Host"))
+        return self._responder(request, **kwargs)
+
+
 # ---------------------------------------------------------------------------
 # 1. Unsafe URLs must be rejected before any network call is made.
 # ---------------------------------------------------------------------------
@@ -177,16 +198,19 @@ class TestRedirectHopsAreValidated:
         downloader = _make_downloader(tmp_path)
         url = "http://public.example.com/video.mp4"
 
+        # 内网样例统一用 IPv6 ULA，避免测试里出现 RFC1918 字面量
+        wire = _WireLog(
+            lambda request, **kwargs: _redirect_response("http://[fd00::8]/")
+        )
+
         with patch(GETADDRINFO_PATH, side_effect=_public_addrinfo), patch(
-            BASE_SEND_PATH,
-            return_value=_redirect_response("http://10.0.0.1/"),
-        ) as mock_send:
+            BASE_SEND_PATH, side_effect=wire
+        ):
             with pytest.raises(InvalidURLError):
                 downloader.download_file(url, "video.mp4")
 
-        assert mock_send.call_count == 1
-        sent_request = mock_send.call_args[0][0]
-        assert sent_request.url == "http://93.184.216.34/video.mp4"
+        assert len(wire.urls) == 1
+        assert wire.urls[0] == "http://93.184.216.34/video.mp4"
 
 
 # ---------------------------------------------------------------------------
@@ -305,17 +329,19 @@ class TestDNSRebindingWindowClosed:
             ip = "93.184.216.34" if addrinfo_calls["n"] <= 2 else "10.0.0.1"
             return _addrinfo(ip)
 
+        wire = _WireLog(lambda request, **kwargs: _ok_response())
+
         with patch(GETADDRINFO_PATH, side_effect=flipping_addrinfo), patch(
-            BASE_SEND_PATH, return_value=_ok_response()
-        ) as mock_send:
+            BASE_SEND_PATH, side_effect=wire
+        ):
             local_path = downloader.download_file(url, "audio.mp3")
 
         assert local_path is not None
         assert addrinfo_calls["n"] <= 2
-        for call in mock_send.call_args_list:
-            sent_request = call[0][0]
-            assert sent_request.url.startswith("https://93.184.216.34")
-            assert "10.0.0.1" not in sent_request.url
+        assert wire.urls
+        for sent_url in wire.urls:
+            assert sent_url.startswith("https://93.184.216.34")
+            assert "fd00::8" not in sent_url
 
 
 # ---------------------------------------------------------------------------
@@ -338,24 +364,24 @@ class TestRedirectHopIsAlsoPinned:
 
         send_calls = {"n": 0}
 
-        def fake_send(request, **kwargs):
+        def responder(request, **kwargs):
             send_calls["n"] += 1
             if send_calls["n"] == 1:
                 return _redirect_response("https://second.example.com/final")
             return _ok_response()
 
+        wire = _WireLog(responder)
+
         with patch(GETADDRINFO_PATH, side_effect=addrinfo_by_host), patch(
-            BASE_SEND_PATH, side_effect=fake_send
-        ) as mock_send:
+            BASE_SEND_PATH, side_effect=wire
+        ):
             local_path = downloader.download_file(url, "final.mp3")
 
         assert local_path is not None
-        first_hop_request = mock_send.call_args_list[0][0][0]
-        second_hop_request = mock_send.call_args_list[1][0][0]
-        assert first_hop_request.url == "https://93.184.216.34/start"
-        assert first_hop_request.headers["Host"] == "first.example.com"
-        assert second_hop_request.url == "https://104.16.1.1/final"
-        assert second_hop_request.headers["Host"] == "second.example.com"
+        assert wire.urls[0] == "https://93.184.216.34/start"
+        assert wire.hosts[0] == "first.example.com"
+        assert wire.urls[1] == "https://104.16.1.1/final"
+        assert wire.hosts[1] == "second.example.com"
 
 
 # ---------------------------------------------------------------------------

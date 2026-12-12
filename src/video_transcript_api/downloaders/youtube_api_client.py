@@ -14,7 +14,12 @@ from typing import Optional
 
 import requests
 
-from ..utils.logging import setup_logger
+from ..utils.logging import load_config, setup_logger
+from ..utils.outbound_request_policy import (
+    DownloadBudget,
+    download_to_path,
+    max_download_bytes_from_config,
+)
 from .subtitle_types import SubtitleResult, sanitize_time_pair
 from .youtube_api_errors import (
     YouTubeApiError,
@@ -524,19 +529,27 @@ class YouTubeApiClient:
                 original_error=e
             )
 
-    def download_to_local(self, file_url: str, target_dir: str | None = None) -> str:
+    def download_to_local(
+        self,
+        file_url: str,
+        target_dir: str | None = None,
+        max_bytes: int | None = None,
+    ) -> str:
         """
         下载文件到本地
 
         Args:
             file_url: 相对文件 URL（如 /api/v1/files/xxx.m4a）
             target_dir: 目标目录，如果为 None 则使用临时目录
+            max_bytes: 单文件字节上限，0 表示不限；为 None 时取 storage 配置
 
         Returns:
             str: 本地文件路径
 
         Raises:
-            YouTubeApiNetworkError: 下载失败
+            YouTubeApiNetworkError: 网络错误
+            DownloadSizeLimitExceeded: 超出字节上限（部分文件已删除）
+            DownloadDeadlineExceeded: 超出下载总截止（部分文件已删除）
         """
         full_url = f"{self.base_url}{file_url}"
 
@@ -559,15 +572,18 @@ class YouTubeApiClient:
         logger.info(f"[youtube-api] Downloading file: {file_url} -> {local_path}")
 
         try:
-            # 文件下载不需要 API Key，使用流式下载
-            response = requests.get(full_url, timeout=300, stream=True)
-            response.raise_for_status()
-
-            with open(local_path, "wb") as f:
-                for chunk in response.iter_content(chunk_size=8192):
-                    f.write(chunk)
-
-            file_size = local_path.stat().st_size
+            # 文件下载不需要 API Key；落盘统一走受管出站入口，由它负责
+            # 写前字节计数与从下载开始算起的绝对截止。
+            if max_bytes is None:
+                max_bytes = max_download_bytes_from_config(load_config())
+            outcome = download_to_path(
+                full_url,
+                str(local_path),
+                budget=DownloadBudget(),
+                max_bytes=max_bytes,
+                source="youtube-api",
+            )
+            file_size = outcome.written
             logger.info(
                 f"[youtube-api] File downloaded: {local_path} ({file_size} bytes)"
             )
