@@ -5,6 +5,8 @@ Covers:
 - Successful transcription flow
 - Error handling when transcription fails
 - File not found handling
+- #430: the SDK and the ASR monitor consume the exact same endpoint URL
+- #457: ``capswriter.enabled: false`` means the endpoint is never used
 
 All console output must be in English only (no emoji, no Chinese).
 """
@@ -16,9 +18,85 @@ import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import pytest
+from capswriter_asr import AsrError
 
+from video_transcript_api.api.config_validation import validate_config
 from video_transcript_api.errors import EmptyTranscriptError
 from video_transcript_api.transcriber import Transcriber
+from video_transcript_api.transcriber import capswriter_client as cc
+from video_transcript_api.transcriber import transcriber as transcriber_module
+from video_transcript_api.utils import asr_monitor as asr_monitor_module
+from video_transcript_api.utils.asr_monitor import start_asr_monitor
+
+
+def _startup_config(tmp_path, capswriter_section):
+    """Minimal config accepted by the real startup entry (validate_config)."""
+    return validate_config(
+        {
+            "api": {"host": "127.0.0.1", "port": 8000, "auth_token": "local-secret"},
+            "concurrent": {"max_workers": 1, "queue_size": 2, "llm_max_workers": 1},
+            "storage": {
+                "cache_dir": str(tmp_path / "cache"),
+                "workspace_dir": str(tmp_path / "workspace"),
+                "temp_dir": str(tmp_path / "temp"),
+            },
+            "llm": {
+                "api_key": "k",
+                "base_url": "http://127.0.0.1:1/v1",
+                "calibrate_model": "calibrate-model",
+                "summary_model": "summary-model",
+            },
+            "capswriter": capswriter_section,
+        }
+    )
+
+
+def test_sdk_and_monitor_use_the_same_canonical_endpoint(tmp_path, monkeypatch):
+    """#430: one URL, parsed at startup, reaches both consumers unchanged.
+
+    The port-less spelling is the regression under test: parsing it separately
+    used to give the SDK port 6016 and the monitor port 80.
+    """
+    validated = _startup_config(tmp_path, {"server_url": "wss://asr.example"})
+    monkeypatch.setattr(transcriber_module, "get_workspace_dir", lambda: str(tmp_path))
+    sdk_urls = []
+
+    def _sdk_stub(path, url, **kwargs):
+        sdk_urls.append(url)
+        raise AsrError("bad_request", "stop after the transport saw the URL", retryable=False)
+
+    monkeypatch.setattr(cc, "transcribe_file_sync", _sdk_stub)
+    audio = tmp_path / "sample.wav"
+    audio.write_bytes(b"not really audio")
+
+    transcriber = Transcriber(config=validated)
+    with pytest.raises(RuntimeError):
+        transcriber.transcribe(str(audio), output_base="sample")
+
+    monkeypatch.setattr(asr_monitor_module.ASRMonitor, "start", lambda self: None)
+    monitor = start_asr_monitor(validated)
+
+    assert sdk_urls == ["wss://asr.example:6016"]
+    assert monitor.services["CapsWriter"] == sdk_urls[0]
+
+
+def test_disabled_capswriter_endpoint_is_never_used(tmp_path, monkeypatch):
+    """#457: ``enabled: false`` is a real switch, not a credential-only flag:
+    a disabled endpoint is never handed to the SDK."""
+    monkeypatch.setattr(transcriber_module, "get_workspace_dir", lambda: str(tmp_path))
+    sdk_calls = []
+    monkeypatch.setattr(cc, "transcribe_file_sync", lambda *a, **k: sdk_calls.append(a))
+
+    with pytest.raises(ValueError, match="asr-endpoint-disabled"):
+        Transcriber(
+            config={
+                "capswriter": {"enabled": False, "server_url": "ws://asr.local"},
+                "storage": {},
+            }
+        )
+
+    assert sdk_calls == []
 
 
 class TestTranscriber(unittest.TestCase):

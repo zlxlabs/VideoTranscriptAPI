@@ -129,7 +129,7 @@ def main():
     client.output_dir = str(output_dir)
     client.max_retries, client.retry_delay = 1, 0
     client.log = lambda *a, **k: state["logs"].append(a[0] if a else "")
-    cc.Config.server_addr, cc.Config.server_port = "127.0.0.1", port
+    cc.Config.server_url = f"ws://127.0.0.1:{port}"
     cc.Config.generate_txt, cc.Config.generate_merge_txt = True, True
     cc.Config.generate_json, cc.Config.generate_funasr_compat = False, True
     cc.Config.file_seg_duration, cc.Config.file_seg_overlap = 25, 2
@@ -573,8 +573,7 @@ def test_sdk_transport_passes_config_and_writes_transcript_sidecars(
     media_path.write_bytes(b"fixture")
     client = _make_client(output_dir)
 
-    monkeypatch.setattr(Config, "server_addr", "test-server")
-    monkeypatch.setattr(Config, "server_port", 6010)
+    monkeypatch.setattr(Config, "server_url", "ws://test-server:6010")
     monkeypatch.setattr(Config, "file_seg_duration", 37)
     monkeypatch.setattr(Config, "file_seg_overlap", 5)
     monkeypatch.setattr(Config, "generate_txt", True)

@@ -34,8 +34,7 @@ def audio(tmp_path):
 
 @pytest.fixture
 def quiet_config(monkeypatch):
-    monkeypatch.setattr(Config, "server_addr", "test-server")
-    monkeypatch.setattr(Config, "server_port", 6010)
+    monkeypatch.setattr(Config, "server_url", "ws://test-server:6010")
     monkeypatch.setattr(Config, "generate_funasr_compat", False)
 
 

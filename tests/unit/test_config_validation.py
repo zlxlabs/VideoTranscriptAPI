@@ -1,11 +1,19 @@
-"""Strict parsing of llm.async_calibration_backfill.
+"""Strict parsing of llm.async_calibration_backfill and ASR endpoint resolution.
+
+#430: ``capswriter.server_url`` / ``funasr_spk_server.server_url`` are parsed
+once at startup into the single canonical URL the clients and the monitor both
+consume; unsupported spellings are rejected here, not at connect time.
+#457: removed dead keys must surface a migration diagnostic instead of silently
+doing nothing.
 
 Console output is ASCII English only.
 """
 
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
+from loguru import logger as loguru_logger
 
 from video_transcript_api.api.context import (
     ConfigError,
@@ -13,6 +21,20 @@ from video_transcript_api.api.context import (
     validate_config,
 )
 from video_transcript_api.llm.core.config import LLMConfig
+
+ENDPOINT_INVALID_MARKER = "asr-endpoint-invalid"
+REMOVED_KEY_MARKER = "asr-config-key-removed"
+
+
+@contextmanager
+def _captured_warnings():
+    """Collect loguru WARNING+ lines emitted inside the block."""
+    lines = []
+    sink_id = loguru_logger.add(lambda message: lines.append(str(message)), level="WARNING")
+    try:
+        yield lines
+    finally:
+        loguru_logger.remove(sink_id)
 
 _REQUIRED = {
     "api_key": "k",
@@ -79,3 +101,96 @@ def test_validate_config_rejects_non_bool(tmp_path, bad):
         validate_config(config)
     with pytest.raises(ConfigError, match="async_calibration_backfill"):
         _rehearse_llm_config(config)
+
+
+@pytest.mark.parametrize(
+    ("section", "raw", "expected"),
+    [
+        ("capswriter", "ws://asr.local:7000", "ws://asr.local:7000"),
+        ("capswriter", "ws://asr.local", "ws://asr.local:6016"),
+        ("capswriter", "wss://asr.example/asr/", "wss://asr.example:6016/asr"),
+        # IPv6 literals are bracketed in the canonical form.
+        ("capswriter", "ws://[fd00::8]", "ws://[fd00::8]:6016"),
+        ("funasr_spk_server", "ws://asr.local", "ws://asr.local:8767"),
+    ],
+)
+def test_validate_config_canonicalises_asr_endpoint(tmp_path, section, raw, expected):
+    """One parse at startup: the config holds the canonical URL every
+    consumer (client and monitor) then uses verbatim."""
+    config = _minimal_config(tmp_path)
+    config[section] = {"server_url": raw}
+
+    validated = validate_config(config)
+
+    assert validated[section]["server_url"] == expected
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "http://asr.local:6016",
+        "asr.local:6016",
+        "ws://",
+        "ws://fd00::8:6016",
+        "ws://asr.local:notaport",
+        "ws://user:pass@asr.local:6016",
+        "ws://asr.local:6016/asr?token=abc",
+        "ws://asr.local:6016/asr#frag",
+    ],
+)
+def test_validate_config_rejects_unsupported_endpoint_at_startup(tmp_path, raw):
+    config = _minimal_config(tmp_path)
+    config["capswriter"] = {"server_url": raw}
+
+    with _captured_warnings() as warnings:
+        with pytest.raises(ConfigError, match=ENDPOINT_INVALID_MARKER):
+            validate_config(config)
+
+    assert any(ENDPOINT_INVALID_MARKER in line for line in warnings)
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [("connection_timeout", 10), ("enable_hot_words", True)],
+)
+def test_validate_config_strips_removed_asr_key_with_migration_diagnostic(
+    tmp_path, key, value
+):
+    """Keys that never reached a real consumer are removed from the effective
+    config, with a grep-able migration line naming the section and the key."""
+    config = _minimal_config(tmp_path)
+    config["capswriter"] = {"server_url": "ws://asr.local:6016", key: value}
+
+    with _captured_warnings() as warnings:
+        validated = validate_config(config)
+
+    assert key not in validated["capswriter"]
+    assert any(
+        REMOVED_KEY_MARKER in line and f"capswriter.{key}" in line for line in warnings
+    )
+
+
+def test_validate_config_reads_funasr_auth_token_from_managed_config(tmp_path):
+    """#388: the FunASR handshake credential is a normal managed-config value."""
+    config = _minimal_config(tmp_path)
+    config["funasr_spk_server"] = {
+        "server_url": "ws://asr.local:8767",
+        "auth_token": "managed-jwt-value",
+    }
+
+    validated = validate_config(config)
+
+    assert validated["funasr_spk_server"]["auth_token"] == "managed-jwt-value"
+
+
+def test_validate_config_rejects_non_string_funasr_auth_token(tmp_path):
+    config = _minimal_config(tmp_path)
+    config["funasr_spk_server"] = {
+        "server_url": "ws://asr.local:8767",
+        "auth_token": 1234,
+    }
+
+    with pytest.raises(
+        ConfigError, match=r"funasr_spk_server\.auth_token must be a string"
+    ):
+        validate_config(config)

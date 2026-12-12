@@ -205,3 +205,24 @@ class TestWebSocketProbe:
         monitor = _make_monitor()
         # 127.0.0.1:1 is reserved/closed on virtually every host.
         assert monitor.check_service("Test", "ws://127.0.0.1:1") is False
+
+
+# ---------------------------------------------------------------------------
+# #430 / #457: the monitor consumes the same canonical endpoint as the clients,
+# and an endpoint explicitly disabled is not monitored at all.
+# ---------------------------------------------------------------------------
+def test_start_asr_monitor_uses_canonical_urls_and_skips_disabled(monkeypatch):
+    from video_transcript_api.utils import asr_monitor as asr_monitor_module
+
+    monkeypatch.setattr(asr_monitor_module.ASRMonitor, "start", lambda self: None)
+
+    monitor = asr_monitor_module.start_asr_monitor(
+        {
+            "capswriter": {"enabled": False, "server_url": "ws://asr.local"},
+            "funasr_spk_server": {"server_url": "ws://asr.local"},
+        }
+    )
+
+    # Port-less spellings resolve to the section default; ``enabled: false``
+    # removes the endpoint from the monitored set entirely.
+    assert monitor.services == {"FunASR": "ws://asr.local:8767"}
