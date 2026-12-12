@@ -17,6 +17,6 @@ jobs:
   gate-shadow:
     uses: zlxlabs/gate/.github/workflows/gate-shadow-v2.yml@v2
     with:
-      tier: saas        # personal | internal | saas
+      tier: personal        # personal | internal | saas
       runner: self          # self (self-hosted) | hosted (no shadow jobs)
       design_doc: ""        # e.g. docs/DESIGN.md

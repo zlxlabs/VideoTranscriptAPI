@@ -1,4 +1,4 @@
-risk-tier: saas
+risk-tier: personal
 
 # 代码设计上的要求
 - 所有测试脚本的 console 日志输出禁止出现 emoji 和中文，请使用纯英文。
