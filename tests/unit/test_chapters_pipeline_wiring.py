@@ -566,6 +566,9 @@ class TestRecalibrateChaptersSkipGate:
         captured = self._run_handle_llm_task(monkeypatch, old_status=old_status)
         assert captured["skip_chapters"] is True
         assert captured["timeline_segments"] is None
+        # The summary layer decision is independent of this gate: a snapshot
+        # with no summary status is judged "redo" and gets backfilled (#442).
+        assert captured["skip_summary"] is False
 
     def test_recalibrate_prior_generated_forces_recompute(self, monkeypatch):
         captured = self._run_handle_llm_task(
