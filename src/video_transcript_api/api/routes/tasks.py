@@ -3,6 +3,7 @@ import datetime
 import json
 import os
 import queue
+from pathlib import Path
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request
 
@@ -17,7 +18,6 @@ from ..context import (
     get_user_manager,
     lazy_resource,
 )
-from . import task_convergence
 from .audit import check_view_token_ownership
 from .task_status_view import get_task_status_impl
 from ..services.transcription import (
@@ -31,7 +31,8 @@ from ..services.transcription import (
 )
 from ..services.view_token_resolver import ViewTokenResolver
 from ...utils.busy_lock import acquire_for_task, release_for_task
-from ...utils.llm_status import ChaptersStatus
+from ...utils.llm_status import ChaptersStatus, NotesStatus, SummaryStatus
+from ...cache.cache_manager import language_mismatched_generation_layers
 from ...cache.variant_isolation import generation_from_exact_snapshot
 from ...utils.notifications import get_notification_router
 from ...utils.notifications.targets import resolve_notify_targets
@@ -63,6 +64,54 @@ def _normalize_empty_string(value: str | None) -> str | None:
     return value
 
 
+def _is_notes_task_options(value) -> bool:
+    """Return whether persisted processing options identify a notes-only task."""
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except json.JSONDecodeError:
+            return False
+    return isinstance(value, dict) and value.get("notes") is True
+
+
+def _find_inflight_notes_task(cursor, view_token: str) -> str | None:
+    """Find an in-flight notes task without grouping uploads by blank alias."""
+    if view_token.startswith("upload_"):
+        cursor.execute(
+            "SELECT media_id FROM local_uploads WHERE view_token = ?",
+            (view_token,),
+        )
+        upload = cursor.fetchone()
+        if upload is None:
+            return None
+        cursor.execute(
+            """SELECT task_id, processing_options FROM task_status
+               WHERE platform = 'local_upload' AND media_id = ?
+                 AND status IN (?, ?, ?)""",
+            (
+                upload["media_id"],
+                TaskStatus.QUEUED,
+                TaskStatus.PROCESSING,
+                TaskStatus.CALIBRATING,
+            ),
+        )
+    else:
+        cursor.execute(
+            """SELECT task_id, processing_options FROM task_status
+               WHERE view_token = ? AND status IN (?, ?, ?)""",
+            (
+                view_token,
+                TaskStatus.QUEUED,
+                TaskStatus.PROCESSING,
+                TaskStatus.CALIBRATING,
+            ),
+        )
+    for task_row in cursor.fetchall():
+        if _is_notes_task_options(task_row["processing_options"]):
+            return task_row["task_id"]
+    return None
+
+
 def _admit_upload_reprocess(cursor, view_token, user_id, cache_data):
     """Lock current upload owner/eligibility with its child task INSERT."""
     if cache_data.get("platform") != "local_upload":
@@ -80,6 +129,24 @@ def _admit_upload_reprocess(cursor, view_token, user_id, cache_data):
     if upload is None:
         raise ApiError(404, "upload_share_closed")
     return ""
+
+
+def _read_fresh_notes_status(cache_dir: str | None) -> dict | None:
+    """Read the authoritative llm_status.json object from the cache directory.
+
+    Returns the JSON object so callers can take notes_status and hand the same
+    payload to language_mismatched_generation_layers. Missing file returns
+    None. Invalid JSON or a non-object payload raises (fail-loud).
+    """
+    if not cache_dir:
+        raise ValueError("Detailed notes cache directory is unavailable")
+    status_file = Path(cache_dir) / "llm_status.json"
+    if not status_file.exists():
+        return None
+    status_payload = json.loads(status_file.read_text(encoding="utf-8"))
+    if not isinstance(status_payload, dict):
+        raise ValueError("llm_status.json must contain a JSON object")
+    return status_payload
 
 
 def _terminal_write_note(terminal_write_ok: bool) -> str:
@@ -827,24 +894,14 @@ async def resummarize(
             )
             raise ApiError(403, "resummary_ownership_denied")
 
-    # 幂等状态收敛（在归属校验之后，避免向非任务归属方泄露总结层状态）：
-    # 总结已存在且语种匹配时返回 code=200 already_exists；已有在途同类任务时
-    # 附着返回 code=202 coalesced=True，均不创建任务、不占并发槽位。
-    converged_response = task_convergence.check_fast_path_convergence(
-        layer="summary",
-        cache_manager=cache_manager,
-        cache_data=cache_data,
-        view_token=view_token,
-        audit_logger=audit_logger,
-        api_key=api_key,
-        user_id=user_id,
-        endpoint="/api/resummarize",
-        request=request,
-        start_time=start_time,
-        logger=logger,
-    )
-    if converged_response is not None:
-        return converged_response
+    # 前置校验（在归属校验之后，避免向非任务归属方泄露总结层状态）：总结
+    # 已真实生成过（文件非空且状态为 generated）时直接 400，防止误点重复
+    # 消耗 LLM 配额；failed/pending/缺失等情况放行，这正是本接口要补的场景。
+    existing_summary = (cache_data.get("llm_summary") or "").strip()
+    existing_summary_status = (cache_data.get("llm_status") or {}).get("summary_status")
+    if existing_summary and existing_summary_status == SummaryStatus.GENERATED:
+        logger.warning(f"总结已存在，拒绝重复生成: {view_token}")
+        raise ApiError(400, "summary_already_exists")
 
     platform = cache_data.get("platform")
     media_id = cache_data.get("media_id")
@@ -878,32 +935,37 @@ async def resummarize(
         raise ApiError(503, "task_capacity_reached")
 
     # 登记表配额从这里开始"归属"这次 HTTP 请求，直到下面 llm_queue.
-    # put_nowait 成功把任务交给消费者——中途任何异常或收敛早退都必须在
-    # 最下面的 finally 里释放，否则名额永久占用。
+    # put_nowait 成功把任务交给消费者——中途任何异常都必须在最下面的
+    # finally 里释放，否则名额永久占用。
     registration_owned = True
     try:
-        resum_webhooks = resolve_notify_targets(user_info, request_body)
-        converged_response = task_convergence.admit_or_converge_task(
-            layer="summary",
-            cache_manager=cache_manager,
-            admit_upload=_admit_upload_reprocess,
-            view_token=view_token,
-            user_id=user_id,
-            api_key=api_key,
-            cache_data=cache_data,
-            task_id=task_id,
-            task_info=task_info,
-            processing_options=resummarize_processing_options,
-            webhooks=resum_webhooks,
-            audit_logger=audit_logger,
-            endpoint="/api/resummarize",
-            request=request,
-            start_time=start_time,
-            logger=logger,
-        )
-        if converged_response is not None:
-            return converged_response
-        logger.info(f"重新生成总结任务创建成功: {task_id}, view_token: {view_token}")
+        try:
+            resum_webhooks = resolve_notify_targets(user_info, request_body)
+            with cache_manager._get_cursor() as cursor:
+                if is_local_upload:
+                    cursor.execute("BEGIN IMMEDIATE")
+                child_view_token = _admit_upload_reprocess(
+                    cursor, view_token, user_id, cache_data
+                )
+                cursor.execute('''
+                    INSERT INTO task_status
+                    (task_id, view_token, url, platform, media_id,
+                     use_speaker_recognition, status, title, author,
+                     processing_options, submitted_by, notify_targets)
+                    VALUES (?, ?, ?, ?, ?, ?, 'processing', ?, ?, ?, ?, ?)
+                ''', (
+                    task_id, child_view_token, task_info.get("url", ""),
+                    platform, media_id, use_speaker_recognition,
+                    video_title, author,
+                    json.dumps(resummarize_processing_options, sort_keys=True),
+                    user_id, json.dumps(resum_webhooks, sort_keys=True),
+                ))
+            logger.info(f"重新生成总结任务创建成功: {task_id}, view_token: {view_token}")
+        except HTTPException:
+            raise
+        except Exception as e:
+            logger.error(f"创建重新生成总结任务失败: {e}")
+            raise ApiError(500, "resummary_creation_failed", error=str(e))
 
         # 状态以 DB 为唯一真相源；上方 INSERT 已写入 status='processing'
 
@@ -1100,21 +1162,27 @@ async def generate_notes(
     if llm_status.get("chapters_status") != ChaptersStatus.GENERATED:
         logger.warning(f"详细笔记依赖的章节层尚未生成: {view_token}")
         raise ApiError(409, "notes_chapters_required")
-    converged_response = task_convergence.check_fast_path_convergence(
-        layer="notes",
-        cache_manager=cache_manager,
-        cache_data=cache_data,
-        view_token=view_token,
-        audit_logger=audit_logger,
-        api_key=api_key,
-        user_id=user_id,
-        endpoint="/api/generate_notes",
-        request=request,
-        start_time=start_time,
-        logger=logger,
-    )
-    if converged_response is not None:
-        return converged_response
+    if llm_status.get("notes_status") == NotesStatus.GENERATED:
+        notes_language_mismatch = any(
+            layer == "notes"
+            for layer, _old, _new in language_mismatched_generation_layers(cache_data)
+        )
+        if not notes_language_mismatch:
+            logger.warning(f"详细笔记已存在，拒绝重复生成: {view_token}")
+            raise ApiError(400, "notes_already_exists")
+
+    try:
+        with cache_manager._get_cursor() as cursor:
+            inflight_notes_task_id = _find_inflight_notes_task(cursor, view_token)
+    except Exception as exc:
+        logger.error(f"查询在途详细笔记任务失败(fail-closed 拒绝): {exc}")
+        raise ApiError(503, "notes_status_unavailable")
+    if inflight_notes_task_id is not None:
+        logger.warning(
+            "拒绝重复详细笔记任务，已有在途 notes 任务: "
+            f"view_token={view_token}, task_id={inflight_notes_task_id}"
+        )
+        raise ApiError(409, "notes_already_in_progress")
 
     platform = cache_data.get("platform")
     media_id = cache_data.get("media_id")
@@ -1143,28 +1211,76 @@ async def generate_notes(
 
     registration_owned = True
     try:
-        notes_webhooks = resolve_notify_targets(user_info, request_body)
-        converged_response = task_convergence.admit_or_converge_task(
-            layer="notes",
-            cache_manager=cache_manager,
-            admit_upload=_admit_upload_reprocess,
-            view_token=view_token,
-            user_id=user_id,
-            api_key=api_key,
-            cache_data=cache_data,
-            task_id=task_id,
-            task_info=task_info,
-            processing_options=notes_processing_options,
-            webhooks=notes_webhooks,
-            audit_logger=audit_logger,
-            endpoint="/api/generate_notes",
-            request=request,
-            start_time=start_time,
-            logger=logger,
-        )
-        if converged_response is not None:
-            return converged_response
-        logger.info(f"详细笔记任务创建成功: {task_id}, view_token: {view_token}")
+        try:
+            inflight_notes_task_id = None
+            notes_generated_during_admission = False
+            notes_webhooks = resolve_notify_targets(user_info, request_body)
+            with cache_manager._get_cursor() as cursor:
+                # Serialize check + insert so concurrent requests cannot both
+                # observe "no in-flight notes task" and enqueue duplicates.
+                cursor.execute("BEGIN IMMEDIATE")
+                child_view_token = _admit_upload_reprocess(
+                    cursor, view_token, user_id, cache_data
+                )
+                inflight_notes_task_id = _find_inflight_notes_task(
+                    cursor,
+                    view_token,
+                )
+
+                if inflight_notes_task_id is None:
+                    fresh_status = _read_fresh_notes_status(cache_file_path)
+                    notes_generated_during_admission = (
+                        (fresh_status or {}).get("notes_status")
+                        == NotesStatus.GENERATED
+                        and not any(
+                            layer == "notes"
+                            for layer, _old, _new in language_mismatched_generation_layers(
+                                {
+                                    "llm_status": fresh_status or {},
+                                    "file_path": cache_file_path,
+                                }
+                            )
+                        )
+                    )
+                    if not notes_generated_during_admission:
+                        cursor.execute(
+                            """
+                            INSERT INTO task_status
+                            (task_id, view_token, url, platform, media_id,
+                             use_speaker_recognition, status, title, author,
+                             processing_options, submitted_by, notify_targets)
+                            VALUES (?, ?, ?, ?, ?, ?, 'processing', ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                task_id,
+                                child_view_token,
+                                task_info.get("url", ""),
+                                platform,
+                                media_id,
+                                use_speaker_recognition,
+                                video_title,
+                                author,
+                                json.dumps(notes_processing_options, sort_keys=True),
+                                user_id,
+                                json.dumps(notes_webhooks, sort_keys=True),
+                            ),
+                        )
+
+            if inflight_notes_task_id is not None:
+                logger.warning(
+                    "拒绝重复详细笔记任务，已有在途 notes 任务: "
+                    f"view_token={view_token}, task_id={inflight_notes_task_id}"
+                )
+                raise ApiError(409, "notes_already_in_progress")
+            if notes_generated_during_admission:
+                logger.warning(f"详细笔记已在准入期间生成，拒绝重复生成: {view_token}")
+                raise ApiError(400, "notes_already_exists")
+            logger.info(f"详细笔记任务创建成功: {task_id}, view_token: {view_token}")
+        except HTTPException:
+            raise
+        except Exception as exc:
+            logger.error(f"创建详细笔记任务失败: {exc}")
+            raise ApiError(500, "notes_creation_failed", error=str(exc))
 
         llm_task = {
             "task_id": task_id,
