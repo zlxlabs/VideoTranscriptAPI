@@ -9,7 +9,9 @@ function trackA7sEvent(name, props) {
     } catch (_) {}
 }
 
-const initialShareSearch = typeof window !== 'undefined' ? window.location.search : '';
+const initialShareSearch = typeof window !== 'undefined' && window.location && typeof window.location.search === 'string' ? window.location.search : '';
+let sharePrefillPending = Boolean(initialShareSearch);
+let sharePrefillActive = false;
 
 // 应用配置
 const APP_CONFIG = {
@@ -1117,9 +1119,11 @@ async function submitTranscription(event) {
         if (response.code === 202 && response.data && response.data.task_id) {
             const sharedUrl = window.PWAShare && window.PWAShare.getSharedUrl(initialShareSearch);
             trackA7sEvent('task_submitted', {
-                source: sharedUrl && sharedUrl === selectedURL ? 'share_target' : 'url',
+                source: sharePrefillActive && sharedUrl === selectedURL ? 'share_target' : 'url',
                 speaker_recognition: Boolean(useSpeakerRecognition)
             });
+            sharePrefillActive = false;
+            sharePrefillPending = false;
             const taskData = {
                 task_id: response.data.task_id,
                 view_token: response.data.view_token,
@@ -1386,6 +1390,10 @@ function clearUploadFile() {
  * 切换转录模式 (url / upload)
  */
 function switchMode(mode) {
+    if (mode !== currentMode) {
+        sharePrefillActive = false;
+        sharePrefillPending = false;
+    }
     currentMode = mode;
     if (typeof document !== 'undefined') {
         const urlTab = document.getElementById('mode-tab-url');
@@ -1746,7 +1754,12 @@ function initializePage() {
     // 绑定事件监听器
     const textarea = document.getElementById('share-content');
     textarea.value = ''; // 确保初始为空
-    textarea.addEventListener('input', () => handleTextInput(textarea));
+    textarea.addEventListener('input', (event) => {
+        const sharedUrl = sharePrefillPending && window.PWAShare && window.PWAShare.getSharedUrl(initialShareSearch);
+        sharePrefillActive = Boolean(!event.isTrusted && sharedUrl && textarea.value === sharedUrl && window.location.search === initialShareSearch);
+        sharePrefillPending = false;
+        handleTextInput(textarea);
+    });
     
     // 空输入时不占用首屏空间
     const previewContainer = document.getElementById('url-preview');

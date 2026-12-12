@@ -22,6 +22,7 @@ async function indexPage(search = '') {
   installI18n(w);
   w.eval(app);
   w.eval(read('src/web/static/js/pwa-share.js'));
+  w.eval(read('src/web/static/pwa.js'));
   await new Promise(resolve => w.addEventListener('DOMContentLoaded', resolve, { once: true }));
   return w;
 }
@@ -31,12 +32,79 @@ describe('A7s business events', () => {
     const w = await indexPage(search);
     w.a7s = vi.fn();
     const input = w.document.getElementById('share-content');
-    input.value = 'https://example.com/video';
-    input.dispatchEvent(new w.Event('input', { bubbles: true }));
+    if (!search) {
+      input.value = 'https://example.com/video';
+      input.dispatchEvent(new w.Event('input', { bubbles: true }));
+    }
     w.fetch = vi.fn(async () => ({ ok: true, json: async () => ({ code: 202, data: { task_id: 'id', view_token: 'secret-view' } }) }));
     await w.eval('submitTranscription')(new w.Event('submit', { cancelable: true }));
     expect(w.a7s).toHaveBeenCalledWith('task_submitted', { source, speaker_recognition: false });
     expect(JSON.stringify(w.a7s.mock.calls)).not.toMatch(/secret|example/);
+  });
+
+  it('consumes share provenance once and clears it when the input is edited or mode changes', async () => {
+    const search = '?url=https%3A%2F%2Fexample.com%2Fvideo';
+    for (const change of ['submit', 'edit', 'mode']) {
+      const w = await indexPage(search);
+      w.a7s = vi.fn();
+      w.fetch = vi.fn(async () => ({ ok: true, json: async () => ({ code: 202, data: { task_id: 'id', view_token: 'v' } }) }));
+      const input = w.document.getElementById('share-content');
+      if (change === 'submit') {
+        await w.eval('submitTranscription')(new w.Event('submit', { cancelable: true }));
+        expect(w.a7s).toHaveBeenLastCalledWith('task_submitted', { source: 'share_target', speaker_recognition: false });
+      } else if (change === 'mode') {
+        w.document.getElementById('mode-tab-upload').click();
+        w.document.getElementById('mode-tab-url').click();
+      } else {
+        input.value = 'https://example.com/other';
+        input.dispatchEvent(new w.Event('input', { bubbles: true }));
+      }
+      input.value = 'https://example.com/video';
+      input.dispatchEvent(new w.Event('input', { bubbles: true }));
+      await w.eval('submitTranscription')(new w.Event('submit', { cancelable: true }));
+      expect(w.a7s).toHaveBeenLastCalledWith('task_submitted', { source: 'url', speaker_recognition: false });
+      w.close();
+    }
+  });
+
+  it('records history opening only when the popup is allowed', () => {
+    dom = new JSDOM('<div id="row"><span class="read-dot"></span></div>', { url: 'https://vta.test/', runScripts: 'outside-only' });
+    const w = dom.window;
+    w.a7s = vi.fn();
+    w.open = vi.fn().mockReturnValueOnce(null).mockReturnValueOnce({});
+    w.eval('function markRead() {} function updateUnreadBadgeFromDOM() {}');
+    const helper = history.indexOf('function trackA7sEvent');
+    w.eval(history.slice(helper, history.indexOf('// ===================== 状态', helper)));
+    const start = history.indexOf('function openTask(');
+    w.eval(history.slice(start, history.indexOf('// ===================== 摘要预览', start)));
+    const row = w.document.getElementById('row');
+    w.openTask('secret', row);
+    expect(w.a7s).not.toHaveBeenCalled();
+    w.openTask('secret', row);
+    expect(w.a7s).toHaveBeenCalledWith('transcript_opened', { from: 'history' });
+  });
+
+  it('does not record cancelled or invalid export links', () => {
+    dom = new JSDOM('<div class="export-links-content"><a href="/view/secret?raw=notes">export</a></div>', { url: 'https://vta.test/', runScripts: 'outside-only' });
+    const w = dom.window;
+    w.a7s = vi.fn();
+    w.copyTextToClipboard = vi.fn();
+    const start = transcript.indexOf('<script>', transcript.indexOf('{% block extra_js %}')) + 8;
+    w.eval(transcript.slice(start, transcript.indexOf('</script>', start)));
+    const link = w.document.querySelector('a');
+    link.addEventListener('click', event => event.preventDefault(), { capture: true, once: true });
+    link.addEventListener('click', event => event.preventDefault());
+    w.document.dispatchEvent(new w.Event('DOMContentLoaded'));
+    link.click();
+    expect(w.a7s).not.toHaveBeenCalled();
+    for (const href of ['', 'http://[', 'javascript:alert(1)']) {
+      link.setAttribute('href', href);
+      link.click();
+      expect(w.a7s).not.toHaveBeenCalled();
+    }
+    link.setAttribute('href', '/view/secret?raw=notes');
+    link.click();
+    expect(w.a7s).toHaveBeenCalledWith('export_clicked', { format: 'raw', kind: 'notes' });
   });
 
   it('does not report failed tasks and tolerates missing or throwing analytics', async () => {

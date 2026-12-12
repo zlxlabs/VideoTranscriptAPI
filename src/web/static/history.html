@@ -1502,8 +1502,9 @@ function openTask(viewToken, rowEl) {
     const dot = rowEl.querySelector('.read-dot');
     if (dot) dot.remove();
     updateUnreadBadgeFromDOM();
-    window.open(`/view/${viewToken}`, '_blank');
-    trackA7sEvent('transcript_opened', { from: 'history' });
+    if (window.open(`/view/${viewToken}`, '_blank')) {
+        trackA7sEvent('transcript_opened', { from: 'history' });
+    }
 }
 
 // ===================== 摘要预览 =====================
