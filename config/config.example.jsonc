@@ -8,7 +8,7 @@
     "api": {
         "port": 8000,                     // 监听端口 / Port the service listens on
         "host": "0.0.0.0",                // 监听地址，0.0.0.0 表示所有网卡 / Listen address; 0.0.0.0 means all interfaces
-        "auth_token": "your-auth-token-here"  // API 访问令牌；发行占位值启动预检即被拒绝，必须换成唯一随机密钥 / API access token; the shipped placeholder is rejected at startup, set a unique secret
+        "auth_token": "your-auth-token-here"  // API 访问令牌 / API access token
     },
 
     // ---- 安全 / Security ----
