@@ -135,6 +135,38 @@ def delivery(monkeypatch):
     feishu_notifier.stop_all()
 
 
+def _published_calibration_provenance(cm):
+    """``artifact_provenance`` as a real published calibration round writes it.
+
+    The cache-hit judgment only reuses a calibration layer whose source
+    fingerprint it can recompute for this input, so a fixture that seeds a
+    published layer must record that fingerprint too.
+    """
+    from src.video_transcript_api.api.processing_options import (
+        normalize_processing_options,
+    )
+    from src.video_transcript_api.api.services.transcription_cache_hit import (
+        calibration_input_fingerprints,
+    )
+
+    fingerprint = calibration_input_fingerprints(
+        cm.get_cache("youtube", "budget", use_speaker_recognition=False, exact_variant=True),
+        normalize_processing_options(
+            {"calibrate": True, "summarize": True, "chapters": False}
+        ),
+    )[0]
+    return {
+        "schema_version": "artifact-provenance-v1",
+        "layers": {
+            "calibration": {
+                "schema_version": "artifact-record-v1",
+                "recipe_version": "calibration-v1",
+                "source_fingerprint": fingerprint,
+            }
+        },
+    }
+
+
 def _persist_pending_success(cm, url):
     """Persist one producer snapshot and outbox row through SQLite."""
     created = cm.create_task(
@@ -332,6 +364,7 @@ def test_process_transcription_notify_via_reaches_both_real_channels(
         expected_files_loc=published["files_loc"],
         calibration_status=CalibrationStatus.FULL, summary_status="generated",
         chapters_status=ChaptersStatus.SKIPPED_SHORT,
+        artifact_provenance=_published_calibration_provenance(cm),
     )
 
     class CachedPlatformDownloader:

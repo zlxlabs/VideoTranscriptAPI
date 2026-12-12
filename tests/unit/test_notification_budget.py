@@ -122,11 +122,37 @@ def _seed_cache(cm, full):
                 expected_files_loc=published["files_loc"],
                 llm_type=layer, content=text,
             )
+        # A published calibration layer records the source fingerprint of its own
+        # input; the hit judgment only reuses a layer it can verify that way.
+        from video_transcript_api.api.processing_options import (
+            normalize_processing_options,
+        )
+        from video_transcript_api.api.services.transcription_cache_hit import (
+            calibration_input_fingerprints,
+        )
+
+        options = {"calibrate": True, "summarize": True, "chapters": False}
+        fingerprint = calibration_input_fingerprints(
+            cm.get_cache(
+                "youtube", "budget", use_speaker_recognition=False, exact_variant=True,
+            ),
+            normalize_processing_options(options),
+        )[0]
         cm.save_llm_status(
             platform="youtube", media_id="budget", use_speaker_recognition=False,
             expected_files_loc=published["files_loc"],
             calibration_status=CalibrationStatus.FULL, summary_status="generated",
             chapters_status=ChaptersStatus.SKIPPED_SHORT,
+            artifact_provenance={
+                "schema_version": "artifact-provenance-v1",
+                "layers": {
+                    "calibration": {
+                        "schema_version": "artifact-record-v1",
+                        "recipe_version": "calibration-v1",
+                        "source_fingerprint": fingerprint,
+                    }
+                },
+            },
         )
 
 
