@@ -471,6 +471,7 @@ class TestFingerprintAndOrder:
             author="Alice",
         )["files_loc"]
         assert second != first
+        _seed_published(cm, second, CalibrationStatus.FULL, content_fingerprint=FINGERPRINT_B)
         current_text = _bytes(cm, "llm_calibrated.txt")
         current_status = _status_bytes(cm)
 
@@ -482,6 +483,15 @@ class TestFingerprintAndOrder:
         )["files_loc"] == second
         assert _bytes(cm, "llm_calibrated.txt") == current_text
         assert _status_bytes(cm) == current_status
+
+class TestRawTextFingerprint:
+    def test_hashes_utf8_text_and_rejects_structured_input(self):
+        import hashlib
+
+        text = "原文 transcript"
+        assert calibration_content_fingerprint(text) == hashlib.sha256(text.encode("utf-8")).hexdigest()
+        assert calibration_content_fingerprint({"segments": [{"start": float("nan")}]}) is None
+
 
 class TestPipelineNotifiesFailure:
     def test_recalibration_none_marks_task_failed_and_notifies(self, cm):
