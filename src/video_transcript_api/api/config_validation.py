@@ -93,24 +93,6 @@ def _require_no_whitespace(value: str, path: str) -> None:
         raise ConfigError(f"{path} must not contain whitespace characters")
 
 
-# 公开示例配置逐字展示的占位令牌（config/config.example.jsonc 与 README.md /
-# README.en.md 用的是同一个字面量）。自托管实例从示例配置起步时往往原样保留
-# 这个值，而 api.auth_token 在多用户模式下仍然是所有者控制面身份（见
-# utils/accounts/user_manager.py::validate_token 的单 token 回退分支），保留
-# 占位值等于把所有者身份公开给所有读过示例文件的人。示例配置本身不可用，
-# 因此预检阶段就拒绝，而不是等到第一次带 Bearer 请求才暴露。
-_PUBLIC_EXAMPLE_AUTH_TOKENS = frozenset({"your-auth-token-here"})
-
-
-def _reject_public_example_token(value: str, path: str) -> None:
-    """错误信息只指名字段路径与出处，不回显令牌值本身。"""
-    if value in _PUBLIC_EXAMPLE_AUTH_TOKENS:
-        raise ConfigError(
-            f"{path} uses the public example token shipped in "
-            "config/config.example.jsonc; set a unique secret"
-        )
-
-
 def _reject_unknown(section: dict, allowed: set[str], path: str) -> None:
     unknown = sorted(set(section) - allowed)
     if unknown:
@@ -127,7 +109,6 @@ def validate_config(config: Any) -> dict:
     _require_non_empty(api, "host", "api.host")
     auth_token = _require_non_empty(api, "auth_token", "api.auth_token")
     _require_no_whitespace(auth_token, "api.auth_token")
-    _reject_public_example_token(auth_token, "api.auth_token")
     port = api.get("port")
     if not isinstance(port, int) or isinstance(port, bool) or not 1 <= port <= 65535:
         raise ConfigError("api.port must be an integer between 1 and 65535")
