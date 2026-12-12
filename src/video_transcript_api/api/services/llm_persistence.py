@@ -20,11 +20,7 @@ from pathlib import Path
 from typing import Optional
 
 from ...i18n import get_language
-from ...utils.llm_status import CalibrationStatus, ChaptersStatus, SummaryStatus
-
-
-class CalibrationPublishDowngrade(RuntimeError):
-    """A worse calibration round was not published."""
+from ...utils.llm_status import ChaptersStatus, SummaryStatus
 
 
 def _atomic_write_json(path: Path, data: dict) -> None:
@@ -323,35 +319,6 @@ def _save_llm_results(
         # llm_calibrated.txt"反复重跑 LLM（codex-review R4 #2）。calibration_status
         # 仍如实记为 NONE（下面 save_llm_status 那行不变）——"产物已落盘"和
         # "校对未成功"是两件事，不再互相矛盾。
-
-        # Compare the actual round input, not the potentially changed cache input.
-        if calibrate_requested and stats.get("calibration_status") in (
-            None, CalibrationStatus.NONE, CalibrationStatus.PARTIAL,
-        ):
-            from .transcription_cache_hit import calibration_input_matches_published
-
-            snapshot = cache_manager.get_cache(
-                platform, media_id, use_speaker_recognition=use_speaker_recognition,
-                exact_variant=True,
-            )
-            if isinstance(snapshot, dict) and snapshot.get("files_loc") == expected_files_loc:
-                previous = (snapshot.get("llm_status") or {}).get("calibration_status")
-                incoming = stats.get("calibration_status")
-                worse = previous == CalibrationStatus.FULL or (
-                    previous == CalibrationStatus.PARTIAL and incoming in (None, CalibrationStatus.NONE)
-                )
-                source = artifact_sources.get("calibration") or {}
-                fingerprint = source.get("source_fingerprint") if isinstance(source, dict) else None
-                # A missing incoming fingerprint cannot prove equivalence to a known one.
-                if worse and calibration_input_matches_published(
-                    snapshot, processing_options, round_fingerprint=fingerprint or "",
-                ):
-                    message = (
-                        f"calibration-publish-downgrade-skipped task_id={task_id} "
-                        f"published_status={previous} incoming_status={incoming}"
-                    )
-                    logger.warning(message)
-                    raise CalibrationPublishDowngrade(message)
 
         # ---- write-ahead 撤销 llm_status.json（S1，PR3 review hardening）----
         # 必须在下面任何一次产物文件重写之前完成：本函数只有在"全部产物写入
