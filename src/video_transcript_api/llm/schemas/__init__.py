@@ -6,17 +6,18 @@
 - 统一质量验证定义在 ``llm/schemas/unified_validation.py``；
   校对结果定义在 ``llm/schemas/calibration.py``。
 
-历史遗留的两份通用校对验证 schema（``VALIDATION_RESULT_SCHEMA``，本包与
-``llm/prompts/schemas`` 各一份）以及 ``llm/prompts/schemas`` 下的统一验证
-候选副本没有任何生产消费者，已随结构化输出卡删除，不再保留第二份定义。
+``llm/prompts/schemas`` 下的同名模块只是对上述定义的 re-export（兼容旧导入
+路径），不是第二份定义。
 """
 
 from .calibration import CALIBRATION_RESULT_SCHEMA
 from .unified_validation import UNIFIED_VALIDATION_SCHEMA
+from .validation import VALIDATION_RESULT_SCHEMA
 from .speaker_mapping import SPEAKER_MAPPING_SCHEMA
 
 __all__ = [
     "CALIBRATION_RESULT_SCHEMA",
     "UNIFIED_VALIDATION_SCHEMA",
+    "VALIDATION_RESULT_SCHEMA",
     "SPEAKER_MAPPING_SCHEMA",
 ]

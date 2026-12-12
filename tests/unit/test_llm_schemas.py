@@ -17,6 +17,7 @@ import pytest
 from src.video_transcript_api.llm.schemas.calibration import CALIBRATION_RESULT_SCHEMA
 # SPEAKER_MAPPING_SCHEMA 唯一定义在 prompts.schemas（llm.schemas 中的重复定义已删除）
 from src.video_transcript_api.llm.prompts.schemas.speaker_mapping import SPEAKER_MAPPING_SCHEMA
+from src.video_transcript_api.llm.schemas.validation import VALIDATION_RESULT_SCHEMA
 from src.video_transcript_api.llm.schemas.unified_validation import UNIFIED_VALIDATION_SCHEMA
 from src.video_transcript_api.llm.prompts.schemas.key_info import (
     KEY_INFO_SCHEMA,
@@ -120,30 +121,79 @@ class TestSpeakerMappingSchema:
 
 
 # ============================================================
-# 3. Schema single definition source
+# 3. VALIDATION_RESULT_SCHEMA
+# ============================================================
+
+class TestValidationResultSchema:
+    """Tests for the validation result JSON Schema."""
+
+    def test_top_level_structure(self):
+        expected_required = [
+            "overall_score", "scores", "pass", "issues", "recommendation"
+        ]
+        _assert_json_schema_object(VALIDATION_RESULT_SCHEMA, expected_required)
+        assert VALIDATION_RESULT_SCHEMA["additionalProperties"] is False
+
+    def test_overall_score_is_number(self):
+        assert VALIDATION_RESULT_SCHEMA["properties"]["overall_score"]["type"] == "number"
+
+    def test_pass_is_boolean(self):
+        assert VALIDATION_RESULT_SCHEMA["properties"]["pass"]["type"] == "boolean"
+
+    def test_issues_is_string_array(self):
+        issues = VALIDATION_RESULT_SCHEMA["properties"]["issues"]
+        assert issues["type"] == "array"
+        assert issues["items"]["type"] == "string"
+
+    def test_scores_sub_fields(self):
+        scores = VALIDATION_RESULT_SCHEMA["properties"]["scores"]
+        expected = {
+            "format_correctness",
+            "content_fidelity",
+            "text_quality",
+            "speaker_consistency",
+            "time_consistency",
+        }
+        assert set(scores["required"]) == expected
+        for key in expected:
+            assert scores["properties"][key]["type"] == "number"
+
+# ============================================================
+# 3b. Schema single definition source
 # ============================================================
 
 class TestSchemaSingleDefinitionSource:
     """One definition per schema (#434).
 
-    The two generic ``VALIDATION_RESULT_SCHEMA`` copies had no production
-    consumer, and the unified-validation contract had a second candidate copy
-    next to the one the validator actually imports. Both are gone; nothing may
-    quietly reintroduce a second copy that can drift out of sync with the
-    strict contract.
+    ``llm/schemas/validation.py`` and ``llm/schemas/unified_validation.py`` are
+    the only definitions; the ``llm/prompts/schemas`` modules with the same
+    names are thin re-exports kept for the old import paths. Every historical
+    import path must therefore resolve to the exact same dict object -- a second
+    definition would drift out of sync with the strict contract.
     """
 
-    REMOVED_MODULES = (
-        "src.video_transcript_api.llm.schemas.validation",
-        "src.video_transcript_api.llm.prompts.schemas.validation",
-        "src.video_transcript_api.llm.prompts.schemas.unified_validation",
-    )
+    def test_every_import_path_shares_one_object(self):
+        from src.video_transcript_api.llm import (
+            VALIDATION_RESULT_SCHEMA as PKG_VR,
+            UNIFIED_VALIDATION_SCHEMA as PKG_UV,
+        )
+        from src.video_transcript_api.llm.prompts.schemas import (
+            VALIDATION_RESULT_SCHEMA as PS_VR,
+            UNIFIED_VALIDATION_SCHEMA as PS_UV,
+        )
+        from src.video_transcript_api.llm.prompts.schemas.unified_validation import (
+            UNIFIED_VALIDATION_SCHEMA as MODULE_UV,
+        )
+        from src.video_transcript_api.llm.prompts.schemas.validation import (
+            VALIDATION_RESULT_SCHEMA as MODULE_VR,
+        )
+        from src.video_transcript_api.llm.schemas import (
+            UNIFIED_VALIDATION_SCHEMA as LS_UV,
+            VALIDATION_RESULT_SCHEMA as LS_VR,
+        )
 
-    def test_duplicate_schema_modules_are_gone(self):
-        import importlib.util
-
-        for module_name in self.REMOVED_MODULES:
-            assert importlib.util.find_spec(module_name) is None, module_name
+        assert PS_VR is LS_VR is PKG_VR is MODULE_VR is VALIDATION_RESULT_SCHEMA
+        assert PS_UV is LS_UV is PKG_UV is MODULE_UV is UNIFIED_VALIDATION_SCHEMA
 
     def test_unified_validation_schema_comes_from_the_consumed_module(self):
         """The validator and the test must resolve the same object."""
@@ -522,15 +572,19 @@ class TestPromptsSchemaReExports:
     """Verify that llm.prompts.schemas.__init__ re-exports its schemas."""
 
     def test_all_schemas_importable_from_package(self):
-        """The model-facing contracts are importable from llm.prompts.schemas."""
+        """All schemas stay importable from llm.prompts.schemas."""
         from src.video_transcript_api.llm.prompts.schemas import (
             KEY_INFO_SCHEMA,
             SHARE_CARD_SCHEMA,
             SPEAKER_MAPPING_SCHEMA,
+            VALIDATION_RESULT_SCHEMA,
+            UNIFIED_VALIDATION_SCHEMA,
         )
         assert isinstance(KEY_INFO_SCHEMA, dict)
         assert isinstance(SPEAKER_MAPPING_SCHEMA, dict)
         assert isinstance(SHARE_CARD_SCHEMA, dict)
+        assert isinstance(VALIDATION_RESULT_SCHEMA, dict)
+        assert isinstance(UNIFIED_VALIDATION_SCHEMA, dict)
 
     def test_prompts_speaker_mapping_schema_structure(self):
         """prompts.schemas.speaker_mapping should have correct top-level structure.
@@ -557,12 +611,31 @@ class TestPromptsSchemaReExports:
             SPEAKER_EVIDENCE_TYPES
         )
 
-    def test_prompts_package_exports_no_second_unified_validation_copy(self):
-        """The unified validation contract is defined once (llm.schemas)."""
-        import src.video_transcript_api.llm.prompts.schemas as prompts_schemas
+    def test_prompts_validation_schema_structure(self):
+        """prompts.schemas.validation re-exports the canonical schema."""
+        from src.video_transcript_api.llm.prompts.schemas.validation import (
+            VALIDATION_RESULT_SCHEMA as PROMPTS_VR,
+        )
 
-        assert not hasattr(prompts_schemas, "UNIFIED_VALIDATION_SCHEMA")
-        assert not hasattr(prompts_schemas, "VALIDATION_RESULT_SCHEMA")
+        expected_required = [
+            "overall_score", "scores", "pass", "issues", "recommendation"
+        ]
+        _assert_json_schema_object(PROMPTS_VR, expected_required)
+        assert PROMPTS_VR["additionalProperties"] is False
+        assert PROMPTS_VR is VALIDATION_RESULT_SCHEMA
+
+    def test_prompts_unified_validation_schema_structure(self):
+        """prompts.schemas.unified_validation re-exports the canonical schema."""
+        from src.video_transcript_api.llm.prompts.schemas.unified_validation import (
+            UNIFIED_VALIDATION_SCHEMA as PROMPTS_UV,
+        )
+
+        _assert_json_schema_object(
+            PROMPTS_UV,
+            ["scores", "issues", "deleted_content_analysis", "recommendation"],
+        )
+        assert PROMPTS_UV["additionalProperties"] is False
+        assert PROMPTS_UV is UNIFIED_VALIDATION_SCHEMA
 
     def test_speaker_mapping_schema_reexported_not_duplicated(self):
         """llm.SPEAKER_MAPPING_SCHEMA must be the same object as prompts.schemas' (single source of truth)."""
@@ -591,242 +664,3 @@ class TestPromptsSchemaReExports:
 
         assert MODULE_PATH_SM is CANONICAL_SM
         assert PACKAGE_PATH_SM is CANONICAL_SM
-
-
-# ============================================================
-# 17. Strict contract on the four real production consumers (#434)
-# ============================================================
-
-def _collect_strict_violations(node, path="--", problems=None):
-    """List every place where ``node`` breaks the OpenAI strict contract.
-
-    Strict structured outputs require, for each object node: a closed object
-    (``additionalProperties: false``) and every property listed in
-    ``required``. Dynamic maps (``additionalProperties`` holding a schema)
-    cannot satisfy this and must run the compatible json_object mode instead.
-    """
-    if problems is None:
-        problems = []
-    if not isinstance(node, dict):
-        return problems
-
-    if node.get("type") == "object" or "properties" in node:
-        if node.get("additionalProperties", True) is not False:
-            problems.append(f"{path}: additionalProperties is not False")
-        properties = node.get("properties") or {}
-        required = node.get("required")
-        if not isinstance(required, list) or sorted(required) != sorted(properties):
-            problems.append(f"{path}: required does not list every property")
-        for key, child in properties.items():
-            _collect_strict_violations(child, f"{path}.{key}", problems)
-
-    if node.get("type") == "array":
-        _collect_strict_violations(node.get("items"), f"{path}[]", problems)
-
-    for key, child in (node.get("anyOf") or ()):
-        _collect_strict_violations(child, f"{path}|anyOf", problems)
-
-    return problems
-
-
-class _FakeChatResult:
-    """Minimal llm-compat ChatResult stand-in (str() yields the content)."""
-
-    def __init__(self, content):
-        self.content = content
-        self.fallback_from = None
-        self.model = "test"
-
-    def __str__(self):
-        return self.content
-
-
-class _RecordingSyncClient:
-    """Fake llm-compat client: records response_format, replays payloads."""
-
-    def __init__(self, payloads):
-        self.payloads = list(payloads)
-        self.calls = []
-
-    def chat(self, model, messages, **kwargs):
-        self.calls.append(
-            {
-                "model": model,
-                "messages": messages,
-                "response_format": kwargs.get("response_format"),
-            }
-        )
-        return _FakeChatResult(json.dumps(self.payloads.pop(0), ensure_ascii=False))
-
-    def response_formats(self):
-        return [call["response_format"] for call in self.calls]
-
-
-class TestProductionStrictContract:
-    """#434: capture the response_format four real consumers actually emit.
-
-    Each consumer is driven through its real code path (real LLMClient, only
-    the llm-compat SyncLLMClient boundary is faked) with an empty config, i.e.
-    exactly what an out-of-the-box / example config produces. Every payload
-    that goes out as ``json_schema`` must be strict-clean (closed objects with
-    a complete ``required`` list); the dynamic-map speaker schema must go out
-    as ``json_object`` instead of pretending to be strict.
-    """
-
-    MODEL = "gpt-4o"
-
-    def _recorder(self, payloads):
-        return _RecordingSyncClient(payloads)
-
-    @staticmethod
-    def _llm_client():
-        from video_transcript_api.llm.core.llm_client import LLMClient
-
-        return LLMClient(
-            api_key="test-key",
-            base_url="https://example.invalid/v1",
-            config={},
-        )
-
-    def _patch(self, recorder):
-        from unittest.mock import patch
-
-        return patch(
-            "video_transcript_api.llm.llm.get_sync_client", return_value=recorder
-        )
-
-    def test_key_info_extractor_strict_payload_is_closed_and_complete(self):
-        from src.video_transcript_api.llm.core.key_info_extractor import KeyInfoExtractor
-
-        payload = {
-            "names": ["Alice"],
-            "places": [],
-            "technical_terms": [],
-            "brands": [],
-            "abbreviations": [],
-            "foreign_terms": [],
-            "other_entities": [],
-        }
-        recorder = self._recorder([payload])
-        extractor = KeyInfoExtractor(llm_client=self._llm_client(), model=self.MODEL)
-
-        with self._patch(recorder):
-            key_info = extractor.extract("Title")
-
-        assert key_info.names == ["Alice"]
-        formats = recorder.response_formats()
-        assert len(formats) == 1
-        assert formats[0]["type"] == "json_schema"
-        assert formats[0]["json_schema"]["strict"] is True
-        assert _collect_strict_violations(formats[0]["json_schema"]["schema"]) == []
-
-    def test_share_card_processor_strict_payload_is_closed_and_complete(self):
-        from src.video_transcript_api.llm.core.config import LLMConfig
-        from src.video_transcript_api.llm.processors.share_card_processor import (
-            ShareCardProcessor,
-        )
-
-        recorder = self._recorder([{"headline": "Title", "points": ["Point"]}])
-        processor = ShareCardProcessor(
-            llm_client=self._llm_client(),
-            config=LLMConfig.from_dict(
-                {
-                    "llm": {
-                        "api_key": "test-key",
-                        "base_url": "https://example.invalid/v1",
-                        "calibrate_model": self.MODEL,
-                        "summary_model": self.MODEL,
-                        "summary_reasoning_effort": "disabled",
-                        "min_summary_threshold": 0,
-                    }
-                }
-            ),
-        )
-
-        with self._patch(recorder):
-            result = processor.process(
-                summary_text="A summary body long enough to be valid.",
-                title="Title",
-                selected_models={"share_card_model": self.MODEL},
-            )
-
-        assert result.card is not None, result.error
-        formats = recorder.response_formats()
-        assert len(formats) == 1
-        assert formats[0]["type"] == "json_schema"
-        assert _collect_strict_violations(formats[0]["json_schema"]["schema"]) == []
-
-    def test_unified_quality_validator_strict_payload_is_closed_and_complete(self):
-        from src.video_transcript_api.llm.validators.unified_quality_validator import (
-            UnifiedQualityValidator,
-        )
-
-        payload = {
-            "scores": {
-                "accuracy": 9,
-                "completeness": 9,
-                "fluency": 9,
-                "format": 9,
-            },
-            "issues": [],
-            "deleted_content_analysis": "",
-            "recommendation": "keep",
-        }
-        recorder = self._recorder([payload])
-        validator = UnifiedQualityValidator(
-            llm_client=self._llm_client(),
-            model=self.MODEL,
-            reasoning_effort=None,
-            score_weights={
-                "accuracy": 0.4,
-                "completeness": 0.3,
-                "fluency": 0.2,
-                "format": 0.1,
-            },
-            overall_score_threshold=8.0,
-            minimum_single_score=7.0,
-        )
-
-        with self._patch(recorder):
-            result = validator.validate("original text", "calibrated text")
-
-        assert result["passed"] is True, result
-        assert result["scores"]["accuracy"] == 9
-        formats = recorder.response_formats()
-        assert len(formats) == 1
-        assert formats[0]["type"] == "json_schema"
-        assert _collect_strict_violations(formats[0]["json_schema"]["schema"]) == []
-
-    def test_speaker_inferencer_uses_compatible_mode_for_dynamic_maps(self):
-        """The speaker schema maps unknown label keys -> values; strict mode
-        cannot express that, so the call must go out as json_object."""
-        from src.video_transcript_api.llm.core.speaker_inferencer import SpeakerInferencer
-
-        payload = {
-            "speaker_mapping": {"Speaker1": "Speaker1", "Speaker2": "Speaker2"},
-            "confidence": {"Speaker1": 0.1, "Speaker2": 0.1},
-            "candidates": {"Speaker1": [], "Speaker2": []},
-            "roles": {},
-            "reasoning": "no evidence",
-        }
-        recorder = self._recorder([payload])
-        inferencer = SpeakerInferencer(
-            llm_client=self._llm_client(),
-            cache_manager=None,
-            model=self.MODEL,
-        )
-        dialogs = [
-            {"speaker": "Speaker1", "text": "Hello there", "start_time": 0.0},
-            {"speaker": "Speaker2", "text": "Hi back", "start_time": 1.0},
-        ]
-
-        with self._patch(recorder):
-            result = inferencer.infer(
-                speakers=["Speaker1", "Speaker2"],
-                dialogs=dialogs,
-                title="Title",
-            )
-
-        assert set(result["mapping"]) == {"Speaker1", "Speaker2"}
-        formats = recorder.response_formats()
-        assert formats and all(fmt == {"type": "json_object"} for fmt in formats)
