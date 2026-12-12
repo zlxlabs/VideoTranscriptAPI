@@ -98,16 +98,18 @@ def test_heading_keeps_id_and_body_does_not():
 
 def test_markdown_images_keep_local_and_show_remote_alt(monkeypatch):
     monkeypatch.setattr("video_transcript_api.utils.rendering.markdown_renderer.get_base_url",
-                        lambda: "https://site.example")
+                        lambda: "https://site.example:443/app/view?lang=en")
     source = ('![local](/images/a.png) ![relative](images/b.png) '
-              '![same](https://site.example/images/c.png) '
+              '![same](https://SITE.example/images/c.png) '
+              '![port](https://site.example:444/images/d.png) '
               '![remote <alt>](https://cdn.example/a.png) '
               '![network](//cdn.example/a.png)')
     html = render_markdown_to_html(source)
     soup = BeautifulSoup(html, "html.parser")
     assert [image.get("src") for image in soup.find_all("img")] == [
-        "/images/a.png", "images/b.png", "https://site.example/images/c.png"
+        "/images/a.png", "images/b.png", "https://SITE.example/images/c.png"
     ]
     assert "remote <alt>" in soup.get_text()
     assert "network" in soup.get_text()
+    assert "port" in soup.get_text()
     assert "remote &lt;alt&gt;" in html

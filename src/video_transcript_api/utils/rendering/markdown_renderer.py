@@ -1,5 +1,6 @@
 import html as html_stdlib
 import re
+from urllib.parse import urlsplit
 import markdown
 import nh3
 import pymdownx.emoji
@@ -353,16 +354,20 @@ def render_markdown_to_html(markdown_text: str) -> str:
                         if image.tag != "img":
                             continue
                         src = image.get("src", "")
-                        absolute = re.match(r"(?i)^(https?://[^/?#]+)(?:[/?#]|$)", src)
-                        local = (
-                            not re.search(r"[\\\x00-\x20\x7f]", src)
-                            and (
-                                (absolute is not None and
-                                 absolute.group(1).lower() == get_base_url().lower())
-                                or (not src.startswith("//") and
-                                    not re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", src))
+                        parsed = urlsplit(src)
+                        local = not parsed.scheme and not parsed.netloc
+                        if not local and parsed.scheme in {"http", "https"}:
+                            origin = urlsplit(get_base_url())
+                            default_port = 443 if parsed.scheme == "https" else 80
+                            source_port = parsed.port if parsed.port is not None else default_port
+                            origin_port = origin.port if origin.port is not None else default_port
+                            local = (
+                                parsed.scheme == origin.scheme
+                                and parsed.hostname is not None
+                                and parsed.hostname == origin.hostname
+                                and source_port == origin_port
                             )
-                        )
+                        local = local and not re.search(r"[\\\x00-\x20\x7f]", src)
                         if not local:
                             text = image.get("alt", "") + (image.tail or "")
                             if index:

@@ -1848,7 +1848,7 @@ def test_terminal_write_pending_register_and_drain_round_trip(tmp_path):
     assert runtime.drain_terminal_write_pending() == set()
 
 
-def test_real_shutdown_drains_terminal_write_pending_to_failed(tmp_path):
+def test_real_shutdown_drains_terminal_write_pending_to_failed(tmp_path, monkeypatch):
     """K1 bucket b (CI review round 3, major): a task_id registered into
     RuntimeContext.terminal_write_pending (simulating process_llm_queue's
     submit-failure double-failure path -- see llm_ops.process_llm_queue and
@@ -1886,6 +1886,12 @@ def test_real_shutdown_drains_terminal_write_pending_to_failed(tmp_path):
     from video_transcript_api.utils.task_status import TaskStatus
 
     config = _minimal_config(tmp_path)
+    # Keep periodic maintenance from consuming the pending write before shutdown.
+    async def idle_maintenance(_config):
+        await asyncio.Event().wait()
+
+    app_module = importlib.import_module("video_transcript_api.api.app")
+    monkeypatch.setattr(app_module, "_periodic_maintenance", idle_maintenance)
     app = create_app(config_loader=lambda: config)
 
     try:
