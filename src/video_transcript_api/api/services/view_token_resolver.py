@@ -1,6 +1,7 @@
 """View-token business logic coordinated through an existing CacheManager."""
 
 import datetime
+import hashlib
 import json
 import os
 from typing import TYPE_CHECKING, Any, Dict, Optional
@@ -8,7 +9,7 @@ from typing import TYPE_CHECKING, Any, Dict, Optional
 from ..context import get_config
 from ...i18n import t
 from ...transcriber.segments import normalize_segments
-from ...utils.llm_status import NotesStatus, SummaryStatus
+from ...utils.llm_status import CalibrationStatus, NotesStatus, SummaryStatus
 from ...utils.logging import setup_logger
 
 if TYPE_CHECKING:
@@ -277,11 +278,11 @@ class ViewTokenResolver:
 
     def _structured_transcript(
         self, cache_data: Dict[str, Any]
-    ) -> tuple[Optional[str], Optional[Dict[str, Any]]]:
-        """Return flattened text and structured payload when allowed and non-empty."""
+    ) -> tuple[Optional[str], Optional[Dict[str, Any]], list[tuple[Optional[str], str]]]:
+        """Return flattened text, structured payload, and (speaker, text) entries."""
         processed = cache_data.get("llm_processed")
         if not isinstance(processed, dict):
-            return None, None
+            return None, None, []
         if (
             processed.get("mode") == "plain_structured"
             and not self._plain_structured_allowed()
@@ -289,47 +290,175 @@ class ViewTokenResolver:
             logger.info(
                 "plain_structured artifact gated off by llm.structured_calibration_for_plain"
             )
-            return None, None
+            return None, None, []
         dialogs = processed.get("dialogs")
         if not isinstance(dialogs, list):
-            return None, None
-        segment_overrides = processed.get("segment_overrides")
-        if not isinstance(segment_overrides, dict):
-            segment_overrides = {}
-        lines = []
+            return None, None, []
+        overrides = processed.get("segment_overrides")
+        segment_overrides = overrides if isinstance(overrides, dict) else {}
+        lines: list[str] = []
+        entries: list[tuple[Optional[str], str]] = []
         for dialog in dialogs:
             if not isinstance(dialog, dict):
                 continue
-            text = self._first_usable_text(
-                dialog.get("text"), dialog.get("content")
-            )
+            text = self._first_usable_text(dialog.get("text"), dialog.get("content"))
             if text is None:
                 continue
             segment_id = dialog.get("segment_id")
             override = segment_overrides.get(segment_id) if segment_id else None
-            override_name = (
-                override.get("name") if isinstance(override, dict) else None
-            )
-            speaker = self._first_usable_text(
-                override_name, dialog.get("speaker")
-            )
-            lines.append(f"{speaker}: {text}" if speaker else text)
+            override_name = override.get("name") if isinstance(override, dict) else None
+            raw_speaker = self._first_usable_text(dialog.get("speaker"))
+            display_speaker = self._first_usable_text(override_name, raw_speaker)
+            lines.append(f"{display_speaker}: {text}" if display_speaker else text)
+            entries.append((raw_speaker, text))
         flattened = "\n".join(lines) or None
-        return (flattened, processed) if flattened is not None else (None, None)
+        return (flattened, processed, entries) if flattened is not None else (None, None, [])
+
+    @staticmethod
+    def _calibration_provenance_record(llm_status: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """Extract artifact_provenance.layers.calibration when schema-valid."""
+        provenance = llm_status.get("artifact_provenance")
+        if not isinstance(provenance, dict) or provenance.get("schema_version") != "artifact-provenance-v1":
+            return None
+        layers = provenance.get("layers")
+        record = layers.get("calibration") if isinstance(layers, dict) else None
+        return record if isinstance(record, dict) else None
+
+    @staticmethod
+    def _matches_speaker_refreshed_text(texts: list[str], calibrated: str) -> bool:
+        """True when calibrated equals '<single-line speaker>：<text>' per dialog."""
+        pos = 0
+        last_idx = len(texts) - 1
+        for index, text in enumerate(texts):
+            needle = f"：{text}{'' if index == last_idx else chr(10) * 2}"
+            line_end = calibrated.find("\n", pos)
+            limit = len(calibrated) if line_end == -1 else line_end
+            matched_pos = -1
+            search_from = pos
+            while search_from < limit:
+                colon_pos = calibrated.find("：", search_from, limit)
+                if colon_pos == -1:
+                    break
+                if calibrated.startswith(needle, colon_pos):
+                    next_pos = colon_pos + len(needle)
+                    if index < last_idx or next_pos == len(calibrated):
+                        matched_pos = next_pos
+                        break
+                search_from = colon_pos + 1
+            if matched_pos == -1:
+                return False
+            pos = matched_pos
+        return pos == len(calibrated)
+
+    def _dialogs_match_calibrated_text(
+        self,
+        processed: Dict[str, Any],
+        entries: list[tuple[Optional[str], str]],
+        calibrated: str,
+        *,
+        allow_speaker_refresh: bool,
+        allow_legacy_unlabeled: bool,
+    ) -> bool:
+        """Verify llm_processed.json dialogs align with llm_calibrated.txt."""
+        normalized = calibrated.strip()
+        is_plain = processed.get("mode") == "plain_structured"
+        has_speakers = any(speaker is not None for speaker, _ in entries)
+        texts = [text for _, text in entries]
+
+        if is_plain or not has_speakers or allow_legacy_unlabeled:
+            if normalized == "\n\n".join(texts).strip():
+                return True
+        if has_speakers and not is_plain:
+            speaker_joined = "\n\n".join(f"{s or ''}：{txt}" for s, txt in entries).strip()
+            flattened = "\n".join(f"{s}: {txt}" if s else txt for s, txt in entries).strip()
+            if normalized in (speaker_joined, flattened):
+                return True
+            if allow_speaker_refresh and (
+                self._matches_speaker_refreshed_text(texts, calibrated)
+                or self._matches_speaker_refreshed_text(texts, calibrated.rstrip("\r\n"))
+            ):
+                return True
+        return False
+
+    def _structured_matches_calibrated(
+        self,
+        cache_data: Dict[str, Any],
+        processed: Dict[str, Any],
+        entries: list[tuple[Optional[str], str]],
+        calibrated: str,
+    ) -> bool:
+        """True only when llm_processed.json is proven same-generation as llm_calibrated.txt."""
+        raw_status = cache_data.get("llm_status")
+        llm_status = raw_status if isinstance(raw_status, dict) else {}
+
+        cal_record = self._calibration_provenance_record(llm_status)
+        expected_sha = cal_record.get("output_sha256") if cal_record else None
+        if isinstance(expected_sha, str) and expected_sha:
+            if hashlib.sha256(calibrated.encode("utf-8")).hexdigest() != expected_sha:
+                return False
+
+        status_stats = llm_status.get("calibration_stats")
+        processed_stats = processed.get("calibration_stats")
+        has_status_stats = isinstance(status_stats, dict) and bool(status_stats)
+        has_processed_stats = isinstance(processed_stats, dict) and bool(processed_stats)
+        status_generation_matched = False
+
+        if has_status_stats:
+            if "total_chunks" not in status_stats:
+                return False
+            if has_processed_stats:
+                if status_stats != processed_stats:
+                    return False
+                status_generation_matched = True
+        elif cal_record is not None and has_processed_stats:
+            return False
+
+        status_cal = llm_status.get("calibration_status")
+        processed_cal = processed_stats.get("calibration_status") if has_processed_stats else None
+        if (
+            status_cal
+            and processed_cal
+            and status_cal != CalibrationStatus.PENDING
+            and status_cal != processed_cal
+        ):
+            return False
+
+        has_cal_meta = bool(cal_record or has_status_stats or status_cal or has_processed_stats)
+        return self._dialogs_match_calibrated_text(
+            processed,
+            entries,
+            calibrated,
+            allow_speaker_refresh=status_generation_matched,
+            allow_legacy_unlabeled=not has_cal_meta,
+        )
 
     def _select_transcript_source(
         self, cache_data: Dict[str, Any]
     ) -> tuple[Optional[str], Optional[str], Optional[Dict[str, Any]]]:
-        """Select calibrated text when no generation link proves structured freshness."""
-        calibrated = self._first_usable_text(cache_data.get("llm_calibrated"))
-        if calibrated is not None:
-            return "calibrated", calibrated, None
+        """Select one canonical body source for view and exports.
 
-        structured_text, structured_payload = self._structured_transcript(
+        Structured dialogs take precedence over calibrated text only when
+        existing provenance / llm_status generation metadata and dialog text
+        prove both artifacts belong to the same calibration generation;
+        otherwise calibrated text wins so stale llm_processed.json cannot
+        silently overwrite a newer calibration round.
+        """
+        calibrated = self._first_usable_text(cache_data.get("llm_calibrated"))
+        structured_text, structured_payload, entries = self._structured_transcript(
             cache_data
         )
-        if structured_text is not None:
-            return "structured", structured_text, structured_payload
+        if structured_text is not None and structured_payload is not None:
+            if calibrated is None or self._structured_matches_calibrated(
+                cache_data, structured_payload, entries, calibrated
+            ):
+                return "structured", structured_text, structured_payload
+            logger.warning(
+                "Skipping stale or unproven llm_processed.json; "
+                "using llm_calibrated.txt"
+            )
+
+        if calibrated is not None:
+            return "calibrated", calibrated, None
 
         original = self._first_usable_text(cache_data.get("transcript_data"))
         if original is not None:

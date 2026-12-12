@@ -8,8 +8,11 @@ path had any visibility via llm_processed.json).
 All console output must be in English only (no emoji, no Chinese).
 """
 
+import hashlib
 import json
+import re
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import jinja2
@@ -276,7 +279,9 @@ def test_view_and_three_exports_share_single_resolver_source(tmp_path):
     app = FastAPI()
     app.include_router(views_mod.router)
     try:
-        # 1. FunASR task with both llm_processed.json and a divergent llm_calibrated.txt
+        # 1a. FunASR same-generation speaker-refreshed structured artifact:
+        # llm_calibrated.txt keeps pre-refresh label while llm_processed.json
+        # carries refreshed speaker + matching llm_status generation proof.
         funasr_saved = cm.save_cache(
             platform="youtube",
             url="https://example.com/funasr-single",
@@ -300,15 +305,58 @@ def test_view_and_three_exports_share_single_resolver_source(tmp_path):
             media_id="funasr-single",
         )
         funasr_dir = Path(cm.cache_dir) / funasr_saved["files_loc"]
+        pre_refresh_calibrated = "Speaker1：Canonical structured dialog body"
+        chunk_stats = {
+            "total_chunks": 1,
+            "success_count": 1,
+            "partial_count": 0,
+            "fallback_count": 0,
+            "failed_count": 0,
+            "dialog_counts": {
+                "applied": 1,
+                "kept_original": 0,
+                "unknown_id": 0,
+                "duplicate_id": 0,
+                "malformed": 0,
+            },
+            "calibration_status": "full",
+        }
         (funasr_dir / "llm_calibrated.txt").write_text(
-            "Divergent disk calibrated txt", encoding="utf-8"
+            pre_refresh_calibrated, encoding="utf-8"
         )
         (funasr_dir / "llm_processed.json").write_text(
             json.dumps(
                 {
                     "dialogs": [
-                        {"speaker": "Alice", "text": "Canonical structured dialog body"}
-                    ]
+                        {
+                            "speaker_id": "Speaker1",
+                            "speaker": "Alice",
+                            "text": "Canonical structured dialog body",
+                        }
+                    ],
+                    "calibration_stats": chunk_stats,
+                }
+            ),
+            encoding="utf-8",
+        )
+        (funasr_dir / "llm_status.json").write_text(
+            json.dumps(
+                {
+                    "calibration_status": "full",
+                    "calibration_stats": chunk_stats,
+                    "artifact_provenance": {
+                        "schema_version": "artifact-provenance-v1",
+                        "layers": {
+                            "calibration": {
+                                "schema_version": "artifact-record-v1",
+                                "recipe_version": "calibration-v1",
+                                "source_fingerprint": "a" * 64,
+                                "output_sha256": hashlib.sha256(
+                                    pre_refresh_calibrated.encode("utf-8")
+                                ).hexdigest(),
+                            }
+                        },
+                    },
                 }
             ),
             encoding="utf-8",
@@ -328,9 +376,31 @@ def test_view_and_three_exports_share_single_resolver_source(tmp_path):
         for resp in (page, raw, html, export):
             assert resp.status_code == 200
             assert "Canonical structured dialog body" in resp.text
-            assert "Divergent disk calibrated txt" not in resp.text
+            assert "Alice" in resp.text
+            assert "Speaker1：" not in resp.text
             assert "Raw FunASR original body" not in resp.text
         assert 'class="dialog-container"' in page.text
+
+        # 1b. Divergent calibrated text without generation proof: calibrated wins
+        (funasr_dir / "llm_status.json").unlink()
+        (funasr_dir / "llm_calibrated.txt").write_text(
+            "Divergent newer calibrated txt", encoding="utf-8"
+        )
+        with patch.object(views_mod, "cache_manager", cm), patch(
+            "video_transcript_api.api.routes.views.get_config",
+            return_value={"web": {}, "llm": {"structured_calibration_for_plain": True}},
+        ):
+            client = TestClient(app)
+            page = client.get(f"/view/{token}")
+            raw = client.get(f"/view/{token}?raw=calibrated")
+            html = client.get(f"/view/{token}?page=calibrated")
+            export = client.get(f"/export/{token}/calibrated")
+
+        for resp in (page, raw, html, export):
+            assert resp.status_code == 200
+            assert "Divergent newer calibrated txt" in resp.text
+            assert "Canonical structured dialog body" not in resp.text
+        assert 'class="dialog-container"' not in page.text
 
         # 2. Plain task with mode=="plain_structured": switch off vs on drives all 4
         plain_saved = cm.save_cache(
@@ -355,24 +425,43 @@ def test_view_and_three_exports_share_single_resolver_source(tmp_path):
             media_id="plain-single",
         )
         plain_dir = Path(cm.cache_dir) / plain_saved["files_loc"]
-        (plain_dir / "llm_calibrated.txt").write_text(
-            "Plain calibrated text body", encoding="utf-8"
-        )
+        plain_body = "Plain structured dialog body"
+        (plain_dir / "llm_calibrated.txt").write_text(plain_body, encoding="utf-8")
         (plain_dir / "llm_processed.json").write_text(
             json.dumps(
                 {
                     "mode": "plain_structured",
-                    "dialogs": [{"text": "Plain structured dialog body"}],
+                    "dialogs": [{"text": plain_body}],
+                    "calibration_stats": chunk_stats,
+                }
+            ),
+            encoding="utf-8",
+        )
+        (plain_dir / "llm_status.json").write_text(
+            json.dumps(
+                {
+                    "calibration_status": "full",
+                    "calibration_stats": chunk_stats,
+                    "artifact_provenance": {
+                        "schema_version": "artifact-provenance-v1",
+                        "layers": {
+                            "calibration": {
+                                "schema_version": "artifact-record-v1",
+                                "recipe_version": "calibration-v1",
+                                "source_fingerprint": "b" * 64,
+                                "output_sha256": hashlib.sha256(
+                                    plain_body.encode("utf-8")
+                                ).hexdigest(),
+                            }
+                        },
+                    },
                 }
             ),
             encoding="utf-8",
         )
         plain_token = plain_task["view_token"]
 
-        for enabled, expected, forbidden, expect_dlg in (
-            (False, "Plain calibrated text body", "Plain structured dialog body", False),
-            (True, "Plain structured dialog body", "Plain calibrated text body", True),
-        ):
+        for enabled, expect_dlg in ((False, False), (True, True)):
             with patch.object(views_mod, "cache_manager", cm), patch(
                 "video_transcript_api.api.routes.views.get_config",
                 return_value={
@@ -388,8 +477,7 @@ def test_view_and_three_exports_share_single_resolver_source(tmp_path):
 
             for resp in (page, raw, html, export):
                 assert resp.status_code == 200
-                assert expected in resp.text
-                assert forbidden not in resp.text
+                assert plain_body in resp.text
             assert ('id="dlg-0"' in page.text) is expect_dlg
     finally:
         cm.close()
@@ -416,6 +504,280 @@ def test_view_and_three_exports_share_single_resolver_source(tmp_path):
         assert "Resolver authoritative body" in resp.text
         assert "Disk structured body" not in resp.text
         assert "Disk stale calibrated body" not in resp.text
+
+
+@pytest.mark.parametrize("mode", ["funasr", "plain_structured"])
+def test_two_round_recalibrate_uses_new_calibrated_across_view_and_exports(
+    tmp_path, mode
+):
+    """Real two-round producer chain: structured round 1, then calibrate-only round 2.
+
+    Round 1 runs the real LLMCoordinator + llm_ops._handle_llm_task to persist
+    llm_processed.json, llm_calibrated.txt, and llm_status.json. Round 2 runs a
+    calibrate-only plain-text round that updates llm_calibrated.txt and
+    llm_status.json while leaving round 1's llm_processed.json on disk. The
+    view page and all three exports must serve round 2's calibrated body.
+    """
+    from video_transcript_api.api.services import llm_ops
+    from video_transcript_api.llm.coordinator import LLMCoordinator
+    from video_transcript_api.llm.core.speaker_inferencer import SpeakerInferencer
+    from video_transcript_api.utils.task_status import TaskStatus
+
+    use_speaker = mode == "funasr"
+    platform = "youtube"
+    media_id = f"two-round-{mode}"
+    url = f"https://example.com/{media_id}"
+
+    round1_first = "First round structured opening paragraph."
+    round1_second = "First round structured closing paragraph."
+    round2_calibrated = "Second round recalibrated plain body content."
+
+    cm = CacheManager(cache_dir=str(tmp_path / f"cache-{mode}"))
+    app = FastAPI()
+    app.include_router(views_mod.router)
+    try:
+        if use_speaker:
+            raw_segments = [
+                {
+                    "speaker": "Speaker1",
+                    "text": "Raw speaker one opening sentence.",
+                    "start_time": 0.0,
+                    "end_time": 4.0,
+                },
+                {
+                    "speaker": "Speaker2",
+                    "text": "Raw speaker two closing sentence.",
+                    "start_time": 4.2,
+                    "end_time": 8.0,
+                },
+            ]
+            raw_transcript = (
+                "Speaker1: Raw speaker one opening sentence.\n"
+                "Speaker2: Raw speaker two closing sentence."
+            )
+            saved = cm.save_cache(
+                platform=platform,
+                url=url,
+                media_id=media_id,
+                use_speaker_recognition=True,
+                transcript_data={"segments": raw_segments},
+                transcript_type="funasr",
+                title="Two Round Demo",
+                author="Author",
+            )
+        else:
+            raw_segments = [
+                {
+                    "text": "Raw plain opening sentence.",
+                    "start": 0.0,
+                    "end": 4.0,
+                },
+                {
+                    "text": "Raw plain closing sentence.",
+                    "start": 7.0,
+                    "end": 11.0,
+                },
+            ]
+            raw_transcript = "\n".join(seg["text"] for seg in raw_segments)
+            saved = cm.save_cache(
+                platform=platform,
+                url=url,
+                media_id=media_id,
+                use_speaker_recognition=False,
+                transcript_data=raw_transcript,
+                transcript_type="capswriter",
+                title="Two Round Demo",
+                author="Author",
+                extra_json_data=raw_segments,
+            )
+
+        coordinator = LLMCoordinator(
+            config_dict={
+                "llm": {
+                    "api_key": "test-key",
+                    "base_url": "https://example.invalid",
+                    "calibrate_model": "test-model",
+                    "summary_model": "test-model",
+                    "min_chapters_threshold": 100000,
+                    "min_summary_threshold": 100000,
+                }
+            },
+            cache_dir=str(tmp_path / f"llm-cache-{mode}"),
+            media_cache_manager=cm,
+        )
+
+        def _fake_llm_call(**kwargs):
+            task_type = kwargs.get("task_type")
+            if task_type == "key_info":
+                return SimpleNamespace(text="", structured_output={})
+            if task_type == "calibrate_chunk":
+                replacements = [round1_first, round1_second]
+                corrections = []
+                for line in kwargs["user_prompt"].splitlines():
+                    match = re.match(r"^\[(\d+)\]", line.strip())
+                    if match:
+                        idx = int(match.group(1))
+                        corrections.append(
+                            {
+                                "id": idx,
+                                "text": replacements[idx % len(replacements)],
+                            }
+                        )
+                return SimpleNamespace(
+                    text="", structured_output={"corrections": corrections}
+                )
+            if task_type in ("calibrate_segment", "calibrate_segment_retry"):
+                return SimpleNamespace(text=round2_calibrated, structured_output=None)
+            raise AssertionError(f"unexpected LLM call: task_type={task_type!r}")
+
+        coordinator.llm_client.call = MagicMock(side_effect=_fake_llm_call)
+
+        def _run_round(task_id, *, switch_on, calibrate_only, transcription_data):
+            task_payload = {
+                "task_id": task_id,
+                "expected_files_loc": saved["files_loc"],
+                "url": url,
+                "display_url": url,
+                "platform": platform,
+                "media_id": media_id,
+                "video_title": "Two Round Demo",
+                "author": "Author",
+                "description": "",
+                "transcript": raw_transcript,
+                "use_speaker_recognition": use_speaker,
+                "transcription_data": transcription_data,
+                "is_generic": False,
+                "wechat_webhook": None,
+                "notification_channel": None,
+                "notification_webhooks": {},
+                "calibrate_only": calibrate_only,
+                "processing_options": {
+                    "calibrate": True,
+                    "summarize": False,
+                    "chapters": False,
+                },
+            }
+            fake_infer = lambda self, **kw: {
+                "mapping": {"Speaker1": "Alice", "Speaker2": "Bob"},
+                "meta": {},
+                "source": "llm",
+            }
+            with patch.object(llm_ops, "cache_manager", cm), patch.object(
+                llm_ops, "llm_coordinator", coordinator
+            ), patch.object(llm_ops, "llm_task_queue", MagicMock()), patch.object(
+                llm_ops, "_render_completion_body", MagicMock()
+            ), patch.object(
+                llm_ops, "get_notification_router", lambda: MagicMock()
+            ), patch.object(
+                llm_ops, "_generate_title_if_needed", lambda t, title, tr: title
+            ), patch.object(
+                llm_ops,
+                "config",
+                {"llm": {"structured_calibration_for_plain": switch_on}},
+            ), patch.object(
+                SpeakerInferencer, "infer", fake_infer
+            ):
+                llm_ops._handle_llm_task(task_payload)
+
+        # Round 1: produce structured artifact + calibrated text + llm_status.json
+        task1 = cm.create_task(
+            url=url,
+            platform=platform,
+            media_id=media_id,
+            use_speaker_recognition=use_speaker,
+        )
+        cm.update_task_status(
+            task1["task_id"],
+            TaskStatus.CALIBRATING,
+            platform=platform,
+            media_id=media_id,
+        )
+        _run_round(
+            task1["task_id"],
+            switch_on=True,
+            calibrate_only=False,
+            transcription_data={"segments": raw_segments} if use_speaker else None,
+        )
+        assert cm.get_task_by_id(task1["task_id"])["status"] == "success"
+
+        cache_dir = Path(cm.cache_dir) / saved["files_loc"]
+        assert (cache_dir / "llm_processed.json").exists()
+        assert (cache_dir / "llm_calibrated.txt").exists()
+        assert (cache_dir / "llm_status.json").exists()
+
+        token = task1["view_token"]
+        with patch.object(views_mod, "cache_manager", cm), patch(
+            "video_transcript_api.api.routes.views.get_config",
+            return_value={"web": {}, "llm": {"structured_calibration_for_plain": True}},
+        ):
+            client = TestClient(app)
+            page1 = client.get(f"/view/{token}")
+            raw1 = client.get(f"/view/{token}?raw=calibrated")
+            html1 = client.get(f"/view/{token}?page=calibrated")
+            export1 = client.get(f"/export/{token}/calibrated")
+
+        for resp in (page1, raw1, html1, export1):
+            assert resp.status_code == 200
+            assert round1_first in resp.text
+        assert 'id="dlg-0"' in page1.text
+
+        # Round 2: calibrate-only plain-text round; leaves round 1 llm_processed.json on disk
+        task2 = cm.create_task(
+            url=url,
+            platform=platform,
+            media_id=media_id,
+            use_speaker_recognition=use_speaker,
+        )
+        cm.update_task_status(
+            task2["task_id"],
+            TaskStatus.CALIBRATING,
+            platform=platform,
+            media_id=media_id,
+        )
+        _run_round(
+            task2["task_id"],
+            switch_on=False,
+            calibrate_only=True,
+            transcription_data=None,
+        )
+        assert cm.get_task_by_id(task2["task_id"])["status"] == "success"
+
+        # Producer state check: stale llm_processed.json remains while calibrated & status updated
+        stale_processed = json.loads(
+            (cache_dir / "llm_processed.json").read_text(encoding="utf-8")
+        )
+        assert any(
+            round1_first in d.get("text", "") for d in stale_processed["dialogs"]
+        )
+        assert (cache_dir / "llm_calibrated.txt").read_text(encoding="utf-8") == (
+            round2_calibrated
+        )
+        round2_status = json.loads(
+            (cache_dir / "llm_status.json").read_text(encoding="utf-8")
+        )
+        assert "total_segments" in (round2_status.get("calibration_stats") or {})
+        assert "total_chunks" not in (round2_status.get("calibration_stats") or {})
+
+        # View and all three exports must now serve round 2's calibrated body,
+        # even with structured_calibration_for_plain enabled.
+        with patch.object(views_mod, "cache_manager", cm), patch(
+            "video_transcript_api.api.routes.views.get_config",
+            return_value={"web": {}, "llm": {"structured_calibration_for_plain": True}},
+        ):
+            client = TestClient(app)
+            page2 = client.get(f"/view/{token}")
+            raw2 = client.get(f"/view/{token}?raw=calibrated")
+            html2 = client.get(f"/view/{token}?page=calibrated")
+            export2 = client.get(f"/export/{token}/calibrated")
+
+        for resp in (page2, raw2, html2, export2):
+            assert resp.status_code == 200
+            assert round2_calibrated in resp.text
+            assert round1_first not in resp.text
+            assert round1_second not in resp.text
+        assert 'id="dlg-0"' not in page2.text
+    finally:
+        cm.close()
 
 
 def test_missing_export_path_returns_404_and_preserves_selected_body(tmp_path):

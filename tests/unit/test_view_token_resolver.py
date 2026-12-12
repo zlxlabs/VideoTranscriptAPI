@@ -1,5 +1,6 @@
 """Unit tests for ViewTokenResolver extracted from CacheManager contracts."""
 
+import hashlib
 from pathlib import Path
 
 import pytest
@@ -761,6 +762,305 @@ class TestViewTokenResolver:
         )
         assert funasr_still_structured["transcript_source"] == "structured"
         assert funasr_still_structured["transcript"] == "Alice: FunASR dialog"
+
+    def test_structured_requires_same_generation_link(
+        self, cm, resolver, monkeypatch
+    ):
+        task = _make_success_task(cm, "vid-generation-link")
+        chunk_stats = {
+            "total_chunks": 1,
+            "success_count": 1,
+            "partial_count": 0,
+            "fallback_count": 0,
+            "failed_count": 0,
+            "dialog_counts": {
+                "applied": 2,
+                "kept_original": 0,
+                "unknown_id": 0,
+                "duplicate_id": 0,
+                "malformed": 0,
+            },
+            "calibration_status": "full",
+        }
+        plain_stats = {
+            "total_segments": 1,
+            "calibrated_segments": 1,
+            "fallback_segments": 0,
+            "low_quality_segments": 0,
+        }
+        same_gen_calibrated = "Alice：First line\n\nBob：Second line"
+        pre_refresh_calibrated = "Speaker1：First line\n\nSpeaker2：Second line"
+        structured_payload = {
+            "dialogs": [
+                {"speaker_id": "Speaker1", "speaker": "Alice", "text": "First line"},
+                {"speaker_id": "Speaker2", "speaker": "Bob", "text": "Second line"},
+            ],
+            "calibration_stats": chunk_stats,
+        }
+
+        def _provenance(text: str) -> dict:
+            return {
+                "schema_version": "artifact-provenance-v1",
+                "layers": {
+                    "calibration": {
+                        "schema_version": "artifact-record-v1",
+                        "recipe_version": "calibration-v1",
+                        "source_fingerprint": "a" * 64,
+                        "output_sha256": hashlib.sha256(
+                            text.encode("utf-8")
+                        ).hexdigest(),
+                    }
+                },
+            }
+
+        def _cache(calibrated: str, llm_status: dict, processed: dict = structured_payload):
+            return {
+                "title": "Generation Link Video",
+                "author": "",
+                "description": "",
+                "file_path": str(cm.cache_dir),
+                "platform": "youtube",
+                "use_speaker_recognition": True,
+                "transcript_data": {"segments": [{"text": "Raw original"}]},
+                "llm_calibrated": calibrated,
+                "llm_processed": processed,
+                "llm_status": llm_status,
+            }
+
+        # 1. Exact same generation -> structured wins
+        monkeypatch.setattr(
+            cm,
+            "get_cache",
+            lambda **kw: _cache(
+                same_gen_calibrated,
+                {
+                    "calibration_status": "full",
+                    "calibration_stats": chunk_stats,
+                    "artifact_provenance": _provenance(same_gen_calibrated),
+                },
+            ),
+        )
+        same_gen = resolver.get_view_data_by_token(task["view_token"])
+        assert same_gen["transcript_source"] == "structured"
+        assert same_gen["transcript_structured"] == structured_payload
+
+        # 2. Same generation after speaker-name refresh -> structured still wins
+        monkeypatch.setattr(
+            cm,
+            "get_cache",
+            lambda **kw: _cache(
+                pre_refresh_calibrated,
+                {
+                    "calibration_status": "full",
+                    "calibration_stats": chunk_stats,
+                    "artifact_provenance": _provenance(pre_refresh_calibrated),
+                },
+            ),
+        )
+        refreshed = resolver.get_view_data_by_token(task["view_token"])
+        assert refreshed["transcript_source"] == "structured"
+        assert refreshed["transcript"] == "Alice: First line\nBob: Second line"
+
+        # 3. Fast-track pending with matching disabled chunk stats -> structured wins
+        fast_track_stats = {
+            **chunk_stats,
+            "total_chunks": 0,
+            "success_count": 0,
+            "calibration_status": "disabled",
+        }
+        fast_track_payload = {
+            **structured_payload,
+            "calibration_stats": fast_track_stats,
+        }
+        monkeypatch.setattr(
+            cm,
+            "get_cache",
+            lambda **kw: _cache(
+                same_gen_calibrated,
+                {
+                    "calibration_status": "pending",
+                    "calibration_stats": fast_track_stats,
+                    "artifact_provenance": _provenance(same_gen_calibrated),
+                },
+                processed=fast_track_payload,
+            ),
+        )
+        fast_track_view = resolver.get_view_data_by_token(task["view_token"])
+        assert fast_track_view["transcript_source"] == "structured"
+
+        # 4. Plain-text recalibrate updated llm_status.calibration_stats -> calibrated wins
+        # even if calibrated text happens to match round 1 dialogs
+        monkeypatch.setattr(
+            cm,
+            "get_cache",
+            lambda **kw: _cache(
+                same_gen_calibrated,
+                {
+                    "calibration_status": "full",
+                    "calibration_stats": plain_stats,
+                    "artifact_provenance": _provenance(same_gen_calibrated),
+                },
+            ),
+        )
+        plain_recal = resolver.get_view_data_by_token(task["view_token"])
+        assert plain_recal["transcript_source"] == "calibrated"
+        assert plain_recal["transcript"] == same_gen_calibrated
+        assert plain_recal["transcript_structured"] is None
+
+        # 5. output_sha256 mismatch -> calibrated wins
+        monkeypatch.setattr(
+            cm,
+            "get_cache",
+            lambda **kw: _cache(
+                "Updated calibrated outside status",
+                {
+                    "calibration_status": "full",
+                    "calibration_stats": chunk_stats,
+                    "artifact_provenance": _provenance(same_gen_calibrated),
+                },
+            ),
+        )
+        hash_mismatch = resolver.get_view_data_by_token(task["view_token"])
+        assert hash_mismatch["transcript_source"] == "calibrated"
+        assert hash_mismatch["transcript"] == "Updated calibrated outside status"
+        assert hash_mismatch["transcript_structured"] is None
+
+        # 6. No llm_status and divergent text -> calibrated wins
+        monkeypatch.setattr(
+            cm,
+            "get_cache",
+            lambda **kw: _cache("Divergent calibrated body", {}),
+        )
+        divergent = resolver.get_view_data_by_token(task["view_token"])
+        assert divergent["transcript_source"] == "calibrated"
+        assert divergent["transcript"] == "Divergent calibrated body"
+        assert divergent["transcript_structured"] is None
+
+    def test_default_resolver_config_read_error_matches_view_and_export_routes(
+        self, cm, resolver, monkeypatch
+    ):
+        from src.video_transcript_api.api.routes import views as views_mod
+
+        success_task = _make_success_task(cm, "vid-config-err-success")
+        failed_task = _make_failed_task(
+            cm, "vid-config-err-failed", "interrupted during llm"
+        )
+        plain_structured_payload = {
+            "mode": "plain_structured",
+            "dialogs": [{"text": "Plain structured body"}],
+        }
+        warnings = []
+
+        def _broken_config():
+            raise RuntimeError("config unreadable")
+
+        monkeypatch.setattr(
+            "src.video_transcript_api.api.services.view_token_resolver.get_config",
+            _broken_config,
+        )
+        monkeypatch.setattr(
+            "src.video_transcript_api.api.routes.views.get_config",
+            _broken_config,
+        )
+        monkeypatch.setattr(
+            "src.video_transcript_api.api.services.view_token_resolver.logger.warning",
+            lambda message, *args: warnings.append(str(message)),
+        )
+
+        # Parity with view/export route config helper: both fall back to False
+        assert views_mod._read_plain_structured_enabled() is False
+
+        # 1. plain_structured + calibrated -> falls back to calibrated, not None
+        monkeypatch.setattr(
+            cm,
+            "get_cache",
+            lambda **kw: {
+                "title": "Plain Video",
+                "author": "",
+                "description": "",
+                "file_path": str(cm.cache_dir),
+                "platform": "youtube",
+                "use_speaker_recognition": False,
+                "transcript_data": "Original fallback text",
+                "llm_calibrated": "Plain calibrated fallback",
+                "llm_processed": plain_structured_payload,
+            },
+        )
+        with_calibrated = resolver.get_view_data_by_token(
+            success_task["view_token"]
+        )
+        assert with_calibrated is not None
+        assert with_calibrated["status"] == "success"
+        assert with_calibrated["transcript_source"] == "calibrated"
+        assert with_calibrated["transcript"] == "Plain calibrated fallback"
+        assert with_calibrated["transcript_structured"] is None
+        assert any(
+            "Failed to read llm.structured_calibration_for_plain" in msg
+            for msg in warnings
+        )
+
+        # 2. Interrupted plain_structured + original -> falls back to original
+        monkeypatch.setattr(
+            cm,
+            "get_cache",
+            lambda **kw: {
+                "title": "Plain Video",
+                "author": "",
+                "description": "",
+                "file_path": str(cm.cache_dir),
+                "platform": "youtube",
+                "use_speaker_recognition": False,
+                "transcript_data": "Original fallback text",
+                "llm_processed": plain_structured_payload,
+            },
+        )
+        with_original = resolver.get_view_data_by_token(failed_task["view_token"])
+        assert with_original is not None
+        assert with_original["status"] == "interrupted"
+        assert with_original["transcript_source"] == "original"
+        assert with_original["transcript"] == "Original fallback text"
+
+        # 3. Interrupted plain_structured ONLY -> stays failed, not None
+        monkeypatch.setattr(
+            cm,
+            "get_cache",
+            lambda **kw: {
+                "title": "Plain Video",
+                "author": "",
+                "description": "",
+                "file_path": str(cm.cache_dir),
+                "platform": "youtube",
+                "use_speaker_recognition": False,
+                "transcript_data": "",
+                "llm_processed": plain_structured_payload,
+            },
+        )
+        only_plain = resolver.get_view_data_by_token(failed_task["view_token"])
+        assert only_plain is not None
+        assert only_plain["status"] == "failed"
+
+        # 4. FunASR structured ignores plain_structured config failure
+        monkeypatch.setattr(
+            cm,
+            "get_cache",
+            lambda **kw: {
+                "title": "FunASR Video",
+                "author": "",
+                "description": "",
+                "file_path": str(cm.cache_dir),
+                "platform": "youtube",
+                "use_speaker_recognition": True,
+                "transcript_data": {"segments": [{"text": "Raw funasr"}]},
+                "llm_processed": {
+                    "dialogs": [{"speaker": "Alice", "text": "FunASR dialog"}]
+                },
+            },
+        )
+        funasr_view = resolver.get_view_data_by_token(failed_task["view_token"])
+        assert funasr_view is not None
+        assert funasr_view["status"] == "interrupted"
+        assert funasr_view["transcript_source"] == "structured"
+        assert funasr_view["transcript"] == "Alice: FunASR dialog"
 
     @pytest.mark.parametrize(
         "transcript_data",
