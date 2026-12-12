@@ -20,7 +20,16 @@ from pathlib import Path
 from typing import Optional
 
 from ...i18n import get_language
-from ...utils.llm_status import ChaptersStatus, SummaryStatus
+from ...utils.llm_status import (
+    CalibrationStatus,
+    ChaptersStatus,
+    SummaryStatus,
+    calibration_content_matches_published,
+)
+
+
+class CalibrationPublishDowngrade(RuntimeError):
+    """A worse calibration round was not published."""
 
 
 def _atomic_write_json(path: Path, data: dict) -> None:
@@ -136,6 +145,7 @@ def _save_llm_results(
     artifact_sources = result_dict.get("artifact_sources", {})
     if not isinstance(artifact_sources, dict):
         artifact_sources = {}
+    round_content_fingerprint = result_dict.get("calibration_content_fingerprint")
     calibrate_success = result_dict.get("calibrate_success", True)
     summary_success = result_dict.get("summary_success", True)
 
@@ -319,6 +329,40 @@ def _save_llm_results(
         # llm_calibrated.txt"反复重跑 LLM（codex-review R4 #2）。calibration_status
         # 仍如实记为 NONE（下面 save_llm_status 那行不变）——"产物已落盘"和
         # "校对未成功"是两件事，不再互相矛盾。
+
+        # 发布单调：本轮校对结果劣于已发布结果时不覆盖（issues #417 / #418）。
+        # 触发条件是「本轮这层没真正拿到完整校对」，含 PENDING（快轨占位——它不是
+        # 比 NONE 更好的结果，而是根本没校对，同样不得覆盖已发布的真校对稿）。
+        if calibrate_requested and stats.get("calibration_status") in (
+            None,
+            CalibrationStatus.NONE,
+            CalibrationStatus.PARTIAL,
+            CalibrationStatus.PENDING,
+        ):
+            snapshot = cache_manager.get_cache(
+                platform, media_id, use_speaker_recognition=use_speaker_recognition,
+                exact_variant=True,
+            )
+            if isinstance(snapshot, dict) and snapshot.get("files_loc") == expected_files_loc:
+                previous = (snapshot.get("llm_status") or {}).get("calibration_status")
+                incoming = stats.get("calibration_status")
+                worse = previous == CalibrationStatus.FULL or (
+                    previous == CalibrationStatus.PARTIAL
+                    and incoming in (
+                        None, CalibrationStatus.NONE, CalibrationStatus.PENDING,
+                    )
+                )
+                # 只按原始转录内容指纹判断同一输入（不看模型、提示词等处理配置）；
+                # 已发布稿或本轮缺该指纹时按同一输入保守保护，不覆盖更好结果。
+                if worse and calibration_content_matches_published(
+                    snapshot, round_content_fingerprint=round_content_fingerprint,
+                ):
+                    message = (
+                        f"calibration-publish-downgrade-skipped task_id={task_id} "
+                        f"published_status={previous} incoming_status={incoming}"
+                    )
+                    logger.warning(message)
+                    raise CalibrationPublishDowngrade(message)
 
         # ---- write-ahead 撤销 llm_status.json（S1，PR3 review hardening）----
         # 必须在下面任何一次产物文件重写之前完成：本函数只有在"全部产物写入
@@ -674,6 +718,12 @@ def _save_llm_results(
                 requested_model = source.get("requested_model")
                 if isinstance(requested_model, str) and requested_model:
                     record["requested_model"] = requested_model
+                if (
+                    layer == "calibration"
+                    and isinstance(round_content_fingerprint, str)
+                    and re.fullmatch(r"[0-9a-f]{64}", round_content_fingerprint) is not None
+                ):
+                    record["content_fingerprint"] = round_content_fingerprint
                 return record
 
             if calibrated_saved:
