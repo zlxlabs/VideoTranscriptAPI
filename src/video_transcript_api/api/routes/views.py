@@ -220,18 +220,6 @@ def resolve_export_file_path(cache_dir: str, export_type: str) -> Optional[Path]
     return None
 
 
-def _read_export_content(
-    view_data: Dict[str, Any], file_path: Path, export_type: str
-) -> Optional[str]:
-    """Read an artifact, using the resolver-selected body for calibrated exports."""
-    content = file_path.read_text(encoding="utf-8") if file_path.exists() else None
-    if export_type == "calibrated" and not (content and content.strip()):
-        selected = view_data.get("transcript")
-        if isinstance(selected, str) and selected.strip():
-            return selected
-    return content
-
-
 def is_notes_export_generated(
     view_data: Dict[str, Any],
     export_type: str,
@@ -554,23 +542,25 @@ def handle_page_export(
             status_code=400,
         )
 
-    # 4. 读取导出正文；校对导出与查看页共用 resolver 选出的正文
-    try:
-        content = _read_export_content(view_data, file_path, export_type)
-    except Exception as exc:
-        logger.error("读取文件失败: {}, 错误: {}", file_path, exc)
-        return HTMLResponse(
-            content=f"<html><body><p>{t('web.export.page_read_failed')}</p></body></html>",
-            status_code=500,
-        )
-    if content is None:
+    # 4. 检查文件存在
+    if not file_path or not file_path.exists():
         content_type_cn = _export_type_label(export_type)
         return HTMLResponse(
             content=f"<html><body><p>{t('web.export.file_missing', content_type=content_type_cn)}</p></body></html>",
             status_code=404,
         )
 
-    # 5. 将内容渲染为 HTML（Markdown -> HTML）
+    # 5. 读取文件并渲染
+    try:
+        content = file_path.read_text(encoding="utf-8")
+    except Exception as exc:
+        logger.error("读取文件失败: {}, 错误: {}", file_path, exc)
+        return HTMLResponse(
+            content=f"<html><body><p>{t('web.export.page_read_failed')}</p></body></html>",
+            status_code=500,
+        )
+
+    # 6. 将内容渲染为 HTML（Markdown -> HTML）
     body_html = render_markdown_to_html(content)
 
     # 7. 构建完整 HTML 页面
@@ -715,17 +705,8 @@ def handle_raw_export(
             status_code=400,
         )
 
-    # 4. 读取导出正文；校对导出与查看页共用 resolver 选出的正文
-    try:
-        content = _read_export_content(view_data, file_path, export_type)
-    except Exception as exc:
-        logger.error("读取文件失败: {}, 错误: {}", file_path, exc)
-        return Response(
-            content=t("web.export.raw_read_failed"),
-            media_type="text/plain; charset=utf-8",
-            status_code=500,
-        )
-    if content is None:
+    # 4. 检查文件是否存在
+    if not file_path or not file_path.exists():
         content_type_cn = _export_type_label(export_type)
         return Response(
             content=t("web.export.raw_file_missing", content_type=content_type_cn),
@@ -733,7 +714,18 @@ def handle_raw_export(
             status_code=404,
         )
 
-    # 5. 返回纯文本响应，附带元数据头
+    # 5. 读取文件内容
+    try:
+        content = file_path.read_text(encoding="utf-8")
+    except Exception as exc:
+        logger.error("读取文件失败: {}, 错误: {}", file_path, exc)
+        return Response(
+            content=t("web.export.raw_read_failed"),
+            media_type="text/plain; charset=utf-8",
+            status_code=500,
+        )
+
+    # 6. 返回纯文本响应，附带元数据头
     vt = (view_token or view_data.get("view_token") or "unknown")[:20]
     logger.info(f"Raw export: type={export_type}, view_token={vt}")
 
@@ -824,23 +816,22 @@ async def export_content(view_token: str, export_type: str, request: Request):
                 status_code=400,
             )
 
-        try:
-            content = await asyncio.to_thread(
-                _read_export_content, view_data, file_path, export_type
+        if not file_path or not file_path.exists():
+            content_type_cn = _export_type_label(export_type)
+            return Response(
+                content=t("web.export.raw_file_missing", content_type=content_type_cn),
+                media_type="text/plain; charset=utf-8",
+                status_code=404,
             )
+
+        try:
+            content = await asyncio.to_thread(file_path.read_text, encoding="utf-8")
         except Exception as exc:
             logger.error("读取文件失败: {}, 错误: {}", file_path, exc)
             return Response(
                 content=t("web.export.raw_read_failed"),
                 media_type="text/plain; charset=utf-8",
                 status_code=500,
-            )
-        if content is None:
-            content_type_cn = _export_type_label(export_type)
-            return Response(
-                content=t("web.export.raw_file_missing", content_type=content_type_cn),
-                media_type="text/plain; charset=utf-8",
-                status_code=404,
             )
 
         title = view_data.get("title", _untitled())
@@ -1398,12 +1389,9 @@ def _prepare_success_view(view_data: Dict[str, Any]) -> Dict[str, Any]:
                     "chapters_status=generated but llm_chapters.json missing; skip block"
                 )
 
-    # 页面正文与导出共用 resolver 已选择的文本；结构化产物仍走富渲染。
+    # 简化渲染逻辑：直接调用 render_with_cache_analysis
     view_data["calibrated_html"] = render_calibrated_content_smart(
-        cache_dir,
-        plain_structured_enabled,
-        chapters=chapters_for_view,
-        fallback_text=view_data.get("transcript"),
+        cache_dir, plain_structured_enabled, chapters=chapters_for_view
     )
     return stats
 

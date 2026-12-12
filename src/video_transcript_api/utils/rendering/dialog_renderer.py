@@ -677,29 +677,34 @@ class DialogRenderer:
         cache_dir: str,
         plain_structured_enabled: bool = False,
         chapters: Optional[List[Dict]] = None,
-        fallback_text: Optional[str] = None,
     ) -> Optional[str]:
-        """Render the selected body: calibrated, structured, or original text.
+        """
+        智能渲染校对文本内容的便捷函数
+        简化版本：直接使用 render_with_cache_analysis
 
         Args:
             cache_dir: 缓存目录路径
             plain_structured_enabled: llm.structured_calibration_for_plain 开关值，
                 透传给渲染策略判定（默认 False = 保守忽略 plain_structured 产物）
             chapters: 可选章节视图数据，仅 structured 路径用来插入内嵌章节头
-            fallback_text: resolver 选出的正文，供无对应缓存策略时直接渲染
 
         Returns:
-            str: 渲染后的HTML，如果缓存目录不存在则返回None
+            str: 渲染后的HTML，如果没有校对文本则返回None
         """
         if not cache_dir or not os.path.exists(cache_dir):
-            logger.debug(f"正文渲染：缓存目录不存在: {cache_dir}")
+            logger.debug(f"校对文本渲染：缓存目录不存在: {cache_dir}")
+            return None
+
+        # 检查是否存在校对文本文件
+        calibrated_file = os.path.join(cache_dir, "llm_calibrated.txt")
+        if not os.path.exists(calibrated_file):
+            logger.debug(f"校对文本渲染：校对文本不存在: {calibrated_file}")
             return None
 
         try:
-            logger.info(f"开始正文渲染: {cache_dir}")
+            logger.info(f"开始校对文本专用渲染: {cache_dir}")
             return self.render_with_cache_analysis(
                 cache_dir,
-                fallback_text=fallback_text,
                 plain_structured_enabled=plain_structured_enabled,
                 chapters=chapters,
             )
@@ -786,7 +791,6 @@ def render_calibrated_content_smart(
     cache_dir: str,
     plain_structured_enabled: bool = False,
     chapters: Optional[List[Dict]] = None,
-    fallback_text: Optional[str] = None,
 ) -> Optional[str]:
     """
     智能渲染校对文本内容的便捷函数
@@ -796,17 +800,13 @@ def render_calibrated_content_smart(
         plain_structured_enabled: llm.structured_calibration_for_plain 开关值，
             透传给渲染策略判定（默认 False = 保守忽略 plain_structured 产物）
         chapters: 可选章节视图数据，仅 structured 路径用来插入内嵌章节头
-        fallback_text: resolver 选出的正文，供无对应缓存策略时直接渲染
 
     Returns:
-        str: 渲染后的HTML，如果缓存目录不存在则返回None
+        str: 渲染后的HTML，如果没有校对文本则返回None
     """
     renderer = DialogRenderer()
     return renderer.render_calibrated_content_smart(
-        cache_dir,
-        plain_structured_enabled=plain_structured_enabled,
-        chapters=chapters,
-        fallback_text=fallback_text,
+        cache_dir, plain_structured_enabled=plain_structured_enabled, chapters=chapters
     )
 
 
