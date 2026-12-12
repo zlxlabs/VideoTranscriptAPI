@@ -136,3 +136,16 @@ def test_illegal_youtube_id_never_becomes_a_filename(tmp_path):
 def test_legal_youtube_ids_still_extract(url, expected):
     """Legal watch/shorts/live/youtu.be/embed ids keep extracting."""
     assert YoutubeDownloader().extract_video_id(url) == expected
+
+
+@pytest.mark.parametrize("url", [
+    "https://www.youtube.com/watch?next=https://www.bilibili.com/video/BV1xx411c7mD?v=BV1xx411c7mD",
+    "https://www.youtube.com/?next=https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+    "https://www.youtube.com/#https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+    "https://www.bilibili.com/?next=https://www.bilibili.com/video/BV1xx411c7mD",
+    "https://www.bilibili.com/other/bilibili.com/video/BV1xx411c7mD",
+    "https://www.youtube.com/watch?preview=https://example.com/?v=dQw4w9WgXcQ",
+])
+def test_embedded_links_do_not_supply_video_identity(url):
+    parsed = URLParser().parse(url)
+    assert parsed.platform == "generic"
