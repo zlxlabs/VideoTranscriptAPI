@@ -779,13 +779,17 @@ function trackA7sEvent(name, props) {
 document.addEventListener('DOMContentLoaded', function() {
     var copy = window.copyTextToClipboard;
     var clickedButton = null;
+    var handledClick = null;
     document.addEventListener('click', function(event) {
         clickedButton = event.target.closest('button');
         Promise.resolve().then(function() { clickedButton = null; });
     }, true);
     window.copyTextToClipboard = function(text, onDone, onError) {
-        var button = clickedButton;
+        var activeClick = window.event && window.event.type === 'click' ? window.event : null;
+        var button = activeClick === handledClick ? null : clickedButton;
+        if (!button && activeClick && activeClick !== handledClick) button = activeClick.target.closest('button');
         clickedButton = null;
+        if (activeClick) handledClick = activeClick;
         var target = null;
         if (button && button.matches('.deep-read-prompt-btn')) target = 'deep_read_prompt';
         else if (button && button.matches('.copy-content-btn')) {

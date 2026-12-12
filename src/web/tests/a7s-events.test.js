@@ -212,7 +212,10 @@ describe('A7s business events', () => {
     w.eval(transcript.slice(start, transcript.indexOf('</script>', start)));
     w.document.dispatchEvent(new w.Event('DOMContentLoaded'));
     const copyButton = w.document.querySelector('.quick-copy-btn');
-    copyButton.addEventListener('click', () => w.copyTextToClipboard('first', () => {}));
+    copyButton.addEventListener('click', () => {
+      w.copyTextToClipboard('first', () => {});
+      w.copyTextToClipboard('same click', () => {});
+    });
     copyButton.click();
     expect(w.a7s).toHaveBeenCalledWith('content_copied', { target: 'raw_url' });
     w.copyTextToClipboard('second', () => {});
