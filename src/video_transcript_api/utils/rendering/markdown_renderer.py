@@ -1,6 +1,5 @@
 import html as html_stdlib
 import re
-from urllib.parse import urlsplit
 import markdown
 import nh3
 import pymdownx.emoji
@@ -333,8 +332,7 @@ def render_markdown_to_html(markdown_text: str) -> str:
         ], extension_configs={
             'pymdownx.emoji': {
                 'emoji_index': pymdownx.emoji.gemoji,
-                # Unicode text avoids remote emoji images.
-                'emoji_generator': pymdownx.emoji.to_alt,
+                'emoji_generator': pymdownx.emoji.to_svg,
             },
             'codehilite': {
                 'css_class': 'highlight',
@@ -342,42 +340,7 @@ def render_markdown_to_html(markdown_text: str) -> str:
             },
             'tables': {}  # 确保表格扩展正确配置
         })
-        # Angle brackets outside code fences are text, not raw HTML.
-        md.preprocessors.deregister('html_block')
-        md.inlinePatterns.deregister('html')
-
-        class LocalImageTreeprocessor(markdown.treeprocessors.Treeprocessor):
-            def run(self, root):
-                for parent in root.iter():
-                    for index in reversed(range(len(parent))):
-                        image = parent[index]
-                        if image.tag != "img":
-                            continue
-                        src = image.get("src", "")
-                        parsed = urlsplit(src)
-                        local = not parsed.scheme and not parsed.netloc
-                        if not local and parsed.scheme in {"http", "https"}:
-                            origin = urlsplit(get_base_url())
-                            default_port = 443 if parsed.scheme == "https" else 80
-                            source_port = parsed.port if parsed.port is not None else default_port
-                            origin_port = origin.port if origin.port is not None else default_port
-                            local = (
-                                parsed.scheme == origin.scheme
-                                and parsed.hostname is not None
-                                and parsed.hostname == origin.hostname
-                                and source_port == origin_port
-                            )
-                        local = local and not re.search(r"[\\\x00-\x20\x7f]", src)
-                        if not local:
-                            text = image.get("alt", "") + (image.tail or "")
-                            if index:
-                                previous = parent[index - 1]
-                                previous.tail = (previous.tail or "") + text
-                            else:
-                                parent.text = (parent.text or "") + text
-                            parent.remove(image)
-
-        md.treeprocessors.register(LocalImageTreeprocessor(md), "local_images", 15)
+        
         raw_html = md.convert(markdown_text)
 
         # HTML 净化：移除危险标签（script, iframe, object 等），保留安全的格式标签
@@ -393,22 +356,16 @@ def render_markdown_to_html(markdown_text: str) -> str:
                 "a", "img", "span", "div",
                 "details", "summary",
                 "dl", "dt", "dd",
+                "svg", "path",  # emoji SVG
             },
             attributes={
-                "h1": {"class", "id"},
-                "h2": {"class", "id"},
-                "h3": {"class", "id"},
-                "h4": {"class", "id"},
-                "h5": {"class", "id"},
-                "h6": {"class", "id"},
+                "*": {"class", "id"},
                 "a": {"href", "title", "target"},
                 "img": {"src", "alt", "title", "width", "height"},
-                "span": {"class"},
-                "div": {"class"},
-                "code": {"class"},
-                "pre": {"class"},
                 "td": {"colspan", "rowspan", "align"},
                 "th": {"colspan", "rowspan", "align"},
+                "svg": {"viewBox", "xmlns", "width", "height"},
+                "path": {"d", "fill"},
             },
             link_rel="noopener noreferrer",
             url_schemes={"http", "https", "mailto"},
