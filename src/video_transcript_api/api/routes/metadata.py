@@ -25,6 +25,7 @@ config + old code breaks every user's auth.
 """
 
 import asyncio
+import unicodedata
 
 from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -74,9 +75,15 @@ class EditMetadataRequest(BaseModel):
         if value is None:
             return None
         for char in value:
+            # Cc（含 \n、\r、U+0085 与 C1 控制符）与 Zl/Zp（U+2028、U+2029 等
+            # Unicode 行/段分隔符）都算换行类字符，一律 422。
             if ord(char) < 32 or 127 <= ord(char) <= 159:
                 raise ValueError(
                     "title/author must be single-line text without control characters"
+                )
+            if unicodedata.category(char) in ("Zl", "Zp"):
+                raise ValueError(
+                    "title/author must be single-line text without line separators"
                 )
         return value
 

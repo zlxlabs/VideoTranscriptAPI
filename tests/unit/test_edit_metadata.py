@@ -719,3 +719,17 @@ class TestSingleLineRejected:
         cache_rows, task_rows = _read_media_rows(cache_manager)
         assert cache_rows == [("New Title", "New Author")]
         assert task_rows == [("New Title", "New Author")]
+
+    def test_unicode_line_separators_422(self, monkeypatch, cache_manager):
+        view_token = _seed_task(cache_manager, submitted_by="user_a")
+        client = _build_client(monkeypatch, cache_manager, user_info=_USER_A)
+
+        for separator in ("\u2028", "\u2029"):
+            resp = client.post(
+                "/api/edit_metadata",
+                json={"view_token": view_token, "title": f"Line one{separator}Line two"},
+            )
+
+            assert resp.status_code == 422
+        cache_rows, _task_rows = _read_media_rows(cache_manager)
+        assert cache_rows == [("Old Title", "Old Author")]
