@@ -1085,6 +1085,8 @@ async function submitTranscription(event) {
     const useSpeakerRecognition = document.getElementById('speaker-recognition').checked;
     const wechatWebhook = document.getElementById('wechat-webhook').value.trim();
     const originalText = document.getElementById('share-content').value.trim();
+    const sharedUrl = sharePrefillActive && window.PWAShare && window.PWAShare.getSharedUrl(initialShareSearch);
+    const source = sharedUrl && sharedUrl === selectedURL ? 'share_target' : 'url';
 
     if (!selectedURL) {
         const inputFeedback = document.getElementById('input-feedback');
@@ -1117,9 +1119,8 @@ async function submitTranscription(event) {
         const response = await APIManager.submitTranscription(selectedURL, useSpeakerRecognition, wechatWebhook);
         
         if (response.code === 202 && response.data && response.data.task_id) {
-            const sharedUrl = window.PWAShare && window.PWAShare.getSharedUrl(initialShareSearch);
             trackA7sEvent('task_submitted', {
-                source: sharePrefillActive && sharedUrl === selectedURL ? 'share_target' : 'url',
+                source: source,
                 speaker_recognition: Boolean(useSpeakerRecognition)
             });
             sharePrefillActive = false;

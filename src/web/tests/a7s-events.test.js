@@ -67,6 +67,20 @@ describe('A7s business events', () => {
     }
   });
 
+  it('keeps the shared source for the in-flight request even if the input changes', async () => {
+    const w = await indexPage('?url=https%3A%2F%2Fexample.com%2Fvideo');
+    w.a7s = vi.fn();
+    let resolve;
+    w.fetch = vi.fn(() => new Promise(done => { resolve = done; }));
+    const pending = w.eval('submitTranscription')(new w.Event('submit', { cancelable: true }));
+    const input = w.document.getElementById('share-content');
+    input.value = 'https://example.com/other';
+    input.dispatchEvent(new w.Event('input', { bubbles: true }));
+    resolve({ ok: true, json: async () => ({ code: 202, data: { task_id: 'id', view_token: 'v' } }) });
+    await pending;
+    expect(w.a7s).toHaveBeenCalledWith('task_submitted', { source: 'share_target', speaker_recognition: false });
+  });
+
   it('records history opening only when the popup is allowed', () => {
     dom = new JSDOM('<div id="row"><span class="read-dot"></span></div>', { url: 'https://vta.test/', runScripts: 'outside-only' });
     const w = dom.window;
