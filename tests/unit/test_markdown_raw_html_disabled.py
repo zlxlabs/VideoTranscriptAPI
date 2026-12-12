@@ -109,6 +109,7 @@ def test_markdown_images_keep_local_and_show_remote_alt(monkeypatch):
         "[mail](mailto:person@example.com) [web](https://example.com)"
     )
     soup = BeautifulSoup(html, "html.parser")
+    assert "vector<int>" in soup.get_text()
     assert [link.get("href") for link in soup.find_all("a")] == [
         "mailto:person@example.com", "https://example.com"
     ]
