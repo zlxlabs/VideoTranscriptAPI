@@ -145,6 +145,28 @@ class TestDeriveLegacyCalibrationStatus:
         ) == CalibrationStatus.PARTIAL
 
 
+def test_interrupted_view_displays_original_without_calibration(tmp_path):
+    original = "Original interrupted transcript " * 30
+    (tmp_path / "transcript_capswriter.txt").write_text(original, encoding="utf-8")
+    resolver = MagicMock()
+    resolver.get_view_data_by_token.return_value = {
+        "status": "interrupted", "title": "Interrupted", "author": "Author",
+        "url": "https://example.com/video", "transcript": original,
+        "summary": None, "notes": None, "cache_dir": str(tmp_path),
+        "created_at": None, "platform": "youtube", "use_speaker_recognition": False,
+        "llm_config": None,
+    }
+    app = FastAPI()
+    app.include_router(views_mod.router)
+    with patch.object(views_mod, "ViewTokenResolver", return_value=resolver), patch(
+        "video_transcript_api.api.routes.views.get_config", return_value={"web": {}, "llm": {}}
+    ):
+        response = TestClient(app).get("/view/view_interrupted_token")
+    assert response.status_code == 200
+    assert "Original interrupted transcript" in response.text
+    assert "No text available" not in response.text
+
+
 def test_interrupted_view_route_prepares_success_view(tmp_path):
     """interrupted must not early-return on failed/file_cleaned; stats are computed."""
     (tmp_path / "transcript_capswriter.txt").write_text(
