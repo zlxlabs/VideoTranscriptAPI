@@ -131,9 +131,17 @@ test('public reading page displays transcript and opens a working text export', 
   await rawExport.click();
   const cancelledExports = await page.evaluate(() => ((window as unknown as { a7s: { q: IArguments[] } }).a7s.q || []).filter((args) => args[0] === 'export_clicked').length);
   expect(cancelledExports).toBe(0);
-  await page.evaluate(() => document.addEventListener('click', (event) => event.preventDefault(), { once: true }));
+  await page.evaluate(() => window.addEventListener('click', (event) => event.preventDefault(), { once: true }));
   await rawExport.click();
+  const windowCancelled = await page.evaluate(() => ((window as unknown as { a7s: { q: IArguments[] } }).a7s.q || []).filter((args) => args[0] === 'export_clicked').length);
+  expect(windowCancelled).toBe(0);
+  await rawExport.evaluate((link) => link.setAttribute('target', '_blank'));
+  const exportPopupPromise = page.waitForEvent('popup');
+  await rawExport.click();
+  const exportPopup = await exportPopupPromise;
   await expectA7s(page, 'export_clicked', { format: 'raw', kind: 'calibrated' });
+  await exportPopup.close();
+  await rawExport.evaluate((link) => link.removeAttribute('target'));
   await rawExport.click();
   await expect(page.locator('body')).toContainText('隔离浏览器夹具中的正文，验证公开阅读与导出。');
 

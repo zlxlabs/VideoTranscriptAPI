@@ -106,7 +106,7 @@ describe('A7s business events', () => {
     expect(w.a7s).toHaveBeenCalledWith('transcript_opened', { from: 'history' });
   });
 
-  it('does not record cancelled or invalid export links', () => {
+  it('records valid exports after dispatch and excludes cancelled or invalid links', async () => {
     dom = new JSDOM('<div class="export-links-content"><a href="/view/secret?raw=notes">export</a></div>', { url: 'https://vta.test/', runScripts: 'outside-only' });
     const w = dom.window;
     w.a7s = vi.fn();
@@ -115,19 +115,27 @@ describe('A7s business events', () => {
     w.eval(transcript.slice(start, transcript.indexOf('</script>', start)));
     const link = w.document.querySelector('a');
     link.addEventListener('click', event => event.preventDefault(), { capture: true, once: true });
-    w.document.addEventListener('click', event => event.preventDefault());
     link.click();
+    await Promise.resolve();
     expect(w.a7s).not.toHaveBeenCalled();
     link.parentElement.addEventListener('click', event => event.preventDefault(), { once: true });
     link.click();
+    await Promise.resolve();
+    expect(w.a7s).not.toHaveBeenCalled();
+    w.addEventListener('click', event => event.preventDefault(), { once: true });
+    link.click();
+    await Promise.resolve();
     expect(w.a7s).not.toHaveBeenCalled();
     for (const href of ['', 'http://[', 'javascript:alert(1)']) {
       link.setAttribute('href', href);
       link.click();
+      await Promise.resolve();
       expect(w.a7s).not.toHaveBeenCalled();
     }
     link.setAttribute('href', '/view/secret?raw=notes');
     link.click();
+    expect(w.a7s).not.toHaveBeenCalled();
+    await Promise.resolve();
     expect(w.a7s).toHaveBeenCalledWith('export_clicked', { format: 'raw', kind: 'notes' });
   });
 

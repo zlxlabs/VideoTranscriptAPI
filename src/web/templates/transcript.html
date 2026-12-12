@@ -770,18 +770,20 @@
 
 {% block extra_js %}
 <script>
-document.addEventListener('click', function(event) {
-    if (event.defaultPrevented) return;
+window.addEventListener('click', function(event) {
     var link = event.target && event.target.closest ? event.target.closest('.export-links-content a') : null;
     if (!link) return;
-    var href = link.getAttribute('href');
-    if (!href || !href.trim() || !['http:', 'https:'].includes(link.protocol)) return;
-    var params = new URL(link.href).searchParams;
-    var format = params.has('raw') ? 'raw' : 'page';
-    var kind = params.get(format);
-    if (['calibrated', 'summary', 'notes', 'transcript'].includes(kind)) {
-        trackA7sEvent('export_clicked', { format: format, kind: kind });
-    }
+    Promise.resolve().then(function() {
+        if (event.defaultPrevented) return;
+        var href = link.getAttribute('href');
+        if (!href || !href.trim() || !['http:', 'https:'].includes(link.protocol)) return;
+        var params = new URL(link.href).searchParams;
+        var format = params.has('raw') ? 'raw' : 'page';
+        var kind = params.get(format);
+        if (['calibrated', 'summary', 'notes', 'transcript'].includes(kind)) {
+            trackA7sEvent('export_clicked', { format: format, kind: kind });
+        }
+    });
 });
 </script>
 <script src="/static/js/floating-toc.js?v={{ asset_v }}"></script>
@@ -1354,7 +1356,7 @@ document.addEventListener('click', function(event) {
                     if (error && error.name === 'AbortError') return;
                 }
             }
-            copyTextToClipboard(text, function() {
+            copyTextToClipboard(buildSummaryShareText(), function() {
                 trackA7sEvent('summary_shared', { method: 'copy' });
                 shareButton.classList.add('copied');
                 if (actionEl) actionEl.textContent = window.t('web.copy.copied');
