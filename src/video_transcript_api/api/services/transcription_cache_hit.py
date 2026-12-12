@@ -117,9 +117,9 @@ def published_calibration_matches_current_input(cache_data, processing_options) 
     一次校对，而不是把一份来历不明的稿子当成已校对结果复用。多跑一次校对
     是一次性代价；复用来历不明的产物是错误产物。
 
-    发布保护（``llm_persistence._save_llm_results``）**不**复用本函数：它的
-    保守方向正好相反（证明不了不同就不许覆盖），见
-    ``calibration_round_matches_published``。
+    发布保护（``llm_persistence._save_llm_results``）**不**复用本函数：它只
+    比较原始转录内容指纹，且保守方向相反（证明不了原文已变就不许覆盖），
+    见 ``utils.llm_status.calibration_content_matches_published``。
     """
     if not isinstance(cache_data, dict):
         return False
@@ -127,28 +127,6 @@ def published_calibration_matches_current_input(cache_data, processing_options) 
     if stored is None:
         return False
     return stored in calibration_input_fingerprints(cache_data, processing_options)
-
-
-def calibration_round_matches_published(cache_data, *, round_fingerprint) -> bool:
-    """发布保护：本轮校对稿是否可能来自与已发布稿相同的输入。
-
-    判据是「无法证明不同就不许覆盖」（issues #417 / #418）：
-    - 本轮没有来源指纹（旧调用方/未接指纹的链路）：证明不了不同，按同一
-      输入处理，保护已发布结果不被更差的本轮覆盖；
-    - 已发布稿没有来源指纹（指纹机制上线前的旧稿）：同理按同一输入处理；
-    - 两者都有：只有逐字节相等才算同一输入。
-
-    与命中判定的 ``published_calibration_matches_current_input`` 是两个方向
-    相反的保守判断题，各自一个消费者，故意不合并成一个带开关的函数。
-    """
-    if not isinstance(cache_data, dict):
-        return True
-    if not round_fingerprint:
-        return True
-    stored = _stored_calibration_fingerprint(cache_data)
-    if stored is None:
-        return True
-    return stored == round_fingerprint
 
 
 def _try_handle_cache_hit(

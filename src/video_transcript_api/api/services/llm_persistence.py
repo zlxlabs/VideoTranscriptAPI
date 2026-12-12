@@ -20,7 +20,12 @@ from pathlib import Path
 from typing import Optional
 
 from ...i18n import get_language
-from ...utils.llm_status import CalibrationStatus, ChaptersStatus, SummaryStatus
+from ...utils.llm_status import (
+    CalibrationStatus,
+    ChaptersStatus,
+    SummaryStatus,
+    calibration_content_matches_published,
+)
 
 
 class CalibrationPublishDowngrade(RuntimeError):
@@ -140,6 +145,7 @@ def _save_llm_results(
     artifact_sources = result_dict.get("artifact_sources", {})
     if not isinstance(artifact_sources, dict):
         artifact_sources = {}
+    round_content_fingerprint = result_dict.get("calibration_content_fingerprint")
     calibrate_success = result_dict.get("calibrate_success", True)
     summary_success = result_dict.get("summary_success", True)
 
@@ -333,8 +339,6 @@ def _save_llm_results(
             CalibrationStatus.PARTIAL,
             CalibrationStatus.PENDING,
         ):
-            from .transcription_cache_hit import calibration_round_matches_published
-
             snapshot = cache_manager.get_cache(
                 platform, media_id, use_speaker_recognition=use_speaker_recognition,
                 exact_variant=True,
@@ -348,17 +352,10 @@ def _save_llm_results(
                         None, CalibrationStatus.NONE, CalibrationStatus.PENDING,
                     )
                 )
-                source = artifact_sources.get("calibration") or {}
-                fingerprint = source.get("source_fingerprint") if isinstance(source, dict) else None
-                if incoming == CalibrationStatus.PENDING:
-                    # PENDING 轮没有真正跑校对（envelope 里 skip_calibration=True）：它的
-                    # 指纹与任何真校对稿的指纹必然不同，却证明不了内容变了。这种
-                    # 指纹不算「证明得了本轮输入不同」，按缺指纹处理（无法证明不同
-                    # 就不许覆盖）。
-                    fingerprint = None
-                # 无法证明本轮输入不同（本轮缺指纹 / 旧稿缺指纹）时按同一输入保护。
-                if worse and calibration_round_matches_published(
-                    snapshot, round_fingerprint=fingerprint,
+                # 只按原始转录内容指纹判断同一输入（不看模型、提示词等处理配置）；
+                # 已发布稿或本轮缺该指纹时按同一输入保守保护，不覆盖更好结果。
+                if worse and calibration_content_matches_published(
+                    snapshot, round_content_fingerprint=round_content_fingerprint,
                 ):
                     message = (
                         f"calibration-publish-downgrade-skipped task_id={task_id} "
@@ -721,6 +718,12 @@ def _save_llm_results(
                 requested_model = source.get("requested_model")
                 if isinstance(requested_model, str) and requested_model:
                     record["requested_model"] = requested_model
+                if (
+                    layer == "calibration"
+                    and isinstance(round_content_fingerprint, str)
+                    and re.fullmatch(r"[0-9a-f]{64}", round_content_fingerprint) is not None
+                ):
+                    record["content_fingerprint"] = round_content_fingerprint
                 return record
 
             if calibrated_saved:

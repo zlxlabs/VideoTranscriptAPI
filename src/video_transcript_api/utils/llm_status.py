@@ -16,6 +16,9 @@
     utils/task_status.py 的先例)。
 """
 
+import hashlib
+import json
+import re
 from enum import StrEnum
 
 
@@ -157,3 +160,83 @@ class NotesStatus(StrEnum):
 
     GENERATED = "generated"
     FAILED = "failed"
+
+
+_SHA256_HEX_RE = re.compile(r"[0-9a-f]{64}")
+
+
+def _valid_sha256_hex(value) -> str | None:
+    if isinstance(value, str) and _SHA256_HEX_RE.fullmatch(value) is not None:
+        return value
+    return None
+
+
+def calibration_content_fingerprint(content) -> str | None:
+    """Compute a SHA-256 fingerprint from raw transcript content only.
+
+    Excludes models, prompts, processing options, and presentation metadata so
+    the publish monotonicity guard protects published drafts across model or
+    configuration changes while still allowing replacement when the transcript
+    content itself changes.
+    """
+    if content is None:
+        return None
+    if isinstance(content, dict) and isinstance(content.get("segments"), list):
+        content = content["segments"]
+    canonical = json.dumps(
+        content,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def calibration_task_content_fingerprint(
+    llm_task: dict, transcript, use_speaker_recognition: bool
+) -> str | None:
+    """Extract a round's raw transcript content and hash it."""
+    raw_content = transcript
+    if use_speaker_recognition:
+        transcription_data = llm_task.get("transcription_data")
+        if isinstance(transcription_data, dict) and isinstance(
+            transcription_data.get("segments"), list
+        ):
+            raw_content = transcription_data["segments"]
+        elif isinstance(transcription_data, list):
+            raw_content = transcription_data
+    return calibration_content_fingerprint(raw_content)
+
+
+def _stored_calibration_content_fingerprint(cache_data) -> str | None:
+    status = cache_data.get("llm_status") if isinstance(cache_data, dict) else None
+    provenance = status.get("artifact_provenance") if isinstance(status, dict) else None
+    if (
+        not isinstance(provenance, dict)
+        or provenance.get("schema_version") != "artifact-provenance-v1"
+        or not isinstance(provenance.get("layers"), dict)
+    ):
+        return None
+    record = provenance["layers"].get("calibration")
+    if not isinstance(record, dict):
+        return None
+    return _valid_sha256_hex(record.get("content_fingerprint"))
+
+
+def calibration_content_matches_published(
+    cache_data, *, round_content_fingerprint: str | None,
+) -> bool:
+    """Publish-guard predicate comparing only raw transcript content fingerprints.
+
+    Conservative direction: if either the published draft (legacy or pre-change)
+    or the incoming round lacks a valid content fingerprint, treat them as the
+    same input so a worse round cannot overwrite a published FULL/PARTIAL draft.
+    """
+    incoming = _valid_sha256_hex(round_content_fingerprint)
+    if incoming is None:
+        return True
+    stored = _stored_calibration_content_fingerprint(cache_data)
+    if stored is None:
+        return True
+    return stored == incoming

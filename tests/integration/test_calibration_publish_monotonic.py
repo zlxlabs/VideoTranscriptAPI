@@ -6,9 +6,9 @@ fingerprint still matches. The task and its notification must record this
 round as failed. First-run placeholders and strictly better results still
 replace. Allowed rounds retain the normal write-ahead invalidation flow.
 
-The "same input" judgment is not re-implemented here: it is the same
-predicate the cache-hit path uses (transcription_cache_hit), so fixtures seed
-the published fingerprint with that predicate's own candidate values.
+The publish guard's "same input" judgment compares a content-only fingerprint
+(SHA-256 of the raw transcript content alone, independent of models, prompts,
+and processing options). Cache-hit judgment keeps its own source_fingerprint.
 
 Disk is the publish boundary: tests use a real CacheManager temp dir and
 the real _save_llm_results / _handle_llm_task path, then read file bytes.
@@ -29,9 +29,11 @@ from src.video_transcript_api.api.services.transcription_cache_hit import (
     calibration_input_fingerprints,
 )
 from src.video_transcript_api.cache.cache_manager import CacheManager
+from src.video_transcript_api.llm.coordinator import LLMCoordinator
 from src.video_transcript_api.utils.llm_status import (
     CalibrationStatus,
     SummaryStatus,
+    calibration_content_fingerprint,
 )
 from src.video_transcript_api.utils.task_status import TaskStatus
 
@@ -100,32 +102,29 @@ def _seed_transcript(cm, *, speaker=False):
     return published["files_loc"]
 
 
-def _provenance(status, fingerprint):
+def _provenance(status, fingerprint, *, content_fingerprint=None):
+    calibration = {
+        "schema_version": "artifact-record-v1",
+        "recipe_version": "calibration-v1",
+        "source_fingerprint": fingerprint,
+        "output_sha256": "c" * 64,
+        "generated_at": "2026-01-01T00:00:00+00:00",
+        "producer_version": "test",
+        "generation_kind": "llm",
+        "actual_model": "unknown",
+        "prompt_version": "unknown",
+        "language": "zh-CN",
+    }
+    if content_fingerprint is not None:
+        calibration["content_fingerprint"] = content_fingerprint
     return {
         "schema_version": "artifact-provenance-v1",
-        "layers": {
-            "calibration": {
-                "schema_version": "artifact-record-v1",
-                "recipe_version": "calibration-v1",
-                "source_fingerprint": fingerprint,
-                "output_sha256": "c" * 64,
-                "generated_at": "2026-01-01T00:00:00+00:00",
-                "producer_version": "test",
-                "generation_kind": "llm",
-                "actual_model": "unknown",
-                "prompt_version": "unknown",
-                "language": "zh-CN",
-            }
-        },
+        "layers": {"calibration": calibration},
     }
 
 
 def _input_fingerprint(cm, *, speaker=False, options=None):
-    """The calibration input fingerprint the hit judgment computes right now.
-
-    Both the hit judgment and the publish guard call the same predicate, so a
-    fixture that wants "same input" must seed exactly these candidate values.
-    """
+    """The calibration source fingerprint the hit judgment computes right now."""
     snapshot = cm.get_cache(
         PLATFORM, MEDIA_ID, use_speaker_recognition=speaker, exact_variant=True,
     )
@@ -133,9 +132,21 @@ def _input_fingerprint(cm, *, speaker=False, options=None):
     return calibration_input_fingerprints(snapshot, normalized)[0]
 
 
-def _seed_published(cm, generation, status, *, fingerprint=None, speaker=False):
+def _content_fingerprint(cm, *, speaker=False):
+    """The content-only fingerprint used by the publish monotonicity guard."""
+    snapshot = cm.get_cache(
+        PLATFORM, MEDIA_ID, use_speaker_recognition=speaker, exact_variant=True,
+    )
+    return calibration_content_fingerprint(snapshot["transcript_data"])
+
+
+def _seed_published(
+    cm, generation, status, *, fingerprint=None, content_fingerprint=None, speaker=False,
+):
     if fingerprint is None:
         fingerprint = _input_fingerprint(cm, speaker=speaker)
+    if content_fingerprint is None:
+        content_fingerprint = _content_fingerprint(cm, speaker=speaker)
     assert cm.save_llm_result(
         platform=PLATFORM,
         media_id=MEDIA_ID,
@@ -171,7 +182,9 @@ def _seed_published(cm, generation, status, *, fingerprint=None, speaker=False):
         calibration_status=status,
         calibration_stats={"total_segments": 2, "calibrated_segments": 2},
         summary_status=SummaryStatus.GENERATED,
-        artifact_provenance=_provenance(status, fingerprint),
+        artifact_provenance=_provenance(
+            status, fingerprint, content_fingerprint=content_fingerprint,
+        ),
     )
 
 
@@ -186,9 +199,13 @@ def _bytes(cm, name, *, speaker=False):
     return (_artifact_dir(cm, speaker=speaker) / name).read_bytes()
 
 
-def _result_dict(generation, calibration_status, *, fingerprint, text=NEW_NONE_TEXT, structured=None):
+def _result_dict(
+    generation, calibration_status, *, fingerprint, content_fingerprint,
+    text=NEW_NONE_TEXT, structured=None,
+):
     return {
         "expected_files_loc": generation,
+        "calibration_content_fingerprint": content_fingerprint,
         "校对文本": text,
         "内容总结": None,
         "skip_summary": True,
@@ -216,11 +233,15 @@ def _result_dict(generation, calibration_status, *, fingerprint, text=NEW_NONE_T
 def _save(cm, generation, calibration_status, *, speaker=False, **kwargs):
     structured = kwargs.pop("structured", None)
     fingerprint = kwargs.pop("fingerprint", None)
+    content_fingerprint = kwargs.pop("content_fingerprint", None)
     if fingerprint is None:
         fingerprint = _input_fingerprint(cm, speaker=speaker)
+    if content_fingerprint is None:
+        content_fingerprint = _content_fingerprint(cm, speaker=speaker)
     result = _result_dict(
         generation, calibration_status,
-        fingerprint=fingerprint, structured=structured, **kwargs,
+        fingerprint=fingerprint, content_fingerprint=content_fingerprint,
+        structured=structured, **kwargs,
     )
     with patch.object(llm_ops, "cache_manager", cm):
         return llm_ops._save_llm_results(
@@ -327,9 +348,12 @@ class TestFingerprintAndOrder:
     def test_input_change_allows_none_to_replace_full(self, cm):
         """A published FULL draft does not prove a new input is calibrated."""
         generation = _seed_transcript(cm)
-        # The published draft was produced from a different input: no candidate
-        # fingerprint of the current input can equal this one.
-        _seed_published(cm, generation, CalibrationStatus.FULL, fingerprint=FINGERPRINT_B)
+        # The published draft was produced from a different transcript: its
+        # content fingerprint does not match the current transcript.
+        _seed_published(
+            cm, generation, CalibrationStatus.FULL,
+            fingerprint=FINGERPRINT_B, content_fingerprint=FINGERPRINT_B,
+        )
         effective = _save(
             cm,
             generation,
@@ -341,6 +365,7 @@ class TestFingerprintAndOrder:
         assert status["calibration_status"] == CalibrationStatus.NONE
         layers = status["artifact_provenance"]["layers"]
         assert layers["calibration"]["source_fingerprint"] == _input_fingerprint(cm)
+        assert layers["calibration"]["content_fingerprint"] == _content_fingerprint(cm)
         assert effective["calibration_status"] == CalibrationStatus.NONE
 
     @pytest.mark.parametrize("prior", [CalibrationStatus.FULL, CalibrationStatus.PARTIAL])
@@ -378,7 +403,7 @@ class TestFingerprintAndOrder:
         with pytest.raises(llm_ops.CalibrationPublishDowngrade):
             _save(
                 cm, generation, CalibrationStatus.NONE,
-                fingerprint="", text="fallback without a round fingerprint",
+                content_fingerprint="", text="fallback without a round fingerprint",
             )
 
         assert _bytes(cm, "llm_calibrated.txt") == before_text
@@ -409,8 +434,11 @@ class TestFingerprintAndOrder:
         _seed_published(cm, generation, CalibrationStatus.FULL)
         with pytest.raises(llm_ops.CalibrationPublishDowngrade):
             _save(cm, generation, CalibrationStatus.NONE)
-        _save(cm, generation, CalibrationStatus.NONE, fingerprint=FINGERPRINT_B,
-              text="different round input")
+        _save(
+            cm, generation, CalibrationStatus.NONE,
+            fingerprint=FINGERPRINT_B, content_fingerprint=FINGERPRINT_B,
+            text="different round input",
+        )
         assert _bytes(cm, "llm_calibrated.txt") == b"different round input"
         assert json.loads(_status_bytes(cm))["calibration_status"] == CalibrationStatus.NONE
 
@@ -551,3 +579,319 @@ class TestPipelineNotifiesFailure:
         assert notified.get("status") == "【任务失败】"
         blob = " ".join(str(value) for value in notified.values())
         assert "calibration-publish-downgrade-skipped" in blob
+
+
+def _real_coordinator(tmp_path, cm, *, calibrate_model, speaker, text, status):
+    coordinator = LLMCoordinator(
+        config_dict={
+            "llm": {
+                "api_key": "test-key",
+                "base_url": "http://test.invalid",
+                "calibrate_model": calibrate_model,
+                "summary_model": "summary-model",
+                "min_summary_threshold": 1,
+                "structured_calibration": {"min_chunk_length": 1},
+            }
+        },
+        cache_dir=str(tmp_path / f"llm-{calibrate_model}-{status}"),
+        media_cache_manager=cm,
+    )
+    if speaker:
+        coordinator.speaker_aware_processor.process = MagicMock(
+            return_value={
+                "calibrated_text": text,
+                "key_info": {},
+                "stats": {
+                    "calibration_status": status,
+                    "calibration_stats": {"total_chunks": 2, "fallback_count": 1},
+                },
+                "structured_data": {
+                    "dialogs": [{"id": 1, "speaker": "Alice", "speaker_id": "S1", "text": text}],
+                    "speaker_mapping": {"S1": "Alice"},
+                },
+            }
+        )
+    else:
+        coordinator.plain_text_processor.process = MagicMock(
+            return_value={
+                "calibrated_text": text,
+                "key_info": {},
+                "stats": {
+                    "calibration_status": status,
+                    "total_segments": 2,
+                    "calibrated_segments": 2 if status == CalibrationStatus.FULL else 1,
+                    "fallback_segments": 0 if status == CalibrationStatus.FULL else 1,
+                },
+            }
+        )
+    return coordinator
+
+
+def _run_recalibrate_round(
+    cm, coordinator, generation, *, speaker, transcript_data, router,
+):
+    task_id = cm.create_task(
+        url=URL, platform=PLATFORM, media_id=MEDIA_ID,
+    )["task_id"]
+    cm.update_task_status(task_id, TaskStatus.CALIBRATING)
+    task = {
+        "task_id": task_id,
+        "url": URL,
+        "display_url": URL,
+        "platform": PLATFORM,
+        "media_id": MEDIA_ID,
+        "expected_files_loc": generation,
+        "video_title": "Demo",
+        "author": "Alice",
+        "description": "",
+        "transcript": (
+            "\n".join(seg["text"] for seg in transcript_data["segments"])
+            if speaker
+            else transcript_data
+        ),
+        "use_speaker_recognition": speaker,
+        "transcription_data": transcript_data if speaker else None,
+        "is_generic": False,
+        "notification_channel": None,
+        "notification_webhooks": {},
+        "processing_options": {"calibrate": True, "summarize": False, "chapters": False},
+        "calibrate_only": True,
+    }
+    queue = MagicMock()
+    ctxs = [
+        patch.object(llm_ops, "cache_manager", cm),
+        patch.object(llm_ops, "llm_coordinator", coordinator),
+        patch.object(llm_ops, "llm_task_queue", queue),
+        patch.object(llm_ops, "get_notification_router", lambda: router),
+        patch.object(llm_ops, "_generate_title_if_needed", lambda t, title, tr: title),
+        patch.object(llm_ops, "config", {"llm": {}}),
+    ]
+    for ctx in ctxs:
+        ctx.start()
+    try:
+        llm_ops._handle_llm_task(task)
+    finally:
+        for ctx in ctxs:
+            ctx.stop()
+    return task_id
+
+
+class TestModelChangeProtection:
+    @pytest.mark.parametrize("speaker", [False, True])
+    @pytest.mark.parametrize("incoming", [CalibrationStatus.NONE, CalibrationStatus.PARTIAL])
+    def test_model_change_downgrade_keeps_published_full(
+        self, cm, tmp_path, speaker, incoming,
+    ):
+        """Switching calibrate_model does not change the raw transcript:
+        a failing rerun (NONE or PARTIAL) must keep the published FULL draft intact."""
+        transcript_data = (
+            {"segments": [{"text": "raw line one", "speaker": "S1"}]}
+            if speaker
+            else "raw transcript text"
+        )
+        generation = cm.save_cache(
+            platform=PLATFORM,
+            url=URL,
+            media_id=MEDIA_ID,
+            use_speaker_recognition=speaker,
+            transcript_data=transcript_data,
+            transcript_type="funasr" if speaker else "capswriter",
+            title="Demo",
+            author="Alice",
+        )["files_loc"]
+
+        first_router = NotificationSpy()
+        first_coord = _real_coordinator(
+            tmp_path, cm,
+            calibrate_model="model-alpha",
+            speaker=speaker,
+            text="PUBLISHED FULL calibrated draft",
+            status=CalibrationStatus.FULL,
+        )
+        first_task = _run_recalibrate_round(
+            cm, first_coord, generation,
+            speaker=speaker, transcript_data=transcript_data, router=first_router,
+        )
+        assert cm.get_task_by_id(first_task)["status"] == TaskStatus.SUCCESS
+
+        before_text = _bytes(cm, "llm_calibrated.txt", speaker=speaker)
+        before_structured = (
+            _bytes(cm, "llm_processed.json", speaker=True) if speaker else None
+        )
+        before_status = _bytes(cm, "llm_status.json", speaker=speaker)
+        first_status_json = json.loads(before_status)
+        first_source_fp = first_status_json["artifact_provenance"]["layers"]["calibration"][
+            "source_fingerprint"
+        ]
+
+        second_router = NotificationSpy()
+        second_coord = _real_coordinator(
+            tmp_path, cm,
+            calibrate_model="model-beta",
+            speaker=speaker,
+            text="DEGRADED rerun text after model switch",
+            status=incoming,
+        )
+        sink = LogSink()
+        sink_id = loguru_logger.add(sink, level="WARNING")
+        try:
+            second_task = _run_recalibrate_round(
+                cm, second_coord, generation,
+                speaker=speaker, transcript_data=transcript_data, router=second_router,
+            )
+        finally:
+            loguru_logger.remove(sink_id)
+
+        # Prove the two coordinators genuinely belong to different model configs.
+        assert first_coord.config.get_models() != second_coord.config.get_models()
+        assert first_source_fp
+        assert _bytes(cm, "llm_calibrated.txt", speaker=speaker) == before_text
+        if speaker:
+            assert _bytes(cm, "llm_processed.json", speaker=True) == before_structured
+        assert _bytes(cm, "llm_status.json", speaker=speaker) == before_status
+        assert cm.get_task_by_id(second_task)["status"] == TaskStatus.FAILED
+        assert second_router.calls
+        assert second_router.calls[0].get("status") == "【任务失败】"
+        assert any(
+            "calibration-publish-downgrade-skipped" in line for line in sink.lines
+        )
+
+    @pytest.mark.parametrize("incoming", [CalibrationStatus.NONE, CalibrationStatus.PARTIAL])
+    def test_legacy_source_only_draft_survives_model_change_downgrade(
+        self, cm, tmp_path, incoming,
+    ):
+        """A published FULL draft with only source_fingerprint (no content_fingerprint)
+        still counts as the same input and must not be overwritten after a model change."""
+        transcript_data = "raw transcript text"
+        generation = cm.save_cache(
+            platform=PLATFORM,
+            url=URL,
+            media_id=MEDIA_ID,
+            use_speaker_recognition=False,
+            transcript_data=transcript_data,
+            transcript_type="capswriter",
+            title="Demo",
+            author="Alice",
+        )["files_loc"]
+
+        first_coord = _real_coordinator(
+            tmp_path, cm,
+            calibrate_model="model-alpha",
+            speaker=False,
+            text="LEGACY FULL calibrated draft",
+            status=CalibrationStatus.FULL,
+        )
+        _run_recalibrate_round(
+            cm, first_coord, generation,
+            speaker=False, transcript_data=transcript_data, router=NotificationSpy(),
+        )
+        status_path = _artifact_dir(cm, speaker=False) / "llm_status.json"
+        status_payload = json.loads(status_path.read_text(encoding="utf-8"))
+        status_payload["artifact_provenance"]["layers"]["calibration"].pop(
+            "content_fingerprint", None
+        )
+        status_path.write_text(json.dumps(status_payload), encoding="utf-8")
+
+        before_text = _bytes(cm, "llm_calibrated.txt", speaker=False)
+        before_status = _bytes(cm, "llm_status.json", speaker=False)
+
+        second_router = NotificationSpy()
+        second_coord = _real_coordinator(
+            tmp_path, cm,
+            calibrate_model="model-beta",
+            speaker=False,
+            text="DEGRADED rerun against legacy draft",
+            status=incoming,
+        )
+        second_task = _run_recalibrate_round(
+            cm, second_coord, generation,
+            speaker=False, transcript_data=transcript_data, router=second_router,
+        )
+
+        assert _bytes(cm, "llm_calibrated.txt", speaker=False) == before_text
+        assert _bytes(cm, "llm_status.json", speaker=False) == before_status
+        assert cm.get_task_by_id(second_task)["status"] == TaskStatus.FAILED
+        assert second_router.calls
+        assert second_router.calls[0].get("status") == "【任务失败】"
+
+    @pytest.mark.parametrize("speaker", [False, True])
+    @pytest.mark.parametrize("incoming", [CalibrationStatus.NONE, CalibrationStatus.PARTIAL])
+    def test_transcript_content_change_allows_downgrade_to_publish(
+        self, cm, tmp_path, speaker, incoming,
+    ):
+        """When the raw transcript itself changes, a copied FULL draft from the
+        old transcript does not block publishing the new round."""
+        transcript_v1 = (
+            {"segments": [{"text": "raw transcript v1", "speaker": "S1"}]}
+            if speaker
+            else "raw transcript v1"
+        )
+        transcript_v2 = (
+            {"segments": [{"text": "raw transcript v2 changed", "speaker": "S1"}]}
+            if speaker
+            else "raw transcript v2 changed"
+        )
+        gen1 = cm.save_cache(
+            platform=PLATFORM,
+            url=URL,
+            media_id=MEDIA_ID,
+            use_speaker_recognition=speaker,
+            transcript_data=transcript_v1,
+            transcript_type="funasr" if speaker else "capswriter",
+            title="Demo",
+            author="Alice",
+        )["files_loc"]
+
+        first_coord = _real_coordinator(
+            tmp_path, cm,
+            calibrate_model="model-alpha",
+            speaker=speaker,
+            text="PUBLISHED FULL for v1",
+            status=CalibrationStatus.FULL,
+        )
+        _run_recalibrate_round(
+            cm, first_coord, gen1,
+            speaker=speaker, transcript_data=transcript_v1, router=NotificationSpy(),
+        )
+        first_layers = json.loads(_bytes(cm, "llm_status.json", speaker=speaker))[
+            "artifact_provenance"
+        ]["layers"]
+        first_content_fp = first_layers["calibration"]["content_fingerprint"]
+        assert isinstance(first_content_fp, str) and len(first_content_fp) == 64
+
+        # Re-transcribing creates gen2 by copying gen1's artifacts (including FULL
+        # llm_status.json) and replacing only the transcript file.
+        gen2 = cm.save_cache(
+            platform=PLATFORM,
+            url=URL,
+            media_id=MEDIA_ID,
+            use_speaker_recognition=speaker,
+            transcript_data=transcript_v2,
+            transcript_type="funasr" if speaker else "capswriter",
+            title="Demo",
+            author="Alice",
+        )["files_loc"]
+        assert gen2 != gen1
+
+        second_router = NotificationSpy()
+        second_coord = _real_coordinator(
+            tmp_path, cm,
+            calibrate_model="model-alpha",
+            speaker=speaker,
+            text="NEW round output for v2",
+            status=incoming,
+        )
+        second_task = _run_recalibrate_round(
+            cm, second_coord, gen2,
+            speaker=speaker, transcript_data=transcript_v2, router=second_router,
+        )
+
+        assert cm.get_task_by_id(second_task)["status"] == TaskStatus.SUCCESS
+        assert _bytes(cm, "llm_calibrated.txt", speaker=speaker) == b"NEW round output for v2"
+        second_status = json.loads(_bytes(cm, "llm_status.json", speaker=speaker))
+        assert second_status["calibration_status"] == incoming
+        second_content_fp = second_status["artifact_provenance"]["layers"]["calibration"][
+            "content_fingerprint"
+        ]
+        assert isinstance(second_content_fp, str) and len(second_content_fp) == 64
+        assert second_content_fp != first_content_fp

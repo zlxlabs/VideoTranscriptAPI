@@ -45,7 +45,9 @@ from .fast_track import (
     build_backfill_llm_task, enqueue_calibration_backfill, fast_track_enabled,
     handle_calibration_backfill, is_fast_track_eligible, mark_pending_calibration_status,
 )
-from ...utils.llm_status import ChaptersStatus, NotesStatus
+from ...utils.llm_status import (
+    ChaptersStatus, NotesStatus, calibration_task_content_fingerprint,
+)
 from ...i18n import t
 from ...cache.cache_manager import language_mismatched_generation_layers
 from ...cache.variant_isolation import CacheGenerationMismatch, require_cache_generation
@@ -364,6 +366,9 @@ def _handle_llm_task(llm_task: dict):
 
                 # 准备内容参数
                 content = _prepare_llm_content(llm_task, transcript, use_speaker_recognition)
+                round_content_fingerprint = calibration_task_content_fingerprint(
+                    llm_task, transcript, use_speaker_recognition
+                )
 
                 # T8 S4：本轮是否命中 plain 结构化路由（与 _prepare_llm_content
                 # 的 list 路由同一谓词——非说话人识别时既有代码从不返回 list，
@@ -530,7 +535,11 @@ def _handle_llm_task(llm_task: dict):
                     )
 
                 # 适配返回格式
-                result_dict = {**_build_result_dict(coordinator_result), "expected_files_loc": expected_files_loc}
+                result_dict = {
+                    **_build_result_dict(coordinator_result),
+                    "expected_files_loc": expected_files_loc,
+                    "calibration_content_fingerprint": round_content_fingerprint,
+                }
                 # 快轨轮校对实际延后到后台补校对，落盘诚实状态必须是 PENDING
                 # （协调器 skip_calibration 时给 DISABLED，语义不符，原地改标）。
                 if fast_track:
