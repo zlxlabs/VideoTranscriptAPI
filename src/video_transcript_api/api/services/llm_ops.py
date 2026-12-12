@@ -373,14 +373,6 @@ def _handle_llm_task(llm_task: dict):
                 # 准备内容参数
                 content = _prepare_llm_content(llm_task, transcript, use_speaker_recognition)
                 round_content_fingerprint = calibration_content_fingerprint(transcript)
-                round_source = (
-                    llm_task.get("transcription_data")
-                    if use_speaker_recognition
-                    else transcript
-                )
-                round_transcript_source_fingerprint = transcript_source_fingerprint(
-                    round_source
-                )
 
                 # T8 S4：本轮是否命中 plain 结构化路由（与 _prepare_llm_content
                 # 的 list 路由同一谓词——非说话人识别时既有代码从不返回 list，
@@ -485,6 +477,26 @@ def _handle_llm_task(llm_task: dict):
                         media_id,
                         use_speaker_recognition=use_speaker_recognition, exact_variant=True,
                     )
+                # 来源指纹必须锚定当前缓存里的原始转录（transcript_data），
+                # 而非 llm_task["transcript"]：两轮处理（先校对再只总结）或
+                # /api/resummarize 传入的是已校对文本且 transcription_data=None。
+                cached_transcript_source = (
+                    lang_cache.get("transcript_data")
+                    if isinstance(lang_cache, dict)
+                    else None
+                )
+                round_source = (
+                    cached_transcript_source
+                    if cached_transcript_source is not None
+                    else (
+                        llm_task.get("transcription_data")
+                        if use_speaker_recognition
+                        else transcript
+                    )
+                )
+                round_transcript_source_fingerprint = transcript_source_fingerprint(
+                    round_source
+                )
                 language_mismatches = language_mismatched_generation_layers(lang_cache)
                 if not calibrate_only:
                     for layer_name, _old_language, _new_language in language_mismatches:
@@ -710,6 +722,9 @@ def _handle_llm_task(llm_task: dict):
                     )
                     # 完成通知已投出后再挂低优后台补校对；队列满只记
                     # FAST_TRACK_BACKFILL_ENQUEUE_FULL，SUCCESS 终态与通知不受影响。
+                    # 缓存命中判定只认「在途登记存在」这一个事实：发布 PENDING 到此处
+                    # 登记之间的极小窗口内若有并发请求到达，按无登记处理（判 redo），
+                    # 最坏情况是对同一媒体多跑一次校对（发布单调守卫保证不降级），不出错。
                     if fast_track:
                         backfill_task = build_backfill_llm_task(
                             llm_task,

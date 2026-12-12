@@ -112,13 +112,17 @@ def _try_handle_cache_hit(
     # A live fast-track backfill owns the PENDING calibration layer. Its
     # synthetic inflight ID is independent from the already-SUCCESS original
     # task's ID, and remains registered from enqueue until the backfill future
-    # completes. Wait on the existing queue accounting, then re-read the cache:
-    # a successful round becomes a normal hit; a failed round remains REDO.
+    # completes. Check only whether that registration exists: if live, return
+    # the cached result immediately with pending calibration_status (no queue
+    # wait, no post-wait cache re-read, no duplicate calibration round); if
+    # absent (enqueue failure/crash/restart, or arrival in the tiny window
+    # before registration), treat PENDING as REDO (worst case: one extra
+    # calibration, never stale or wrong).
+    live_backfill_id = None
     if (
         cached_calibration_status == CalibrationStatus.PENDING
         and calibrate_requested
     ):
-        live_backfill_id = None
         registered_ids = _facade.get_inflight_registry().all_task_ids()
         for registered_id in sorted(registered_ids):
             if not registered_id.startswith(CALIBRATION_BACKFILL_INFLIGHT_PREFIX):
@@ -137,27 +141,22 @@ def _try_handle_cache_hit(
             ):
                 live_backfill_id = registered_id
                 break
-        if live_backfill_id is not None:
-            _facade.logger.info(
-                f"FAST_TRACK_BACKFILL_JOIN task_id={task_id} "
-                f"backfill_inflight_id={live_backfill_id}"
-            )
-            _facade.llm_task_queue.join()
-            cache_data = _facade.cache_manager.get_cache(
-                platform=cache_data.get("platform"),
-                media_id=cache_data.get("media_id"),
-                use_speaker_recognition=has_speaker_recognition,
-                exact_variant=True,
-            )
-            has_llm_calibrated = "llm_calibrated" in cache_data
-            cached_llm_status = cache_data.get("llm_status") or {}
-            cached_calibration_status = cached_llm_status.get("calibration_status")
 
     calibration_validity = artifact_layer_validity(
         cache_data, layer="calibration", artifact_present=has_llm_calibrated,
     )
     calibrated_layer_satisfied = calibration_validity is LayerValidity.SATISFIED
-    need_calibrated = calibrate_requested and not calibrated_layer_satisfied
+    calibration_backfill_inflight = live_backfill_id is not None
+    if calibration_backfill_inflight:
+        _facade.logger.info(
+            f"FAST_TRACK_BACKFILL_PENDING_HIT task_id={task_id} "
+            f"backfill_inflight_id={live_backfill_id}"
+        )
+    need_calibrated = (
+        calibrate_requested
+        and not calibrated_layer_satisfied
+        and not calibration_backfill_inflight
+    )
     if need_calibrated:
         _facade.logger.info(
             f"{ARTIFACT_VALIDITY_NOT_SATISFIED} task_id={task_id} "
@@ -315,7 +314,7 @@ def _try_handle_cache_hit(
                     current_speaker_mapping.get("mapping"),
                 ):
                     need_speaker_names = True
-            elif not calibrated_layer_satisfied:
+            elif not calibrated_layer_satisfied and not calibration_backfill_inflight:
                 need_speaker_names = True
 
     # need_calibrated=False 不代表校对层已经有任何产物——calibrate=False
@@ -421,6 +420,7 @@ def _try_handle_cache_hit(
                 "transcript": transcript,
                 "cached": True,
                 "speaker_recognition": has_speaker_recognition,
+                "calibration_status": cached_calibration_status,
             },
         }
 
@@ -590,14 +590,17 @@ def _try_handle_cache_hit(
         f"infer_speaker_names={need_speaker_names}"
     )
 
+    response_data = {
+        "video_title": video_title,
+        "author": author,
+        "transcript": transcript,
+        "cached": True,
+        "speaker_recognition": has_speaker_recognition,
+    }
+    if calibration_backfill_inflight:
+        response_data["calibration_status"] = cached_calibration_status
     return {
         "status": "success",
         "message": "使用已有缓存成功",
-        "data": {
-            "video_title": video_title,
-            "author": author,
-            "transcript": transcript,
-            "cached": True,
-            "speaker_recognition": has_speaker_recognition,
-        },
+        "data": response_data,
     }

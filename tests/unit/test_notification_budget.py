@@ -12,7 +12,11 @@ from video_transcript_api.cache.cache_manager import CacheManager
 from video_transcript_api.downloaders.generic import GenericDownloader
 from video_transcript_api.downloaders.models import DownloadInfo, VideoMetadata
 from video_transcript_api.downloaders.subtitle_types import SubtitleResult
-from video_transcript_api.utils.llm_status import CalibrationStatus, ChaptersStatus
+from video_transcript_api.utils.llm_status import (
+    CalibrationStatus,
+    ChaptersStatus,
+    transcript_source_fingerprint,
+)
 from video_transcript_api.utils.notifications import slow_alert
 from video_transcript_api.utils.notifications.channel import build_task_status_content
 from video_transcript_api.utils.task_status import TaskStatus
@@ -127,6 +131,16 @@ def _seed_cache(cm, full):
             expected_files_loc=published["files_loc"],
             calibration_status=CalibrationStatus.FULL, summary_status="generated",
             chapters_status=ChaptersStatus.SKIPPED_SHORT,
+            artifact_provenance={
+                "schema_version": "artifact-provenance-v1",
+                "layers": {
+                    "summary": {
+                        "transcript_source_fingerprint": (
+                            transcript_source_fingerprint("cached transcript fixture")
+                        ),
+                    }
+                },
+            },
         )
 
 

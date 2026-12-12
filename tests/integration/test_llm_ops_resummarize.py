@@ -30,6 +30,7 @@ from src.video_transcript_api.utils.llm_status import (
     ChaptersStatus,
     NotesStatus,
     SummaryStatus,
+    transcript_source_fingerprint,
 )
 from src.video_transcript_api.api.services import llm_ops
 from src.video_transcript_api.api.processing_options import normalize_processing_options
@@ -331,9 +332,21 @@ def _recording_coordinator(calls):
         calls.append(kwargs)
         summary_text = None
         summary_status = None
+        artifact_sources = {
+            "calibration": {
+                "recipe_version": "calibration-v1",
+                "source_fingerprint": "a" * 64,
+                "generation_kind": "llm",
+            }
+        }
         if not kwargs.get("skip_summary"):
             summary_text = "a fresh summary from this round"
             summary_status = SummaryStatus.GENERATED
+            artifact_sources["summary"] = {
+                "recipe_version": "summary-v1",
+                "source_fingerprint": "b" * 64,
+                "generation_kind": "llm",
+            }
         return {
             "calibrated_text": "REAL calibrated text from this round",
             "summary_text": summary_text,
@@ -346,6 +359,7 @@ def _recording_coordinator(calls):
                 "summary_status": summary_status,
             },
             "models_used": {},
+            "artifact_sources": artifact_sources,
         }
 
     coordinator.process.side_effect = _process
@@ -401,6 +415,16 @@ class TestRecalibrateRespectsSummaryLayerState:
             expected_files_loc=generation,
             calibration_status=CalibrationStatus.FULL,
             summary_status=SummaryStatus.GENERATED,
+            artifact_provenance={
+                "schema_version": "artifact-provenance-v1",
+                "layers": {
+                    "summary": {
+                        "transcript_source_fingerprint": (
+                            transcript_source_fingerprint("raw transcript text")
+                        ),
+                    }
+                },
+            },
         )
         calls.clear()
         _run_recalibrate(cm, _recalibrate_task(generation), _recording_coordinator(calls))
@@ -440,3 +464,273 @@ class TestRecalibrateRespectsSummaryLayerState:
         calls.clear()
         _run_recalibrate(cm, _recalibrate_task(generation), _recording_coordinator(calls))
         assert calls[0]["skip_summary"] is True
+
+
+class TestTwoPhaseCalibrationThenSummarySourceFingerprint:
+    """Two-round flow (calibrate-only, then summary-only) must record summary's
+    own transcript_source_fingerprint from the raw cached transcript -- never
+    from the calibrated text input or from calibration's provenance record.
+    """
+
+    @pytest.mark.parametrize("use_speaker_recognition", [False, True])
+    def test_two_phase_summary_validity_tracks_own_source_fingerprint(
+        self, cm, tmp_path, use_speaker_recognition
+    ):
+        from types import SimpleNamespace
+
+        from src.video_transcript_api.llm.coordinator import LLMCoordinator
+        from src.video_transcript_api.utils.llm_status import (
+            LayerValidity,
+            artifact_layer_validity,
+            transcript_source_fingerprint,
+        )
+
+        transcript_v1 = (
+            {
+                "segments": [
+                    {"speaker": "SPEAKER_00", "text": "Original opening line.", "start": 0.0, "end": 2.0},
+                    {"speaker": "SPEAKER_01", "text": "Original reply line.", "start": 2.0, "end": 4.0},
+                ]
+            }
+            if use_speaker_recognition
+            else "Original raw transcript text for two-phase test."
+        )
+        transcript_v2 = (
+            {
+                "segments": [
+                    {"speaker": "SPEAKER_00", "text": "Replaced transcript opening.", "start": 0.0, "end": 2.0},
+                    {"speaker": "SPEAKER_01", "text": "Replaced transcript reply.", "start": 2.0, "end": 4.0},
+                ]
+            }
+            if use_speaker_recognition
+            else "Replaced raw transcript text from a new transcription."
+        )
+        raw_text_v1 = (
+            "SPEAKER_00: Original opening line.\nSPEAKER_01: Original reply line."
+            if use_speaker_recognition
+            else transcript_v1
+        )
+        raw_text_v2 = (
+            "SPEAKER_00: Replaced transcript opening.\nSPEAKER_01: Replaced transcript reply."
+            if use_speaker_recognition
+            else transcript_v2
+        )
+
+        gen1 = cm.save_cache(
+            platform="youtube",
+            url="https://example.com/two-phase",
+            media_id="two-phase-vid",
+            use_speaker_recognition=use_speaker_recognition,
+            transcript_data=transcript_v1,
+            transcript_type="funasr" if use_speaker_recognition else "capswriter",
+            title="Two Phase Demo",
+            author="Alice",
+        )["files_loc"]
+
+        with (
+            patch("src.video_transcript_api.llm.coordinator.LLMClient"),
+            patch("src.video_transcript_api.llm.coordinator.KeyInfoExtractor"),
+            patch("src.video_transcript_api.llm.coordinator.SpeakerInferencer"),
+            patch("src.video_transcript_api.llm.coordinator.UnifiedQualityValidator"),
+            patch("src.video_transcript_api.llm.coordinator.PlainTextProcessor"),
+            patch("src.video_transcript_api.llm.coordinator.SpeakerAwareProcessor"),
+            patch("src.video_transcript_api.llm.coordinator.SummaryProcessor"),
+            patch("src.video_transcript_api.llm.coordinator.ChaptersProcessor"),
+        ):
+            coordinator = LLMCoordinator(
+                config_dict={
+                    "llm": {
+                        "api_key": "test-key",
+                        "base_url": "http://test.invalid",
+                        "calibrate_model": "cal-model",
+                        "summary_model": "sum-model",
+                        "min_summary_threshold": 1,
+                        "structured_calibration": {"min_chunk_length": 1},
+                    }
+                },
+                cache_dir=str(tmp_path / "llm_cache"),
+                media_cache_manager=cm,
+            )
+
+        coordinator.plain_text_processor.process = MagicMock(
+            return_value={
+                "calibrated_text": "CALIBRATED plain text (distinct from raw)",
+                "key_info": {},
+                "stats": {
+                    "calibration_status": CalibrationStatus.FULL,
+                    "total_segments": 1,
+                    "calibrated_segments": 1,
+                    "fallback_segments": 0,
+                    "low_quality_segments": 0,
+                },
+            }
+        )
+        coordinator.speaker_aware_processor.process = MagicMock(
+            return_value={
+                "calibrated_text": "Alice: Original opening line.\nBob: Original reply line.",
+                "key_info": {},
+                "stats": {
+                    "calibration_status": CalibrationStatus.FULL,
+                    "calibration_stats": {"total_chunks": 1, "fallback_count": 0},
+                },
+                "structured_data": {
+                    "dialogs": [
+                        {"speaker": "Alice", "speaker_id": "SPEAKER_00", "text": "Original opening line."},
+                        {"speaker": "Bob", "speaker_id": "SPEAKER_01", "text": "Original reply line."},
+                    ],
+                    "speaker_mapping": {"SPEAKER_00": "Alice", "SPEAKER_01": "Bob"},
+                },
+            }
+        )
+        coordinator.summary_processor.process = MagicMock(
+            return_value=SimpleNamespace(
+                text="Summary generated in round two.",
+                status=SummaryStatus.GENERATED,
+            )
+        )
+
+        def _run_llm(task_payload):
+            tid = cm.create_task(
+                url="https://example.com/two-phase",
+                platform="youtube",
+                media_id="two-phase-vid",
+                use_speaker_recognition=use_speaker_recognition,
+            )["task_id"]
+            cm.update_task_status(tid, TaskStatus.CALIBRATING)
+            task_payload["task_id"] = tid
+            ctxs = [
+                patch.object(llm_ops, "cache_manager", cm),
+                patch.object(llm_ops, "llm_coordinator", coordinator),
+                patch.object(llm_ops, "llm_task_queue", MagicMock()),
+                patch.object(llm_ops, "_render_completion_body", MagicMock()),
+                patch.object(llm_ops, "get_notification_router", lambda: MagicMock()),
+                patch.object(llm_ops, "_generate_title_if_needed", lambda t, title, tr: title),
+                patch.object(llm_ops, "config", {"llm": {}}),
+            ]
+            for ctx in ctxs:
+                ctx.start()
+            try:
+                llm_ops._handle_llm_task(task_payload)
+            finally:
+                for ctx in ctxs:
+                    ctx.stop()
+            assert cm.get_task_by_id(tid)["status"] == TaskStatus.SUCCESS
+
+        # Round 1: calibrate only (summarize=False).
+        _run_llm({
+            "expected_files_loc": gen1,
+            "url": "https://example.com/two-phase",
+            "display_url": "https://example.com/two-phase",
+            "platform": "youtube",
+            "media_id": "two-phase-vid",
+            "video_title": "Two Phase Demo",
+            "author": "Alice",
+            "description": "",
+            "transcript": raw_text_v1,
+            "use_speaker_recognition": use_speaker_recognition,
+            "transcription_data": transcript_v1 if use_speaker_recognition else None,
+            "is_generic": False,
+            "wechat_webhook": None,
+            "notification_channel": None,
+            "notification_webhooks": {},
+            "processing_options": {
+                "calibrate": True, "summarize": False, "chapters": False,
+            },
+        })
+
+        after_round1 = cm.get_cache(
+            "youtube", "two-phase-vid",
+            use_speaker_recognition=use_speaker_recognition, exact_variant=True,
+        )
+        assert after_round1["llm_status"]["calibration_status"] == CalibrationStatus.FULL
+        assert after_round1["llm_status"]["summary_status"] == SummaryStatus.DISABLED
+
+        # Round 2: summary only, feeding cached calibrated text and
+        # transcription_data=None (exact cache-hit partial-backfill / resummarize shape).
+        _run_llm({
+            "expected_files_loc": gen1,
+            "url": "https://example.com/two-phase",
+            "display_url": "https://example.com/two-phase",
+            "platform": "youtube",
+            "media_id": "two-phase-vid",
+            "video_title": "Two Phase Demo",
+            "author": "Alice",
+            "description": "",
+            "transcript": after_round1["llm_calibrated"],
+            "use_speaker_recognition": use_speaker_recognition,
+            "transcription_data": None,
+            "is_generic": False,
+            "wechat_webhook": None,
+            "notification_channel": None,
+            "notification_webhooks": {},
+            "processing_options": {
+                "calibrate": False, "summarize": True, "chapters": False,
+            },
+        })
+
+        after_round2 = cm.get_cache(
+            "youtube", "two-phase-vid",
+            use_speaker_recognition=use_speaker_recognition, exact_variant=True,
+        )
+        expected_fp_v1 = transcript_source_fingerprint(transcript_v1)
+        summary_layer_record = after_round2["llm_status"]["artifact_provenance"][
+            "layers"
+        ]["summary"]
+        assert summary_layer_record["transcript_source_fingerprint"] == expected_fp_v1
+
+        # Transcript unchanged -> summary is SATISFIED.
+        assert artifact_layer_validity(
+            after_round2, layer="summary", artifact_present=True,
+        ) is LayerValidity.SATISFIED
+
+        # Replace transcript and re-calibrate only (so calibration's own
+        # fingerprint advances to v2 while summary still belongs to v1).
+        gen2 = cm.save_cache(
+            platform="youtube",
+            url="https://example.com/two-phase",
+            media_id="two-phase-vid",
+            use_speaker_recognition=use_speaker_recognition,
+            transcript_data=transcript_v2,
+            transcript_type="funasr" if use_speaker_recognition else "capswriter",
+            title="Two Phase Demo",
+            author="Alice",
+        )["files_loc"]
+        _run_llm({
+            "expected_files_loc": gen2,
+            "url": "https://example.com/two-phase",
+            "display_url": "https://example.com/two-phase",
+            "platform": "youtube",
+            "media_id": "two-phase-vid",
+            "video_title": "Two Phase Demo",
+            "author": "Alice",
+            "description": "",
+            "transcript": raw_text_v2,
+            "use_speaker_recognition": use_speaker_recognition,
+            "transcription_data": transcript_v2 if use_speaker_recognition else None,
+            "is_generic": False,
+            "wechat_webhook": None,
+            "notification_channel": None,
+            "notification_webhooks": {},
+            "processing_options": {
+                "calibrate": True, "summarize": False, "chapters": False,
+            },
+        })
+
+        after_replace = cm.get_cache(
+            "youtube", "two-phase-vid",
+            use_speaker_recognition=use_speaker_recognition, exact_variant=True,
+        )
+        cal_record_v2 = after_replace["llm_status"]["artifact_provenance"]["layers"][
+            "calibration"
+        ]
+        assert cal_record_v2["transcript_source_fingerprint"] == (
+            transcript_source_fingerprint(transcript_v2)
+        )
+        assert artifact_layer_validity(
+            after_replace, layer="calibration", artifact_present=True,
+        ) is LayerValidity.SATISFIED
+        # Summary's own fingerprint still points at v1 -> REDO despite
+        # calibration matching v2.
+        assert artifact_layer_validity(
+            after_replace, layer="summary", artifact_present=True,
+        ) is LayerValidity.REDO

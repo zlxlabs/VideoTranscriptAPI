@@ -24,6 +24,7 @@ from ...utils.llm_status import (
     ChaptersStatus,
     SummaryStatus,
     calibration_content_matches_published,
+    transcript_source_fingerprint,
 )
 
 
@@ -690,21 +691,32 @@ def _save_llm_results(
                 requested_model = source.get("requested_model")
                 if isinstance(requested_model, str) and requested_model:
                     record["requested_model"] = requested_model
+                layer_transcript_source_fingerprint = (
+                    round_transcript_source_fingerprint
+                    if (
+                        isinstance(round_transcript_source_fingerprint, str)
+                        and re.fullmatch(
+                            r"[0-9a-f]{64}", round_transcript_source_fingerprint
+                        )
+                        is not None
+                    )
+                    else transcript_source_fingerprint(
+                        artifact_cache.get("transcript_data")
+                    )
+                )
                 if layer == "calibration":
                     if (
                         isinstance(round_content_fingerprint, str)
                         and re.fullmatch(r"[0-9a-f]{64}", round_content_fingerprint) is not None
                     ):
                         record["content_fingerprint"] = round_content_fingerprint
-                    if (
-                        isinstance(round_transcript_source_fingerprint, str)
-                        and re.fullmatch(
-                            r"[0-9a-f]{64}", round_transcript_source_fingerprint
-                        ) is not None
-                    ):
-                        record["transcript_source_fingerprint"] = (
-                            round_transcript_source_fingerprint
-                        )
+                if (
+                    layer in ("calibration", "summary")
+                    and layer_transcript_source_fingerprint is not None
+                ):
+                    record["transcript_source_fingerprint"] = (
+                        layer_transcript_source_fingerprint
+                    )
                 return record
 
             if calibrated_saved:

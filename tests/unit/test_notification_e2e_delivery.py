@@ -24,7 +24,11 @@ from src.video_transcript_api.api.services.terminal_status import (
     finalize_terminal_status_and_notify,
 )
 from src.video_transcript_api.cache.cache_manager import CacheManager
-from src.video_transcript_api.utils.llm_status import CalibrationStatus, ChaptersStatus
+from src.video_transcript_api.utils.llm_status import (
+    CalibrationStatus,
+    ChaptersStatus,
+    transcript_source_fingerprint,
+)
 from src.video_transcript_api.utils.notifications.router import NotificationRouter
 from src.video_transcript_api.utils.task_status import TaskStatus
 
@@ -332,6 +336,16 @@ def test_process_transcription_notify_via_reaches_both_real_channels(
         expected_files_loc=published["files_loc"],
         calibration_status=CalibrationStatus.FULL, summary_status="generated",
         chapters_status=ChaptersStatus.SKIPPED_SHORT,
+        artifact_provenance={
+            "schema_version": "artifact-provenance-v1",
+            "layers": {
+                "summary": {
+                    "transcript_source_fingerprint": (
+                        transcript_source_fingerprint("cached transcript")
+                    ),
+                }
+            },
+        },
     )
 
     class CachedPlatformDownloader:

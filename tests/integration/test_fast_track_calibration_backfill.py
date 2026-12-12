@@ -501,6 +501,10 @@ class TestMultiSpeakerFastTrackAndBackfill:
         assert calibration_record["transcript_source_fingerprint"] == (
             expected_source_fingerprint
         )
+        summary_record = status_after["artifact_provenance"]["layers"]["summary"]
+        assert summary_record["transcript_source_fingerprint"] == (
+            expected_source_fingerprint
+        )
         replaced_source_cache = cm.get_cache(
             PLATFORM, MEDIA_ID,
             use_speaker_recognition=True, exact_variant=True,

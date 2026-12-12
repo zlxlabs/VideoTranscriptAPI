@@ -28,6 +28,7 @@ from video_transcript_api.utils.llm_status import (
     LayerValidity,
     SummaryStatus,
     artifact_layer_validity,
+    transcript_source_fingerprint,
 )
 
 
@@ -307,7 +308,20 @@ class TestRecalibrateSummaryLayerDecision:
     def test_generated_summary_is_not_rerun(self):
         assert artifact_layer_validity(
             {
-                "llm_status": {"summary_status": SummaryStatus.GENERATED},
+                "transcript_data": "raw transcript",
+                "llm_status": {
+                    "summary_status": SummaryStatus.GENERATED,
+                    "artifact_provenance": {
+                        "schema_version": "artifact-provenance-v1",
+                        "layers": {
+                            "summary": {
+                                "transcript_source_fingerprint": (
+                                    transcript_source_fingerprint("raw transcript")
+                                ),
+                            }
+                        },
+                    },
+                },
                 "llm_summary": "real summary text",
             },
             layer="summary",

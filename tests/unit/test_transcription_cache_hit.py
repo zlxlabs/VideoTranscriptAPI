@@ -43,6 +43,31 @@ def _provenance_calibration(content_fingerprint):
     }
 
 
+def _provenance_summary(
+    transcript_data,
+    *,
+    status=SummaryStatus.GENERATED,
+    recorded_transcript=None,
+):
+    recorded = transcript_data if recorded_transcript is None else recorded_transcript
+    return {
+        "transcript_data": transcript_data,
+        "llm_status": {
+            "summary_status": status,
+            "artifact_provenance": {
+                "schema_version": "artifact-provenance-v1",
+                "layers": {
+                    "summary": {
+                        "transcript_source_fingerprint": (
+                            transcript_source_fingerprint(recorded)
+                        ),
+                    }
+                },
+            },
+        },
+    }
+
+
 class TestCalibrationLayerValidity:
     def test_trusted_terminal_status_with_artifact_is_satisfied(self):
         for status in (CalibrationStatus.FULL, CalibrationStatus.PARTIAL):
@@ -147,14 +172,14 @@ class TestSummaryLayerValidity:
     def test_generated_and_skipped_short_are_satisfied(self):
         for status in (SummaryStatus.GENERATED, SummaryStatus.SKIPPED_SHORT):
             assert artifact_layer_validity(
-                _cache(summary_status=status),
+                _provenance_summary("transcript", status=status),
                 layer="summary",
                 artifact_present=True,
             ) is LayerValidity.SATISFIED
 
     def test_pending_summary_is_redone(self):
         assert artifact_layer_validity(
-            _cache(summary_status=SummaryStatus.PENDING),
+            _provenance_summary("transcript", status=SummaryStatus.PENDING),
             layer="summary",
             artifact_present=True,
         ) is LayerValidity.REDO
@@ -177,23 +202,104 @@ class TestSummaryLayerValidity:
             artifact_present=True,
         ) is LayerValidity.REDO
 
+    def test_legacy_summary_without_source_fingerprint_is_redone(self):
+        """A summary lacking its own transcript_source_fingerprint cannot prove
+        it matches the current transcript -- even if calibration carries a
+        matching fingerprint."""
+        no_provenance = _cache(summary_status=SummaryStatus.GENERATED)
+        no_provenance["transcript_data"] = "current transcript"
+        assert artifact_layer_validity(
+            no_provenance, layer="summary", artifact_present=True,
+        ) is LayerValidity.REDO
+
+        only_calibration_fp = {
+            "transcript_data": "current transcript",
+            "llm_status": {
+                "calibration_status": CalibrationStatus.FULL,
+                "summary_status": SummaryStatus.GENERATED,
+                "artifact_provenance": {
+                    "schema_version": "artifact-provenance-v1",
+                    "layers": {
+                        "calibration": {
+                            "transcript_source_fingerprint": (
+                                transcript_source_fingerprint("current transcript")
+                            ),
+                        },
+                        "summary": {"recipe_version": "summary-v1"},
+                    },
+                },
+            },
+        }
+        assert artifact_layer_validity(
+            only_calibration_fp, layer="summary", artifact_present=True,
+        ) is LayerValidity.REDO
+
     def test_generation_mismatch_forces_redo(self):
         assert artifact_layer_validity(
-            _cache(summary_status=SummaryStatus.GENERATED),
+            _provenance_summary("transcript", status=SummaryStatus.GENERATED),
             layer="summary",
             artifact_present=True,
             generation_mismatch=True,
         ) is LayerValidity.REDO
 
-    def test_superseded_calibration_source_also_invalidates_summary(self):
-        cache = _provenance_calibration(
-            calibration_content_fingerprint("old transcript")
-        )
-        cache["transcript_data"] = "new transcript"
-        cache["llm_status"]["summary_status"] = SummaryStatus.GENERATED
+    def test_summary_uses_own_source_fingerprint_independent_of_calibration(self):
+        # Even after calibration has been updated to the new transcript, a
+        # summary whose own source fingerprint still points at the old
+        # transcript must be redone.
+        stale_summary = {
+            "transcript_data": "new transcript",
+            "llm_status": {
+                "calibration_status": CalibrationStatus.FULL,
+                "summary_status": SummaryStatus.GENERATED,
+                "artifact_provenance": {
+                    "schema_version": "artifact-provenance-v1",
+                    "layers": {
+                        "calibration": {
+                            "transcript_source_fingerprint": (
+                                transcript_source_fingerprint("new transcript")
+                            ),
+                        },
+                        "summary": {
+                            "transcript_source_fingerprint": (
+                                transcript_source_fingerprint("old transcript")
+                            ),
+                        },
+                    },
+                },
+            },
+        }
         assert artifact_layer_validity(
-            cache, layer="summary", artifact_present=True,
+            stale_summary, layer="summary", artifact_present=True,
         ) is LayerValidity.REDO
+
+        # Conversely, when summary's own fingerprint matches the current
+        # transcript, summary is satisfied even if calibration's fingerprint
+        # belongs to an older round or is absent.
+        fresh_summary = {
+            "transcript_data": "new transcript",
+            "llm_status": {
+                "calibration_status": CalibrationStatus.FULL,
+                "summary_status": SummaryStatus.GENERATED,
+                "artifact_provenance": {
+                    "schema_version": "artifact-provenance-v1",
+                    "layers": {
+                        "calibration": {
+                            "transcript_source_fingerprint": (
+                                transcript_source_fingerprint("old transcript")
+                            ),
+                        },
+                        "summary": {
+                            "transcript_source_fingerprint": (
+                                transcript_source_fingerprint("new transcript")
+                            ),
+                        },
+                    },
+                },
+            },
+        }
+        assert artifact_layer_validity(
+            fresh_summary, layer="summary", artifact_present=True,
+        ) is LayerValidity.SATISFIED
 
 
 class TestJudgeContract:

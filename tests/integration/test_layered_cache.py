@@ -34,6 +34,7 @@ from video_transcript_api.utils.llm_status import (
     CalibrationStatus,
     ChaptersStatus,
     SummaryStatus,
+    transcript_source_fingerprint,
 )
 from video_transcript_api.llm.processors.notes_processor import (
     compute_notes_anchor_fingerprint,
@@ -139,6 +140,13 @@ BASE_CACHE_DATA = {
     "transcript_data": "RAW uncalibrated transcript",
     "use_speaker_recognition": False,
 }
+
+
+def _summary_provenance(transcript_data):
+    return {
+        "schema_version": "artifact-provenance-v1",
+        "layers": {"summary": {"transcript_source_fingerprint": transcript_source_fingerprint(transcript_data)}},
+    }
 
 
 @pytest.fixture
@@ -300,6 +308,7 @@ class TestLayeredCacheMatrix:
                 "calibration_status": CalibrationStatus.FULL,
                 "summary_status": SummaryStatus.GENERATED,
                 "chapters_status": ChaptersStatus.SKIPPED_NO_TIMELINE,
+                "artifact_provenance": _summary_provenance(dialogs),
             },
             # 故意不带 "speaker_mapping"（mapping 缺失）和 "llm_processed"
             # （结构化产物缺失）。
@@ -348,6 +357,7 @@ class TestLayeredCacheMatrix:
                 "calibration_status": CalibrationStatus.FULL,
                 "summary_status": SummaryStatus.GENERATED,
                 "chapters_status": ChaptersStatus.SKIPPED_NO_TIMELINE,
+                "artifact_provenance": _summary_provenance(dialogs),
             },
             "llm_processed": {
                 # 混合 schema：一条带 speaker_id，一条不带——不满足
@@ -397,6 +407,7 @@ class TestLayeredCacheMatrix:
                 "calibration_status": CalibrationStatus.FULL,
                 "summary_status": SummaryStatus.GENERATED,
                 "chapters_status": ChaptersStatus.SKIPPED_NO_TIMELINE,
+                "artifact_provenance": _summary_provenance(dialogs),
             },
             "llm_processed": {
                 "dialogs": [
@@ -617,6 +628,7 @@ class TestLayeredCacheMatrix:
                 "calibration_status": CalibrationStatus.FULL,
                 "summary_status": SummaryStatus.GENERATED,
                 "chapters_status": ChaptersStatus.SKIPPED_NO_TIMELINE,
+                "artifact_provenance": _summary_provenance(dialogs),
             },
             "llm_processed": {
                 # 新 schema：带 speaker_id，但姓名是过期的 "Old Name"——与
@@ -687,6 +699,7 @@ class TestLayeredCacheMatrix:
                 "calibration_status": CalibrationStatus.FULL,
                 "summary_status": SummaryStatus.GENERATED,
                 "chapters_status": ChaptersStatus.SKIPPED_NO_TIMELINE,
+                "artifact_provenance": _summary_provenance(dialogs),
             },
             # 故意不带 "llm_processed"。
             "speaker_mapping": {
@@ -760,6 +773,7 @@ class TestLayeredCacheMatrix:
         cache_data["llm_status"] = {
             "summary_status": SummaryStatus.GENERATED,
             "chapters_status": ChaptersStatus.SKIPPED_NO_TIMELINE,
+            "artifact_provenance": _summary_provenance(dialogs),
         }
         if calibration_status is not None:
             cache_data["llm_status"]["calibration_status"] = calibration_status
@@ -827,6 +841,7 @@ class TestLayeredCacheMatrix:
         cache_data["llm_status"] = {
             "summary_status": SummaryStatus.GENERATED,
             "chapters_status": ChaptersStatus.SKIPPED_NO_TIMELINE,
+            "artifact_provenance": _summary_provenance(dialogs),
         }
         if calibration_status is not None:
             cache_data["llm_status"]["calibration_status"] = calibration_status
@@ -866,6 +881,7 @@ class TestLayeredCacheMatrix:
                 "calibration_status": CalibrationStatus.FULL,
                 "summary_status": SummaryStatus.GENERATED,
                 "chapters_status": ChaptersStatus.SKIPPED_NO_TIMELINE,
+                "artifact_provenance": _summary_provenance(dialogs),
             },
             "llm_processed": {
                 "dialogs": [{"speaker_id": "S0", "speaker": "New Name", "text": "hello"}],
@@ -917,6 +933,7 @@ class TestLayeredCacheMatrix:
                 "calibration_status": CalibrationStatus.FULL,
                 "summary_status": SummaryStatus.GENERATED,
                 "chapters_status": ChaptersStatus.SKIPPED_NO_TIMELINE,
+                "artifact_provenance": _summary_provenance(BASE_CACHE_DATA["transcript_data"]),
             },
         }
 
@@ -1177,6 +1194,7 @@ class TestFullHitMirrorsCacheStatusOnTaskRow:
                 expected_files_loc=published["files_loc"], calibration_status=CalibrationStatus.PARTIAL,
                 summary_status=summary_status,
                 chapters_status=ChaptersStatus.SKIPPED_NO_TIMELINE,
+                artifact_provenance=_summary_provenance("RAW uncalibrated transcript"),
             )
 
             # ---- Second request for the SAME URL: the endpoint handler
@@ -2192,7 +2210,12 @@ class TestSupersededTranscriptInvalidatesDependentLayers:
                             "content_fingerprint": (
                                 calibration_content_fingerprint("old transcript")
                             )
-                        }
+                        },
+                        "summary": {
+                            "transcript_source_fingerprint": (
+                                transcript_source_fingerprint("old transcript")
+                            )
+                        },
                     },
                 },
             },
@@ -2231,6 +2254,7 @@ class TestPendingCalibrationPlaceholderIsNotAHit:
         "llm_status": {
             "calibration_status": CalibrationStatus.PENDING,
             "summary_status": SummaryStatus.GENERATED,
+            "artifact_provenance": _summary_provenance(BASE_CACHE_DATA["transcript_data"]),
         },
     }
 
@@ -2288,6 +2312,7 @@ class TestPendingCalibrationPlaceholderIsNotAHit:
             "llm_status": {
                 "calibration_status": CalibrationStatus.FULL,
                 "summary_status": SummaryStatus.GENERATED,
+                "artifact_provenance": _summary_provenance(BASE_CACHE_DATA["transcript_data"]),
             },
         }
         queued_before = len(queued)
@@ -2295,7 +2320,7 @@ class TestPendingCalibrationPlaceholderIsNotAHit:
         assert result["data"]["cached"] is True
         assert len(queued) == queued_before
 
-    def test_live_pending_backfill_waits_without_duplicate_work(
+    def test_live_pending_backfill_returns_cached_pending_without_waiting(
         self, monkeypatch, patch_runtime
     ):
         from video_transcript_api.api.context import _InflightTaskRegistry
@@ -2309,6 +2334,7 @@ class TestPendingCalibrationPlaceholderIsNotAHit:
         cache_data = dict(self.PENDING_CACHE)
         cache_data["llm_status"] = dict(self.PENDING_CACHE["llm_status"])
         cache_manager = DummyCacheManager(cache_data=cache_data)
+        cache_manager.get_cache = MagicMock(wraps=cache_manager.get_cache)
         cache_manager.tasks[original_task_id] = {
             "task_id": original_task_id,
             "platform": "youtube",
@@ -2317,14 +2343,11 @@ class TestPendingCalibrationPlaceholderIsNotAHit:
         }
         monkeypatch.setattr(transcription, "cache_manager", cache_manager)
 
-        def finish_backfill():
-            cache_data["llm_calibrated"] = "REAL calibrated text"
-            cache_data["llm_status"]["calibration_status"] = CalibrationStatus.FULL
-            registry.release("llm", backfill_inflight_id)
-
-        patch_runtime.join = MagicMock(side_effect=finish_backfill)
+        patch_runtime.join = MagicMock(
+            side_effect=AssertionError("cache hit must not block waiting on llm_task_queue")
+        )
         result = transcription.process_transcription(
-            task_id="t-waiting-request",
+            task_id="t-pending-hit",
             url="https://www.youtube.com/watch?v=abc123",
             use_speaker_recognition=False,
             processing_options={
@@ -2332,12 +2355,26 @@ class TestPendingCalibrationPlaceholderIsNotAHit:
             },
         )
 
-        patch_runtime.join.assert_called_once_with()
+        patch_runtime.join.assert_not_called()
+        assert cache_manager.get_cache.call_count == 1
         assert patch_runtime.items == []
         assert result["status"] == "success"
         assert result["data"]["cached"] is True
-        assert [
-            status
-            for _task_id, status, _kwargs in cache_manager.status_updates
+        assert result["data"]["calibration_status"] == CalibrationStatus.PENDING
+        terminal_updates = [
+            (status, kwargs)
+            for _task_id, status, kwargs in cache_manager.status_updates
             if status in (TaskStatus.SUCCESS, TaskStatus.FAILED)
-        ] == [TaskStatus.SUCCESS]
+        ]
+        assert len(terminal_updates) == 1
+        terminal_status, terminal_kwargs = terminal_updates[0]
+        assert terminal_status == TaskStatus.SUCCESS
+        assert terminal_kwargs["calibration_status"] == CalibrationStatus.PENDING
+        assert (
+            terminal_kwargs["terminal_snapshot"]["calibration_status"]
+            == CalibrationStatus.PENDING
+        )
+        assert (
+            terminal_kwargs["terminal_snapshot"]["result"]["stats"]["calibration_status"]
+            == CalibrationStatus.PENDING
+        )

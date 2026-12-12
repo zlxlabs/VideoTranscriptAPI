@@ -7,7 +7,11 @@ import pytest
 import video_transcript_api.api.services.transcription as transcription
 from video_transcript_api.downloaders.models import VideoMetadata, DownloadInfo
 from video_transcript_api.downloaders.subtitle_types import SubtitleResult
-from video_transcript_api.utils.llm_status import CalibrationStatus, ChaptersStatus
+from video_transcript_api.utils.llm_status import (
+    CalibrationStatus,
+    ChaptersStatus,
+    transcript_source_fingerprint,
+)
 
 
 class DummyQueue:
@@ -244,7 +248,11 @@ def test_flow_cache_hit(monkeypatch, patch_runtime):
         # test_layered_cache.py::test_missing_llm_status_does_not_trust_existing_calibrated_file）。
         "llm_status": {"calibration_status": CalibrationStatus.FULL,
                        "summary_status": "generated",
-                       "chapters_status": ChaptersStatus.SKIPPED_SHORT},
+                       "chapters_status": ChaptersStatus.SKIPPED_SHORT,
+                       "artifact_provenance": {
+                           "schema_version": "artifact-provenance-v1",
+                           "layers": {"summary": {"transcript_source_fingerprint": transcript_source_fingerprint("cached transcript")}},
+                       }},
     }
     cache_manager = DummyCacheManager(cache_data=cache_data)
     monkeypatch.setattr(transcription, "cache_manager", cache_manager)
@@ -325,6 +333,10 @@ def test_flow_cache_hit_with_disabled_calibration_notifies_disclaimer(monkeypatc
             "calibration_status": CalibrationStatus.DISABLED,
             "summary_status": "generated",
             "chapters_status": ChaptersStatus.SKIPPED_SHORT,
+            "artifact_provenance": {
+                "schema_version": "artifact-provenance-v1",
+                "layers": {"summary": {"transcript_source_fingerprint": transcript_source_fingerprint("cached transcript")}},
+            },
         },
     }
     cache_manager = DummyCacheManager(cache_data=cache_data)
@@ -438,6 +450,10 @@ def test_flow_cache_hit_with_full_calibration_has_no_disclaimer(monkeypatch, pat
             "calibration_status": CalibrationStatus.FULL,
             "summary_status": "generated",
             "chapters_status": ChaptersStatus.SKIPPED_SHORT,
+            "artifact_provenance": {
+                "schema_version": "artifact-provenance-v1",
+                "layers": {"summary": {"transcript_source_fingerprint": transcript_source_fingerprint("cached transcript")}},
+            },
         },
     }
     cache_manager = DummyCacheManager(cache_data=cache_data)

@@ -281,7 +281,7 @@ def _layer_status(cache_data, layer: str):
     return status.get(f"{layer}_status")
 
 
-def _stored_transcript_source_fingerprint(cache_data) -> str | None:
+def _stored_transcript_source_fingerprint(cache_data, layer: str) -> str | None:
     status = cache_data.get("llm_status") if isinstance(cache_data, dict) else None
     provenance = status.get("artifact_provenance") if isinstance(status, dict) else None
     if (
@@ -290,27 +290,37 @@ def _stored_transcript_source_fingerprint(cache_data) -> str | None:
         or not isinstance(provenance.get("layers"), dict)
     ):
         return None
-    record = provenance["layers"].get("calibration")
+    record = provenance["layers"].get(layer)
     if not isinstance(record, dict):
         return None
     stored = _valid_sha256_hex(record.get("transcript_source_fingerprint"))
     if stored is not None:
         return stored
-    # Caches written before the structured-source field used the text-only
-    # content fingerprint as the validity source. Keep that compatibility;
-    # structured legacy records conservatively redo once after a new write.
-    return _valid_sha256_hex(record.get("content_fingerprint"))
+    if layer == "calibration":
+        # Caches written before the structured-source field used the text-only
+        # content fingerprint as the validity source for calibration.
+        return _valid_sha256_hex(record.get("content_fingerprint"))
+    return None
 
 
-def _calibration_source_superseded(cache_data) -> bool:
-    """校对/总结来源是否已被另一份纯文本或结构化转录取代。"""
+def _layer_source_valid(cache_data, layer: str) -> bool:
+    """检查该层记录的来源指纹是否与当前纯文本或结构化转录一致。
+
+    * calibration：已记录来源指纹且与当前转录不一致时判失效；旧缓存缺失
+      来源指纹时保持兼容，沿用可信终态。
+    * summary：只用总结层自身的 transcript_source_fingerprint 与当前转录
+      比对，不依赖校对层指纹；旧总结缺少该字段或快照缺少转录数据时按
+      「无法证明」处理，返回 False（触发 redo）。
+    """
     if not isinstance(cache_data, dict):
         return False
-    stored = _stored_transcript_source_fingerprint(cache_data)
-    if stored is None:
-        return False
+    stored = _stored_transcript_source_fingerprint(cache_data, layer)
     current = transcript_source_fingerprint(cache_data.get("transcript_data"))
-    return current is not None and current != stored
+    if layer == "summary":
+        return stored is not None and current is not None and current == stored
+    if stored is None:
+        return True
+    return current is None or current == stored
 
 
 def artifact_layer_validity(
@@ -322,9 +332,11 @@ def artifact_layer_validity(
 ) -> LayerValidity:
     """判定缓存里某一层产物「要不要重做」的唯一入口（#417 #442）。
 
-    只读当前媒体/变体缓存快照里的可信终态与来源指纹，不看文件是否存在：
-    文件存在但状态缺失的产物（半提交、旧缓存、快轨 PENDING 占位）一律不算
-    完成，文件缺失但状态可信的层也不会因此被重跑。
+    只读当前媒体/变体缓存快照里的可信终态与该层自身的来源指纹，不看文件是否
+    存在：文件存在但状态缺失的产物（半提交、旧缓存、快轨 PENDING 占位）一律
+    不算完成，文件缺失但状态可信的层也不会因此被重跑；总结层必须用总结自身
+    记录的 transcript_source_fingerprint 证明与当前转录同源，缺失该字段的旧
+    总结按「无法证明」判 redo。
 
     Args:
         cache_data: ``cache_manager.get_cache(...)`` 的同一个媒体/变体快照。
@@ -346,7 +358,7 @@ def artifact_layer_validity(
         return LayerValidity.DISABLED
     if generation_mismatch:
         return LayerValidity.REDO
-    if _calibration_source_superseded(cache_data):
+    if not _layer_source_valid(cache_data, layer):
         return LayerValidity.REDO
     if artifact_present and status in _TRUSTED_TERMINAL_LAYER_STATUSES[layer]:
         return LayerValidity.SATISFIED
