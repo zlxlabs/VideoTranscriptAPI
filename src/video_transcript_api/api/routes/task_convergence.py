@@ -307,20 +307,15 @@ def admit_or_converge_task(
     request: Request,
     start_time: datetime.datetime,
     logger: Any,
-    admit: Callable[[], str | None],
+    try_register: Callable[[], bool],
     release_registration: Callable[[], None] | None = None,
 ) -> tuple[TranscribeResponse | None, bool]:
     """Serialize admission, convergence, capacity, and task INSERT.
 
     Order inside one ``BEGIN IMMEDIATE`` transaction: upload gate, in-flight
-    attach, fresh non-empty artifact, then ``admit`` and INSERT. Convergence
-    returns without taking a registry slot or a busy lock, so attaching to an
-    existing task never occupies either. A slot (and the busy lock taken with
-    it, see ``inflight_registry.admit_new_task``) acquired before a failed
-    INSERT is released here before the error propagates.
-
-    ``admit`` returns None when the new task may proceed, otherwise the API
-    error code the caller must reject with (capacity full or deploy busy).
+    attach, fresh non-empty artifact, then ``try_register`` and INSERT.
+    Convergence returns without taking a registry slot. A slot taken before a
+    failed INSERT is released here before the error propagates.
     """
     label = _LAYER_LABELS[layer]
     cache_file_path = cache_data.get("file_path")
@@ -348,13 +343,7 @@ def admit_or_converge_task(
                     layer, cache_file_path
                 )
                 if not generated_during_admission:
-                    denial = admit()
-                    if denial == "service_busy":
-                        logger.warning(
-                            f"busy lock denied, reject {label} task: {view_token}"
-                        )
-                        raise ApiError(503, "service_busy")
-                    if denial is not None:
+                    if not try_register():
                         logger.warning(
                             f"在途 LLM 任务已达受理上限，拒绝{label}任务: {view_token}"
                         )

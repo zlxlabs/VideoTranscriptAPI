@@ -23,7 +23,6 @@ from ..context import (
     get_task_queue,
     get_temp_manager,
 )
-from ..inflight_registry import admit_new_task, release_task_admission
 from ..processing_options import normalize_processing_options
 from ..services.transcription import NotificationConfig, verify_token
 from ...utils.logging import logger
@@ -300,17 +299,10 @@ async def receive_upload(
         cache_manager.set_local_upload_error(upload_id, failure_code)
         raise _reject(failure_code, ApiError(503, "upload_receiver_limit"))
     try:
-        # 准入即持锁（#428）：上传入口与其它四个入口共用同一个判定，
-        # 名额与忙锁一起获取、失败一起回滚。
-        denial = admit_new_task(inflight, "transcription", task_id)
-        if denial == "task_capacity_reached":
+        if not inflight.try_register("transcription", task_id):
             failure_code = "inflight_limit"
             cache_manager.set_local_upload_error(upload_id, failure_code)
             raise _reject(failure_code, ApiError(503, "upload_inflight_limit"))
-        if denial == "service_busy":
-            failure_code = "busy_lock"
-            cache_manager.set_local_upload_error(upload_id, failure_code)
-            raise _reject(failure_code, ApiError(503, "service_busy"))
         inflight_acquired = True
         declared_bytes = metadata["byte_size"]
         # Reserve only the durable source before receiving it. ASR output and
@@ -433,7 +425,7 @@ async def receive_upload(
             finally:
                 if not transferred:
                     if inflight_acquired:
-                        release_task_admission(inflight, "transcription", task_id)
+                        inflight.release("transcription", task_id)
                     if task_dir is not None:
                         temp_manager.clean_up_task(task_id)
                         if task_dir.exists():
