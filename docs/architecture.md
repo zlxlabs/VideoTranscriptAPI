@@ -285,7 +285,7 @@ data/temp/
 - Bearer Token 认证
 - 用户启用/禁用控制
 - API Key 脱敏显示
-- 配置文件：`config/users.json`；按文件身份 `(inode, 大小, mtime, ctime)` 惰性重载，每次鉴权前检查，禁用/换 key/增删用户在下一次鉴权即生效（validate-then-swap）。新文件非法或文件状态查询失败时保留上一份有效用户表并输出 `users-file-invalid-kept-previous` warning（同一身份或同一错误只告警一次），不会降级成空表
+- 配置文件：`config/users.json`；按内容摘要（sha256）惰性重载，每次鉴权前比较文件字节的摘要，不同才走 validate-then-swap，禁用/换 key/增删用户在下一次鉴权即生效（不依赖文件元数据，同 inode 原地改写、同长度改写、时间戳粒度内的改动都能发现）。新文件非法或读取失败时保留上一份有效用户表并输出 `users-file-invalid-kept-previous` warning（不记录摘要，下一次鉴权会重试；同一坏内容或同一类读取错误只告警一次），不会降级成空表
 - `api.auth_token`（`config/config.jsonc`）在多用户模式下保留为系统所有者控制面令牌（`legacy_user`，`/api/audit/stats` 全局视角）；`users.json` 中的用户恒为普通身份。发行示例配置的公开占位令牌在启动预检阶段直接拒绝，错误只指名字段路径
 
 ### 审计日志

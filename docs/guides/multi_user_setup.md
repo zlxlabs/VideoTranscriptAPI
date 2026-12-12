@@ -50,7 +50,7 @@
 
 已有 `users.json` 会被严格校验：缺字段、空或重复 `user_id`（包括 disabled 用户）、保留值、非法权限和错误类型都会被拒绝。只有文件不存在时才进入 legacy fallback；已有但为空、损坏或无效的文件不会静默降级。
 
-热加载按 `users.json` 的文件身份惰性触发：每次鉴权前比较 `(inode, 大小, mtime, ctime)`。mtime 相同但内容或大小变了，或者整份替换换了 inode 后又把 mtime 写回旧值，都会先校验、后替换用户表（validate-then-swap），因此禁用 key、换 key、新增或删除用户都在**下一次鉴权**就生效，不需要重启进程。新文件校验失败，或查询文件状态失败（文件不存在除外，例如 PermissionError）时，保留上一份有效用户表，并输出一条可 grep 的 warning：`users-file-invalid-kept-previous`（含文件路径与 reason）；同一文件身份或同一状态错误只告警一次。坏文件和暂时读不到的文件都不会被当成空表，避免多用户模式退回 legacy 单 token 模式。
+热加载按 `users.json` 的内容摘要惰性触发：每次鉴权前读取文件原始字节并计算 sha256，与上一份成功加载内容的摘要比较，不同才先校验、后替换用户表（validate-then-swap）。用内容本身而不是文件元数据（inode/大小/时间戳）判定，因此同一 inode 原地改写、同长度改写、时间戳粒度内的改动都会被发现；禁用 key、换 key、新增或删除用户都在**下一次鉴权**就生效，不需要重启进程。`users.json` 只有几十行，逐请求读取加哈希的成本远低于一次鉴权本身的日志与权限判定开销。新文件校验失败，或读取失败（文件不存在除外，例如 PermissionError）时，保留上一份有效用户表，并输出一条可 grep 的 warning：`users-file-invalid-kept-previous`（含文件路径与 reason），且不记录摘要，下一次鉴权会重试；同一份坏内容或同一类读取错误只告警一次。坏文件和暂时读不到的文件都不会被当成空表，避免多用户模式退回 legacy 单 token 模式。
 
 ### 3. API密钥生成建议
 

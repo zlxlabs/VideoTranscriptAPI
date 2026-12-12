@@ -5,6 +5,7 @@
 """
 
 import os
+import hashlib
 import json
 import threading
 import re
@@ -13,6 +14,11 @@ from typing import Optional, Dict, Any, List
 from ..logging import setup_logger
 
 logger = setup_logger("user_manager")
+
+# Sentinel for "no rejection has been warned about yet". Distinct from the
+# ``None`` key used for a missing users.json so the first missing-file reload
+# does warn.
+_UNWARNED = object()
 
 ALLOWED_PERMISSIONS = frozenset({"recalibrate", "delete", "admin", "edit_metadata"})
 RESERVED_USER_IDS = frozenset({"legacy_user"})
@@ -61,7 +67,12 @@ class UserManager:
         self.users_config_path = str(users_config_path)
         self.fallback_config = fallback_config or {}
         self._users_data = {}
-        self._users_fingerprint: Optional[tuple] = None
+        # sha256 of the bytes that produced the currently visible table. None
+        # until a users.json has been loaded successfully (missing file).
+        self._users_digest: Optional[str] = None
+        # Key of the last rejected read/validation, so a persistent problem
+        # warns once while a still-broken file keeps being retried.
+        self._warned_rejection: Any = _UNWARNED
         self._lock = threading.Lock()
         self._load_users_config()
         self._log_notify_profiles()
@@ -160,43 +171,38 @@ class UserManager:
             validated[api_key]["enabled"] = enabled
         return validated
 
-    def _read_validated_users(
-        self, *, allow_missing: bool = True
-    ) -> Dict[str, Dict[str, Any]]:
-        if not os.path.exists(self.users_config_path):
-            if allow_missing:
-                return {}
-            raise UserConfigError("users configuration file not found during reload")
+    def _read_users_file_bytes(self) -> Optional[bytes]:
+        """
+        users.json 的原始字节；文件不存在返回 None（legacy fallback）。
+
+        其他 OSError（例如 PermissionError）原样上抛，由调用方决定是失败
+        还是保留旧表。
+        """
         try:
-            with open(self.users_config_path, "r", encoding="utf-8") as file:
-                return self._validate_users(json.load(file))
+            return Path(self.users_config_path).read_bytes()
+        except FileNotFoundError:
+            return None
+
+    def _validate_users_bytes(self, raw: bytes) -> Dict[str, Dict[str, Any]]:
+        try:
+            return self._validate_users(json.loads(raw))
         except UserConfigError:
             raise
         except Exception as exc:
             raise UserConfigError(f"failed to load users configuration: {exc}") from exc
 
-    def _users_file_fingerprint(self) -> Optional[tuple]:
-        """
-        users.json 的文件身份：(st_ino, st_size, st_mtime_ns, st_ctime_ns)。
-
-        只比较 mtime 会漏掉同一时间粒度内的改写，以及保留 mtime 的整份替换
-        （换 inode 后再把 mtime 写回去）。ctime 不能由调用方设置。
-        文件不存在返回 None（legacy fallback）；其他 OSError 原样上抛，
-        由调用方决定失败还是保留旧表。
-        """
-        try:
-            st = os.stat(self.users_config_path)
-        except FileNotFoundError:
-            return None
-        return (st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+    @staticmethod
+    def _content_digest(raw: bytes) -> str:
+        return hashlib.sha256(raw).hexdigest()
 
     def _load_users_config(self):
         """Validate completely, then atomically replace the visible map."""
-        fingerprint = self._users_file_fingerprint()
-        validated = self._read_validated_users()
+        raw = self._read_users_file_bytes()
+        validated = {} if raw is None else self._validate_users_bytes(raw)
+        digest = None if raw is None else self._content_digest(raw)
         with self._lock:
             self._users_data = validated
-            self._users_fingerprint = fingerprint
+            self._users_digest = digest
         if validated:
             logger.info("Loaded {} configured users", len(validated))
         else:
@@ -205,59 +211,76 @@ class UserManager:
     def reload_config(self):
         """Validate then swap; failures preserve the last-known-good map."""
         logger.info("Reloading users configuration")
+        raw = self._read_users_file_bytes()
+        if raw is None:
+            raise UserConfigError("users configuration file not found during reload")
+        validated = self._validate_users_bytes(raw)
+        digest = self._content_digest(raw)
         with self._lock:
-            fingerprint = self._users_file_fingerprint()
-            validated = self._read_validated_users(allow_missing=False)
             self._users_data = validated
-            self._users_fingerprint = fingerprint
+            self._users_digest = digest
         self._log_notify_profiles()
         return True
 
-    def _remember_rejected_fingerprint(self, fingerprint, exc: Exception) -> None:
-        """Record one rejected identity and warn. Caller holds self._lock.
+    def _warn_kept_previous(self, key: Any, reason: str) -> None:
+        """Keep the last-known-good table and warn at most once per key.
 
-        The visible user table is not replaced. The same fingerprint, or the
-        same stat error, therefore warns only once.
+        Caller holds self._lock. ``key`` is the digest of the rejected content,
+        ``None`` for a missing file, or ``"<ExceptionName>:<errno>"`` for a
+        read failure, so a persistent problem warns once while a distinct
+        later failure warns again. The digest of the last successful load is
+        deliberately left untouched: the next authentication retries.
         """
-        self._users_fingerprint = fingerprint
+        if key == self._warned_rejection:
+            return
+        self._warned_rejection = key
         logger.warning(
             f"users-file-invalid-kept-previous "
-            f"path={self.users_config_path} reason={type(exc).__name__}: {exc}"
+            f"path={self.users_config_path} reason={reason}"
         )
 
     def _reload_if_changed(self) -> None:
         """
-        按文件身份惰性重载 users.json：下一次鉴权即生效，无需重启。
+        按内容摘要惰性重载 users.json：下一次鉴权即生效，无需重启。
 
-        身份是 (st_ino, st_size, st_mtime_ns, st_ctime_ns)。先校验、后替换。
-        校验失败，或 stat 遇到 FileNotFoundError 以外的 OSError（例如
-        PermissionError）时，保留上一份有效表并留一条可 grep 的 warning。
-        同一身份或同一 stat 错误只告警一次。绝不把非法文件或读不到的文件
-        当成空表：空表会让多用户模式退回单 token 模式。
+        每次鉴权前读原始字节并算 sha256，与上一份成功加载内容的摘要比较，
+        不同才「先校验、后替换」。用内容本身而不是文件元数据判定：同一
+        inode 原地改写、同长度改写、时间戳粒度内的改动都不会漏判。
+        users.json 只有几十行，一次读取加哈希的成本远低于一次鉴权本身的
+        日志与权限判定开销。
+        读取或校验失败时保留上一份有效表，留一条可 grep 的 warning，且
+        不更新已记录的摘要，下一次鉴权会重试。绝不把非法文件或读不到的
+        文件当成空表：空表会让多用户模式退回单 token 模式。
         """
         try:
-            fingerprint = self._users_file_fingerprint()
+            raw = self._read_users_file_bytes()
         except OSError as exc:
-            fingerprint = ("stat-error", type(exc).__name__, exc.errno)
-            if fingerprint == self._users_fingerprint:
-                return
             with self._lock:
-                if fingerprint == self._users_fingerprint:
-                    return
-                self._remember_rejected_fingerprint(fingerprint, exc)
+                self._warn_kept_previous(
+                    f"{type(exc).__name__}:{exc.errno}",
+                    f"{type(exc).__name__}: {exc}",
+                )
             return
-        if fingerprint == self._users_fingerprint:
+        if raw is None:
+            with self._lock:
+                self._warn_kept_previous(
+                    None,
+                    "UserConfigError: users configuration file not found during reload",
+                )
+            return
+        digest = self._content_digest(raw)
+        if digest == self._users_digest:
             return
         with self._lock:
-            if fingerprint == self._users_fingerprint:
+            if digest == self._users_digest:
                 return
             try:
-                validated = self._read_validated_users(allow_missing=False)
+                validated = self._validate_users_bytes(raw)
             except UserConfigError as exc:
-                self._remember_rejected_fingerprint(fingerprint, exc)
+                self._warn_kept_previous(digest, f"{type(exc).__name__}: {exc}")
                 return
             self._users_data = validated
-            self._users_fingerprint = fingerprint
+            self._users_digest = digest
         self._log_notify_profiles()
     
     def validate_token(self, token: str) -> Optional[Dict[str, Any]]:
