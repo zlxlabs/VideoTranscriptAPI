@@ -11,7 +11,6 @@ from urllib.parse import quote, urlencode
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse, Response
 
-from ..a7s import A7S_HEAD_SNIPPET
 from ..context import (
     get_cache_manager,
     get_config,
@@ -360,7 +359,6 @@ def _build_page_html(
     )
     html_lang = get_ui_language()
     og_loc = "en" if html_lang == "en" else "zh_CN"
-    a7s_head = "\n".join(f"    {line}" for line in A7S_HEAD_SNIPPET.splitlines())
 
     return f"""\
 <!DOCTYPE html>
@@ -377,7 +375,6 @@ def _build_page_html(
     <meta property="og:type" content="article">
     <meta property="og:locale" content="{og_loc}">
     <meta property="og:site_name" content="Video Transcript API">
-{a7s_head}
     <style>
         body {{
             font-family: -apple-system, BlinkMacSystemFont, "Segoe UI",

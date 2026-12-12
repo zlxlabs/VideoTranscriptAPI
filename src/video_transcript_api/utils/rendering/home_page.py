@@ -15,8 +15,6 @@ _HOME_SKELETON = """\
     <title>VideoTranscriptAPI</title>
     <meta name="description" content="Multi-platform video transcription with AI-powered proofreading and summarization. Supports YouTube, Bilibili, Douyin, Xiaohongshu and more.">
     <meta name="theme-color" content="#667eea">
-    <script>window.a7s=window.a7s||function(){(window.a7s.q=window.a7s.q||[]).push(arguments)};</script>
-    <script defer data-site="s_mfa4276k" data-api="/api/event" data-scroll-depth data-outbound-links data-file-downloads data-form-submissions data-hash-routing src="/js/a7s.js"></script>
     <style>
         * { margin: 0; padding: 0; box-sizing: border-box; }
         body {
