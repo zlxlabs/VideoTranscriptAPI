@@ -5,7 +5,6 @@ import json
 import os
 from typing import TYPE_CHECKING, Any, Dict, Optional
 
-from ..context import get_config
 from ...i18n import t
 from ...transcriber.segments import normalize_segments
 from ...utils.llm_status import NotesStatus, SummaryStatus
@@ -180,15 +179,9 @@ def build_stage_progress_display(
 class ViewTokenResolver:
     """Resolve view-token data without owning cache connections or state."""
 
-    def __init__(
-        self,
-        cache_manager: "CacheManager",
-        *,
-        plain_structured_enabled: Optional[bool] = None,
-    ):
+    def __init__(self, cache_manager: "CacheManager"):
         """Use the application's existing CacheManager instance."""
         self._cache_manager = cache_manager
-        self._plain_structured_enabled = plain_structured_enabled
 
     def _resolve_task_cache(
         self, platform: str, media_id: str, use_speaker_recognition: Any
@@ -264,89 +257,24 @@ class ViewTokenResolver:
                 return value
         return None
 
-    def _plain_structured_allowed(self) -> bool:
-        """Honor llm.structured_calibration_for_plain for plain_structured artifacts."""
-        if self._plain_structured_enabled is not None:
-            return self._plain_structured_enabled
-        llm_cfg = (get_config() or {}).get("llm") or {}
-        return bool(llm_cfg.get("structured_calibration_for_plain", True))
-
-    def _structured_transcript(
-        self, cache_data: Dict[str, Any]
-    ) -> tuple[Optional[str], Optional[Dict[str, Any]]]:
-        """Return flattened text and structured payload when allowed and non-empty."""
-        processed = cache_data.get("llm_processed")
-        if not isinstance(processed, dict):
-            return None, None
-        if (
-            processed.get("mode") == "plain_structured"
-            and not self._plain_structured_allowed()
-        ):
-            logger.info(
-                "plain_structured artifact gated off by llm.structured_calibration_for_plain"
-            )
-            return None, None
-        dialogs = processed.get("dialogs")
-        if not isinstance(dialogs, list):
-            return None, None
-        segment_overrides = processed.get("segment_overrides")
-        if not isinstance(segment_overrides, dict):
-            segment_overrides = {}
-        lines = []
-        for dialog in dialogs:
-            if not isinstance(dialog, dict):
-                continue
-            text = self._first_usable_text(
-                dialog.get("text"), dialog.get("content")
-            )
-            if text is None:
-                continue
-            segment_id = dialog.get("segment_id")
-            override = segment_overrides.get(segment_id) if segment_id else None
-            override_name = (
-                override.get("name") if isinstance(override, dict) else None
-            )
-            speaker = self._first_usable_text(
-                override_name, dialog.get("speaker")
-            )
-            lines.append(f"{speaker}: {text}" if speaker else text)
-        flattened = "\n".join(lines) or None
-        return (flattened, processed) if flattened is not None else (None, None)
-
-    def _select_transcript_source(
-        self, cache_data: Dict[str, Any]
-    ) -> tuple[Optional[str], Optional[str], Optional[Dict[str, Any]]]:
-        """Select the single canonical body source: structured > calibrated > original."""
-        structured_text, structured_payload = self._structured_transcript(
-            cache_data
-        )
-        if structured_text is not None:
-            return "structured", structured_text, structured_payload
-
-        calibrated = self._first_usable_text(cache_data.get("llm_calibrated"))
-        if calibrated is not None:
-            return "calibrated", calibrated, None
-
-        original = self._first_usable_text(cache_data.get("transcript_data"))
-        if original is not None:
-            return "original", original, None
-
-        transcript_data = cache_data.get("transcript_data")
-        if isinstance(transcript_data, (list, dict)):
-            segments = normalize_segments(transcript_data)
-            if segments:
-                return "original", "\n".join(seg["text"] for seg in segments), None
-
-        return None, None, None
-
-    def _cache_has_usable_payload(self, cache_data: Dict[str, Any]) -> bool:
-        """True when cache holds an allowed, non-empty transcript body.
+    @staticmethod
+    def _cache_has_usable_payload(cache_data: Dict[str, Any]) -> bool:
+        """True when cache holds non-empty transcript text or FunASR segments.
 
         File existence is not enough: a directory may contain only
-        key_info.json, and a gated plain_structured artifact does not count.
+        key_info.json. Strings count when non-empty after strip; list/dict
+        payloads count when normalize_segments finds at least one non-empty
+        text.
         """
-        _, transcript, _ = self._select_transcript_source(cache_data)
-        return transcript is not None
+        if ViewTokenResolver._first_usable_text(
+            cache_data.get("llm_calibrated"),
+            cache_data.get("transcript_data"),
+        ):
+            return True
+        transcript_data = cache_data.get("transcript_data")
+        if isinstance(transcript_data, (list, dict)):
+            return bool(normalize_segments(transcript_data))
+        return False
 
     def _assemble_content_view(
         self,
@@ -360,24 +288,22 @@ class ViewTokenResolver:
 
         Interrupted is a presentation status: the task row stays failed, but
         usable cache text is shown instead of the failure page. Both statuses
-        read the transcript body through the same canonical source selection, so
-        view rendering and all exports consume one authoritative body.
+        read the transcript body through the same normalize_segments path, so a
+        structured FunASR payload never leaks its repr to the page.
         """
         summary_state, summary = self._resolve_summary_state(task_info, cache_data)
-        if status == "interrupted" and summary_state == SummaryStatus.SKIPPED_SHORT:
-            llm_status = cache_data.get("llm_status") or {}
-            if (
-                not task_info.get("summary_status")
-                and not llm_status.get("summary_status")
-                and not cache_data.get("llm_summary")
-            ):
-                summary_state = None
         notes_state, notes = self._resolve_notes_state(cache_data)
-        transcript_source, transcript, transcript_structured = (
-            self._select_transcript_source(cache_data)
+        transcript = self._first_usable_text(
+            cache_data.get("llm_calibrated"),
+            cache_data.get("transcript_data"),
         )
         if transcript is None:
-            transcript = "转录文本获取中..."
+            segments = normalize_segments(cache_data.get("transcript_data"))
+            transcript = (
+                "\n".join(seg["text"] for seg in segments)
+                if segments
+                else "转录文本获取中..."
+            )
 
         llm_config = self._cache_manager.get_task_llm_config(task_info["task_id"])
         if not llm_config and task_info.get("platform") != "local_upload":
@@ -394,8 +320,6 @@ class ViewTokenResolver:
             "notes": notes,
             "notes_state": notes_state,
             "transcript": transcript,
-            "transcript_source": transcript_source,
-            "transcript_structured": transcript_structured,
             "use_speaker_recognition": cache_data.get(
                 "use_speaker_recognition", False
             ),
@@ -407,11 +331,6 @@ class ViewTokenResolver:
         if status == "interrupted":
             payload["interrupted_reason"] = task_info.get("error_message")
             payload["interrupted_at"] = task_info.get("completed_at")
-            if transcript_source == "original":
-                logger.info(
-                    "view-source-fallback-original: "
-                    f"task_id={task_info.get('task_id')}"
-                )
             logger.info(
                 "view token resolved as interrupted: "
                 f"task_id={task_info.get('task_id')} "
