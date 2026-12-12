@@ -36,20 +36,13 @@ Content-Type: application/json
 {"view_token": "view_..."}
 ```
 
-接口执行与 `/api/resummarize` 相同的权限和 view token 归属校验。该接口按
-幂等状态收敛语义设计：
+接口执行与 `/api/resummarize` 相同的权限和 view token 归属校验。受理后返回
+业务码 `202` 和新 `task_id`，前端通过 `/api/task/{task_id}` 轮询。
 
-- `notes_status=generated`、`llm_notes.txt` 去空白后非空、语种与当前服务配置匹配，
-  且没有在途详细笔记任务：不创建任务、不占用并发槽位、不消耗 LLM 配额，直接返回
-  业务码 `200` 与 `data={"view_token": "...", "status": "already_exists"}`；
-  前端收到后直接刷新页面收敛显示详细笔记。
-- 已有在途详细笔记任务（即使磁盘上仍有旧的非空笔记）：不重复入队、不占用新槽位，
-  优先附着并返回业务码 `202` 与
-  `data={"task_id": "<inflight_task_id>", "view_token": "...", "coalesced": true}`；
-  前端直接附着轮询该任务直至完成。
-- 尚未生成、`notes_status=failed`、`llm_notes.txt` 缺失或空白，或语种不匹配，
-  且没有在途详细笔记任务：创建并入队新任务，返回业务码 `202` 和新 `task_id`，
-  前端通过 `/api/task/{task_id}` 轮询。
+重复生成规则：
+
+- `notes_status=generated`：返回 HTTP 400，拒绝重复消耗 LLM 配额。
+- `notes_status=failed`：允许重试。
 
 ## 状态与失败语义
 

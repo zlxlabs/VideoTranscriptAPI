@@ -1124,14 +1124,12 @@
 
     function formatActionError(error) {
         var message = error && error.message ? error.message : '';
-        var detail = error && typeof error.detail === 'string' ? error.detail.trim() : '';
         if (message === 'Protected action token prompt cancelled') return '';
         if (message === 'HTTP 403') return window.t('web.transcript.err_403');
         if (message === 'HTTP 404') return window.t('web.transcript.err_404');
+        if (message === 'HTTP 409') return window.t('web.transcript.err_409');
         if (message === 'POST network failure') return window.t('web.transcript.err_network');
         if (message === 'HTTP 401 after one replay') return window.t('web.transcript.err_401_replay');
-        if (detail) return detail;
-        if (message === 'HTTP 409') return window.t('web.transcript.err_409');
         return message || window.t('web.transcript.err_generic');
     }
 
