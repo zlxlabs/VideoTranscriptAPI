@@ -6,6 +6,7 @@ fixture files.
 """
 
 import os
+import threading
 from pathlib import Path
 
 import pytest
@@ -24,6 +25,8 @@ SOURCE_B = "https://fixtures.invalid/wordlist-b.txt"
 SYNTHETIC = "synthcoverword"
 INCOMPLETE = "wordlist-refresh-incomplete"
 EMPTY_SNAPSHOT = "risk-control-word-snapshot-empty"
+UNMARKED = "wordlist-cache-unmarked"
+SNAPSHOT_MARK = "# vta-wordlist-snapshot 1"
 
 
 def _response(text: str) -> MagicMock:
@@ -71,6 +74,11 @@ class _MidWriteFailure:
 
     def write(self, data: str) -> int:
         self._attempts["writes"] += 1
+        if data:
+            prefix = data[:1]
+            self._raw.write(prefix)
+            self._raw.flush()
+            self._attempts["bytes_written"] = self._attempts.get("bytes_written", 0) + len(prefix)
         raise OSError("mid-write failure")
 
     def __enter__(self):
@@ -133,6 +141,9 @@ def test_full_success_then_source_failures_keep_published_snapshot(wordlist_dir,
         risk_control.init_risk_control(_config(cache))
 
     published = cache.read_bytes()
+    assert published.startswith(SNAPSHOT_MARK.encode("utf-8") + b"\n")
+    assert f"# source {SOURCE_A}\n".encode("utf-8") in published
+    assert f"# source {SOURCE_B}\n".encode("utf-8") in published
     assert SYNTHETIC.encode("utf-8") + b"\n" in published
     assert risk_control.is_enabled() is True
     assert SYNTHETIC in risk_control._text_sanitizer.sensitive_words
@@ -180,7 +191,7 @@ def test_mid_write_failure_does_not_leave_partial_cache(wordlist_dir, warnings):
 
     sources.set_text(SOURCE_A, "brandnewword\nalsoword\n")
     sources.set_text(SOURCE_B, "brandnewword\nalsoword\n")
-    attempts = {"writes": 0}
+    attempts = {"writes": 0, "bytes_written": 0}
     real_open = open
     real_fdopen = os.fdopen
 
@@ -204,6 +215,7 @@ def test_mid_write_failure_does_not_leave_partial_cache(wordlist_dir, warnings):
 
     sanitizer = TextSanitizer(second)
     assert attempts["writes"] >= 1
+    assert attempts["bytes_written"] >= 1
     assert second == first
     assert SYNTHETIC in sanitizer.sensitive_words
     assert "brandnewword" not in sanitizer.sensitive_words
@@ -264,9 +276,186 @@ def test_legitimate_empty_wordlist_replaces_snapshot_and_is_not_enabled(wordlist
     text = f"see {SYNTHETIC}"
     result = risk_control.sanitize_text(text)
     assert cache.is_file()
-    assert cache.read_bytes() == b""
+    body = cache.read_text(encoding="utf-8")
+    assert body.startswith(SNAPSHOT_MARK + "\n")
+    assert f"# source {SOURCE_A}" in body
+    assert f"# source {SOURCE_B}" in body
+    assert [line for line in body.splitlines() if line and not line.startswith("#")] == []
     assert risk_control.is_enabled() is False
     assert result["has_sensitive"] is False
     assert result["sanitized_text"] == text
     assert not any(INCOMPLETE in line for line in warnings)
     assert any(EMPTY_SNAPSHOT in line for line in warnings), warnings
+
+
+def test_parse_exception_keeps_previous_snapshot(wordlist_dir, warnings):
+    """A source that cannot be parsed does not replace the published snapshot."""
+    cache, sources = wordlist_dir
+    manager = SensitiveWordsManager(_config(cache)["risk_control"])
+    with patch("requests.get", side_effect=sources.get):
+        first = manager.load_words()
+    published = cache.read_bytes()
+    warnings.clear()
+
+    with patch("requests.get", side_effect=sources.get), patch.object(
+        manager, "_parse_words", side_effect=ValueError("bad line")
+    ):
+        second = manager.load_words()
+
+    assert second == first
+    assert cache.read_bytes() == published
+    joined = "\n".join(warnings)
+    assert INCOMPLETE in joined
+    assert "ValueError" in joined
+    assert "bad line" in joined
+
+
+def test_temp_cleanup_failure_reports_original_save_error(wordlist_dir, warnings):
+    """Unlinking the temp file must not hide the original write failure."""
+    cache, sources = wordlist_dir
+    manager = SensitiveWordsManager(_config(cache)["risk_control"])
+    with patch("requests.get", side_effect=sources.get):
+        first = manager.load_words()
+    published = cache.read_bytes()
+    sources.set_text(SOURCE_A, "brandnewword\n")
+    sources.set_text(SOURCE_B, "brandnewword\n")
+    attempts = {"writes": 0, "bytes_written": 0}
+    real_fdopen = os.fdopen
+
+    def crashing_fdopen(fd, mode="r", *args, **kwargs):
+        handle = real_fdopen(fd, mode, *args, **kwargs)
+        if "w" in mode:
+            return _MidWriteFailure(handle, attempts)
+        return handle
+
+    def broken_unlink(path):
+        raise OSError("unlink denied")
+
+    warnings.clear()
+    with patch("requests.get", side_effect=sources.get), patch(
+        "os.fdopen", crashing_fdopen
+    ), patch("os.unlink", broken_unlink):
+        second = manager.load_words()
+
+    assert attempts["bytes_written"] >= 1
+    assert second == first
+    assert "brandnewword" not in second
+    assert cache.read_bytes() == published
+    joined = "\n".join(warnings)
+    assert "mid-write failure" in joined
+    assert "unlink denied" in joined
+    assert INCOMPLETE in joined
+
+
+def test_concurrent_refresh_keeps_one_snapshot(wordlist_dir):
+    """Overlapping refreshes stay serialized so memory and disk are one version."""
+    cache, _sources = wordlist_dir
+    manager = SensitiveWordsManager(_config(cache)["risk_control"])
+    holder = {"ident": None}
+    overlap = threading.Event()
+    first_fetch = threading.Event()
+    release_first = threading.Event()
+    second_started = threading.Event()
+    state_lock = threading.Lock()
+
+    def get(url, timeout=30, **_kwargs):
+        ident = threading.get_ident()
+        with state_lock:
+            if holder["ident"] is None:
+                holder["ident"] = ident
+            is_holder = ident == holder["ident"]
+            if not is_holder:
+                overlap.set()
+        if is_holder and url == SOURCE_A:
+            first_fetch.set()
+            assert release_first.wait(5)
+        if is_holder:
+            text = "alpha-holder\nsharedword\n" if url == SOURCE_A else "alpha-holder\n"
+        else:
+            text = "beta-other\nsharedword\n" if url == SOURCE_A else "beta-other\n"
+        return _response(text)
+
+    def run_second():
+        second_started.set()
+        manager.load_words()
+
+    with patch("requests.get", side_effect=get):
+        first = threading.Thread(target=manager.load_words)
+        second = threading.Thread(target=run_second)
+        first.start()
+        assert first_fetch.wait(5)
+        second.start()
+        assert second_started.wait(5)
+        overlapped = overlap.wait(2)
+        release_first.set()
+        first.join(5)
+        second.join(5)
+
+    assert not first.is_alive()
+    assert not second.is_alive()
+    assert overlapped is False
+    disk_words = {
+        line.strip()
+        for line in cache.read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.startswith("#")
+    }
+    assert manager.sensitive_words == disk_words
+    assert manager.sensitive_words in (
+        {"alpha-holder", "sharedword"},
+        {"beta-other", "sharedword"},
+    )
+
+
+def test_legacy_cache_without_marker_is_not_complete(wordlist_dir, warnings):
+    """A cache written by the old format is not reported as an active snapshot."""
+    cache, sources = wordlist_dir
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    cache.write_text(f"{SYNTHETIC}\nlegacyword\n", encoding="utf-8")
+    sources.fail(SOURCE_A)
+    sources.fail(SOURCE_B)
+    with patch("requests.get", side_effect=sources.get):
+        risk_control.init_risk_control(_config(cache))
+
+    text = f"see {SYNTHETIC} legacyword"
+    result = risk_control.sanitize_text(text)
+    assert risk_control.is_enabled() is False
+    assert risk_control._text_sanitizer is None
+    assert result["has_sensitive"] is False
+    assert result["sanitized_text"] == text
+    assert any(UNMARKED in line for line in warnings)
+    assert any(EMPTY_SNAPSHOT in line for line in warnings)
+
+
+def test_marked_cache_reloads_words_only(wordlist_dir):
+    """Integrity header and source lines are metadata, not sensitive words."""
+    cache, _sources = wordlist_dir
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    cache.write_text(
+        f"{SNAPSHOT_MARK}\n# source {SOURCE_A}\n# source {SOURCE_B}\n{SYNTHETIC}\nsecondword\n",
+        encoding="utf-8",
+    )
+    manager = SensitiveWordsManager(_config(cache)["risk_control"])
+    with patch(
+        "requests.get",
+        side_effect=requests.exceptions.ConnectionError("down"),
+    ):
+        loaded = manager.load_words()
+
+    assert loaded == {SYNTHETIC, "secondword"}
+
+
+def test_failed_reinit_keeps_in_process_snapshot(wordlist_dir):
+    """A failed re-init keeps the snapshot already active in this process."""
+    cache, sources = wordlist_dir
+    with patch("requests.get", side_effect=sources.get):
+        risk_control.init_risk_control(_config(cache))
+    assert SYNTHETIC in risk_control._text_sanitizer.sensitive_words
+    cache.unlink()
+    sources.fail(SOURCE_A)
+    sources.fail(SOURCE_B)
+    with patch("requests.get", side_effect=sources.get):
+        risk_control.init_risk_control(_config(cache))
+
+    assert risk_control.is_enabled() is True
+    assert SYNTHETIC in risk_control._text_sanitizer.sensitive_words
+    assert risk_control.sanitize_text(f"leak {SYNTHETIC}")["has_sensitive"] is True

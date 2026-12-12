@@ -34,9 +34,16 @@ def init_risk_control(config):
     if not risk_config.get("enabled", False):
         return
 
-    # 初始化敏感词库管理器
-    _words_manager = SensitiveWordsManager(risk_config)
-    sensitive_words = _words_manager.load_words()
+    # 重新初始化时把进程内已有快照交给新管理器。刷新失败会留住这份词，
+    # 而不是用空集覆盖正在生效的消敏器。
+    previous_words = (
+        set(_words_manager.sensitive_words) if _words_manager is not None else set()
+    )
+    manager = SensitiveWordsManager(risk_config)
+    if previous_words:
+        manager.sensitive_words = previous_words
+    _words_manager = manager
+    sensitive_words = manager.load_words()
     if not sensitive_words:
         # 零词不报告已启用：不完整刷新且没有旧快照，或合法空词表。
         _text_sanitizer = None

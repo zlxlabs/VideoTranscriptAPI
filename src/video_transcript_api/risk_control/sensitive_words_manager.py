@@ -10,12 +10,16 @@
 
 import os
 import tempfile
+import threading
 
 import requests
 from typing import Optional, Set
 from ..utils.logging import setup_logger
 
 logger = setup_logger("sensitive_words_manager")
+
+_SNAPSHOT_MARK = "# vta-wordlist-snapshot 1"
+_SNAPSHOT_SOURCE_PREFIX = "# source "
 
 
 class SensitiveWordsManager:
@@ -31,6 +35,7 @@ class SensitiveWordsManager:
         self.urls = config.get("sensitive_word_urls", [])
         self.cache_file = config.get("cache_file", "./data/risk_control/sensitive_words.txt")
         self.sensitive_words: Set[str] = set()
+        self._publish_lock = threading.Lock()
 
         # 确保缓存目录存在
         os.makedirs(os.path.dirname(self.cache_file), exist_ok=True)
@@ -49,23 +54,24 @@ class SensitiveWordsManager:
         Returns:
             当前生效的敏感词集合。不完整刷新且没有上一份快照时为空集。
         """
-        logger.info("Starting to load sensitive words from URLs...")
+        with self._publish_lock:
+            logger.info("Starting to load sensitive words from URLs...")
 
-        if not self.urls:
-            self._retain_previous_snapshot(refresh_failed=False)
+            if not self.urls:
+                self._retain_previous_snapshot(refresh_failed=False)
+                return self.sensitive_words
+
+            refreshed = self._download_from_urls()
+            if refreshed is None or not self._save_to_cache(refreshed):
+                self._retain_previous_snapshot(refresh_failed=True)
+                return self.sensitive_words
+
+            self.sensitive_words = refreshed
+            logger.info(
+                "Published complete sensitive word snapshot "
+                f"count={len(self.sensitive_words)} path={self.cache_file}"
+            )
             return self.sensitive_words
-
-        refreshed = self._download_from_urls()
-        if refreshed is None or not self._save_to_cache(refreshed):
-            self._retain_previous_snapshot(refresh_failed=True)
-            return self.sensitive_words
-
-        self.sensitive_words = refreshed
-        logger.info(
-            "Published complete sensitive word snapshot "
-            f"count={len(self.sensitive_words)} path={self.cache_file}"
-        )
-        return self.sensitive_words
 
     def get_words(self) -> Set[str]:
         """
@@ -90,14 +96,16 @@ class SensitiveWordsManager:
                 logger.info(f"Downloading sensitive words from: {url}")
                 response = requests.get(url, timeout=30)
                 response.raise_for_status()
-            except requests.exceptions.RequestException as exc:
+                words = self._parse_words(response.text)
+            except Exception as exc:
+                # Reading or parsing this source failed. The type and message
+                # stay visible; the partial set is not published.
                 logger.warning(
                     "wordlist-refresh-incomplete source fetch failed "
-                    f"url={url} error={exc}"
+                    f"url={url} error={type(exc).__name__}: {exc}"
                 )
                 return None
 
-            words = self._parse_words(response.text)
             all_words.update(words)
             logger.info(f"Successfully downloaded {len(words)} words from {url}")
 
@@ -149,8 +157,7 @@ class SensitiveWordsManager:
                 dir=directory,
             )
             with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-                for word in sorted(words):
-                    handle.write(word + "\n")
+                handle.write(self._snapshot_text(words))
                 handle.flush()
                 os.fsync(handle.fileno())
             os.replace(temporary_path, self.cache_file)
@@ -158,10 +165,18 @@ class SensitiveWordsManager:
         except OSError as exc:
             logger.warning(
                 "wordlist-refresh-incomplete cache save failed "
-                f"path={self.cache_file} error={exc}"
+                f"path={self.cache_file} error={type(exc).__name__}: {exc}"
             )
-            if temporary_path is not None and os.path.exists(temporary_path):
-                os.unlink(temporary_path)
+            if temporary_path is not None:
+                try:
+                    os.unlink(temporary_path)
+                except FileNotFoundError:
+                    pass
+                except OSError as cleanup_error:
+                    logger.warning(
+                        "wordlist-refresh-incomplete temp cleanup failed "
+                        f"path={temporary_path} error={type(cleanup_error).__name__}: {cleanup_error}"
+                    )
             return False
 
         logger.info(
@@ -217,16 +232,34 @@ class SensitiveWordsManager:
             return set()
 
         try:
-            words = set()
-            with open(self.cache_file, 'r', encoding='utf-8') as f:
-                for line in f:
-                    word = line.strip()
-                    if word:
-                        words.add(word.lower())
-
-            logger.info(f"Successfully loaded {len(words)} words from cache: {self.cache_file}")
-            return words
-
-        except Exception as e:
-            logger.exception(f"Failed to load cache from {self.cache_file}: {e}")
+            with open(self.cache_file, "r", encoding="utf-8") as handle:
+                lines = handle.read().splitlines()
+        except (OSError, UnicodeError) as exc:
+            logger.warning(
+                "wordlist-refresh-incomplete cache read failed "
+                f"path={self.cache_file} error={type(exc).__name__}: {exc}"
+            )
             return set()
+
+        if not lines or lines[0] != _SNAPSHOT_MARK:
+            logger.warning(
+                "wordlist-cache-unmarked ignored cache without integrity marker "
+                f"path={self.cache_file}"
+            )
+            return set()
+
+        words = set()
+        for line in lines[1:]:
+            if not line.strip() or line.startswith("#"):
+                continue
+            words.add(line.strip().lower())
+
+        logger.info(f"Successfully loaded {len(words)} words from cache: {self.cache_file}")
+        return words
+
+    def _snapshot_text(self, words: Set[str]) -> str:
+        """把完整词表编成带版本和来源清单的快照文本。"""
+        lines = [_SNAPSHOT_MARK]
+        lines.extend(f"{_SNAPSHOT_SOURCE_PREFIX}{url}" for url in self.urls)
+        lines.extend(sorted(words))
+        return "\n".join(lines) + "\n"
