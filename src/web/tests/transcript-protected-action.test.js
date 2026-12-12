@@ -610,4 +610,104 @@ describe('transcript protected action controller', () => {
     const api = loadController();
     expect(() => api.createProtectedActionController({})).toThrow('Protected action dependencies missing');
   });
+
+  it('converges immediately on code=200 already_exists without invoking onAccepted or polling', async () => {
+    const api = loadController();
+    const onSuccess = vi.fn();
+    const onAccepted = vi.fn();
+    const onPoll = vi.fn();
+    const alreadyExistsBody = {
+      code: 200,
+      message: '详细笔记已存在',
+      data: { view_token: 'view-already-exists', status: 'already_exists' },
+    };
+    const deps = dependencies({ onSuccess });
+    deps.fetchImpl.mockResolvedValueOnce(response(200, alreadyExistsBody));
+    const controller = api.createProtectedActionController(deps);
+
+    const result = await controller.runProtectedAction('generate_notes', 'view-already-exists', {
+      onAccepted,
+      onPoll,
+    });
+
+    expect(result).toEqual(alreadyExistsBody);
+    expect(onAccepted).not.toHaveBeenCalled();
+    expect(onPoll).not.toHaveBeenCalled();
+    expect(onSuccess).toHaveBeenCalledTimes(1);
+    expect(onSuccess).toHaveBeenCalledWith({ taskId: null, body: alreadyExistsBody });
+    expect(deps.fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    {
+      status: 400,
+      expectedMessage: 'POST HTTP 400',
+      body: {
+        detail: '缓存中没有转录数据，无法生成详细笔记',
+        error_code: 'notes_transcript_missing',
+      },
+    },
+    {
+      status: 409,
+      expectedMessage: 'HTTP 409',
+      body: {
+        detail: '详细笔记依赖已生成的章节层，请先生成章节后再重试',
+        error_code: 'notes_chapters_required',
+      },
+    },
+    {
+      status: 503,
+      expectedMessage: 'POST HTTP 503',
+      body: {
+        detail: '任务处理已达上限，请稍后重试',
+        error_code: 'task_capacity_reached',
+      },
+    },
+  ])('attaches status, errorCode, and detail to HTTP $status JSON errors while keeping message format', async ({
+    status,
+    expectedMessage,
+    body,
+  }) => {
+    const api = loadController();
+    const deps = dependencies();
+    deps.fetchImpl.mockResolvedValueOnce(response(status, body));
+    const controller = api.createProtectedActionController(deps);
+
+    let caught;
+    try {
+      await controller.runProtectedAction('generate_notes', 'view-error-detail');
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(Error);
+    expect(caught.message).toBe(expectedMessage);
+    expect(caught.status).toBe(status);
+    expect(caught.errorCode).toBe(body.error_code);
+    expect(caught.detail).toBe(body.detail);
+  });
+
+  it('preserves status and fallback POST HTTP message when non-2xx body is not JSON', async () => {
+    const api = loadController();
+    const deps = dependencies();
+    deps.fetchImpl.mockResolvedValueOnce({
+      status: 502,
+      ok: false,
+      json: vi.fn(async () => { throw new SyntaxError('invalid json'); }),
+    });
+    const controller = api.createProtectedActionController(deps);
+
+    let caught;
+    try {
+      await controller.runProtectedAction('resummarize', 'view-non-json-error');
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(Error);
+    expect(caught.message).toBe('POST HTTP 502');
+    expect(caught.status).toBe(502);
+    expect(caught.errorCode).toBeUndefined();
+    expect(caught.detail).toBeUndefined();
+  });
 });
