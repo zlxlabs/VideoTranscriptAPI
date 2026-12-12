@@ -74,29 +74,6 @@
         });
     }
 
-    async function parseErrorBody(response) {
-        if (!response || typeof response.json !== 'function') return null;
-        try {
-            const parsed = await response.json();
-            return parsed && typeof parsed === 'object' ? parsed : null;
-        } catch (_error) {
-            return null;
-        }
-    }
-
-    async function createHttpError(response, message) {
-        const error = new Error(message);
-        error.status = response.status;
-        const body = await parseErrorBody(response);
-        if (body && typeof body.error_code === 'string' && body.error_code) {
-            error.errorCode = body.error_code;
-        }
-        if (body && typeof body.detail === 'string' && body.detail.trim()) {
-            error.detail = body.detail.trim();
-        }
-        return error;
-    }
-
     function runFetch(fetchImpl, url, options, kind) {
         let request;
         try {
@@ -261,16 +238,12 @@
                         return pollOnce();
                     }
                     if ([403, 404, 409].includes(response.status)) {
-                        const error = await createHttpError(response, `HTTP ${response.status}`);
                         clearTimer(context);
-                        if (context.finished || context.aborted) throw makeAbortError();
-                        throw error;
+                        throw new Error(`HTTP ${response.status}`);
                     }
                     if (!response.ok) {
-                        const error = await createHttpError(response, `Polling HTTP ${response.status}`);
                         clearTimer(context);
-                        if (context.finished || context.aborted) throw makeAbortError();
-                        throw error;
+                        throw new Error(`Polling HTTP ${response.status}`);
                     }
                     const body = await responseJson(response, 'polling');
                     clearTimer(context);
@@ -364,23 +337,16 @@
                 return postAction(context, actionName, viewToken, attempt + 1);
             }
             if ([403, 404, 409].includes(response.status)) {
-                const error = await createHttpError(response, `HTTP ${response.status}`);
                 clearTimer(context);
-                if (context.finished || context.aborted) throw makeAbortError();
-                throw error;
+                throw new Error(`HTTP ${response.status}`);
             }
             if (!response.ok) {
-                const error = await createHttpError(response, `POST HTTP ${response.status}`);
                 clearTimer(context);
-                if (context.finished || context.aborted) throw makeAbortError();
-                throw error;
+                throw new Error(`POST HTTP ${response.status}`);
             }
             const body = await responseJson(response, 'POST');
             clearTimer(context);
             if (context.finished || context.aborted) throw makeAbortError();
-            if (body && body.code === 200 && body.data && body.data.status === 'already_exists') {
-                return { alreadyExists: true, body };
-            }
             if (!body || body.code !== 202) {
                 throw new Error('POST response missing task_id (body code must be 202)');
             }
@@ -425,18 +391,10 @@
             context.promise.catch(() => {});
             (async () => {
                 try {
-                    const postResult = await postAction(context, actionName, viewToken, 0);
+                    const { taskId, body } = await postAction(context, actionName, viewToken, 0);
                     if (context.aborted || context.finished) return;
-                    if (postResult.alreadyExists) {
-                        if (!context.successCalled) {
-                            context.successCalled = true;
-                            onSuccess({ taskId: null, body: postResult.body });
-                        }
-                        finishContext(context, null, postResult.body);
-                        return;
-                    }
-                    invokeSafeCallback(actionCallbacks.onAccepted, postResult.body);
-                    await pollTask(context, postResult.taskId, actionCallbacks.onPoll);
+                    invokeSafeCallback(actionCallbacks.onAccepted, body);
+                    await pollTask(context, taskId, actionCallbacks.onPoll);
                 } catch (error) {
                     if (context.finished) return;
                     finishContext(context, context.aborted || isAbortError(error) ? makeAbortError() : error);
