@@ -50,7 +50,7 @@
 
 已有 `users.json` 会被严格校验：缺字段、空或重复 `user_id`（包括 disabled 用户）、保留值、非法权限和错误类型都会被拒绝。只有文件不存在时才进入 legacy fallback；已有但为空、损坏或无效的文件不会静默降级。
 
-热加载按 `users.json` 的 mtime 惰性触发：每次鉴权前先比较文件 mtime，变化时先校验、后替换用户表（validate-then-swap），因此禁用 key、换 key、新增或删除用户都在**下一次鉴权**就生效，不需要重启进程。新文件校验失败时保留上一份有效用户表，并输出一条可 grep 的 warning：`users-file-invalid-kept-previous`（含文件路径与具体校验原因）；坏文件不会被当成空表处理，避免多用户模式因一次错误编辑退回 legacy 单 token 模式。
+热加载按 `users.json` 的文件身份惰性触发：每次鉴权前比较 `(inode, 大小, mtime, ctime)`。mtime 相同但内容或大小变了，或者整份替换换了 inode 后又把 mtime 写回旧值，都会先校验、后替换用户表（validate-then-swap），因此禁用 key、换 key、新增或删除用户都在**下一次鉴权**就生效，不需要重启进程。新文件校验失败，或查询文件状态失败（文件不存在除外，例如 PermissionError）时，保留上一份有效用户表，并输出一条可 grep 的 warning：`users-file-invalid-kept-previous`（含文件路径与 reason）；同一文件身份或同一状态错误只告警一次。坏文件和暂时读不到的文件都不会被当成空表，避免多用户模式退回 legacy 单 token 模式。
 
 ### 3. API密钥生成建议
 

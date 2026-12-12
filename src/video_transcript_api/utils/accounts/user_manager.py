@@ -61,7 +61,7 @@ class UserManager:
         self.users_config_path = str(users_config_path)
         self.fallback_config = fallback_config or {}
         self._users_data = {}
-        self._users_mtime_ns: Optional[int] = None
+        self._users_fingerprint: Optional[tuple] = None
         self._lock = threading.Lock()
         self._load_users_config()
         self._log_notify_profiles()
@@ -175,25 +175,28 @@ class UserManager:
         except Exception as exc:
             raise UserConfigError(f"failed to load users configuration: {exc}") from exc
 
-    def _users_file_mtime_ns(self) -> Optional[int]:
+    def _users_file_fingerprint(self) -> Optional[tuple]:
         """
-        当前 users.json 的 mtime（纳秒）；文件不存在时返回 None。
+        users.json 的文件身份：(st_ino, st_size, st_mtime_ns, st_ctime_ns)。
 
-        文件不存在是文档定义的 legacy fallback 情形（单 token 模式），
-        不是错误，因此这里不抛。
+        只比较 mtime 会漏掉同一时间粒度内的改写，以及保留 mtime 的整份替换
+        （换 inode 后再把 mtime 写回去）。ctime 不能由调用方设置。
+        文件不存在返回 None（legacy fallback）；其他 OSError 原样上抛，
+        由调用方决定失败还是保留旧表。
         """
         try:
-            return os.stat(self.users_config_path).st_mtime_ns
+            st = os.stat(self.users_config_path)
         except FileNotFoundError:
             return None
+        return (st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
 
     def _load_users_config(self):
         """Validate completely, then atomically replace the visible map."""
-        mtime_ns = self._users_file_mtime_ns()
+        fingerprint = self._users_file_fingerprint()
         validated = self._read_validated_users()
         with self._lock:
             self._users_data = validated
-            self._users_mtime_ns = mtime_ns
+            self._users_fingerprint = fingerprint
         if validated:
             logger.info("Loaded {} configured users", len(validated))
         else:
@@ -203,42 +206,58 @@ class UserManager:
         """Validate then swap; failures preserve the last-known-good map."""
         logger.info("Reloading users configuration")
         with self._lock:
-            mtime_ns = self._users_file_mtime_ns()
+            fingerprint = self._users_file_fingerprint()
             validated = self._read_validated_users(allow_missing=False)
             self._users_data = validated
-            self._users_mtime_ns = mtime_ns
+            self._users_fingerprint = fingerprint
         self._log_notify_profiles()
         return True
 
+    def _remember_rejected_fingerprint(self, fingerprint, exc: Exception) -> None:
+        """Record one rejected identity and warn. Caller holds self._lock.
+
+        The visible user table is not replaced. The same fingerprint, or the
+        same stat error, therefore warns only once.
+        """
+        self._users_fingerprint = fingerprint
+        logger.warning(
+            f"users-file-invalid-kept-previous "
+            f"path={self.users_config_path} reason={type(exc).__name__}: {exc}"
+        )
+
     def _reload_if_changed(self) -> None:
         """
-        按 mtime 惰性重载 users.json：下一次鉴权即生效，无需重启。
+        按文件身份惰性重载 users.json：下一次鉴权即生效，无需重启。
 
-        文档（docs/guides/multi_user_setup.md）承诺禁用 key / 换 key 无需
-        重启，但此前全仓没有任何调用 reload_config() 的入口。这里补上自动
-        触发点：先校验、后替换。失败时保留上一份有效表并留一条可 grep 的
-        warning——绝不把非法文件当成空表，空表会让多用户模式退回单 token
-        所有者模式，等于把租户请求提升成所有者身份。
+        身份是 (st_ino, st_size, st_mtime_ns, st_ctime_ns)。先校验、后替换。
+        校验失败，或 stat 遇到 FileNotFoundError 以外的 OSError（例如
+        PermissionError）时，保留上一份有效表并留一条可 grep 的 warning。
+        同一身份或同一 stat 错误只告警一次。绝不把非法文件或读不到的文件
+        当成空表：空表会让多用户模式退回单 token 模式。
         """
-        mtime_ns = self._users_file_mtime_ns()
-        if mtime_ns == self._users_mtime_ns:
+        try:
+            fingerprint = self._users_file_fingerprint()
+        except OSError as exc:
+            fingerprint = ("stat-error", type(exc).__name__, exc.errno)
+            if fingerprint == self._users_fingerprint:
+                return
+            with self._lock:
+                if fingerprint == self._users_fingerprint:
+                    return
+                self._remember_rejected_fingerprint(fingerprint, exc)
+            return
+        if fingerprint == self._users_fingerprint:
             return
         with self._lock:
-            if mtime_ns == self._users_mtime_ns:
+            if fingerprint == self._users_fingerprint:
                 return
             try:
                 validated = self._read_validated_users(allow_missing=False)
             except UserConfigError as exc:
-                # 记录已观察到的 mtime，使同一份坏文件只告警一次，不再每个
-                # 请求都重读重报。
-                self._users_mtime_ns = mtime_ns
-                logger.warning(
-                    f"users-file-invalid-kept-previous "
-                    f"path={self.users_config_path} reason={exc}"
-                )
+                self._remember_rejected_fingerprint(fingerprint, exc)
                 return
             self._users_data = validated
-            self._users_mtime_ns = mtime_ns
+            self._users_fingerprint = fingerprint
         self._log_notify_profiles()
     
     def validate_token(self, token: str) -> Optional[Dict[str, Any]]:
