@@ -767,25 +767,13 @@ def _multi_public_addrinfo(*ips):
 
 
 class TestPinnedIpCandidateRetry:
-    def test_first_candidate_unreachable_second_succeeds_two_requests_total(
+    def test_download_outer_retry_does_not_switch_validated_address(
         self, tmp_path
     ):
-        """First validated candidate refuses the connection; the second
-        (from the SAME DNS resolution) must be tried next, pinned just like
-        the first, and the download must succeed -- exactly 2 requests
-        total, not 1 (giving up) and not >2 (no unnecessary extra
-        candidates tried once one has already succeeded)."""
+        """A failed managed download is retried only by the existing outer
+        download loop; it never switches addresses inside one request."""
         downloader = _make_downloader(tmp_path)
         url = "https://multi.example.com/audio.mp3"
-
-        # Snapshot request.url/Host as plain strings at call time, not the
-        # PreparedRequest object itself: PinnedIPHTTPAdapter.send() mutates
-        # request.url IN PLACE on each candidate attempt (see
-        # utils/pinned_ip_adapter.py), and _dispatch_pinned_request
-        # deliberately reuses the SAME PreparedRequest object across
-        # candidates -- so a list of object references would have every
-        # entry retroactively reflect the LATEST mutation instead of each
-        # call's own state.
         sent_urls = []
         sent_hosts = []
 
@@ -803,13 +791,11 @@ class TestPinnedIpCandidateRetry:
             local_path = downloader.download_file(url, "audio.mp3")
 
         assert local_path is not None
-        assert len(sent_urls) == 2
-        # Every attempt was individually pinned -- no "bare"/unpinned
-        # request to the hostname ever went out.
-        assert sent_urls[0] == "https://93.184.216.1/audio.mp3"
-        assert sent_urls[1] == "https://93.184.216.2/audio.mp3"
-        assert sent_hosts[0] == "multi.example.com"
-        assert sent_hosts[1] == "multi.example.com"
+        assert sent_urls == [
+            "https://93.184.216.1/audio.mp3",
+            "https://93.184.216.1/audio.mp3",
+        ]
+        assert sent_hosts == ["multi.example.com", "multi.example.com"]
 
     def test_http_error_response_does_not_switch_candidate(self, tmp_path):
         """A non-connection-type outcome (the server actually answered,
