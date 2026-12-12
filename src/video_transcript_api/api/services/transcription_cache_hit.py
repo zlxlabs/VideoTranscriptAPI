@@ -10,98 +10,10 @@
 通过 ``from . import transcription as _facade`` 动态读取。
 """
 
-from ...llm.coordinator import _artifact_input_fingerprint
 from ...utils.llm_status import CalibrationStatus, SummaryStatus
 from ...utils.task_status import TaskStatus
 from .audio_admission import _extract_speaker_labels
 from .media_metadata import finalize_presentation_metadata
-
-
-def _stored_calibration_fingerprint(cache_data) -> str | None:
-    """已发布校对层的 source_fingerprint；没有则旧缓存仍按状态判定。"""
-    status = cache_data.get("llm_status") if isinstance(cache_data, dict) else None
-    provenance = status.get("artifact_provenance") if isinstance(status, dict) else None
-    if (
-        not isinstance(provenance, dict)
-        or provenance.get("schema_version") != "artifact-provenance-v1"
-        or not isinstance(provenance.get("layers"), dict)
-    ):
-        return None
-    record = provenance["layers"].get("calibration")
-    if not isinstance(record, dict):
-        return None
-    fingerprint = record.get("source_fingerprint")
-    if isinstance(fingerprint, str) and len(fingerprint) == 64:
-        return fingerprint
-    return None
-
-
-def _calibration_content_from_cache(cache_data):
-    """与校对入口相同的内容：说话人走 segments，plain 走文本或结构化段落。"""
-    transcript_data = cache_data.get("transcript_data")
-    if cache_data.get("use_speaker_recognition"):
-        if isinstance(transcript_data, dict) and isinstance(transcript_data.get("segments"), list):
-            return transcript_data.get("segments")
-        if isinstance(transcript_data, list):
-            return transcript_data
-    from .llm_presentation import _structured_calibration_for_plain_enabled
-
-    if (
-        not cache_data.get("use_speaker_recognition")
-        and cache_data.get("transcript_type") != "funasr"
-        and _structured_calibration_for_plain_enabled()
-    ):
-        segments = cache_data.get("segments")
-        if isinstance(segments, list) and segments:
-            return segments
-    if isinstance(transcript_data, str):
-        return transcript_data
-    return ""
-
-
-def _calibration_input_still_matches(cache_data, processing_options) -> bool:
-    """已发布校对指纹对不上当前输入时，不能把旧稿当成新输入已校对。
-
-    没有校对层指纹的旧缓存仍按 FULL/PARTIAL 判定。请求没写
-    contradiction_scan 时，同时接受静默补校对记下的 False。
-    """
-    stored = _stored_calibration_fingerprint(cache_data)
-    if stored is None:
-        return True
-    from . import llm_ops as llm_facade
-
-    content = _calibration_content_from_cache(cache_data)
-    if isinstance(content, dict) and "segments" in content:
-        content = content.get("segments") or []
-    selected_models = llm_facade.llm_coordinator.config.get_models()
-    infer_speaker_names = processing_options.get("infer_speaker_names", True)
-    requested_scan = processing_options.get("contradiction_scan", None)
-    scan_values = [requested_scan]
-    if requested_scan is None:
-        scan_values.append(False)
-    envelope = {
-        "schema_version": "artifact-input-v1",
-        "layer": "calibration",
-        "content": content,
-        "title": cache_data.get("title") or "",
-        "author": cache_data.get("author") or "",
-        "description": cache_data.get("description") or "",
-        "platform": cache_data.get("platform") or "",
-        "media_id": cache_data.get("media_id") or "",
-    }
-    for contradiction_scan in scan_values:
-        candidate = {
-            **envelope,
-            "options": {
-                "skip_calibration": False,
-                "infer_speaker_names": infer_speaker_names,
-                "contradiction_scan": contradiction_scan,
-                "selected_models": selected_models,
-            },
-        }
-        if _artifact_input_fingerprint(candidate) == stored:
-            return True
-    return False
 
 
 def _try_handle_cache_hit(
@@ -218,16 +130,11 @@ def _try_handle_cache_hit(
     # 一次真实重新校对。旧缓存因此最多被重新校对一次，且这一次会
     # 自然补写 llm_status.json，之后同一媒体的请求即可正常命中——
     # 是一次性代价，不是数据损坏。
-    # 只有已完成的 FULL/PARTIAL 才算命中。CalibrationStatus.PENDING 是快轨占位，
-    # 后台补校对丢失或失败后必须允许下一次显式校对真正执行。
-    # 指纹对不上当前输入（含换代后拷贝的旧稿）时同样不算已校对。
     calibrated_layer_satisfied = (
         has_llm_calibrated
-        and cached_calibration_status in (
-            CalibrationStatus.FULL,
-            CalibrationStatus.PARTIAL,
-        )
-        and _calibration_input_still_matches(cache_data, processing_options)
+        and cached_calibration_status is not None
+        and cached_calibration_status != CalibrationStatus.DISABLED
+        and cached_calibration_status != CalibrationStatus.NONE
     )
     calibrate_requested = processing_options.get("calibrate", True)
     need_calibrated = calibrate_requested and not calibrated_layer_satisfied

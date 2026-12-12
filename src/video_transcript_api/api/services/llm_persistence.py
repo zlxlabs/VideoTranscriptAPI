@@ -20,38 +20,7 @@ from pathlib import Path
 from typing import Optional
 
 from ...i18n import get_language
-from ...utils.llm_status import CalibrationStatus, ChaptersStatus, SummaryStatus
-
-
-class CalibrationPublishDowngrade(RuntimeError):
-    """本轮校对低于已发布的 FULL/PARTIAL，产物与状态都不写。"""
-
-
-def _calibration_publish_rank(status) -> int:
-    """已发布成果的保护等级。PENDING/NONE/DISABLED 不保护旧稿。"""
-    if status == CalibrationStatus.FULL:
-        return 2
-    if status == CalibrationStatus.PARTIAL:
-        return 1
-    return 0
-
-
-def _published_calibration_fingerprint(status: dict) -> Optional[str]:
-    """读已落盘校对层的 source_fingerprint；缺失或非法则不能证明输入未变。"""
-    provenance = status.get("artifact_provenance") if isinstance(status, dict) else None
-    if (
-        not isinstance(provenance, dict)
-        or provenance.get("schema_version") != "artifact-provenance-v1"
-        or not isinstance(provenance.get("layers"), dict)
-    ):
-        return None
-    record = provenance["layers"].get("calibration")
-    if not isinstance(record, dict):
-        return None
-    fingerprint = record.get("source_fingerprint")
-    if isinstance(fingerprint, str) and re.fullmatch(r"[0-9a-f]{64}", fingerprint):
-        return fingerprint
-    return None
+from ...utils.llm_status import ChaptersStatus, SummaryStatus
 
 
 def _atomic_write_json(path: Path, data: dict) -> None:
@@ -351,44 +320,31 @@ def _save_llm_results(
         # 仍如实记为 NONE（下面 save_llm_status 那行不变）——"产物已落盘"和
         # "校对未成功"是两件事，不再互相矛盾。
 
-        # 先读已发布状态，再写产物，全部成功后才替换 llm_status.json。
-        # 不再先删状态：中途失败时旧状态文件仍在。同一输入上本轮
-        # 低于已发布 FULL/PARTIAL 时不覆盖文本、结构化数据与状态。
-        old_llm_status = cache_manager.read_llm_status(
-            platform, media_id, use_speaker_recognition=use_speaker_recognition,
-            expected_files_loc=expected_files_loc,
+        # ---- write-ahead 撤销 llm_status.json（S1，PR3 review hardening）----
+        # 必须在下面任何一次产物文件重写之前完成：本函数只有在"全部产物写入
+        # 都成功"时才会执行到末尾的 save_llm_status 调用（下面任意一次
+        # save_llm_result 失败都会直接 raise，跳过末尾那次调用）。修复前的
+        # bug 正是：中途失败后，旧的 llm_status.json 原样留在磁盘，继续为
+        # "新校对文本 + 旧总结/旧结构化"这份此刻并不存在过的混合产物背书；
+        # 下一次请求把它当完整缓存直接返回，静默不一致且跳过重试。
+        #
+        # 撤销后返回的旧内容（old_llm_status）供下面"层未触碰、按合并语义
+        # 保留旧值"的位置显式回填——不能继续依赖 save_llm_status 自己读磁盘
+        # 做 merge：那次读取此刻只会读到刚被撤销的空文件（见
+        # cache_manager.invalidate_llm_status 文档）。
+        #
+        # 并发读取窗口：撤销 -> 重写 -> 写新状态整段仍在本函数顶部
+        # `with cache_manager.media_lock(...)` 持锁范围内；另一个请求的并发
+        # 读取（如 transcription.py 的分层缓存命中判定）不经过这把锁，如果
+        # 恰好落在撤销之后、新状态写完之前，会读到"状态缺失"，按既有判定
+        # 逻辑视为未确认完成、触发一次真实重算——是可接受的保守行为（多算
+        # 一次，不会返回错误产物）。并发写入则被这把 media lock 完全阻塞，
+        # 不会有两个写者同时撤销/重写同一份状态文件。
+        old_llm_status = cache_manager.invalidate_llm_status(
+            platform, media_id, use_speaker_recognition=use_speaker_recognition, expected_files_loc=expected_files_loc,
         )
         if not isinstance(old_llm_status, dict):
             old_llm_status = {}
-        incoming_calibration = stats.get("calibration_status")
-        published_fingerprint = _published_calibration_fingerprint(old_llm_status)
-        incoming_calibration_source = artifact_sources.get("calibration")
-        incoming_fingerprint = None
-        if isinstance(incoming_calibration_source, dict):
-            raw_fingerprint = incoming_calibration_source.get("source_fingerprint")
-            if isinstance(raw_fingerprint, str) and re.fullmatch(r"[0-9a-f]{64}", raw_fingerprint):
-                incoming_fingerprint = raw_fingerprint
-        same_calibration_input = (
-            published_fingerprint is not None
-            and published_fingerprint == incoming_fingerprint
-        )
-        published_calibration = old_llm_status.get("calibration_status")
-        if (
-            not suppress_calibration
-            and same_calibration_input
-            and _calibration_publish_rank(incoming_calibration)
-            < _calibration_publish_rank(published_calibration)
-        ):
-            logger.warning(
-                f"calibration-publish-downgrade-skipped task_id={task_id} "
-                f"published_status={published_calibration} "
-                f"incoming_status={incoming_calibration}"
-            )
-            raise CalibrationPublishDowngrade(
-                f"calibration-publish-downgrade-skipped task_id={task_id} "
-                f"published_status={published_calibration} "
-                f"incoming_status={incoming_calibration}"
-            )
 
         old_artifact_provenance = old_llm_status.get("artifact_provenance")
         old_artifact_layers = (
