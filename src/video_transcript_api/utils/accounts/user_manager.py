@@ -5,6 +5,7 @@
 """
 
 import os
+import hashlib
 import json
 import threading
 import re
@@ -13,6 +14,11 @@ from typing import Optional, Dict, Any, List
 from ..logging import setup_logger
 
 logger = setup_logger("user_manager")
+
+# Sentinel for "no rejection has been warned about yet". Distinct from the
+# ``None`` key used for a missing users.json so the first missing-file reload
+# does warn.
+_UNWARNED = object()
 
 ALLOWED_PERMISSIONS = frozenset({"recalibrate", "delete", "admin", "edit_metadata"})
 RESERVED_USER_IDS = frozenset({"legacy_user"})
@@ -61,6 +67,12 @@ class UserManager:
         self.users_config_path = str(users_config_path)
         self.fallback_config = fallback_config or {}
         self._users_data = {}
+        # sha256 of the bytes that produced the currently visible table. None
+        # until a users.json has been loaded successfully (missing file).
+        self._users_digest: Optional[str] = None
+        # Key of the last rejected read/validation, so a persistent problem
+        # warns once while a still-broken file keeps being retried.
+        self._warned_rejection: Any = _UNWARNED
         self._lock = threading.Lock()
         self._load_users_config()
         self._log_notify_profiles()
@@ -159,26 +171,38 @@ class UserManager:
             validated[api_key]["enabled"] = enabled
         return validated
 
-    def _read_validated_users(
-        self, *, allow_missing: bool = True
-    ) -> Dict[str, Dict[str, Any]]:
-        if not os.path.exists(self.users_config_path):
-            if allow_missing:
-                return {}
-            raise UserConfigError("users configuration file not found during reload")
+    def _read_users_file_bytes(self) -> Optional[bytes]:
+        """
+        users.json 的原始字节；文件不存在返回 None（legacy fallback）。
+
+        其他 OSError（例如 PermissionError）原样上抛，由调用方决定是失败
+        还是保留旧表。
+        """
         try:
-            with open(self.users_config_path, "r", encoding="utf-8") as file:
-                return self._validate_users(json.load(file))
+            return Path(self.users_config_path).read_bytes()
+        except FileNotFoundError:
+            return None
+
+    def _validate_users_bytes(self, raw: bytes) -> Dict[str, Dict[str, Any]]:
+        try:
+            return self._validate_users(json.loads(raw))
         except UserConfigError:
             raise
         except Exception as exc:
             raise UserConfigError(f"failed to load users configuration: {exc}") from exc
 
+    @staticmethod
+    def _content_digest(raw: bytes) -> str:
+        return hashlib.sha256(raw).hexdigest()
+
     def _load_users_config(self):
         """Validate completely, then atomically replace the visible map."""
-        validated = self._read_validated_users()
+        raw = self._read_users_file_bytes()
+        validated = {} if raw is None else self._validate_users_bytes(raw)
+        digest = None if raw is None else self._content_digest(raw)
         with self._lock:
             self._users_data = validated
+            self._users_digest = digest
         if validated:
             logger.info("Loaded {} configured users", len(validated))
         else:
@@ -187,11 +211,69 @@ class UserManager:
     def reload_config(self):
         """Validate then swap; failures preserve the last-known-good map."""
         logger.info("Reloading users configuration")
-        with self._lock:
-            validated = self._read_validated_users(allow_missing=False)
-            self._users_data = validated
-        self._log_notify_profiles()
+        self._reload_if_changed(raise_errors=True)
         return True
+
+    def _warn_kept_previous(self, key: Any, reason: str) -> None:
+        """Keep the last-known-good table and warn at most once per key.
+
+        Caller holds self._lock. ``key`` is the digest of the rejected content,
+        ``None`` for a missing file, or ``"<ExceptionName>:<errno>"`` for a
+        read failure, so a persistent problem warns once while a distinct
+        later failure warns again. The digest of the last successful load is
+        deliberately left untouched: the next authentication retries.
+        """
+        if key == self._warned_rejection:
+            return
+        self._warned_rejection = key
+        logger.warning(
+            f"users-file-invalid-kept-previous "
+            f"path={self.users_config_path} reason={reason}"
+        )
+
+    def _reload_if_changed(self, raise_errors: bool = False) -> None:
+        """
+        按内容摘要惰性重载 users.json：下一次鉴权即生效，无需重启。
+
+        每次鉴权前读原始字节并算 sha256，与上一份成功加载内容的摘要比较，
+        不同才「先校验、后替换」。用内容本身而不是文件元数据判定：同一
+        inode 原地改写、同长度改写、时间戳粒度内的改动都不会漏判。
+        users.json 只有几十行，一次读取加哈希的成本远低于一次鉴权本身的
+        日志与权限判定开销。
+        读取或校验失败时保留上一份有效表，留一条可 grep 的 warning，且
+        不更新已记录的摘要，下一次鉴权会重试。绝不把非法文件或读不到的
+        文件当成空表：空表会让多用户模式退回单 token 模式。
+        """
+        with self._lock:
+            try:
+                raw = self._read_users_file_bytes()
+            except OSError as exc:
+                self._warn_kept_previous(
+                    f"{type(exc).__name__}:{exc.errno}",
+                    f"{type(exc).__name__}: {exc}",
+                )
+                if raise_errors:
+                    raise
+                return
+            if raw is None:
+                exc = UserConfigError("users configuration file not found during reload")
+                self._warn_kept_previous(None, f"{type(exc).__name__}: {exc}")
+                if raise_errors:
+                    raise exc
+                return
+            digest = self._content_digest(raw)
+            if digest == self._users_digest:
+                return
+            try:
+                validated = self._validate_users_bytes(raw)
+            except UserConfigError as exc:
+                self._warn_kept_previous(digest, f"{type(exc).__name__}: {exc}")
+                if raise_errors:
+                    raise
+                return
+            self._users_data = validated
+            self._users_digest = digest
+        self._log_notify_profiles()
     
     def validate_token(self, token: str) -> Optional[Dict[str, Any]]:
         """
@@ -203,6 +285,9 @@ class UserManager:
         Returns:
             dict: 用户信息，如果令牌无效则返回None
         """
+        # users.json 改动（禁用 key / 换 key / 整份替换）在下一次鉴权前生效，
+        # 不需要重启进程。
+        self._reload_if_changed()
         # 首先检查多用户配置
         # 单次读取 self._users_data 到局部变量再 .get()，避免 TOCTOU：
         # 原写法先 `token in self._users_data` 再 `self._users_data[token]`

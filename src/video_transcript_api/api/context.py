@@ -335,7 +335,9 @@ def get_llm_coordinator():
 
         config = get_config()
         _legacy_llm_coordinator = LLMCoordinator(
-            config_dict=config, cache_dir=config["storage"]["cache_dir"]
+            config_dict=config,
+            cache_dir=config["storage"]["cache_dir"],
+            media_cache_manager=get_cache_manager(),
         )
     return _legacy_llm_coordinator
 

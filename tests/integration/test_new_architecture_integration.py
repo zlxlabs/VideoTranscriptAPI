@@ -50,7 +50,11 @@ def _run_coordinator_init_cases():
         config = get_config()
         cache_dir = config.get("storage", {}).get("cache_dir", "./data/cache")
 
-        coordinator = LLMCoordinator(config_dict=config, cache_dir=cache_dir)
+        coordinator = LLMCoordinator(
+            config_dict=config,
+            cache_dir=cache_dir,
+            media_cache_manager=object(),
+        )
         # 真断言：配置字段真的到位，而不是「构造过程恰好没抛异常」
         assert coordinator.config is not None, "coordinator.config 为空"
         assert coordinator.config.calibrate_model, "calibrate_model 未从配置读入"

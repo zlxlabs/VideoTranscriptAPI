@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
+import video_transcript_api.llm as llm_package
 
 from video_transcript_api.cache.cache_manager import CacheManager
 from video_transcript_api.llm.prompts.schemas.speaker_mapping import SPEAKER_MAPPING_SCHEMA_VERSION
@@ -505,19 +506,54 @@ def test_deep_malformed_artifact_falls_back_to_real_inference_not_a_task_failure
     assert result["mapping"] == {"Speaker1": "Alice", "Speaker2": "Bob"}
 
 
-def test_legacy_cache_reader_unwraps_versioned_artifact(tmp_path, monkeypatch):
-    from video_transcript_api.llm.core.cache_manager import CacheManager as LLMCacheManager
+def test_legacy_month_keyed_speaker_cache_is_not_a_mapping_source(tmp_path):
+    """The removed LLM cache read a versioned speaker_mapping.json from its own
+    month-keyed directory (<cache>/youtube/2026/202607/media-1/), separate from
+    the media artifact store. Both the class and its export from the llm package
+    are gone with this card; the media artifact store
+    (cache/speaker_mapping_store.py:122-145) is the only speaker-mapping reader,
+    and it resolves the transcript generation recorded in SQLite. A file left in
+    the legacy month layout must therefore stay untouched and unused, and a
+    mapping must only come from save_speaker_mapping.
+    """
+    assert not hasattr(llm_package, "CacheManager")
 
-    cache = LLMCacheManager(str(tmp_path))
-    artifact_dir = tmp_path / "youtube" / "2026" / "202607" / "media-1"
-    artifact_dir.mkdir(parents=True)
-    (artifact_dir / "speaker_mapping.json").write_text(
-        json.dumps({"schema_version": 1, "result": {"Speaker1": "Alice"}}),
+    cache = CacheManager(str(tmp_path / "cache"))
+    generation = _seed_media(cache)
+    month = datetime.datetime.now()
+    legacy_dir = cache.cache_dir / "youtube" / month.strftime("%Y") / month.strftime("%Y%m") / "media-1"
+    legacy_dir.mkdir(parents=True, exist_ok=True)
+    legacy_file = legacy_dir / "speaker_mapping.json"
+    legacy_file.write_text(
+        json.dumps({
+            "schema_version": 1,
+            "input_fingerprint": "legacy-fingerprint",
+            "speakers": ["Speaker1", "Speaker2"],
+            "source": "llm",
+            "result": {"Speaker1": "Alice"},
+        }),
         encoding="utf-8",
     )
-    monkeypatch.setattr(cache, "_get_video_cache_dir", lambda *args: artifact_dir)
+    speakers = ["Speaker1", "Speaker2"]
+    lookup = dict(
+        expected_files_loc=generation, use_speaker_recognition=True,
+        speakers=speakers, input_fingerprint="legacy-fingerprint",
+    )
 
-    assert cache.get_speaker_mapping("youtube", "media-1") == {"Speaker1": "Alice"}
+    assert cache.get_speaker_mapping("youtube", "media-1", **lookup) is None
+    assert legacy_file.exists()
+
+    result = {
+        "mapping": {"Speaker1": "Alice", "Speaker2": "Bob"},
+        "meta": {
+            "Speaker1": {"name": "Alice", "confidence": 0.9},
+            "Speaker2": {"name": "Bob", "confidence": 0.9},
+        },
+        "low_confidence": [],
+    }
+    cache.save_speaker_mapping("youtube", "media-1", result, source="llm", **lookup)
+
+    assert cache.get_speaker_mapping("youtube", "media-1", **lookup) == result
 
 
 def test_numeric_zero_is_a_valid_speaker_id():
@@ -703,6 +739,7 @@ def test_all_processing_features_disabled_make_zero_llm_calls(tmp_path):
             }
         },
         cache_dir=str(tmp_path),
+        media_cache_manager=SimpleNamespace(get_speaker_mapping=lambda *a, **k: None, save_speaker_mapping=lambda *a, **k: None),
     )
     coordinator.llm_client.call = MagicMock()
 
@@ -736,6 +773,7 @@ def test_infer_speaker_names_alone_still_calls_llm_for_name_inference(tmp_path):
             }
         },
         cache_dir=str(tmp_path),
+        media_cache_manager=SimpleNamespace(get_speaker_mapping=lambda *a, **k: None, save_speaker_mapping=lambda *a, **k: None),
     )
 
     def _fake_llm_call(**kwargs):

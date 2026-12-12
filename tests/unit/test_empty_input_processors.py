@@ -237,7 +237,9 @@ class TestEmptyInputProcessors:
                 "summary_model": "mock-model",
             }
         }
-        coord = LLMCoordinator(cfg, cache_dir=str(tmp_path))
+        coord = LLMCoordinator(
+            cfg, cache_dir=str(tmp_path), media_cache_manager=object(),
+        )
 
         res_str = coord.process(
             expected_files_loc=None, use_speaker_recognition=False,

@@ -110,6 +110,7 @@ def _make_coordinator(tmp_path):
             }
         },
         cache_dir=str(tmp_path / "llm_core_cache"),
+        media_cache_manager=object(),
     )
     return coordinator
 

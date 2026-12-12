@@ -183,6 +183,9 @@ class _TaskStoreMixin:
         from ..api.services.task_dedup import TaskDedup
 
         task_dedup = TaskDedup(self)
+        # None 表示这次提交复用了已有令牌，没有发生签发；非 None 就是本次
+        # 签发的请求地址（可能为空字符串：签发时确实没有来源）。
+        issued_url: Optional[str] = None
         # 策略1: 精确 URL 匹配（现有行为）
         existing_task = task_dedup.get_existing_task_by_url(
             url, use_speaker_recognition
@@ -203,6 +206,7 @@ class _TaskStoreMixin:
                 )
             else:
                 view_token = self.generate_view_token()
+                issued_url = url
                 logger.info(f"生成新view_token: {view_token} for URL: {url}")
 
         try:
@@ -221,6 +225,15 @@ class _TaskStoreMixin:
                         sort_keys=True,
                     ),
                 ))
+                if issued_url is not None:
+                    # 签发与任务行同一个事务：来源记录与令牌同生同灭，不存在
+                    # “令牌已发出但没有来源”的中间状态。复用令牌的提交走不到
+                    # 这里，所以后来者永远覆盖不了首次签发的地址。
+                    cursor.execute(
+                        "INSERT INTO view_token_issued_source "
+                        "(view_token, issued_url) VALUES (?, ?)",
+                        (view_token, issued_url),
+                    )
 
             logger.info(f"任务创建成功: {task_id}, view_token: {view_token}, download_url: {download_url}")
             return {
