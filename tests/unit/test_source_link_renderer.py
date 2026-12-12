@@ -114,11 +114,17 @@ def _source_anchors(html: str):
     ]
 
 
-def test_page_export_http_source_is_clickable_and_keeps_angle_brackets(view_client):
+def test_page_export_http_source_is_clickable_and_keeps_angle_brackets(view_client, monkeypatch):
+    monkeypatch.setenv("A7S_SITE_KEY", "s_test_site")
     client, _cache, token = view_client
     response = client.get(f"/view/{token}", params={"page": "summary"})
     assert response.status_code == 200
     assert "content-security-policy" in {name.lower() for name in response.headers}
+    policy = response.headers["content-security-policy"]
+    assert "script-src 'self'" in policy
+    assert "connect-src 'self'" in policy
+    assert 'src="/js/a7s.js"' in response.text
+    assert 'data-api="/api/event"' in response.text
     text = BeautifulSoup(response.text, "html.parser").get_text()
     assert "vector<int>" in text
     anchors = _source_anchors(response.text)

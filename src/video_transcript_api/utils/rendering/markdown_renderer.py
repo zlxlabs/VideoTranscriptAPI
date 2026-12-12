@@ -332,7 +332,7 @@ def render_markdown_to_html(markdown_text: str) -> str:
         ], extension_configs={
             'pymdownx.emoji': {
                 'emoji_index': pymdownx.emoji.gemoji,
-                # Unicode text, not a remote image. Remote img is not allowlisted.
+                # Unicode text avoids remote emoji images.
                 'emoji_generator': pymdownx.emoji.to_alt,
             },
             'codehilite': {
@@ -345,6 +345,34 @@ def render_markdown_to_html(markdown_text: str) -> str:
         md.preprocessors.deregister('html_block')
         md.inlinePatterns.deregister('html')
 
+        class LocalImageTreeprocessor(markdown.treeprocessors.Treeprocessor):
+            def run(self, root):
+                for parent in root.iter():
+                    for index in reversed(range(len(parent))):
+                        image = parent[index]
+                        if image.tag != "img":
+                            continue
+                        src = image.get("src", "")
+                        absolute = re.match(r"(?i)^(https?://[^/?#]+)(?:[/?#]|$)", src)
+                        local = (
+                            not re.search(r"[\\\x00-\x20\x7f]", src)
+                            and (
+                                (absolute is not None and
+                                 absolute.group(1).lower() == get_base_url().lower())
+                                or (not src.startswith("//") and
+                                    not re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", src))
+                            )
+                        )
+                        if not local:
+                            text = image.get("alt", "") + (image.tail or "")
+                            if index:
+                                previous = parent[index - 1]
+                                previous.tail = (previous.tail or "") + text
+                            else:
+                                parent.text = (parent.text or "") + text
+                            parent.remove(image)
+
+        md.treeprocessors.register(LocalImageTreeprocessor(md), "local_images", 15)
         raw_html = md.convert(markdown_text)
 
         # HTML 净化：移除危险标签（script, iframe, object 等），保留安全的格式标签
@@ -357,7 +385,7 @@ def render_markdown_to_html(markdown_text: str) -> str:
                 "table", "thead", "tbody", "tr", "th", "td",
                 "blockquote", "pre", "code",
                 "strong", "em", "b", "i", "u", "s", "del", "sub", "sup",
-                "a", "span", "div",
+                "a", "img", "span", "div",
                 "details", "summary",
                 "dl", "dt", "dd",
             },
@@ -369,6 +397,7 @@ def render_markdown_to_html(markdown_text: str) -> str:
                 "h5": {"class", "id"},
                 "h6": {"class", "id"},
                 "a": {"href", "title", "target"},
+                "img": {"src", "alt", "title", "width", "height"},
                 "span": {"class"},
                 "div": {"class"},
                 "code": {"class"},
@@ -377,7 +406,7 @@ def render_markdown_to_html(markdown_text: str) -> str:
                 "th": {"colspan", "rowspan", "align"},
             },
             link_rel="noopener noreferrer",
-            url_schemes={"http", "https"},
+            url_schemes={"http", "https", "mailto"},
         )
         return clean_html
 

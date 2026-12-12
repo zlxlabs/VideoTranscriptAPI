@@ -87,3 +87,30 @@ def test_heading_keeps_id_and_body_does_not():
     paragraph = soup.find("p")
     assert heading is not None and heading.get("id")
     assert paragraph is not None and not paragraph.get("id")
+
+
+def test_markdown_images_keep_local_and_show_remote_alt(monkeypatch):
+    monkeypatch.setattr("video_transcript_api.utils.rendering.markdown_renderer.get_base_url",
+                        lambda: "https://site.example")
+    source = ('![local](/images/a.png) ![relative](images/b.png) '
+              '![same](https://site.example/images/c.png) '
+              '![remote <alt>](https://cdn.example/a.png) '
+              '![network](//cdn.example/a.png)')
+    html = render_markdown_to_html(source)
+    soup = BeautifulSoup(html, "html.parser")
+    assert [image.get("src") for image in soup.find_all("img")] == [
+        "/images/a.png", "images/b.png", "https://site.example/images/c.png"
+    ]
+    assert "remote <alt>" in soup.get_text()
+    assert "network" in soup.get_text()
+    assert "remote &lt;alt&gt;" in html
+
+
+def test_markdown_links_keep_mailto_and_http():
+    html = render_markdown_to_html(
+        "[mail](mailto:person@example.com) [web](https://example.com)"
+    )
+    soup = BeautifulSoup(html, "html.parser")
+    assert [link.get("href") for link in soup.find_all("a")] == [
+        "mailto:person@example.com", "https://example.com"
+    ]

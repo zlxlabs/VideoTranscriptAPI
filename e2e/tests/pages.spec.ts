@@ -164,6 +164,9 @@ test('public reading page displays transcript and opens a working text export', 
     dialogs.push(dialog.message());
     void dialog.dismiss();
   });
+  await page.route('https://www.youtube.com/watch?v=fixture', (route) =>
+    route.fulfill({ status: 200, contentType: 'text/html', body: 'Fixture source' }),
+  );
   await sourceLink.click();
   expect(dialogs).toEqual([]);
 });
