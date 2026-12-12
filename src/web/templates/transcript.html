@@ -781,9 +781,11 @@ document.addEventListener('DOMContentLoaded', function() {
     var clickedButton = null;
     document.addEventListener('click', function(event) {
         clickedButton = event.target.closest('button');
+        Promise.resolve().then(function() { clickedButton = null; });
     }, true);
-    window.copyTextToClipboard = function(text, onDone) {
+    window.copyTextToClipboard = function(text, onDone, onError) {
         var button = clickedButton;
+        clickedButton = null;
         var target = null;
         if (button && button.matches('.deep-read-prompt-btn')) target = 'deep_read_prompt';
         else if (button && button.matches('.copy-content-btn')) {
@@ -797,7 +799,7 @@ document.addEventListener('DOMContentLoaded', function() {
             onDone();
             if (target) trackA7sEvent('content_copied', { target: target });
             if (share) trackA7sEvent('summary_shared', { method: 'copy' });
-        });
+        }, onError);
     };
     document.querySelectorAll('.export-links-content a').forEach(function(link) {
         link.addEventListener('click', function(event) {

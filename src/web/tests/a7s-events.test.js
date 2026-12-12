@@ -202,6 +202,59 @@ describe('A7s business events', () => {
     expect(JSON.stringify(w.a7s.mock.calls)).not.toMatch(/secret|private/);
   });
 
+  it('does not attribute later programmatic copies to an earlier button click', async () => {
+    dom = new JSDOM('<button class="quick-copy-btn" data-path="/view/secret?raw=calibrated"></button><button class="share-summary-btn"></button>',
+      { url: 'https://vta.test/', runScripts: 'outside-only' });
+    const w = dom.window;
+    w.a7s = vi.fn();
+    w.copyTextToClipboard = (_text, done) => done();
+    const start = transcript.indexOf('<script>', transcript.indexOf('{% block extra_js %}')) + 8;
+    w.eval(transcript.slice(start, transcript.indexOf('</script>', start)));
+    w.document.dispatchEvent(new w.Event('DOMContentLoaded'));
+    const copyButton = w.document.querySelector('.quick-copy-btn');
+    copyButton.addEventListener('click', () => w.copyTextToClipboard('first', () => {}));
+    copyButton.click();
+    expect(w.a7s).toHaveBeenCalledWith('content_copied', { target: 'raw_url' });
+    w.copyTextToClipboard('second', () => {});
+    expect(w.a7s).toHaveBeenCalledTimes(1);
+    w.document.querySelector('.share-summary-btn').click();
+    await Promise.resolve();
+    w.copyTextToClipboard('third', () => {});
+    expect(w.a7s).toHaveBeenCalledTimes(1);
+  });
+
+  it('reports clipboard failures via callback or warning without success events', async () => {
+    for (const clipboard of ['rejected', 'missing']) {
+      dom = new JSDOM('<button class="quick-copy-btn" data-path="/view/secret?raw=calibrated"><span class="quick-copy-action">copy</span></button>',
+        { url: 'https://vta.test/', runScripts: 'outside-only' });
+      const w = dom.window;
+      w.a7s = vi.fn();
+      w.console.warn = vi.fn();
+      w.document.execCommand = vi.fn(() => false);
+      if (clipboard === 'rejected') {
+        Object.defineProperty(w.navigator, 'clipboard', { value: { writeText: () => Promise.reject(new Error('denied')) } });
+      }
+      const start = transcript.indexOf('<script>', transcript.indexOf('{% block extra_js %}')) + 8;
+      w.eval(transcript.slice(start, transcript.indexOf('</script>', start)));
+      const base = read('src/web/templates/base.html');
+      const marker = base.indexOf('<!-- 通用剪贴板复制脚本');
+      const baseStart = base.indexOf('<script>', marker) + 8;
+      w.eval(base.slice(baseStart, base.indexOf('</script>', baseStart)));
+      w.document.dispatchEvent(new w.Event('DOMContentLoaded'));
+      w.document.querySelector('.quick-copy-btn').click();
+      const done = vi.fn();
+      const onError = vi.fn();
+      w.copyTextToClipboard('private', done, onError);
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(onError).toHaveBeenCalledOnce();
+      expect(w.console.warn).toHaveBeenCalledWith('copyTextToClipboard failed');
+      expect(done).not.toHaveBeenCalled();
+      expect(w.a7s).not.toHaveBeenCalled();
+      w.close();
+    }
+  });
+
   it('reports copy and share only when the clipboard or fallback succeeds', async () => {
     for (const [clipboard, fallback, success] of [
     ['success', false, true],
