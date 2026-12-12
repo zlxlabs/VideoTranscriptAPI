@@ -24,6 +24,13 @@ def test_generic_angle_brackets_stay_visible():
     rendered = _visible_text("vector<int> and Map<String,Integer> stay")
     assert "vector<int>" in rendered
     assert "Map<String,Integer>" in rendered
+    html = render_markdown_to_html(
+        "[mail](mailto:person@example.com) [web](https://example.com)"
+    )
+    soup = BeautifulSoup(html, "html.parser")
+    assert [link.get("href") for link in soup.find_all("a")] == [
+        "mailto:person@example.com", "https://example.com"
+    ]
 
 
 def test_include_directive_stays_visible():
@@ -104,12 +111,3 @@ def test_markdown_images_keep_local_and_show_remote_alt(monkeypatch):
     assert "remote <alt>" in soup.get_text()
     assert "network" in soup.get_text()
     assert "remote &lt;alt&gt;" in html
-
-    html = render_markdown_to_html(
-        "[mail](mailto:person@example.com) [web](https://example.com)"
-    )
-    soup = BeautifulSoup(html, "html.parser")
-    assert "vector<int>" in soup.get_text()
-    assert [link.get("href") for link in soup.find_all("a")] == [
-        "mailto:person@example.com", "https://example.com"
-    ]
