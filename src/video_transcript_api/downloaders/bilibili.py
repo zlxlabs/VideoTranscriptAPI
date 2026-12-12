@@ -14,10 +14,6 @@ import requests
 from .base import BaseDownloader, get_temp_manager
 from .models import VideoMetadata, DownloadInfo
 from ..utils.logging import setup_logger
-from ..utils.outbound_request_policy import (
-    DownloadSizeLimitExceeded,
-    check_written_bytes,
-)
 from ..utils import create_debug_dir
 
 logger = setup_logger("bilibili_downloader")
@@ -355,16 +351,6 @@ class BilibiliDownloader(BaseDownloader):
                         previous_files = current_files
                         activity[0] = now
 
-                    # 子进程的真实写入边界：BBDown 落盘文件按同一字节上限判定
-                    try:
-                        for size, _mtime in current_files.values():
-                            check_written_bytes(
-                                "bbdown", size, self.max_download_bytes
-                            )
-                    except DownloadSizeLimitExceeded:
-                        stage = "size_limit_exceeded"
-                        break
-
                     has_download_progress = any(size > 0 for size, _ in current_files.values())
                     idle_limit = (
                         _BBDOWN_DOWNLOAD_IDLE_SECONDS if has_download_progress
@@ -384,12 +370,7 @@ class BilibiliDownloader(BaseDownloader):
                     time.sleep(min(_BBDOWN_POLL_SECONDS, deadline - now))
 
                 returncode = process.poll()
-                if stage in {
-                    "preflight_stalled",
-                    "download_stalled",
-                    "total_budget_exhausted",
-                    "size_limit_exceeded",
-                }:
+                if stage in {"preflight_stalled", "download_stalled", "total_budget_exhausted"}:
                     pass
                 elif returncode != 0:
                     stage = f"process_exit_{returncode}"
@@ -426,9 +407,6 @@ class BilibiliDownloader(BaseDownloader):
                 shutil.rmtree(temp_dir, ignore_errors=True)
                 self._untrack_bbdown_temp_dir(temp_dir)
 
-            if stage == "size_limit_exceeded":
-                # 体积上限是永久性终止条件：再下几次只会重复超限
-                break
             if attempt < _BBDOWN_MAX_ATTEMPTS and deadline - time.monotonic() > 0:
                 time.sleep(min(_BBDOWN_RETRY_BACKOFF_SECONDS, deadline - time.monotonic()))
 
