@@ -6,6 +6,9 @@ edit_metadata permission a supported channel. Scope is deliberately narrow:
 
 - only title/author; url/download_url/platform/media_id are not writable
   (the request model forbids extra fields, so a "url" key is a 422);
+- title/author must be single-line visible text: a newline or any other control
+  character is a 422 (#484). Auto-parsed captions are normalized at the metadata
+  write boundary instead -- user input is never silently rewritten;
 - three independent gates must all pass before any write: the edit_metadata
   permission, check_view_token_ownership (same judgment as recalibrate),
   and the exclusive-ownership/in-flight media constraints in
@@ -24,7 +27,7 @@ config + old code breaks every user's auth.
 import asyncio
 
 from fastapi import APIRouter, Depends, Request
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from ..context import (
     ApiError,
@@ -58,6 +61,24 @@ class EditMetadataRequest(BaseModel):
     view_token: str = Field(..., description="查看页面的 view_token")
     title: str | None = Field(None, max_length=200, description="新标题")
     author: str | None = Field(None, max_length=200, description="新作者")
+
+    @field_validator("title", "author")
+    @classmethod
+    def _reject_multiline_and_control(cls, value: str | None) -> str | None:
+        """issue #484：标题/作者只收单行可见文本，带换行或控制字符直接 422。
+
+        自动解析路径的归一化在写入边界完成（``utils/metadata_text``）；用户手工
+        提交的值不走归一化——静默改写用户的输入比报错更坏，这里让客户端改。
+        200 字上限保持不变，超长也不截断。
+        """
+        if value is None:
+            return None
+        for char in value:
+            if ord(char) < 32 or 127 <= ord(char) <= 159:
+                raise ValueError(
+                    "title/author must be single-line text without control characters"
+                )
+        return value
 
 
 def _clean_optional(value: str | None) -> str | None:

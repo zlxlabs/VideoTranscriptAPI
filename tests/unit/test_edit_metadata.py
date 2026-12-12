@@ -370,12 +370,15 @@ class TestInvalidBody:
         assert resp.json()["error_code"] == "metadata_invalid"
 
     def test_whitespace_title_400(self, monkeypatch, cache_manager):
+        # Blank-after-strip without control characters stays a 400. A newline
+        # inside the value is now rejected earlier by the model (422, #484);
+        # that split is covered by TestSingleLineRejected.
         view_token = _seed_task(cache_manager, submitted_by="user_a")
         client = self._client(monkeypatch, cache_manager)
 
         resp = client.post(
             "/api/edit_metadata",
-            json={"view_token": view_token, "title": "   \n\t "},
+            json={"view_token": view_token, "title": "   \u3000 "},
         )
 
         assert resp.status_code == 400
@@ -634,3 +637,85 @@ class TestUploadTokenRejected:
 
         assert resp.status_code == 404
         assert resp.json()["error_code"] == "transcript_not_found"
+
+
+# ---------------------------------------------------------------------------
+# Scenario 13: multi-line / control-character title or author -> 422 (#484)
+# ---------------------------------------------------------------------------
+
+
+class TestSingleLineRejected:
+    def test_title_with_newline_422(self, monkeypatch, cache_manager):
+        view_token = _seed_task(cache_manager, submitted_by="user_a")
+        client = _build_client(monkeypatch, cache_manager, user_info=_USER_A)
+
+        resp = client.post(
+            "/api/edit_metadata",
+            json={"view_token": view_token, "title": "Line one\nLine two"},
+        )
+
+        assert resp.status_code == 422
+        cache_rows, task_rows = _read_media_rows(cache_manager)
+        assert cache_rows == [("Old Title", "Old Author")]
+        assert task_rows == [("Old Title", "Old Author")]
+
+    def test_title_with_carriage_return_422(self, monkeypatch, cache_manager):
+        view_token = _seed_task(cache_manager, submitted_by="user_a")
+        client = _build_client(monkeypatch, cache_manager, user_info=_USER_A)
+
+        resp = client.post(
+            "/api/edit_metadata",
+            json={"view_token": view_token, "title": "Line one\rLine two"},
+        )
+
+        assert resp.status_code == 422
+        cache_rows, _task_rows = _read_media_rows(cache_manager)
+        assert cache_rows == [("Old Title", "Old Author")]
+
+    def test_author_with_newline_422(self, monkeypatch, cache_manager):
+        view_token = _seed_task(cache_manager, submitted_by="user_a")
+        client = _build_client(monkeypatch, cache_manager, user_info=_USER_A)
+
+        resp = client.post(
+            "/api/edit_metadata",
+            json={
+                "view_token": view_token,
+                "title": "Fine Title",
+                "author": "bad\nauthor",
+            },
+        )
+
+        assert resp.status_code == 422
+        cache_rows, _task_rows = _read_media_rows(cache_manager)
+        assert cache_rows == [("Old Title", "Old Author")]
+
+    def test_control_character_422(self, monkeypatch, cache_manager):
+        view_token = _seed_task(cache_manager, submitted_by="user_a")
+        client = _build_client(monkeypatch, cache_manager, user_info=_USER_A)
+
+        resp = client.post(
+            "/api/edit_metadata",
+            json={"view_token": view_token, "title": "Bell\x07Title"},
+        )
+
+        assert resp.status_code == 422
+        cache_rows, _task_rows = _read_media_rows(cache_manager)
+        assert cache_rows == [("Old Title", "Old Author")]
+
+    def test_single_line_values_still_accepted(self, monkeypatch, cache_manager):
+        view_token = _seed_task(cache_manager, submitted_by="user_a")
+        client = _build_client(monkeypatch, cache_manager, user_info=_USER_A)
+
+        resp = client.post(
+            "/api/edit_metadata",
+            json={
+                "view_token": view_token,
+                "title": "New Title",
+                "author": "New Author",
+            },
+        )
+
+        assert resp.status_code == 200
+        cache_rows, task_rows = _read_media_rows(cache_manager)
+        assert cache_rows == [("New Title", "New Author")]
+        assert task_rows == [("New Title", "New Author")]
