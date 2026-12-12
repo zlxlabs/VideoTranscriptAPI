@@ -1314,7 +1314,7 @@
             tmp.focus();
             tmp.select();
             try {
-                document.execCommand('copy');
+                return document.execCommand('copy');
             } finally {
                 document.body.removeChild(tmp);
             }
@@ -1328,12 +1328,10 @@
          */
         function copyTextToClipboard(text, onDone) {
             if (navigator.clipboard && navigator.clipboard.writeText) {
-                navigator.clipboard.writeText(text).then(onDone).catch(function() {
-                    fallbackCopyToClipboard(text);
-                    onDone();
+                navigator.clipboard.writeText(text).then(onDone, function() {
+                    if (fallbackCopyToClipboard(text)) onDone();
                 });
-            } else {
-                fallbackCopyToClipboard(text);
+            } else if (fallbackCopyToClipboard(text)) {
                 onDone();
             }
         }

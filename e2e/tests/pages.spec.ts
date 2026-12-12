@@ -92,7 +92,11 @@ test('history query renders a seeded task and opening it marks it read', async (
 
 test('public reading page displays transcript and opens a working text export', async ({ page, request }) => {
   await enableA7s(page, request);
+  await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
   await page.goto('/view/browser-fixture-view');
+  await page.locator('.quick-copy-btn[data-path*="?raw="]').click();
+  await expectA7s(page, 'content_copied', { target: 'raw_url' });
+  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toContain('/view/browser-fixture-view?raw=calibrated');
   const ossBar = page.locator('.oss-bar');
   await expect(ossBar).toBeVisible();
   await expect(ossBar.locator('a[href="https://github.com/zlxlabs/VideoTranscriptAPI"]')).toBeVisible();
