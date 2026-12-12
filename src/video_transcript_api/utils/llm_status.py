@@ -17,7 +17,6 @@
 """
 
 import hashlib
-import json
 import re
 from enum import StrEnum
 
@@ -184,27 +183,6 @@ def calibration_content_fingerprint(content) -> str | None:
     return hashlib.sha256(content.encode("utf-8")).hexdigest()
 
 
-def transcript_source_fingerprint(content) -> str | None:
-    """Hash the persisted plain-text or structured transcript source.
-
-    This is deliberately separate from ``calibration_content_fingerprint``:
-    the latter remains the text-only publish-guard contract, while cache
-    validity must compare FunASR segment payloads before formatting them.
-    """
-    if isinstance(content, str):
-        serialized = content
-    elif isinstance(content, (dict, list)):
-        serialized = json.dumps(
-            content,
-            ensure_ascii=False,
-            sort_keys=True,
-            separators=(",", ":"),
-        )
-    else:
-        return None
-    return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
-
-
 def _stored_calibration_content_fingerprint(cache_data) -> str | None:
     status = cache_data.get("llm_status") if isinstance(cache_data, dict) else None
     provenance = status.get("artifact_provenance") if isinstance(status, dict) else None
@@ -236,130 +214,3 @@ def calibration_content_matches_published(
     if stored is None:
         return True
     return stored == incoming
-
-
-ARTIFACT_VALIDITY_NOT_SATISFIED = "artifact-validity-not-satisfied"
-
-
-class LayerValidity(StrEnum):
-    """唯一判定口径：缓存里的某一层产物是否还算「已完成」。
-
-    取值语义（消费者不得再各自重写判定）：
-
-    * ``SATISFIED`` —— 当前媒体/变体的可信终态 + 产物本身都在：该层无需
-      任何后续工作，请求可以直接命中。
-    * ``REDO`` —— 没有任何可信终态说明该层已完成：PENDING 占位（快轨把校对
-      延后到后台，后台入队失败/崩溃/队列随进程丢失时占位就永久留在了磁盘上）、
-      FAILED、全降级 NONE、状态缺失（半提交或早于诚实状态模型的旧缓存）、
-      来源指纹已被新的转录内容取代、或语言错配。请求如果需要该层，就必须真跑。
-    * ``DISABLED`` —— 用户上一轮显式关闭该层（区别于 NONE：NONE 是尝试了但
-      失败）。它不是完成态，但也不该被系统偷偷重新打开：由调用方按「本轮请求
-      是否要求该层」决定是重做还是保持关闭（recalibrate 保持关闭，显式请求
-      该层则重做）。
-    """
-
-    SATISFIED = "satisfied"
-    REDO = "redo"
-    DISABLED = "disabled"
-
-
-_TRUSTED_TERMINAL_LAYER_STATUSES = {
-    "calibration": frozenset({CalibrationStatus.FULL, CalibrationStatus.PARTIAL}),
-    "summary": frozenset({SummaryStatus.GENERATED, SummaryStatus.SKIPPED_SHORT}),
-}
-
-_DISABLED_LAYER_STATUSES = {
-    "calibration": frozenset({CalibrationStatus.DISABLED}),
-    "summary": frozenset({SummaryStatus.DISABLED}),
-}
-
-
-def _layer_status(cache_data, layer: str):
-    status = cache_data.get("llm_status") if isinstance(cache_data, dict) else None
-    if not isinstance(status, dict):
-        return None
-    return status.get(f"{layer}_status")
-
-
-def _stored_transcript_source_fingerprint(cache_data, layer: str) -> str | None:
-    status = cache_data.get("llm_status") if isinstance(cache_data, dict) else None
-    provenance = status.get("artifact_provenance") if isinstance(status, dict) else None
-    if (
-        not isinstance(provenance, dict)
-        or provenance.get("schema_version") != "artifact-provenance-v1"
-        or not isinstance(provenance.get("layers"), dict)
-    ):
-        return None
-    record = provenance["layers"].get(layer)
-    if not isinstance(record, dict):
-        return None
-    stored = _valid_sha256_hex(record.get("transcript_source_fingerprint"))
-    if stored is not None:
-        return stored
-    if layer == "calibration":
-        # Caches written before the structured-source field used the text-only
-        # content fingerprint as the validity source for calibration.
-        return _valid_sha256_hex(record.get("content_fingerprint"))
-    return None
-
-
-def _layer_source_valid(cache_data, layer: str) -> bool:
-    """检查该层记录的来源指纹是否与当前纯文本或结构化转录一致。
-
-    * calibration：已记录来源指纹且与当前转录不一致时判失效；旧缓存缺失
-      来源指纹时保持兼容，沿用可信终态。
-    * summary：只用总结层自身的 transcript_source_fingerprint 与当前转录
-      比对，不依赖校对层指纹；旧总结缺少该字段或快照缺少转录数据时按
-      「无法证明」处理，返回 False（触发 redo）。
-    """
-    if not isinstance(cache_data, dict):
-        return False
-    stored = _stored_transcript_source_fingerprint(cache_data, layer)
-    current = transcript_source_fingerprint(cache_data.get("transcript_data"))
-    if layer == "summary":
-        return stored is not None and current is not None and current == stored
-    if stored is None:
-        return True
-    return current is None or current == stored
-
-
-def artifact_layer_validity(
-    cache_data,
-    *,
-    layer: str,
-    artifact_present: bool,
-    generation_mismatch: bool = False,
-) -> LayerValidity:
-    """判定缓存里某一层产物「要不要重做」的唯一入口（#417 #442）。
-
-    只读当前媒体/变体缓存快照里的可信终态与该层自身的来源指纹，不看文件是否
-    存在：文件存在但状态缺失的产物（半提交、旧缓存、快轨 PENDING 占位）一律
-    不算完成，文件缺失但状态可信的层也不会因此被重跑；总结层必须用总结自身
-    记录的 transcript_source_fingerprint 证明与当前转录同源，缺失该字段的旧
-    总结按「无法证明」判 redo。
-
-    Args:
-        cache_data: ``cache_manager.get_cache(...)`` 的同一个媒体/变体快照。
-        layer: ``"calibration"`` 或 ``"summary"``（其余层由各自的卡处理）。
-        artifact_present: 该层产物是否在缓存快照里可见（调用方从快照判定，
-            例如 ``"llm_summary" in cache_data``）。
-        generation_mismatch: 该层产物的语言与当前语言不一致（代次需重生成）。
-
-    Returns:
-        LayerValidity: 见该枚举文档。
-
-    Raises:
-        ValueError: layer 不是本判定者负责的层（fail fast，禁止静默放行）。
-    """
-    if layer not in _TRUSTED_TERMINAL_LAYER_STATUSES:
-        raise ValueError(f"artifact_layer_validity: unknown layer {layer!r}")
-    status = _layer_status(cache_data, layer)
-    if status in _DISABLED_LAYER_STATUSES[layer]:
-        return LayerValidity.DISABLED
-    if generation_mismatch:
-        return LayerValidity.REDO
-    if not _layer_source_valid(cache_data, layer):
-        return LayerValidity.REDO
-    if artifact_present and status in _TRUSTED_TERMINAL_LAYER_STATUSES[layer]:
-        return LayerValidity.SATISFIED
-    return LayerValidity.REDO

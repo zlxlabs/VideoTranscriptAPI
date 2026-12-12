@@ -21,7 +21,6 @@ from functools import partial
 from ..context import (
     get_cache_manager,
     get_config,
-    get_inflight_registry,
     get_llm_coordinator,
     get_llm_executor,
     get_llm_queue,
@@ -47,9 +46,7 @@ from .fast_track import (
     handle_calibration_backfill, is_fast_track_eligible, mark_pending_calibration_status,
 )
 from ...utils.llm_status import (
-    ARTIFACT_VALIDITY_NOT_SATISFIED, ChaptersStatus, LayerValidity, NotesStatus,
-    artifact_layer_validity, calibration_content_fingerprint,
-    transcript_source_fingerprint,
+    ChaptersStatus, NotesStatus, calibration_content_fingerprint,
 )
 from ...i18n import t
 from ...cache.cache_manager import language_mismatched_generation_layers
@@ -67,6 +64,7 @@ from .speaker_refresh import (
 )
 from .llm_persistence import (
     CalibrationPublishDowngrade, _atomic_write_json, _save_llm_results,
+    _should_backfill_summary,
 )
 from .llm_presentation import (
     _build_calibration_warning, _build_result_dict, _generate_title_if_needed,
@@ -152,10 +150,6 @@ def process_llm_queue():
                 llm_task_queue.task_done()
                 return
 
-            inflight_task_id = (
-                llm_task.get("inflight_task_id") or llm_task.get("task_id")
-            )
-
             # 消费泵容量闸门（本地 codex review 第 14 轮，见本函数
             # docstring）：出队之后、submit 之前限制"已提交未完成"的量。
             acquired = runtime.llm_submit_semaphore.acquire(timeout=0.2)
@@ -176,10 +170,10 @@ def process_llm_queue():
                     f"提交到线程池（当前队列任务完成数: {getattr(llm_task_queue, 'completed', '未知')}）"
                 )
                 future = llm_executor.submit(
-                    run_inflight_with_runtime, runtime, "llm", inflight_task_id,
+                    run_inflight_with_runtime, runtime, "llm", llm_task.get("task_id"),
                     _handle_llm_task, llm_task,
                 )
-                runtime.track_future(future, kind="llm", task_id=inflight_task_id)
+                runtime.track_future(future, kind="llm", task_id=llm_task.get("task_id"))
             except Exception as exc:
                 logger.exception(f"提交LLM任务失败: {exc}")
                 # 提交失败意味着 _handle_llm_task 永远不会运行——此前转录阶段
@@ -198,7 +192,7 @@ def process_llm_queue():
                 # （如任务源自 transcription 的内部 handoff，见
                 # _InflightTaskRegistry 类文档）也只是静默 no-op。
                 submit_fail_task_id = llm_task.get("task_id")
-                inflight_registry.release("llm", inflight_task_id)
+                inflight_registry.release("llm", submit_fail_task_id)
                 # 容量闸门信号量同理必须显式 release（本地 codex review
                 # 第 14 轮）：上面 acquire 成功之后 submit() 才抛异常，
                 # future 从未真正创建，track_future 的完成回调（release
@@ -413,19 +407,13 @@ def _handle_llm_task(llm_task: dict):
                         platform, media_id,
                         use_speaker_recognition=use_speaker_recognition, exact_variant=True,
                     )
-                    # 总结层是否顺手补跑由唯一判定者按可信终态决定（#442）：
-                    # 用户显式关闭（DISABLED）的层不因文件缺失被重新打开；
-                    # PENDING 占位/失败/无状态才视为需要重做一次。
-                    summary_validity = artifact_layer_validity(
-                        cache_snapshot_for_flags,
-                        layer="summary",
-                        artifact_present=bool((cache_snapshot_for_flags or {}).get("llm_summary", "").strip()),
-                    )
-                    if summary_validity is LayerValidity.REDO:
+                    if _should_backfill_summary(
+                        cache_snapshot_for_flags or {}, calibrate_only=True
+                    ):
                         summary_backfill = True
                         logger.info(
-                            f"{ARTIFACT_VALIDITY_NOT_SATISFIED} task_id={task_id} "
-                            f"layer=summary validity={summary_validity}"
+                            f"recalibrate: llm_summary missing for {task_id}, "
+                            f"auto-backfill enabled"
                         )
                     # R6: recalibrate forces chapters recompute when prior
                     # chapters_status was GENERATED (unlike summary backfill).
@@ -477,26 +465,6 @@ def _handle_llm_task(llm_task: dict):
                         media_id,
                         use_speaker_recognition=use_speaker_recognition, exact_variant=True,
                     )
-                # 来源指纹必须锚定当前缓存里的原始转录（transcript_data），
-                # 而非 llm_task["transcript"]：两轮处理（先校对再只总结）或
-                # /api/resummarize 传入的是已校对文本且 transcription_data=None。
-                cached_transcript_source = (
-                    lang_cache.get("transcript_data")
-                    if isinstance(lang_cache, dict)
-                    else None
-                )
-                round_source = (
-                    cached_transcript_source
-                    if cached_transcript_source is not None
-                    else (
-                        llm_task.get("transcription_data")
-                        if use_speaker_recognition
-                        else transcript
-                    )
-                )
-                round_transcript_source_fingerprint = transcript_source_fingerprint(
-                    round_source
-                )
                 language_mismatches = language_mismatched_generation_layers(lang_cache)
                 if not calibrate_only:
                     for layer_name, _old_language, _new_language in language_mismatches:
@@ -569,7 +537,6 @@ def _handle_llm_task(llm_task: dict):
                     **_build_result_dict(coordinator_result),
                     "expected_files_loc": expected_files_loc,
                     "calibration_content_fingerprint": round_content_fingerprint,
-                    "transcript_source_fingerprint": round_transcript_source_fingerprint,
                 }
                 # 快轨轮校对实际延后到后台补校对，落盘诚实状态必须是 PENDING
                 # （协调器 skip_calibration 时给 DISABLED，语义不符，原地改标）。
@@ -722,24 +689,9 @@ def _handle_llm_task(llm_task: dict):
                     )
                     # 完成通知已投出后再挂低优后台补校对；队列满只记
                     # FAST_TRACK_BACKFILL_ENQUEUE_FULL，SUCCESS 终态与通知不受影响。
-                    # 缓存命中判定只认「在途登记存在」这一个事实：发布 PENDING 到此处
-                    # 登记之间的极小窗口内若有并发请求到达，按无登记处理（判 redo），
-                    # 最坏情况是对同一媒体多跑一次校对（发布单调守卫保证不降级），不出错。
                     if fast_track:
-                        backfill_task = build_backfill_llm_task(
-                            llm_task,
-                            plain_structured_active=plain_structured_active,
-                        )
-                        backfill_inflight_id = backfill_task["inflight_task_id"]
-                        get_inflight_registry().register_internal(
-                            "llm", backfill_inflight_id
-                        )
-                        if not enqueue_calibration_backfill(
-                            llm_task_queue, backfill_task
-                        ):
-                            get_inflight_registry().release(
-                                "llm", backfill_inflight_id
-                            )
+                        enqueue_calibration_backfill(llm_task_queue, build_backfill_llm_task(
+                            llm_task, plain_structured_active=plain_structured_active))
                 else:
                     current_task = cache_manager.get_task_by_id(task_id)
                     current_status = current_task.get("status") if current_task else "unknown"
