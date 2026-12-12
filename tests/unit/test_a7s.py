@@ -127,7 +127,7 @@ class TestA7sHeadSnippets:
             response = client.get(path)
             assert response.status_code == 200
             assert "window.a7s" not in _extract_head(response.text)
-        template = get_templates().env.get_template("error.html").render(message="Not found")
+        template = views_mod.templates.env.get_template("error.html").render(message="Not found")
         export = views_mod._build_page_html(
             {"title": "Export", "platform": "youtube", "url": "https://example.com"},
             "calibrated", "<p>Text</p>",
