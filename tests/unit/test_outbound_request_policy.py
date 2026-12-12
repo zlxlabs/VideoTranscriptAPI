@@ -277,13 +277,21 @@ def test_wechat_send_rechecks_and_refuses_redirect_to_loopback(monkeypatch):
     monkeypatch.setattr(socket, "getaddrinfo", dns.getaddrinfo)
     posted = []
     finished = threading.Event()
+    policy = _policy()
+    original_reject = policy._reject
+
+    def observe_rejection(url, reason):
+        try:
+            original_reject(url, reason)
+        finally:
+            finished.set()
 
     def fake_send(self, request, **kwargs):
         posted.append(request.url)
-        finished.set()
         return _redirect(f"http://{_LOOPBACK}/collect")
 
-    monkeypatch.setattr("video_transcript_api.utils.outbound_request_policy.PinnedIPHTTPAdapter.send", fake_send)
+    monkeypatch.setattr(policy, "_reject", observe_rejection)
+    monkeypatch.setattr(policy.PinnedIPHTTPAdapter, "send", fake_send)
     notifier = WechatNotifier(webhook=WECHAT_HOOK)
     notifier.send_markdown_v2("hello", skip_risk_control=True)
     assert finished.wait(5)
