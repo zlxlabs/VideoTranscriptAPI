@@ -10,14 +10,6 @@ if TYPE_CHECKING:
 
 logger = setup_logger("task_dedup")
 
-# Ordinary link rows only. Upload roots record the caller source address with
-# platform='local_upload' and an empty view_token; matching them would hand a
-# later link submission that blank token.
-_LINK_NAMESPACE_SQL = (
-    "COALESCE(platform, '') != 'local_upload' "
-    "AND view_token IS NOT NULL AND view_token != ''"
-)
-
 
 class TaskDedup:
     """Find existing tasks without owning database connections or state."""
@@ -38,7 +30,6 @@ class TaskDedup:
                            title, author, platform, media_id, cache_id, created_at
                     FROM task_status
                     WHERE url = ? AND use_speaker_recognition = ?
-                      AND {_LINK_NAMESPACE_SQL}
                     ORDER BY
                         {self._cache_manager._TASK_STATUS_PRIORITY_ORDER_BY}
                     LIMIT 1
@@ -95,7 +86,6 @@ class TaskDedup:
                            title, author, platform, media_id, cache_id, created_at
                     FROM task_status
                     WHERE platform = ? AND media_id = ? AND use_speaker_recognition = ?
-                      AND {_LINK_NAMESPACE_SQL}
                     ORDER BY
                         {self._cache_manager._TASK_STATUS_PRIORITY_ORDER_BY}
                     LIMIT 1

@@ -364,28 +364,6 @@ class ViewTokenResolver:
             "llm_config": upload.get("root_llm_config"),
         }
 
-    def _issued_request_url(self, view_token: str) -> str:
-        """Return the request address stored on the row this token was issued to.
-
-        ``create_task`` inserts one row per submission and copies an existing
-        view_token onto later rows for the same media. ``get_task_by_view_token``
-        then prefers a successful, newer sibling, so that row's ``url`` is not
-        this share's own address. The issued row is the first insert for the
-        token. An empty ``url`` stays empty; a sibling address is not a fallback.
-        """
-        with self._cache_manager._get_cursor() as cursor:
-            cursor.execute(
-                """SELECT url FROM task_status
-                   WHERE view_token = ?
-                   ORDER BY rowid ASC
-                   LIMIT 1""",
-                (view_token,),
-            )
-            row = cursor.fetchone()
-        if row is None:
-            return ""
-        return row["url"] or ""
-
     def get_view_data_by_token(self, view_token: str) -> Optional[Dict[str, Any]]:
         """Return the view-page data associated with a view token."""
         if not view_token:
@@ -399,15 +377,7 @@ class ViewTokenResolver:
             if not task_info:
                 return None
 
-            # Upload tokens are not stored on task_status.view_token; the
-            # root row resolved above is already that upload's own address.
-            # Link tokens are shared with later dedup rows, so the priority
-            # row's url can belong to a sibling. The share source is only the
-            # address recorded when this token was first issued.
-            if view_token.startswith("upload_"):
-                display_url = task_info.get("url") or ""
-            else:
-                display_url = self._issued_request_url(view_token)
+            display_url = task_info.get("url") or task_info.get("download_url") or ""
 
             if task_info["status"] in ["queued", "processing", "calibrating"]:
                 # 终态任务不展示残留 progress（阶段是从属元数据）；非终态
