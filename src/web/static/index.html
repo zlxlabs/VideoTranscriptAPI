@@ -159,6 +159,16 @@
             color: var(--text-primary);
             cursor: pointer;
         }
+        .checkbox-group.is-disabled .checkbox-label {
+            opacity: 0.6;
+            cursor: not-allowed;
+        }
+        .checkbox-group.is-disabled .form-checkbox {
+            cursor: not-allowed;
+        }
+        .checkbox-desc[hidden] {
+            display: none;
+        }
     </style>
 </head>
 <body>
@@ -285,11 +295,12 @@
                         <span class="toggle-icon">▼</span>
                     </button>
                     <div id="transcription-options" class="transcription-options-panel" hidden>
-                        <div class="checkbox-group">
+                        <div class="checkbox-group" id="speaker-recognition-group">
                             <input type="checkbox" id="speaker-recognition" class="form-checkbox">
                             <label for="speaker-recognition" class="checkbox-label">
                                 <span data-i18n="web.index.opt_speaker">启用说话人识别</span>
                                 <span class="checkbox-desc" data-i18n="web.index.opt_speaker_desc">适用于多人对话、访谈等场景</span>
+                                <span id="speaker-upload-hint" class="checkbox-desc" data-i18n="web.index.opt_speaker_upload_disabled" hidden>本地上传暂不支持说话人识别（仅链接转录可用）</span>
                             </label>
                         </div>
                         <div class="checkbox-group" style="margin-top: 10px;">

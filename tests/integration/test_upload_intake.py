@@ -22,6 +22,7 @@ from video_transcript_api.api.context import (
     ConfigError,
     RuntimeContext,
     bind_runtime,
+    install_api_error_handlers,
     unbind_runtime,
     validate_config,
 )
@@ -42,6 +43,10 @@ PRODUCER_METADATA = {
     "source_url": "https://display.example/recording?id=42",
     "retention": "30d",
     "processing_options": {"calibrate": False, "summarize": True},
+}
+EXPECTED_PRODUCER_PROCESSING_OPTIONS = {
+    **normalize_processing_options(PRODUCER_METADATA["processing_options"]),
+    "infer_speaker_names": False,
 }
 OWNER_TOKEN = "integration-owner-token"
 OTHER_TOKEN = "integration-other-token"
@@ -141,6 +146,7 @@ def upload_client(tmp_path, monkeypatch):
     monkeypatch.setattr(transcription, "process_transcription", fake_process_transcription)
     counters = {}
     app = FastAPI()
+    install_api_error_handlers(app)
     app.include_router(uploads.router)
     app.add_middleware(BodyReadCounter, counters=counters)
 
@@ -271,9 +277,7 @@ def test_real_http_stream_sqlite_dispatch_idempotency_and_owner_stop(upload_clie
     dispatched = worker_results.get(timeout=2)
     assert dispatched["task_id"] == receipt["task_id"]
     assert dispatched["local_media_id"] == stored["media_id"]
-    assert dispatched["processing_options"] == normalize_processing_options(
-        PRODUCER_METADATA["processing_options"]
-    )
+    assert dispatched["processing_options"] == EXPECTED_PRODUCER_PROCESSING_OPTIONS
     assert dispatched["bytes"] == RAW_PRODUCER_BYTES
     assert "upload-source.bin" in dispatched["path"]
     _wait_for_worker_release(runtime)
@@ -400,18 +404,21 @@ def test_upload_entry_holds_and_releases_the_deploy_busy_lock(
             {
                 "calibrate": False,
                 "summarize": True,
-                "infer_speaker_names": True,
                 "chapters": False,
             },
             {
                 "calibrate": False,
                 "summarize": True,
-                "infer_speaker_names": True,
+                "infer_speaker_names": False,
                 "chapters": False,
             },
-            id="mixed",
+            id="mixed-omitted-speaker",
         ),
-        pytest.param({}, normalize_processing_options(None), id="default"),
+        pytest.param(
+            {},
+            {**normalize_processing_options(None), "infer_speaker_names": False},
+            id="default",
+        ),
     ],
 )
 def test_processing_options_cross_real_upload_boundaries(
@@ -452,6 +459,41 @@ def test_processing_options_cross_real_upload_boundaries(
         }
     ]
     assert dispatched["processing_options"] == expected_options
+
+
+def test_upload_rejects_explicit_infer_speaker_names_true_before_body(upload_client, monkeypatch):
+    client, runtime, body_reads, worker_calls, _ = upload_client
+    monkeypatch.setenv("VTA_UPLOADS_ENABLED", "true")
+    key = _key()
+    payload = {
+        **PRODUCER_METADATA,
+        "processing_options": {
+            "calibrate": True,
+            "summarize": True,
+            "infer_speaker_names": True,
+        },
+    }
+
+    response = _post(client, key, payload, RAW_PRODUCER_BYTES, "speaker-true")
+
+    assert response.status_code == 400
+    assert response.json()["error_code"] == "upload_speaker_recognition_unsupported"
+    assert body_reads.get("speaker-true", 0) == 0
+    assert runtime.cache_manager.get_local_upload_by_owner_key("alice", key) is None
+    assert worker_calls == []
+    assert not list(Path(runtime.temp_manager.base_dir).glob("task_*/upload-source.bin"))
+
+    undeclared_key = _key()
+    undeclared = _post(
+        client,
+        undeclared_key,
+        {**PRODUCER_METADATA, "unexpected_top_field": "nope"},
+        RAW_PRODUCER_BYTES,
+        "undeclared-top",
+    )
+    assert undeclared.status_code == 400
+    assert undeclared.json()["error_code"] == "upload_metadata"
+    assert body_reads.get("undeclared-top", 0) == 0
 
 
 @pytest.mark.parametrize(
@@ -590,7 +632,7 @@ def test_client_disconnect_cleans_only_untransferred_partial_media(upload_client
 
 
 def test_queue_full_has_no_success_receipt_or_dispatch(upload_client, monkeypatch):
-    client, runtime, body_reads, worker_calls, _ = upload_client
+    client, runtime, body_reads, worker_calls, worker_results = upload_client
     monkeypatch.setenv("VTA_UPLOADS_ENABLED", "true")
     full_queue = asyncio.Queue(maxsize=1)
     full_queue.put_nowait({"occupies": "the only queue slot"})
@@ -598,15 +640,93 @@ def test_queue_full_has_no_success_receipt_or_dispatch(upload_client, monkeypatc
     key = _key()
     response = _post(client, key, PRODUCER_METADATA, RAW_PRODUCER_BYTES, "queue-full")
     assert response.status_code == 503
+    assert response.json()["error_code"] == "upload_queue_full"
     assert full_queue.qsize() == 1
     assert body_reads.get("queue-full", 0) == 0
-    record = runtime.cache_manager.get_local_upload_by_owner_key("alice", key)
-    assert record["error_code"] == "queue_full"
-    assert record["state"] == "receiving"
-    assert record["root_task_id"] is None
+    assert runtime.cache_manager.get_local_upload_by_owner_key("alice", key) is None
+    assert client.get(
+        f"/api/uploads/by-idempotency-key/{key}",
+        headers={"Authorization": f"Bearer {OWNER_TOKEN}"},
+    ).status_code == 404
     assert worker_calls == []
     assert not list(Path(runtime.temp_manager.base_dir).glob("task_*/upload-source.bin"))
     assert runtime._upload_reserved_bytes == {}
+
+    monkeypatch.setattr(uploads, "get_task_queue", lambda: runtime.task_queue)
+    retried = _post(client, key, PRODUCER_METADATA, RAW_PRODUCER_BYTES, "queue-recovered")
+    assert retried.status_code == 202
+    assert retried.json()["state"] == "accepted"
+    assert worker_results.get(timeout=2)["task_id"] == retried.json()["task_id"]
+    _wait_for_worker_release(runtime)
+
+
+def test_transient_503_limits_and_busy_lock_allow_same_key_resubmit(
+    upload_client, tmp_path, monkeypatch
+):
+    from video_transcript_api.utils.busy_lock import (
+        configure_busy_lock,
+        reset_busy_lock_for_testing,
+    )
+    import fcntl
+    import os
+
+    client, runtime, _body_reads, worker_calls, worker_results = upload_client
+    monkeypatch.setenv("VTA_UPLOADS_ENABLED", "true")
+
+    # 1. receiver_limit 503 -> key stays reusable
+    receiver_key = _key()
+    assert runtime.upload_receiver_slots.acquire(blocking=False)
+    receiver_503 = _post(client, receiver_key, PRODUCER_METADATA, RAW_PRODUCER_BYTES, "rec-503")
+    runtime.upload_receiver_slots.release()
+    assert receiver_503.status_code == 503
+    assert receiver_503.json()["error_code"] == "upload_receiver_limit"
+    assert runtime.cache_manager.get_local_upload_by_owner_key("alice", receiver_key) is None
+
+    receiver_ok = _post(client, receiver_key, PRODUCER_METADATA, RAW_PRODUCER_BYTES, "rec-ok")
+    assert receiver_ok.status_code == 202
+    assert worker_results.get(timeout=2)["task_id"] == receiver_ok.json()["task_id"]
+    _wait_for_worker_release(runtime)
+
+    # 2. inflight_limit 503 -> key stays reusable
+    inflight_key = _key()
+    registry = runtime.inflight_registry
+    assert registry.try_register("transcription", "occ-1")
+    assert registry.try_register("transcription", "occ-2")
+    inflight_503 = _post(client, inflight_key, PRODUCER_METADATA, RAW_PRODUCER_BYTES, "inf-503")
+    registry.release("transcription", "occ-1")
+    registry.release("transcription", "occ-2")
+    assert inflight_503.status_code == 503
+    assert inflight_503.json()["error_code"] == "upload_inflight_limit"
+    assert runtime.cache_manager.get_local_upload_by_owner_key("alice", inflight_key) is None
+
+    inflight_ok = _post(client, inflight_key, PRODUCER_METADATA, RAW_PRODUCER_BYTES, "inf-ok")
+    assert inflight_ok.status_code == 202
+    assert worker_results.get(timeout=2)["task_id"] == inflight_ok.json()["task_id"]
+    _wait_for_worker_release(runtime)
+
+    # 3. busy_lock 503 -> key stays reusable
+    lock_path = tmp_path / "transient-busy.lock"
+    lock_path.touch()
+    reset_busy_lock_for_testing()
+    configure_busy_lock(str(lock_path))
+    busy_key = _key()
+    holder = os.open(lock_path, os.O_RDONLY)
+    try:
+        fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        busy_503 = _post(client, busy_key, PRODUCER_METADATA, RAW_PRODUCER_BYTES, "busy-503")
+    finally:
+        fcntl.flock(holder, fcntl.LOCK_UN)
+        os.close(holder)
+    assert busy_503.status_code == 503
+    assert busy_503.json()["error_code"] == "service_busy"
+    assert runtime.cache_manager.get_local_upload_by_owner_key("alice", busy_key) is None
+
+    busy_ok = _post(client, busy_key, PRODUCER_METADATA, RAW_PRODUCER_BYTES, "busy-ok")
+    assert busy_ok.status_code == 202
+    assert worker_results.get(timeout=2)["task_id"] == busy_ok.json()["task_id"]
+    _wait_for_worker_release(runtime)
+    reset_busy_lock_for_testing()
+    assert len(worker_calls) == 3
 
 
 def test_http_queue_handoff_precedes_durable_acceptance_commit(upload_client, monkeypatch):
@@ -642,9 +762,7 @@ def test_http_queue_handoff_precedes_durable_acceptance_commit(upload_client, mo
             "id": response.json()["task_id"],
             "url": PRODUCER_METADATA["source_url"],
             "platform": "local_upload",
-            "processing_options": normalize_processing_options(
-                PRODUCER_METADATA["processing_options"]
-            ),
+            "processing_options": EXPECTED_PRODUCER_PROCESSING_OPTIONS,
             "notification_webhooks": {},
         },
     )]
@@ -723,9 +841,7 @@ def test_sql_commit_failure_leaves_stale_queue_item_for_dispatcher_to_drop(uploa
     payload = queued_payloads[0]
     assert payload["url"] == PRODUCER_METADATA["source_url"]
     assert payload["platform"] == "local_upload"
-    assert payload["processing_options"] == normalize_processing_options(
-        PRODUCER_METADATA["processing_options"]
-    )
+    assert payload["processing_options"] == EXPECTED_PRODUCER_PROCESSING_OPTIONS
     assert queue_observations == [({"state": "receiving", "root_task_id": None}, None)]
     client.portal.call(runtime.task_queue.join)
     assert runtime.task_queue.qsize() == 0
@@ -770,7 +886,7 @@ def test_acceptance_window_expiry_after_receive_is_explicit_410(upload_client, m
 
 
 def test_queue_put_failure_rolls_back_formal_receipt(upload_client, monkeypatch):
-    client, runtime, body_reads, worker_calls, _ = upload_client
+    client, runtime, body_reads, worker_calls, worker_results = upload_client
     monkeypatch.setenv("VTA_UPLOADS_ENABLED", "true")
 
     class FailingQueue(asyncio.Queue):
@@ -785,19 +901,24 @@ def test_queue_put_failure_rolls_back_formal_receipt(upload_client, monkeypatch)
     key = _key()
     response = _post(client, key, PRODUCER_METADATA, RAW_PRODUCER_BYTES, "put-failure")
     assert response.status_code == 503
+    assert response.json()["error_code"] == "upload_queue_full"
     assert body_reads.get("put-failure", 0) > 0
-    record = runtime.cache_manager.get_local_upload_by_owner_key("alice", key)
-    assert record["state"] == "receiving"
-    assert record["error_code"] == "queue_full"
-    assert record["root_task_id"] is None
-    assert record["view_token"] is None
+    assert runtime.cache_manager.get_local_upload_by_owner_key("alice", key) is None
     with runtime.cache_manager._get_cursor() as cursor:
         cursor.execute("SELECT COUNT(*) FROM task_status")
         assert cursor.fetchone()[0] == 0
     assert failing_queue.qsize() == 0
     assert worker_calls == []
     assert runtime._upload_reserved_bytes == {}
+    assert runtime.inflight_registry.size("transcription") == 0
     assert not list(Path(runtime.temp_manager.base_dir).glob("task_*/upload-source.bin"))
+
+    monkeypatch.setattr(uploads, "get_task_queue", lambda: runtime.task_queue)
+    retried = _post(client, key, PRODUCER_METADATA, RAW_PRODUCER_BYTES, "put-recovered")
+    assert retried.status_code == 202
+    assert retried.json()["state"] == "accepted"
+    assert worker_results.get(timeout=2)["task_id"] == retried.json()["task_id"]
+    _wait_for_worker_release(runtime)
 
 
 def test_lost_202_receipt_retry_queries_original_without_requeue(upload_client, monkeypatch):

@@ -86,6 +86,7 @@ HTTP 状态来自生产代码中的 `ApiError(status, error_code)` 调用。`dyn
 | `upload_record_not_found` | 404 | 上传记录不存在 | The upload record was not found |
 | `upload_share_closed` | 404 | 上传分享不可用或已关闭 | Upload sharing is unavailable or has been disabled |
 | `upload_share_unavailable` | 404 | 上传分享不可用 | Upload sharing is unavailable |
+| `upload_speaker_recognition_unsupported` | 400 | 本地上传暂不支持说话人识别 | Speaker recognition is not supported for local uploads |
 | `upload_temp_budget` | 507 | 上传临时存储预算或可用磁盘空间不足 | The upload temporary storage budget or available disk space is insufficient |
 | `user_profile_failed` | 500 | 获取用户配置失败: {error} | Failed to retrieve the user profile: {error} |
 

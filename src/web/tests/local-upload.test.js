@@ -198,6 +198,79 @@ describe('local upload frontend logic', () => {
     expect(uploadPanel.hidden).toBe(true);
   });
 
+  it('disables speaker recognition in upload mode with hint, never sends true, and restores link memory when switching back', async () => {
+    await installIndexPage();
+    const { window } = dom;
+    const { document } = window;
+
+    const speakerCheckbox = document.getElementById('speaker-recognition');
+    const speakerHint = document.getElementById('speaker-upload-hint');
+    const summary = document.getElementById('transcription-options-summary');
+    const uploadTab = document.getElementById('mode-tab-upload');
+    const urlTab = document.getElementById('mode-tab-url');
+
+    // Check speaker recognition in URL mode
+    speakerCheckbox.checked = true;
+    speakerCheckbox.dispatchEvent(new window.Event('change', { bubbles: true }));
+    expect(speakerCheckbox.disabled).toBe(false);
+    expect(speakerCheckbox.checked).toBe(true);
+    expect(speakerHint.hidden).toBe(true);
+    expect(summary.textContent).toContain('已启用说话人识别');
+
+    // Switch to upload mode: disabled, unchecked, hint shown
+    uploadTab.click();
+    expect(speakerCheckbox.disabled).toBe(true);
+    expect(speakerCheckbox.checked).toBe(false);
+    expect(speakerHint.hidden).toBe(false);
+    expect(speakerHint.textContent).toContain('本地上传暂不支持说话人识别');
+    expect(summary.textContent).toContain('本地上传暂不支持说话人识别');
+
+    // Upload request header JSON never serializes infer_speaker_names: true
+    const file = new window.File(['audio-bytes'], 'no-speaker.mp3', { type: 'audio/mp3' });
+    window.selectUploadFile(file);
+    let sentMetadata = null;
+    window.fetch = vi.fn(async (url, options = {}) => {
+      if (typeof url === 'string' && url.includes('/api/uploads/capabilities')) {
+        return { ok: true, status: 200, json: async () => dom.caps };
+      }
+      if (typeof url === 'string' && url.endsWith('/api/uploads') && options.method === 'POST') {
+        sentMetadata = decodeBase64Url(options.headers['X-Upload-Metadata']);
+        return {
+          ok: true,
+          status: 202,
+          json: async () => ({
+            upload_id: 'up-no-spk',
+            state: 'accepted',
+            task_id: 'task-no-spk',
+            view_token: 'upload_view_no_spk',
+            retention: '30d',
+            expires_at: null,
+            share_active: true,
+            error_code: null,
+          }),
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({}) };
+    });
+
+    await window.submitUploadForm(new window.Event('submit', { cancelable: true }));
+    expect(sentMetadata).toBeTruthy();
+    expect(sentMetadata.processing_options.infer_speaker_names).toBe(false);
+    expect(
+      window.buildUploadMetadata(file, {
+        processingOptions: { calibrate: true, summarize: true, infer_speaker_names: true, chapters: true },
+      }).processing_options.infer_speaker_names,
+    ).toBe(false);
+
+    // Switch back to URL mode: re-enabled and original checked memory restored
+    urlTab.click();
+    expect(speakerCheckbox.disabled).toBe(false);
+    expect(speakerCheckbox.checked).toBe(true);
+    expect(speakerHint.hidden).toBe(true);
+    expect(summary.textContent).toContain('已启用说话人识别');
+    expect(JSON.parse(window.localStorage.getItem('vta_speaker_recognition'))).toBe(true);
+  });
+
   it('disables upload submission and shows notice when capabilities.enabled is false', async () => {
     await installIndexPage({
       capabilities: {

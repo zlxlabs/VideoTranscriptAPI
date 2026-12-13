@@ -10,7 +10,10 @@ from fastapi.testclient import TestClient
 
 from video_transcript_api.api.context import install_api_error_handlers
 from video_transcript_api.api.routes import uploads
-from video_transcript_api.api.routes.uploads import decode_upload_metadata
+from video_transcript_api.api.routes.uploads import (
+    _UnsupportedUploadSpeakerError,
+    decode_upload_metadata,
+)
 from video_transcript_api.cache.cache_manager import CacheManager
 
 
@@ -62,10 +65,85 @@ def test_decode_upload_metadata_preserves_unicode_and_normalizes_options():
         "processing_options": {
             "calibrate": False,
             "summarize": True,
-            "infer_speaker_names": True,
+            "infer_speaker_names": False,
             "chapters": True,
         },
     }
+
+
+def test_decode_upload_metadata_rejects_explicit_speaker_recognition():
+    payload = {
+        "filename": "clip.mp4",
+        "byte_size": 17,
+        "title": None,
+        "source_url": None,
+        "retention": "30d",
+        "processing_options": {
+            "calibrate": True,
+            "summarize": True,
+            "infer_speaker_names": True,
+        },
+    }
+
+    with pytest.raises(_UnsupportedUploadSpeakerError):
+        decode_upload_metadata(encode_metadata(payload))
+
+
+@pytest.mark.parametrize(
+    "bad_payload",
+    [
+        {"extra_top_key": "unexpected"},
+        {"processing_options": {"infer_speaker_names": "true"}},
+        {"processing_options": {"infer_speaker_names": 1}},
+        {"processing_options": {"infer_speaker_names": None}},
+        {"processing_options": {"unknown_option": True}},
+    ],
+)
+def test_decode_upload_metadata_still_rejects_undeclared_or_nonbool_options(bad_payload):
+    payload = {
+        "filename": "clip.mp4",
+        "byte_size": 17,
+        "title": None,
+        "source_url": None,
+        "retention": "30d",
+        "processing_options": {},
+        **bad_payload,
+    }
+
+    with pytest.raises(ValueError) as exc_info:
+        decode_upload_metadata(encode_metadata(payload))
+    assert not isinstance(exc_info.value, _UnsupportedUploadSpeakerError)
+
+
+def test_release_unaccepted_local_upload_deletes_only_receiving_unaccepted_rows(tmp_path):
+    now = datetime.datetime(2026, 10, 8, 12, 0, tzinfo=datetime.timezone.utc)
+    manager = CacheManager(str(tmp_path / "cache"))
+    receiving_key = f"{int(now.timestamp() * 1000)}-{uuid.uuid4()}"
+    accepted_key = f"{int(now.timestamp() * 1000)}-{uuid.uuid4()}"
+
+    receiving = manager.register_local_upload(
+        owner_user_id="alice", idempotency_key=receiving_key, retention="30d", now=now
+    )
+    accepted_intent = manager.register_local_upload(
+        owner_user_id="alice", idempotency_key=accepted_key, retention="30d", now=now
+    )
+    accepted = manager.accept_local_upload(
+        accepted_intent["upload_id"],
+        media_id="upload_accepted_media",
+        task_id="task_accepted_root",
+        filename="accepted.mp4",
+        now=now,
+    )
+
+    assert manager.release_unaccepted_local_upload(receiving["upload_id"]) is True
+    assert manager.get_local_upload_by_id(receiving["upload_id"]) is None
+    assert manager.release_unaccepted_local_upload(receiving["upload_id"]) is False
+
+    assert manager.release_unaccepted_local_upload(accepted["upload_id"]) is False
+    persisted = manager.get_local_upload_by_id(accepted["upload_id"])
+    assert persisted is not None
+    assert persisted["state"] == "accepted"
+    assert persisted["root_task_id"] == "task_accepted_root"
 
 
 @pytest.mark.parametrize(
