@@ -48,7 +48,6 @@ _TERMINAL_RESOLVER_ERRORS = (
     ResolverResponseError,
 )
 
-from ...cache.variant_isolation import resolve_media_storage_identity
 from ...utils.notifications import get_notification_router, slow_alert
 from ...utils.perf_tracker import PerfTracker
 from ...utils.task_status import TaskStatus
@@ -302,8 +301,8 @@ def process_transcription(
     try:
         notification_webhooks = load_task_targets(cache_manager, task_id)
         # 规范化 download_url：将空字符串转换为 None
-        if download_url is not None and isinstance(download_url, str):
-            download_url = download_url.strip() or None
+        if download_url is not None and isinstance(download_url, str) and not download_url.strip():
+            download_url = None
 
         # SSRF 防护：验证 download_url 安全性
         if download_url:
@@ -311,13 +310,10 @@ def process_transcription(
             try:
                 validate_url_safe(download_url)
             except URLValidationError as e:
-                logger.warning(f"download_url SSRF check failed: reason={e}")
+                logger.warning(f"download_url SSRF check failed: {download_url}, reason: {e}")
                 raise ValueError(f"download_url is not allowed: {e}")
 
-        logger.info(
-            f"开始处理转录任务: {task_id}, URL: {url}, "
-            f"has_download_url: {download_url is not None}"
-        )
+        logger.info(f"开始处理转录任务: {task_id}, URL: {url}, download_url: {download_url}")
 
         # url 本身就是平台链接，直接使用
         display_url = url
@@ -458,19 +454,10 @@ def process_transcription(
 
         # 阶段2: 缓存检测（在创建下载器之前）
         cache_data = None
-        has_separate_download_url = download_url is not None
         is_generic_downloader = platform == 'generic'
-        platform, video_id = resolve_media_storage_identity(
-            platform, video_id, download_url=download_url
-        )
 
         with tracker.track("cache_check"):
-            if (
-                video_id
-                and platform
-                and (has_separate_download_url or not is_generic_downloader)
-                and platform != "local_upload"
-            ):
+            if video_id and platform and not is_generic_downloader and platform != "local_upload":
                 logger.info(
                     f"[缓存检测] 检查缓存: platform={platform}, video_id={video_id}, "
                     f"use_speaker_recognition={use_speaker_recognition}"
@@ -560,13 +547,9 @@ def process_transcription(
                 video_title = final_metadata.get('title') or final_metadata.get('video_title', '')
                 author = final_metadata.get('author', '')
                 description = final_metadata.get('description', '')
-                if has_separate_download_url:
-                    is_from_generic = (final_metadata.get('platform') == 'generic')
-                else:
-                    # 更新 platform 和 video_id（用完整数据覆盖 URLParser 提取的值）
-                    platform = final_metadata.get('platform', platform)
-                    video_id = final_metadata.get('video_id', video_id)
-                    is_from_generic = (platform == 'generic')
+                # 更新 platform 和 video_id（用完整数据覆盖 URLParser 提取的值）
+                platform = final_metadata.get('platform', platform)
+                video_id = final_metadata.get('video_id', video_id)
                 logger.info(f"[元数据合并] 元数据解析成功，metadata_override 作为补充")
             else:
                 # Metadata probe failed: keep only non-empty metadata_override values.
@@ -590,20 +573,21 @@ def process_transcription(
                     "author": author,
                     "description": description,
                 }
-                is_from_generic = (
-                    is_generic_downloader
-                    if has_separate_download_url
-                    else (platform == 'generic')
-                )
                 logger.info(
                     "[元数据合并] 元数据解析失败，保留 metadata_override 非空字段，"
                     "占位符延后至写边界定稿"
                 )
 
             media_id = video_id
+            is_from_generic = (platform == 'generic')
             logger.info(
                 f"[元数据合并] 最终元数据: platform={platform}, video_id={video_id}, "
                 f"title={video_title[:50]}, author={author}"
+            )
+
+            has_separate_download_url = (
+                download_url is not None and
+                download_url.strip() != ""
             )
 
             # 下载器准备

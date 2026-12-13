@@ -15,7 +15,6 @@
 import os
 import time
 import uuid
-from ...cache.variant_isolation import resolve_media_storage_identity
 from ...errors import InvalidMediaError
 from ...i18n import t
 from ...utils.notifications import slow_alert
@@ -64,12 +63,6 @@ def _run_standard_download_and_asr(
     """
     from . import transcription as _facade
 
-    if has_separate_download_url:
-        platform, video_id = resolve_media_storage_identity(
-            platform, media_id or video_id, download_url=download_url
-        )
-        media_id = video_id
-
     # ========== 原有逻辑（非 YouTube API Server 路径）==========
     # 已在前面完成元数据解析与下载器准备
     original_downloader = None
@@ -80,7 +73,7 @@ def _run_standard_download_and_asr(
         original_downloader = metadata_downloader or _facade.create_downloader(parse_url)
     else:
         _facade.logger.info("已提供 download_url，使用解析的元数据，跳过传统下载器的 get_video_info")
-        is_from_generic = is_from_generic or (platform == 'generic')
+        is_from_generic = (platform == 'generic')
 
     # 根据 use_speaker_recognition 参数决定处理优先级
     # YouTube 平台字幕走 get_subtitle_result 保留 timeline segments；
@@ -92,8 +85,8 @@ def _run_standard_download_and_asr(
         # 提供了 download_url，说明用户已有下载地址
         # 跳过字幕获取，直接使用 download_url 进行下载和转录
         _facade.logger.info(
-            f"检测到提供了独立的下载地址，跳过字幕获取，直接使用独立下载源进行转录: "
-            f"url={url}, storage={platform}/{media_id}"
+            f"检测到提供了独立的下载地址，跳过字幕获取，直接使用 download_url 进行转录: "
+            f"url={url}, download_url={download_url}"
         )
         subtitle = None
     elif use_speaker_recognition:
@@ -230,9 +223,7 @@ def _run_standard_download_and_asr(
         elif has_separate_download_url:
             actual_downloader = download_downloader
             actual_download_url = download_url or url
-            _facade.logger.info(
-                f"使用 GenericDownloader 下载独立下载源: storage={platform}/{media_id}"
-            )
+            _facade.logger.info(f"使用 GenericDownloader 下载文件: {actual_download_url}")
             # 从 URL 提取文件名
             from urllib.parse import urlparse, unquote
             parsed_url = urlparse(actual_download_url)

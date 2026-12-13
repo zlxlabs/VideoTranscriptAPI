@@ -32,10 +32,7 @@ from ..services.transcription import (
 )
 from ..services.view_token_resolver import ViewTokenResolver
 from ...utils.llm_status import ChaptersStatus
-from ...cache.variant_isolation import (
-    generation_from_exact_snapshot,
-    resolve_media_storage_identity,
-)
+from ...cache.variant_isolation import generation_from_exact_snapshot
 from ...utils.notifications import get_notification_router
 from ...utils.notifications.targets import resolve_notify_targets
 from ...utils.task_status import TaskStatus
@@ -61,9 +58,8 @@ def _normalize_empty_string(value: str | None) -> str | None:
     """将空字符串规范化为 None"""
     if value is None:
         return None
-    if isinstance(value, str):
-        stripped = value.strip()
-        return stripped or None
+    if isinstance(value, str) and not value.strip():
+        return None
     return value
 
 
@@ -178,7 +174,7 @@ async def transcribe_video(
     logger.info(
         f"收到转录API请求 - URL: {url}, 说话人识别: {request_body.use_speaker_recognition}, "
         f"自定义企微webhook: {request_body.wechat_webhook is not None}, "
-        f"has_download_url: {normalized_download_url is not None}, metadata_override: {normalized_metadata_override}, "
+        f"download_url: {normalized_download_url}, metadata_override: {normalized_metadata_override}, "
         f"processing_options: {effective_processing_options}"
     )
 
@@ -216,12 +212,6 @@ async def transcribe_video(
     except Exception as e:
         logger.warning(f"URL预解析失败，降级到精确URL匹配: {e}")
 
-    storage_platform, storage_media_id = resolve_media_storage_identity(
-        parsed_platform,
-        parsed_media_id,
-        download_url=normalized_download_url,
-    )
-
     # 准入即登记（本地 codex review 第 12 轮 P1）：task_id 在落库/入队之前
     # 先生成，try_register 占满时直接 503——此时任务行尚未创建，"满载拒绝"
     # 根本不落库，比"先落库再 CAS 成 failed"更干净。容量语义见
@@ -254,8 +244,8 @@ async def transcribe_video(
                 url=url,
                 use_speaker_recognition=request_body.use_speaker_recognition,
                 download_url=normalized_download_url,
-                platform=storage_platform,
-                media_id=storage_media_id,
+                platform=parsed_platform,
+                media_id=parsed_media_id,
                 processing_options=effective_processing_options,
                 submitted_by=user_id,
                 notify_targets=notification_webhooks,

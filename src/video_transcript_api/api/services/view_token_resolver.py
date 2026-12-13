@@ -7,7 +7,6 @@ import os
 from typing import TYPE_CHECKING, Any, Dict, Optional
 
 from ..context import get_config
-from ...cache.variant_isolation import resolve_media_storage_identity
 from ...i18n import t
 from ...transcriber.segments import normalize_segments
 from ...utils.llm_status import CalibrationStatus, NotesStatus, SummaryStatus
@@ -644,11 +643,8 @@ class ViewTokenResolver:
                 }
 
             if task_info["status"] == "failed":
-                platform, media_id = resolve_media_storage_identity(
-                    task_info.get("platform"),
-                    task_info.get("media_id"),
-                    download_url=task_info.get("download_url"),
-                )
+                platform = task_info.get("platform")
+                media_id = task_info.get("media_id")
                 if platform and media_id:
                     cache_data = self._cache_manager.get_cache(
                         platform=platform,
@@ -671,15 +667,10 @@ class ViewTokenResolver:
                     or "转录任务失败，请重新提交",
                 }
 
-            platform, media_id = resolve_media_storage_identity(
-                task_info.get("platform"),
-                task_info.get("media_id"),
-                download_url=task_info.get("download_url"),
-            )
-            if platform and media_id:
+            if task_info["platform"] and task_info["media_id"]:
                 cache_data = self._resolve_task_cache(
-                    platform=platform,
-                    media_id=media_id,
+                    platform=task_info["platform"],
+                    media_id=task_info["media_id"],
                     use_speaker_recognition=task_info["use_speaker_recognition"],
                 )
 
@@ -719,11 +710,8 @@ class ViewTokenResolver:
                 logger.warning(f"未找到 view_token 对应的任务: {view_token}")
                 return None
 
-            platform, media_id = resolve_media_storage_identity(
-                task_info.get("platform"),
-                task_info.get("media_id"),
-                download_url=task_info.get("download_url"),
-            )
+            platform = task_info.get("platform")
+            media_id = task_info.get("media_id")
             use_speaker_recognition = task_info.get("use_speaker_recognition", False)
             if not platform or not media_id:
                 logger.warning(
