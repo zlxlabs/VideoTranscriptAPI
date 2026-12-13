@@ -626,7 +626,7 @@ function trackA7sEvent(name, props) {
 
 // ===================== 状态 =====================
 const STORAGE_KEY_READ  = () => `vta_read_${getMasked()}`;
-const STORAGE_KEY_ALIAS = () => `vta_webhook_alias_${getMasked()}`;
+const STORAGE_KEY_ALIAS = () => `vta_webhook_alias_${currentStorageScope || getMasked()}`;
 const PAGE_SIZE = 20;
 const VALID_HISTORY_STATUSES = new Set(['success', 'failed', 'all']);
 const authStorage = typeof window !== 'undefined' ? window.VideoTranscriptAuthStorage : null;
@@ -638,6 +638,7 @@ let privateRequestGeneration = 0;
 let currentPage = 0;
 let totalItems  = 0;
 let currentMasked = '';
+let currentStorageScope = '';
 let currentIdentity = '';
 let selectedWebhook = '';
 let currentTimezone = '';
@@ -706,6 +707,7 @@ function resetPrivateHistoryState() {
     currentPage = 0;
     totalItems = 0;
     currentMasked = '';
+    currentStorageScope = '';
     currentIdentity = '';
     selectedWebhook = '';
     currentTimezone = '';
@@ -1033,6 +1035,7 @@ async function loadFilterOptions(requestGeneration = privateRequestGeneration) {
                 authors: res.data.authors || [],
             };
             if (res.data.api_key_masked) currentMasked = res.data.api_key_masked;
+            if (res.data.storage_scope) currentStorageScope = res.data.storage_scope;
             if (res.data.timezone) applyConfiguredTimezone(res.data.timezone);
             populateFilterDropdowns();
             loadFiltersFromURL();   // 恢复 URL 里的过滤条件（必须在下拉填充后）
@@ -1335,9 +1338,11 @@ async function fetchHistory(requestGeneration = privateRequestGeneration) {
         if (res.code !== 200) { showError(res.message || t('web.history.query_failed')); return; }
 
         const prevMasked = currentMasked;
+        const prevStorageScope = currentStorageScope;
         if (res.data.api_key_masked) currentMasked = res.data.api_key_masked;
+        if (res.data.storage_scope) currentStorageScope = res.data.storage_scope;
         if (res.data.timezone) applyConfiguredTimezone(res.data.timezone);
-        if (currentMasked && currentMasked !== prevMasked) {
+        if ((currentMasked && currentMasked !== prevMasked) || currentStorageScope !== prevStorageScope) {
             renderWebhookOptions();
             if (document.getElementById('aliasPanel')?.classList.contains('visible')) buildAliasRows();
         }

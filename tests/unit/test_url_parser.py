@@ -750,3 +750,9 @@ class TestDouyinShortUrl:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v", "--tb=short"])
+
+
+@pytest.mark.parametrize("video_id", ["short", "dQw4w9WgXcQextra", "dQw4w9WgXc!"])
+def test_youtube_requires_exact_eleven_character_id(video_id):
+    with pytest.raises(ValueError):
+        URLParser().parse(f"https://www.youtube.com/watch?v={video_id}")

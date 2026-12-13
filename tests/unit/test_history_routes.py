@@ -2164,3 +2164,13 @@ class TestHistoryTimezoneAndAliasIdentity:
             "task-tie-b",
             "task-tie-a",
         ]
+
+
+def test_storage_scope_is_consistent_across_authenticated_responses(history_client):
+    import hashlib
+    client, _ = history_client
+    expected = hashlib.sha256(b"test-user").hexdigest()[:16]
+    for path in ("/api/audit/history", "/api/audit/history?source=upload", "/api/audit/filter-options"):
+        response = client.get(path)
+        assert response.status_code == 200
+        assert response.json()["data"]["storage_scope"] == expected

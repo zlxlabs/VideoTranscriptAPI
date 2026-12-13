@@ -23,7 +23,7 @@ from loguru import logger
 
 # 添加项目根目录到系统路径
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from ..utils.asr_monitor import resolve_asr_endpoint
+from ..utils.asr_monitor import ASR_ENDPOINT_DISABLED, asr_endpoint_enabled, resolve_asr_endpoint
 from ..utils.logging import load_config
 # 长度兜底的唯一实现（issue #142）：上限不可放弃这条不变式只靠一份代码成立
 from ..utils.text_split import split_oversized_text
@@ -53,6 +53,9 @@ class Config:
         """
         config = load_config()
         capswriter_config = config.get("capswriter") or {}
+
+        if not asr_endpoint_enabled(capswriter_config):
+            raise RuntimeError(f"{ASR_ENDPOINT_DISABLED}: capswriter")
 
         cls.server_url = resolve_asr_endpoint(
             "capswriter", capswriter_config.get("server_url")
@@ -936,6 +939,8 @@ class CapsWriterClient:
         返回:
             tuple: (bool成功状态, list生成的文件)
         """
+        if not asr_endpoint_enabled(load_config().get("capswriter") or {}):
+            raise RuntimeError(f"{ASR_ENDPOINT_DISABLED}: capswriter")
         file_path = Path(file_path)
         # 契约前置校验：产物命名只认调用方的任务级 base（#341）。进重试循环
         # 之前 fail fast——不联网、不落盘、不重试。

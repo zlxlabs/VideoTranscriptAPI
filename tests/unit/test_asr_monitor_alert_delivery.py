@@ -264,3 +264,26 @@ class TestDebounce:
         clock["now"] += 1800
         monitor._handle_check_result("CapsWriter", "ws://localhost:10001", False)
         assert len(sender.calls) == 2
+
+
+def test_asr_alert_and_errors_redact_endpoint(monkeypatch):
+    from video_transcript_api.utils.asr_monitor import redact_asr_endpoint, resolve_asr_endpoint
+    url = "wss://user:password@asr.example:443/path?token=SECRET#fragment"
+    assert redact_asr_endpoint(url) == "wss://asr.example:443/path"
+    for bad in ("ws://asr.example/a b", "ws://asr.example/a\nsecret", "ws://asr.example/a\x00"):
+        with pytest.raises(ValueError):
+            resolve_asr_endpoint("capswriter", bad)
+    monitor = ASRMonitor(services={}, notifier=None)
+    messages = []
+    monkeypatch.setattr(monitor, "_send_notification", lambda message: messages.append(message) or True)
+    monitor._maybe_send_alert("CapsWriter", url, 3)
+    monitor._send_recovery_alert("CapsWriter", url)
+    assert len(messages) == 2
+    assert all("wss://asr.example:443/path" in message and "SECRET" not in message and "password" not in message for message in messages)
+
+
+def test_capswriter_client_rejects_disabled_configuration(monkeypatch):
+    from video_transcript_api.transcriber import capswriter_client
+    monkeypatch.setattr(capswriter_client, "load_config", lambda: {"capswriter": {"enabled": False}})
+    with pytest.raises(RuntimeError, match="asr-endpoint-disabled"):
+        capswriter_client.CapsWriterClient()

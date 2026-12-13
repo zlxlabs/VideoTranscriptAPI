@@ -745,6 +745,13 @@ test.describe('real FastAPI + Chromium cross-boundary regression (#422, #438, #4
   });
 
   test('history preserves webhook across search without URL leak, keeps aliases across reload, isolates users, and filters/displays Asia/Shanghai dates (#422, #438, #459)', async ({ page }) => {
+    // Force colliding display masks while preserving the real server's user scope.
+    await page.route('**/api/audit/{history*,filter-options}', async (route) => {
+      const response = await route.fetch();
+      const body = await response.json();
+      body.data.api_key_masked = 'same-mask';
+      await route.fulfill({ response, json: body });
+    });
     await page.goto(`${realApiURL}/static/history.html`);
     await page.locator('#apiKeyInput').fill(REAL_E2E_TOKEN_A);
     await page.locator('#historyQueryBtn').click();
@@ -802,6 +809,9 @@ test.describe('real FastAPI + Chromium cross-boundary regression (#422, #438, #4
     await expect(page.locator('#filterWebhook')).toHaveValue('');
     await expect(page.locator(`#filterWebhook option[value="${REAL_E2E_WEBHOOK_A}"]`)).not.toHaveText('研发通知群');
     await expect(page.locator('.task-row[data-vt="vt-t-user-b"] .task-webhook')).not.toHaveText('研发通知群');
+    const aliasKeys = await page.evaluate(() => Object.keys(localStorage).filter(k => k.startsWith('vta_webhook_alias_')));
+    expect(aliasKeys).toHaveLength(1);
+    expect(aliasKeys[0]).toMatch(/^vta_webhook_alias_[0-9a-f]{16}$/);
   });
 
   test('history removes processing option, normalizes legacy ?status=processing, and classifies 403/400/network errors (#441)', async ({ page }) => {
