@@ -472,10 +472,10 @@ class TestRecalibrateSummaryDecision:
             captured_kwargs.update(kwargs)
             return {
                 "calibrated_text": "recalibrated text",
-                "summary_text": "backfilled summary",
+                "summary_text": None if legacy_summary_text else "backfilled summary",
                 "stats": {
                     "calibration_status": CalibrationStatus.FULL,
-                    "summary_status": SummaryStatus.GENERATED,
+                    "summary_status": None if legacy_summary_text else SummaryStatus.GENERATED,
                 },
                 "models_used": {},
             }
@@ -498,11 +498,13 @@ class TestRecalibrateSummaryDecision:
             loguru_logger.remove(sink_id)
 
         assert captured_kwargs["skip_calibration"] is False
-        assert captured_kwargs["skip_summary"] is False
-        assert any(
-            "artifact-validity-not-satisfied" in line and "layer=summary" in line
-            for line in log_lines
-        ), f"expected artifact-validity-not-satisfied warning, got: {log_lines}"
+        assert captured_kwargs["skip_summary"] is bool(legacy_summary_text)
+        if not legacy_summary_text:
+            assert any(
+                "artifact-validity-not-satisfied" in line and "layer=summary" in line
+                for line in log_lines
+            ), f"expected artifact-validity-not-satisfied warning, got: {log_lines}"
         cache_data = cm.get_cache("youtube", "vid1", use_speaker_recognition=False)
-        assert cache_data["llm_summary"] == "backfilled summary"
-        assert cache_data["llm_status"]["summary_status"] == SummaryStatus.GENERATED
+        assert cache_data["llm_summary"] == (legacy_summary_text or "backfilled summary")
+        if not legacy_summary_text:
+            assert cache_data["llm_status"]["summary_status"] == SummaryStatus.GENERATED

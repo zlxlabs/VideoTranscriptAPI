@@ -427,7 +427,14 @@ def _handle_llm_task(llm_task: dict):
                         summary_validity = artifact_layer_validity(
                             cache_snapshot_for_flags, layer="summary",
                         )
-                        if summary_validity is LayerValidity.REDO:
+                        summary_status = (cache_snapshot_for_flags.get("llm_status") or {}).get("summary_status")
+                        legacy_summary = cache_snapshot_for_flags.get("llm_summary")
+                        preserve_legacy = (
+                            summary_status is None
+                            and isinstance(legacy_summary, str)
+                            and bool(legacy_summary.strip())
+                        )
+                        if summary_validity is LayerValidity.REDO and not preserve_legacy:
                             summary_backfill = True
                             logger.warning(
                                 f"{ARTIFACT_VALIDITY_NOT_SATISFIED} task_id={task_id} "

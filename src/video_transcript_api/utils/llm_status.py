@@ -265,10 +265,9 @@ def calibration_backfill_inflight_id(
     """Build the process-local inflight key bound to one backfill round."""
     if not isinstance(task_id, str) or not task_id.strip():
         return None
-    generation = files_loc.strip() if isinstance(files_loc, str) else ""
-    if generation:
-        return f"{CALIBRATION_BACKFILL_INFLIGHT_PREFIX}{generation}:{task_id.strip()}"
-    return f"{CALIBRATION_BACKFILL_INFLIGHT_PREFIX}{task_id.strip()}"
+    if not isinstance(files_loc, str) or not files_loc.strip():
+        return None
+    return f"{CALIBRATION_BACKFILL_INFLIGHT_PREFIX}{files_loc.strip()}:{task_id.strip()}"
 
 
 def _has_non_empty_artifact(cache_data, layer: str) -> bool:

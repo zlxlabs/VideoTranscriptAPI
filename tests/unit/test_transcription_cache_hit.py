@@ -146,6 +146,14 @@ def test_pending_without_inflight_registration_is_redo(monkeypatch):
     ), f"expected {ARTIFACT_VALIDITY_NOT_SATISFIED} warning, got: {warnings}"
 
 
+def test_pending_without_generation_cannot_match_inflight():
+    cache_data = _base_pending_cache(pending_task_id="task-orig", files_loc=None)
+    assert calibration_backfill_inflight_id("task-orig", None) is None
+    assert artifact_layer_validity(
+        cache_data, layer="calibration", inflight_task_ids={"calibration-backfill:task-orig"}
+    ) is LayerValidity.REDO
+
+
 def test_pending_with_matching_inflight_registration_returns_pending_without_requeue(
     monkeypatch,
 ):
