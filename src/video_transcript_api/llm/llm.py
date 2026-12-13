@@ -368,13 +368,9 @@ def _get_json_mode_for_model(model_name: str, config: Dict[str, Any]) -> str:
 
     mode_mapping = json_output_config.get('mode_by_model', DEFAULT_JSON_MODE_BY_MODEL)
     model_name_lower = model_name.lower()
-    model_suffix = model_name_lower.rsplit("/", 1)[-1]
 
     for pattern, mode in mode_mapping.items():
-        pattern = pattern.lower()
-        if fnmatch.fnmatch(model_name_lower, pattern) or (
-            "/" not in pattern and fnmatch.fnmatch(model_suffix, pattern)
-        ):
+        if fnmatch.fnmatch(model_name_lower, pattern.lower()):
             return mode
 
     return "json_schema"
@@ -416,73 +412,26 @@ def _validate_required_fields(
     parsed_json: Any,
     schema: Dict[str, Any]
 ) -> tuple[bool, str]:
-    """Validate the JSON Schema subset used by structured responses."""
-    def json_equal(left, right):
-        if isinstance(left, bool) or isinstance(right, bool):
-            return type(left) is type(right) and left == right
-        if isinstance(left, (int, float)) and isinstance(right, (int, float)):
-            return left == right
-        if isinstance(left, list) and isinstance(right, list):
-            return len(left) == len(right) and all(json_equal(a, b) for a, b in zip(left, right))
-        if isinstance(left, dict) and isinstance(right, dict):
-            return left.keys() == right.keys() and all(json_equal(left[k], right[k]) for k in left)
-        return type(left) is type(right) and left == right
+    """
+    验证 JSON 响应是否包含必填字段
 
-    def validate(value, rules, path):
-        if value is None and rules.get("nullable") is True:
-            return ""
-        if "anyOf" in rules and not any(
-            not validate(value, option, path) for option in rules["anyOf"]
-        ):
-            return f"{path}: does not match anyOf"
-        types = rules.get("type")
-        if isinstance(types, str):
-            types = [types]
-        matches = {
-            "object": lambda v: isinstance(v, dict),
-            "array": lambda v: isinstance(v, list),
-            "string": lambda v: isinstance(v, str),
-            "integer": lambda v: isinstance(v, (int, float)) and not isinstance(v, bool) and v % 1 == 0,
-            "number": lambda v: isinstance(v, (int, float)) and not isinstance(v, bool),
-            "boolean": lambda v: isinstance(v, bool),
-            "null": lambda v: v is None,
-        }
-        if types and not any(matches[t](value) for t in types):
-            return f"{path}: expected {' or '.join(types)}"
-        if "enum" in rules and not any(
-            json_equal(value, option) for option in rules["enum"]
-        ):
-            return f"{path}: value is not in enum"
-        if isinstance(value, dict):
-            missing = [key for key in rules.get("required", []) if key not in value]
-            if missing:
-                return f"{path}: Missing required fields: {', '.join(missing)}"
-            properties = rules.get("properties", {})
-            additional = rules.get("additionalProperties", True)
-            for key, child in value.items():
-                if key in properties:
-                    child_rules = properties[key]
-                elif additional is False:
-                    return f"{path}: unexpected property {key}"
-                elif isinstance(additional, dict):
-                    child_rules = additional
-                else:
-                    continue
-                error = validate(child, child_rules, f"{path}.{key}")
-                if error:
-                    return error
-        if isinstance(value, list) and isinstance(rules.get("items"), dict):
-            for index, child in enumerate(value):
-                error = validate(child, rules["items"], f"{path}[{index}]")
-                if error:
-                    return error
-        return ""
+    Args:
+        parsed_json: 解析后的 JSON 对象
+        schema: JSON Schema 定义
 
+    Returns:
+        tuple: (是否有效, 错误信息)
+    """
     if not isinstance(parsed_json, dict):
         return False, f"Response is not a dict (type={type(parsed_json).__name__})"
-    error = validate(parsed_json, schema, "$")
-    return not error, error
 
+    required_fields = schema.get("required", [])
+    missing_fields = [f for f in required_fields if f not in parsed_json]
+
+    if missing_fields:
+        return False, f"Missing required fields: {', '.join(missing_fields)}"
+
+    return True, ""
 
 
 def _extract_json_from_response(response: str) -> str:
