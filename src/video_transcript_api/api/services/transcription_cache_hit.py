@@ -10,13 +10,7 @@
 通过 ``from . import transcription as _facade`` 动态读取。
 """
 
-from ...utils.llm_status import (
-    ARTIFACT_VALIDITY_NOT_SATISFIED,
-    CALIBRATION_PENDING_TASK_ID_KEY,
-    ChaptersStatus,
-    LayerValidity,
-    artifact_layer_validity,
-)
+from ...utils.llm_status import CalibrationStatus, SummaryStatus
 from ...utils.task_status import TaskStatus
 from .audio_admission import _extract_speaker_labels
 from .media_metadata import finalize_presentation_metadata
@@ -94,59 +88,74 @@ def _try_handle_cache_hit(
     }
 
     # ---- 分层缓存命中判定（相对本次请求的 processing_options）----
-    # calibrated / summary 两层「要不要重做」统一收敛到
-    # utils.llm_status.artifact_layer_validity 这唯一判定者：只读当前媒体/
-    # 变体的可信终态与同代在途登记，不从文件存在性反推已完成（#417 #442）。
-    # PENDING 只有在「同一次补校对」的在途登记存在时才算 INFLIGHT（不等待、
-    # 不新开一轮，直接返回当前结果并标记校对进行中）；入队失败、后台失败、
-    # 跨进程丢队列或仅剩旧代次登记一律判 REDO。
+    # 缓存产物只增不减：required = {transcript} ∪ (calibrate→calibrated) ∪
+    # (summarize→summary)。transcript 已保证存在（否则不会进到这个分支）。
+    #
+    # calibrated 层的"已满足"判定不能只看文件是否存在——如果上一轮请求
+    # calibrate=False，llm_calibrated.txt 仍会被写入（内容是本地格式化的
+    # 原文，calibration_status=disabled），此时若本轮请求 calibrate=True，
+    # 必须视为"缺失"以触发真实校对，而不是把 disabled 占位文本误当成
+    # 已完成的校对结果直接返回。总结层同样不能只看文件：即使状态
+    # 已被撤销或变为 failed，之前写入的 llm_summary.txt 仍可能残留。
+    #
+    # NONE 与 disabled 同理需要排除（codex-review R4 #2）：全降级 NONE 现在
+    # 也会落盘一份兜底格式化文本（见 llm_ops._save_llm_results 的
+    # calibrated_saved），但那是"尝试但完全失败"的产物，不是真正完成的
+    # 校对结果——必须允许后续请求（或 /api/recalibrate）把它当作"缺失"
+    # 触发真实重试，而不是被当成已满足的层直接短路返回，否则一次失败会
+    # 永久锁死在失败状态。
     cached_llm_status = cache_data.get("llm_status") or {}
     cached_calibration_status = cached_llm_status.get("calibration_status")
-    inflight_task_ids = _facade.get_inflight_registry().all_task_ids()
-    calibration_validity = artifact_layer_validity(
-        cache_data,
-        layer="calibration",
-        inflight_task_ids=inflight_task_ids,
+    # llm_status.json 是 _save_llm_results 整个多文件落盘序列里最后
+    # 才写入的那一个（校对文本 -> 总结 -> 结构化数据 -> 状态文件），
+    # 天然就是这次 LLM 处理“已完整提交”的标记。中途失败（例如状态
+    # 文件写入本身失败，或更早的某个产物写入失败直接中止了整段
+    # 保存）都会让本轮的 llm_calibrated.txt 停留在磁盘上，却永远等
+    # 不到这份状态文件——has_llm_calibrated=True 但
+    # cached_calibration_status 仍是 None。此前的判定只看文件是否
+    # 存在，会把这种半提交产物（甚至可能是全降级 NONE 的兜底格式化
+    # 原文）误判为“层已满足”，永久跳过重试（本地 codex review 第 16
+    # 轮 Q2）。
+    #
+    # 兼容性说明：llm_status.json（诚实状态模型）晚于
+    # llm_calibrated.txt 落地——在它上线之前保存成功的旧缓存也会
+    # 呈现“calibrated 存在、status 缺失”这同一种文件形状，与半提交
+    # 在磁盘上完全无法区分（没有时间戳/版本标记可用；但上线前的旧
+    # 代码从不会在校对全降级为 NONE 时落盘任何文件，所以旧数据只
+    # 可能是真实的 full/partial 结果，不会是伪装成成功的失败产物）。
+    # 这里没有引入按 llm_processed.json 等尾部产物反推“是不是旧
+    # 数据”的第二套判定——那套推断本身也不可靠（比如从未启用过说话
+    # 人识别的普通任务压根不会有 llm_processed.json 可供参照），
+    # 刻意选择统一保守处理：状态文件缺失一律视为未确认完成，触发
+    # 一次真实重新校对。旧缓存因此最多被重新校对一次，且这一次会
+    # 自然补写 llm_status.json，之后同一媒体的请求即可正常命中——
+    # 是一次性代价，不是数据损坏。
+    calibrated_layer_satisfied = (
+        has_llm_calibrated
+        and cached_calibration_status is not None
+        and cached_calibration_status != CalibrationStatus.DISABLED
+        and cached_calibration_status != CalibrationStatus.NONE
     )
-    calibrated_layer_satisfied = calibration_validity is LayerValidity.SATISFIED
-    calibration_inflight = calibration_validity is LayerValidity.INFLIGHT
     calibrate_requested = processing_options.get("calibrate", True)
-    need_calibrated = (
-        calibrate_requested
-        and not calibrated_layer_satisfied
-        and not calibration_inflight
-    )
-    if need_calibrated:
-        _facade.logger.warning(
-            f"{ARTIFACT_VALIDITY_NOT_SATISFIED} task_id={task_id} "
-            f"layer=calibration validity={calibration_validity}"
-        )
-    elif calibration_inflight and calibrate_requested:
-        _facade.logger.info(
-            f"FAST_TRACK_BACKFILL_PENDING_HIT task_id={task_id} "
-            f"pending_task_id={cached_llm_status.get(CALIBRATION_PENDING_TASK_ID_KEY)}"
-        )
-
+    need_calibrated = calibrate_requested and not calibrated_layer_satisfied
     cached_summary_status = cached_llm_status.get("summary_status")
-    summary_validity = artifact_layer_validity(
-        cache_data,
-        layer="summary",
-        language_mismatch="summary" in mismatched_generation_layers,
+    summary_layer_satisfied = (
+        cached_summary_status in (SummaryStatus.GENERATED, SummaryStatus.SKIPPED_SHORT)
+        and "llm_summary" in cache_data
+        and "summary" not in mismatched_generation_layers
     )
-    summary_layer_satisfied = summary_validity is LayerValidity.SATISFIED
-    need_summary = (
-        processing_options.get("summarize", True) and not summary_layer_satisfied
-    )
+    need_summary = processing_options.get("summarize", True) and not summary_layer_satisfied
     if need_summary:
-        _facade.logger.warning(
-            f"{ARTIFACT_VALIDITY_NOT_SATISFIED} task_id={task_id} "
-            f"layer=summary validity={summary_validity}"
+        _facade.logger.info(
+            "CACHE-LAYER-UNSATISFIED "
+            f"task_id={task_id} layer=summary status={cached_summary_status}"
         )
     # need_chapters：状态敏感（设计 §5.1 / R3）。满足态：
     # - GENERATED 且 llm_chapters.json 存在
     # - SKIPPED_SHORT / SKIPPED_NO_TIMELINE（诚实终态，不必重跑）
     # 不满足（可重跑）：FAILED / DISABLED（仅当本轮 chapters=true）/
     # 状态缺省 / 文件与状态不一致（仅有文件无状态或仅有状态无文件）。
+    from ...utils.llm_status import ChaptersStatus
 
     chapters_requested = processing_options.get("chapters", True)
     cached_chapters_status = cached_llm_status.get("chapters_status")
@@ -279,7 +288,7 @@ def _try_handle_cache_hit(
                     current_speaker_mapping.get("mapping"),
                 ):
                     need_speaker_names = True
-            elif not calibrated_layer_satisfied and not calibration_inflight:
+            elif not calibrated_layer_satisfied:
                 need_speaker_names = True
 
     # need_calibrated=False 不代表校对层已经有任何产物——calibrate=False
@@ -385,7 +394,6 @@ def _try_handle_cache_hit(
                 "transcript": transcript,
                 "cached": True,
                 "speaker_recognition": has_speaker_recognition,
-                "calibration_status": cached_calibration_status,
             },
         }
 
@@ -555,17 +563,14 @@ def _try_handle_cache_hit(
         f"infer_speaker_names={need_speaker_names}"
     )
 
-    response_data = {
-        "video_title": video_title,
-        "author": author,
-        "transcript": transcript,
-        "cached": True,
-        "speaker_recognition": has_speaker_recognition,
-    }
-    if calibration_inflight:
-        response_data["calibration_status"] = cached_calibration_status
     return {
         "status": "success",
         "message": "使用已有缓存成功",
-        "data": response_data,
+        "data": {
+            "video_title": video_title,
+            "author": author,
+            "transcript": transcript,
+            "cached": True,
+            "speaker_recognition": has_speaker_recognition,
+        },
     }
