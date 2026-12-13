@@ -936,6 +936,119 @@ class TestViewTokenResolver:
         assert divergent["transcript"] == "Divergent calibrated body"
         assert divergent["transcript_structured"] is None
 
+    def test_structured_prefers_explicit_calibration_generation_tag(
+        self, cm, resolver, monkeypatch
+    ):
+        """#502: explicit calibration_generation governs match/mismatch first;
+        legacy caches without generation tags stay compatible."""
+        from src.video_transcript_api.utils.llm_status import (
+            CALIBRATION_GENERATION_KEY,
+        )
+
+        task = _make_success_task(cm, "vid-explicit-gen-tag")
+        identical_stats = {
+            "total_chunks": 1,
+            "success_count": 1,
+            "partial_count": 0,
+            "fallback_count": 0,
+            "failed_count": 0,
+            "calibration_status": "full",
+        }
+        calibrated_text = "Alice：First line\n\nBob：Second line"
+        base_processed = {
+            "dialogs": [
+                {"speaker_id": "Speaker1", "speaker": "Alice", "text": "First line"},
+                {"speaker_id": "Speaker2", "speaker": "Bob", "text": "Second line"},
+            ],
+            "calibration_stats": identical_stats,
+        }
+
+        def _cache(llm_status: dict, processed: dict):
+            return {
+                "title": "Generation Tag Video",
+                "author": "",
+                "description": "",
+                "file_path": str(cm.cache_dir),
+                "platform": "youtube",
+                "use_speaker_recognition": True,
+                "transcript_data": {"segments": [{"text": "Raw"}]},
+                "llm_calibrated": calibrated_text,
+                "llm_processed": processed,
+                "llm_status": llm_status,
+            }
+
+        # 1. Both carry mismatched calibration_generation -> reject even when
+        #    calibration_stats and dialog text match identically.
+        monkeypatch.setattr(
+            cm,
+            "get_cache",
+            lambda **kw: _cache(
+                {
+                    "calibration_status": "full",
+                    "calibration_stats": identical_stats,
+                    CALIBRATION_GENERATION_KEY: "gen-round-2",
+                },
+                {**base_processed, CALIBRATION_GENERATION_KEY: "gen-round-1"},
+            ),
+        )
+        mismatched = resolver.get_view_data_by_token(task["view_token"])
+        assert mismatched["transcript_source"] == "calibrated"
+        assert mismatched["transcript_structured"] is None
+
+        # 2. Status carries generation tag, stale legacy processed lacks it -> reject.
+        monkeypatch.setattr(
+            cm,
+            "get_cache",
+            lambda **kw: _cache(
+                {
+                    "calibration_status": "full",
+                    "calibration_stats": identical_stats,
+                    CALIBRATION_GENERATION_KEY: "gen-round-2",
+                },
+                dict(base_processed),
+            ),
+        )
+        unmarked_stale = resolver.get_view_data_by_token(task["view_token"])
+        assert unmarked_stale["transcript_source"] == "calibrated"
+        assert unmarked_stale["transcript_structured"] is None
+
+        # 3. Both carry matching calibration_generation -> accept structured
+        #    even without stats-based inference.
+        monkeypatch.setattr(
+            cm,
+            "get_cache",
+            lambda **kw: _cache(
+                {
+                    "calibration_status": "full",
+                    CALIBRATION_GENERATION_KEY: "gen-round-2",
+                },
+                {
+                    "dialogs": [
+                        {"speaker": "Alice", "text": "Refreshed text"},
+                    ],
+                    CALIBRATION_GENERATION_KEY: "gen-round-2",
+                },
+            ),
+        )
+        matched = resolver.get_view_data_by_token(task["view_token"])
+        assert matched["transcript_source"] == "structured"
+        assert matched["transcript"] == "Alice: Refreshed text"
+
+        # 4. Legacy cache lacking generation tags on both sides stays compatible.
+        monkeypatch.setattr(
+            cm,
+            "get_cache",
+            lambda **kw: _cache(
+                {
+                    "calibration_status": "full",
+                    "calibration_stats": identical_stats,
+                },
+                dict(base_processed),
+            ),
+        )
+        legacy = resolver.get_view_data_by_token(task["view_token"])
+        assert legacy["transcript_source"] == "structured"
+
     def test_default_resolver_config_read_error_matches_view_and_export_routes(
         self, cm, resolver, monkeypatch
     ):

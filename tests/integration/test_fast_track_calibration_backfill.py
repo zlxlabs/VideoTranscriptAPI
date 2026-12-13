@@ -471,7 +471,7 @@ class TestMultiSpeakerFastTrackAndBackfill:
         assert backfill_task["calibration_backfill"] is True
         assert backfill_task["queue_priority"] == 10
         assert backfill_task["calibrate_only"] is True
-        assert backfill_task["recompute_chapters_on_backfill"] is False
+        assert backfill_task["recompute_chapters_on_backfill"] is True
         assert backfill_task["processing_options"]["summarize"] is False
 
         # ---- Phase 2: silent background backfill (real consumer path) ----
@@ -480,8 +480,8 @@ class TestMultiSpeakerFastTrackAndBackfill:
 
         # Real chunk-level calibration ran in the backfill phase.
         assert "calibrate_chunk" in seen
-        # Chapters were NOT recomputed for multi-speaker (1:1 dialog IDs).
-        assert _count(seen, "chapters") == 1
+        # Chapters recomputed for multi-speaker because Phase 1 generated chapters (#431).
+        assert _count(seen, "chapters") == 2
         assert _count(seen, "summary") == 1
 
         # Artifacts updated on disk; honest status upgraded atomically.
@@ -1076,3 +1076,297 @@ class TestPendingIsNotDone:
         assert third_result["data"]["calibration_status"] == CalibrationStatus.FULL
         assert cm.get_task_by_id(task_3)["calibration_status"] == CalibrationStatus.FULL
         assert len(orig_router.calls) == 1
+
+
+class TestSpeakerBackfillChaptersAndNotesConsistency:
+    """Issues #431 & #424: multi-speaker backfill recomputes generated chapters
+    so anchors & notes slicing stay valid, skips chapters when not generated,
+    and keeps notes file/status/export consistent if chapters rewrite invalidates notes."""
+
+    def test_speaker_backfill_rewriting_text_recomputes_chapters_for_view_and_notes(
+        self, cm, tmp_path
+    ):
+        from src.video_transcript_api.api.routes import views as views_mod
+        from src.video_transcript_api.api.services.view_token_resolver import (
+            ViewTokenResolver,
+        )
+        from src.video_transcript_api.llm.processors.notes_processor import (
+            compute_notes_anchor_fingerprint,
+            load_notes_source_segments,
+            map_notes_chapter_slices,
+        )
+
+        _seed_multi_speaker_cache(cm)
+        task_id = _create_running_task(cm)
+        view_token = cm.get_task_by_id(task_id)["view_token"]
+        coordinator = _make_coordinator(tmp_path, cm)
+        _CURRENT_COORDINATOR["value"] = coordinator
+        seen = []
+        _install_llm_double(coordinator, seen)
+
+        original_call = coordinator.llm_client.call.side_effect
+
+        def _rewriting_call(**kwargs):
+            if kwargs.get("task_type") == "calibrate_chunk":
+                seen.append("calibrate_chunk")
+                corrections = []
+                for line in kwargs["user_prompt"].splitlines():
+                    m = re.match(r"^\[(\d+)\](?:\[[^\]]*\])*:\s*(.*)$", line.strip())
+                    if m:
+                        corrections.append(
+                            {
+                                "id": int(m.group(1)),
+                                "text": f"Calibrated: {m.group(2)}",
+                            }
+                        )
+                return SimpleNamespace(
+                    text="",
+                    structured_output={"corrections": corrections},
+                    usage=None,
+                )
+            return original_call(**kwargs)
+
+        coordinator.llm_client.call = MagicMock(side_effect=_rewriting_call)
+        router = NotificationSpy()
+        llm_queue = PrioritizedLLMQueue(maxsize=16)
+        snapshot = cm.get_cache(
+            PLATFORM, MEDIA_ID, use_speaker_recognition=True, exact_variant=True
+        )
+        main_task = _make_multi_speaker_task(task_id, snapshot["files_loc"])
+        _run_phase(
+            cm,
+            llm_queue,
+            main_task,
+            router=router,
+            config_llm={"async_calibration_backfill": True},
+        )
+        assert _count(seen, "chapters") == 1
+        cache_dir = _cache_dir(cm)
+        chapters_before = json.loads(
+            (cache_dir / "llm_chapters.json").read_text(encoding="utf-8")
+        )
+
+        backfill_task = llm_queue.get_nowait()
+        assert backfill_task["recompute_chapters_on_backfill"] is True
+        _run_phase(
+            cm,
+            llm_queue,
+            backfill_task,
+            router=router,
+            config_llm={"async_calibration_backfill": True},
+            already_queued=True,
+        )
+
+        assert "calibrate_chunk" in seen
+        assert _count(seen, "chapters") == 2
+
+        processed_after = json.loads(
+            (cache_dir / "llm_processed.json").read_text(encoding="utf-8")
+        )
+        chapters_after = json.loads(
+            (cache_dir / "llm_chapters.json").read_text(encoding="utf-8")
+        )
+        assert all(
+            d["text"].startswith("Calibrated: ") for d in processed_after["dialogs"]
+        )
+        assert (
+            chapters_after["source"]["fingerprint"]
+            != chapters_before["source"]["fingerprint"]
+        )
+
+        source_segments, source_kind = load_notes_source_segments(
+            cache_dir, source_kind=chapters_after["source"]["kind"]
+        )
+        assert source_kind == "dialogs"
+        recomputed_fp = compute_notes_anchor_fingerprint(source_segments)
+        assert chapters_after["source"]["fingerprint"] == recomputed_fp
+
+        notes_mapping = map_notes_chapter_slices(chapters_after, source_segments)
+        assert notes_mapping.is_valid is True
+        assert len(notes_mapping.slices) >= 2
+
+        view_data = ViewTokenResolver(cm).get_view_data_by_token(view_token)
+        assert view_data["transcript_source"] == "structured"
+        with patch.object(views_mod, "get_config", return_value={"llm": {}}):
+            prepared = views_mod._prepare_success_view(dict(view_data))
+        assert prepared["chapters_data"] is not None
+        assert prepared["chapters_data"]["chapters"]
+        assert all(ch["jump_ok"] is True for ch in prepared["chapters_data"]["chapters"])
+
+    def test_backfill_skips_chapters_when_chapters_not_generated(self, cm, tmp_path):
+        # 1. Plain-structured with chapters=False must NOT generate chapters on
+        #    backfill (previously failed because plain_structured forced chapters=True).
+        _seed_plain_cache(cm)
+        plain_task_id = _create_running_task(cm)
+        coordinator = _make_coordinator(tmp_path, cm)
+        _CURRENT_COORDINATOR["value"] = coordinator
+        plain_seen = []
+        _install_llm_double(coordinator, plain_seen)
+        plain_queue = PrioritizedLLMQueue(maxsize=16)
+
+        plain_snapshot = cm.get_cache(
+            PLATFORM, MEDIA_ID, use_speaker_recognition=False, exact_variant=True
+        )
+        plain_task = _make_plain_task(plain_task_id, plain_snapshot["files_loc"])
+        plain_task["processing_options"] = {
+            "calibrate": True,
+            "summarize": True,
+            "chapters": False,
+        }
+        _run_phase(
+            cm,
+            plain_queue,
+            plain_task,
+            router=NotificationSpy(),
+            config_llm={
+                "async_calibration_backfill": True,
+                "structured_calibration_for_plain": True,
+            },
+        )
+        assert _count(plain_seen, "chapters") == 0
+        assert _read_llm_status(cm, use_speaker_recognition=False)["chapters_status"] == "disabled"
+
+        plain_backfill = plain_queue.get_nowait()
+        assert plain_backfill["recompute_chapters_on_backfill"] is False
+        _run_phase(
+            cm,
+            plain_queue,
+            plain_backfill,
+            router=NotificationSpy(),
+            config_llm={
+                "async_calibration_backfill": True,
+                "structured_calibration_for_plain": True,
+            },
+            already_queued=True,
+        )
+        assert "calibrate_chunk" in plain_seen
+        assert _count(plain_seen, "chapters") == 0
+        assert _read_llm_status(cm, use_speaker_recognition=False)["calibration_status"] == "full"
+        assert _read_llm_status(cm, use_speaker_recognition=False)["chapters_status"] == "disabled"
+        assert not (_cache_dir(cm, use_speaker_recognition=False) / "llm_chapters.json").exists()
+
+        # 2. Multi-speaker with chapters=False also adds zero chapters LLM calls.
+        _seed_multi_speaker_cache(cm)
+        task_id = _create_running_task(cm)
+        seen = []
+        _install_llm_double(coordinator, seen)
+        router = NotificationSpy()
+        llm_queue = PrioritizedLLMQueue(maxsize=16)
+
+        snapshot = cm.get_cache(
+            PLATFORM, MEDIA_ID, use_speaker_recognition=True, exact_variant=True
+        )
+        main_task = _make_multi_speaker_task(task_id, snapshot["files_loc"])
+        main_task["processing_options"] = {
+            "calibrate": True,
+            "summarize": True,
+            "chapters": False,
+        }
+        _run_phase(
+            cm,
+            llm_queue,
+            main_task,
+            router=router,
+            config_llm={"async_calibration_backfill": True},
+        )
+        assert _count(seen, "chapters") == 0
+        assert _read_llm_status(cm)["chapters_status"] == "disabled"
+
+        backfill_task = llm_queue.get_nowait()
+        assert backfill_task["recompute_chapters_on_backfill"] is False
+        _run_phase(
+            cm,
+            llm_queue,
+            backfill_task,
+            router=router,
+            config_llm={"async_calibration_backfill": True},
+            already_queued=True,
+        )
+
+        assert "calibrate_chunk" in seen
+        assert _count(seen, "chapters") == 0
+        assert _read_llm_status(cm)["calibration_status"] == "full"
+        assert _read_llm_status(cm)["chapters_status"] == "disabled"
+        assert not (_cache_dir(cm) / "llm_chapters.json").exists()
+
+    def test_backfill_chapters_recompute_removes_stale_notes_file_and_logs(
+        self, cm, tmp_path
+    ):
+        """#424: if a boundary race or legacy state leaves GENERATED notes on disk
+        when backfill recomputes chapters, llm_notes.txt, notes_status, and export
+        stay consistent with an explicit warning log (no orphaned file)."""
+        from src.video_transcript_api.api.routes import views as views_mod
+        from src.video_transcript_api.api.services.view_token_resolver import (
+            ViewTokenResolver,
+        )
+        from src.video_transcript_api.utils.llm_status import NotesStatus
+
+        _seed_multi_speaker_cache(cm)
+        task_id = _create_running_task(cm)
+        view_token = cm.get_task_by_id(task_id)["view_token"]
+        coordinator = _make_coordinator(tmp_path, cm)
+        _CURRENT_COORDINATOR["value"] = coordinator
+        seen = []
+        _install_llm_double(coordinator, seen)
+        router = NotificationSpy()
+        llm_queue = PrioritizedLLMQueue(maxsize=16)
+
+        snapshot = cm.get_cache(
+            PLATFORM, MEDIA_ID, use_speaker_recognition=True, exact_variant=True
+        )
+        files_loc = snapshot["files_loc"]
+        main_task = _make_multi_speaker_task(task_id, files_loc)
+        _run_phase(
+            cm,
+            llm_queue,
+            main_task,
+            router=router,
+            config_llm={"async_calibration_backfill": True},
+        )
+        backfill_task = llm_queue.get_nowait()
+
+        # Simulate legacy/race-created GENERATED notes on the pre-backfill chapters.
+        cm.save_llm_result(
+            platform=PLATFORM,
+            media_id=MEDIA_ID,
+            use_speaker_recognition=True,
+            expected_files_loc=files_loc,
+            llm_type="notes",
+            content="## Opening\n- Stale notes before backfill",
+        )
+        cm.save_llm_status(
+            platform=PLATFORM,
+            media_id=MEDIA_ID,
+            use_speaker_recognition=True,
+            expected_files_loc=files_loc,
+            notes_status=NotesStatus.GENERATED,
+        )
+        cache_dir = _cache_dir(cm)
+        assert (cache_dir / "llm_notes.txt").exists()
+
+        sink = LogSink()
+        sink_id = loguru_logger.add(sink, level="WARNING")
+        try:
+            _run_phase(
+                cm,
+                llm_queue,
+                backfill_task,
+                router=router,
+                config_llm={"async_calibration_backfill": True},
+                already_queued=True,
+            )
+        finally:
+            loguru_logger.remove(sink_id)
+
+        assert not (cache_dir / "llm_notes.txt").exists()
+        status_after = _read_llm_status(cm)
+        assert "notes_status" not in status_after
+        assert any("notes-invalidated-by-chapters-recompute" in line for line in sink.lines)
+
+        view_data = ViewTokenResolver(cm).get_view_data_by_token(view_token)
+        assert view_data["notes_state"] is None
+        assert view_data["notes"] is None
+        assert views_mod.is_notes_export_generated(view_data, "notes") is False
+        assert views_mod._read_export_content(
+            view_data, views_mod.resolve_export_file_path(str(cache_dir), "notes"), "notes"
+        ) is None

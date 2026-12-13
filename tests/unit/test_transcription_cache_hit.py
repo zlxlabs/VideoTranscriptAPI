@@ -313,3 +313,148 @@ def test_summary_layer_validity_matrix():
     )
     with pytest.raises(ValueError, match="unknown layer"):
         artifact_layer_validity({}, layer="chapters")
+
+
+def test_transcript_fingerprint_mismatch_marks_calibration_and_summary_redo(
+    monkeypatch,
+):
+    """#504: replacing the consumed transcript (plain text or FunASR segments)
+    invalidates calibration & summary via artifact_layer_validity and logs
+    artifact-validity-not-satisfied; legacy caches without a stored fingerprint
+    stay compatible."""
+    from video_transcript_api.utils.llm_status import (
+        TRANSCRIPT_SOURCE_FINGERPRINT_KEY,
+        transcript_source_fingerprint,
+    )
+
+    plain_fp_v1 = transcript_source_fingerprint("original plain transcript v1")
+    plain_fp_v2 = transcript_source_fingerprint("replaced plain transcript v2")
+    assert plain_fp_v1 and plain_fp_v2 and plain_fp_v1 != plain_fp_v2
+
+    funasr_v1 = {
+        "task_id": "t1",
+        "segments": [{"speaker": "S1", "text": "hello v1", "start": 0.0, "end": 1.0}],
+    }
+    funasr_v1_list = list(funasr_v1["segments"])
+    funasr_v2 = {
+        "task_id": "t2",
+        "segments": [{"speaker": "S1", "text": "hello v2", "start": 0.0, "end": 1.0}],
+    }
+    assert transcript_source_fingerprint(funasr_v1) == transcript_source_fingerprint(
+        funasr_v1_list
+    )
+    assert transcript_source_fingerprint(funasr_v1) != transcript_source_fingerprint(
+        funasr_v2
+    )
+    assert transcript_source_fingerprint(None) is None
+
+    # 1. Stored fingerprint matches -> SATISFIED; mismatched -> REDO.
+    matched_cache = {
+        "llm_calibrated": "calibrated v1",
+        "llm_summary": "summary v1",
+        "llm_status": {
+            "calibration_status": CalibrationStatus.FULL,
+            "summary_status": SummaryStatus.GENERATED,
+            TRANSCRIPT_SOURCE_FINGERPRINT_KEY: plain_fp_v1,
+        },
+    }
+    assert (
+        artifact_layer_validity(
+            matched_cache,
+            layer="calibration",
+            current_transcript_fingerprint=plain_fp_v1,
+        )
+        is LayerValidity.SATISFIED
+    )
+    assert (
+        artifact_layer_validity(
+            matched_cache,
+            layer="summary",
+            current_transcript_fingerprint=plain_fp_v1,
+        )
+        is LayerValidity.SATISFIED
+    )
+    assert (
+        artifact_layer_validity(
+            matched_cache,
+            layer="calibration",
+            current_transcript_fingerprint=plain_fp_v2,
+        )
+        is LayerValidity.REDO
+    )
+    assert (
+        artifact_layer_validity(
+            matched_cache,
+            layer="summary",
+            current_transcript_fingerprint=plain_fp_v2,
+        )
+        is LayerValidity.REDO
+    )
+
+    # 2. Legacy cache without stored transcript_source_fingerprint remains compatible.
+    legacy_cache = {
+        "llm_calibrated": "legacy calibrated",
+        "llm_summary": "legacy summary",
+        "llm_status": {
+            "calibration_status": CalibrationStatus.FULL,
+            "summary_status": SummaryStatus.GENERATED,
+        },
+    }
+    assert (
+        artifact_layer_validity(
+            legacy_cache,
+            layer="calibration",
+            current_transcript_fingerprint=plain_fp_v2,
+        )
+        is LayerValidity.SATISFIED
+    )
+    assert (
+        artifact_layer_validity(
+            legacy_cache,
+            layer="summary",
+            current_transcript_fingerprint=plain_fp_v2,
+        )
+        is LayerValidity.SATISFIED
+    )
+
+    # 3. End-to-end cache-hit path: replaced transcript triggers REDO + warning
+    #    for both calibration and summary, and forwards the new fingerprint.
+    replaced_cache = {
+        "cache_id": 2,
+        "platform": "youtube",
+        "media_id": "vid-replaced-504",
+        "files_loc": "2026/youtube/vid-replaced-504",
+        "title": "Demo Video",
+        "author": "Alice",
+        "description": "Demo description",
+        "transcript_type": "capswriter",
+        "transcript_data": "replaced plain transcript v2",
+        "use_speaker_recognition": False,
+        "llm_calibrated": "old calibrated from v1",
+        "llm_summary": "old summary from v1",
+        "llm_status": {
+            "calibration_status": CalibrationStatus.FULL,
+            "summary_status": SummaryStatus.GENERATED,
+            "chapters_status": ChaptersStatus.SKIPPED_NO_TIMELINE,
+            TRANSCRIPT_SOURCE_FINGERPRINT_KEY: plain_fp_v1,
+        },
+    }
+    registry = _InflightTaskRegistry({"transcription": 8, "llm": 8})
+    _result, queued, mock_logger, finalize_calls = _invoke_cache_hit(
+        monkeypatch, replaced_cache, registry=registry
+    )
+    assert finalize_calls == []
+    assert len(queued) == 1
+    assert queued[0]["processing_options"]["calibrate"] is True
+    assert queued[0]["processing_options"]["summarize"] is True
+    assert queued[0][TRANSCRIPT_SOURCE_FINGERPRINT_KEY] == plain_fp_v2
+
+    warnings = [call.args[0] for call in mock_logger.warning.call_args_list]
+    assert any(
+        ARTIFACT_VALIDITY_NOT_SATISFIED in msg and "layer=calibration" in msg
+        for msg in warnings
+    ), f"expected calibration warning, got: {warnings}"
+    assert any(
+        ARTIFACT_VALIDITY_NOT_SATISFIED in msg and "layer=summary" in msg
+        for msg in warnings
+    ), f"expected summary warning, got: {warnings}"

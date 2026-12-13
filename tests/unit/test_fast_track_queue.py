@@ -159,7 +159,7 @@ def test_build_backfill_task_does_not_mutate_source_and_drops_perf_tracker():
             "extra": "keep",
         },
     }
-    built = build_backfill_llm_task(source, plain_structured_active=True)
+    built = build_backfill_llm_task(source, recompute_chapters=True)
     assert built is not source
     assert source["perf_tracker"] is tracker
     assert source["processing_options"]["summarize"] is True
@@ -177,9 +177,9 @@ def test_build_backfill_task_does_not_mutate_source_and_drops_perf_tracker():
     assert built["task_id"] == "task-1"
 
 
-def test_build_backfill_task_without_plain_structured_skips_chapters():
+def test_build_backfill_task_without_generated_chapters_skips_chapters():
     source = {"task_id": "task-2", "processing_options": {"chapters": True}}
-    built = build_backfill_llm_task(source, plain_structured_active=False)
+    built = build_backfill_llm_task(source, recompute_chapters=False)
     assert built["processing_options"]["chapters"] is False
     assert built["processing_options"]["calibrate"] is True
     assert built["processing_options"]["summarize"] is False
@@ -188,7 +188,7 @@ def test_build_backfill_task_without_plain_structured_skips_chapters():
 
 
 def test_build_backfill_task_creates_processing_options_when_absent():
-    built = build_backfill_llm_task({"task_id": "task-3"}, plain_structured_active=True)
+    built = build_backfill_llm_task({"task_id": "task-3"}, recompute_chapters=True)
     assert built["processing_options"] == {
         "calibrate": True,
         "summarize": False,
@@ -200,7 +200,7 @@ def test_enqueue_backfill_returns_true_and_preserves_priority():
     work = PrioritizedLLMQueue()
     work.put_nowait({"task_id": "interactive"})
     backfill = build_backfill_llm_task(
-        {"task_id": "backfill-1"}, plain_structured_active=False
+        {"task_id": "backfill-1"}, recompute_chapters=False
     )
     assert enqueue_calibration_backfill(work, backfill) is True
     assert work.get_nowait()["task_id"] == "interactive"

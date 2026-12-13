@@ -838,6 +838,12 @@ def test_two_round_recalibrate_uses_new_calibrated_across_view_and_exports(
         )
         assert "total_segments" in (round2_status.get("calibration_stats") or {})
         assert "total_chunks" not in (round2_status.get("calibration_stats") or {})
+        assert stale_processed.get("calibration_generation")
+        assert round2_status.get("calibration_generation")
+        assert (
+            stale_processed["calibration_generation"]
+            != round2_status["calibration_generation"]
+        )
 
         # View and all three exports must now serve round 2's calibrated body,
         # even with structured_calibration_for_plain enabled.
@@ -1000,3 +1006,136 @@ def test_transcript_template_banner_only_for_interrupted():
     assert "interrupted-at" in interrupted_html
     assert "2026-09-21 13:04:00" in interrupted_html
     assert "Body" in interrupted_html
+
+
+def test_writer_stamps_same_calibration_generation_and_rejects_stale_structured(
+    tmp_path,
+):
+    """#502: _save_llm_results stamps the same calibration_generation onto
+    llm_status.json and llm_processed.json; a later round mints a new tag so
+    view/exports reject stale structured artifacts even when stats match."""
+    from src.video_transcript_api.api.services import llm_ops
+    from src.video_transcript_api.utils.llm_status import (
+        CALIBRATION_GENERATION_KEY,
+        TRANSCRIPT_SOURCE_FINGERPRINT_KEY,
+        CalibrationStatus,
+        transcript_source_fingerprint,
+    )
+
+    cm = CacheManager(cache_dir=str(tmp_path / "cache"))
+    try:
+        platform = "youtube"
+        media_id = "vid-gen-writer-502"
+        url = f"https://www.youtube.com/watch?v={media_id}"
+        transcript_data = {
+            "segments": [
+                {"speaker": "Speaker1", "text": "Raw opening line", "start": 0.0, "end": 4.0},
+            ]
+        }
+        published = cm.save_cache(
+            platform=platform,
+            url=url,
+            media_id=media_id,
+            use_speaker_recognition=True,
+            transcript_data=transcript_data,
+            transcript_type="funasr",
+            title="Gen Tag Writer Test",
+            author="Host",
+        )
+        gen_loc = published["files_loc"]
+        task = cm.create_task(
+            url=url, platform=platform, media_id=media_id, use_speaker_recognition=True,
+        )
+        cm.update_task_status(
+            task["task_id"], "success", platform=platform, media_id=media_id,
+        )
+        cache_dir = Path(published["file_path"])
+        shared_stats = {
+            "total_chunks": 1,
+            "success_count": 1,
+            "partial_count": 0,
+            "fallback_count": 0,
+            "failed_count": 0,
+            "calibration_status": "full",
+        }
+        raw_fp = transcript_source_fingerprint(transcript_data)
+
+        with patch.object(llm_ops, "cache_manager", cm):
+            llm_ops._save_llm_results(
+                task_id="round-1",
+                platform=platform,
+                media_id=media_id,
+                use_speaker_recognition=True,
+                result_dict={
+                    "expected_files_loc": gen_loc,
+                    "校对文本": "Alice：Round one text",
+                    "内容总结": None,
+                    "skip_summary": True,
+                    "summary_status": None,
+                    "structured_data": {
+                        "dialogs": [
+                            {
+                                "speaker_id": "Speaker1",
+                                "speaker": "Alice",
+                                "text": "Round one text",
+                            }
+                        ],
+                        "speaker_mapping": {"Speaker1": "Alice"},
+                    },
+                    "stats": {
+                        "calibration_status": CalibrationStatus.FULL,
+                        "calibration_stats": shared_stats,
+                    },
+                    TRANSCRIPT_SOURCE_FINGERPRINT_KEY: raw_fp,
+                },
+                calibrate_only=True,
+                processing_options={"calibrate": True, "summarize": False, "chapters": False},
+            )
+
+        status_r1 = json.loads((cache_dir / "llm_status.json").read_text(encoding="utf-8"))
+        processed_r1 = json.loads((cache_dir / "llm_processed.json").read_text(encoding="utf-8"))
+        gen_r1 = status_r1.get(CALIBRATION_GENERATION_KEY)
+        assert isinstance(gen_r1, str) and gen_r1
+        assert processed_r1.get(CALIBRATION_GENERATION_KEY) == gen_r1
+        assert status_r1.get(TRANSCRIPT_SOURCE_FINGERPRINT_KEY) == raw_fp
+        assert processed_r1.get(TRANSCRIPT_SOURCE_FINGERPRINT_KEY) == raw_fp
+
+        view_r1 = ViewTokenResolver(cm).get_view_data_by_token(task["view_token"])
+        assert view_r1["transcript_source"] == "structured"
+        assert "Round one text" in view_r1["transcript"]
+
+        # Round 2 rewrites calibrated text without structured_data (plain fallback),
+        # even carrying identical calibration_stats -> new generation rejects stale processed.
+        with patch.object(llm_ops, "cache_manager", cm):
+            llm_ops._save_llm_results(
+                task_id="round-2",
+                platform=platform,
+                media_id=media_id,
+                use_speaker_recognition=True,
+                result_dict={
+                    "expected_files_loc": gen_loc,
+                    "校对文本": "Alice：Round two calibrated body",
+                    "内容总结": None,
+                    "skip_summary": True,
+                    "summary_status": None,
+                    "structured_data": None,
+                    "stats": {
+                        "calibration_status": CalibrationStatus.FULL,
+                        "calibration_stats": shared_stats,
+                    },
+                    TRANSCRIPT_SOURCE_FINGERPRINT_KEY: raw_fp,
+                },
+                calibrate_only=True,
+                processing_options={"calibrate": True, "summarize": False, "chapters": False},
+            )
+
+        status_r2 = json.loads((cache_dir / "llm_status.json").read_text(encoding="utf-8"))
+        gen_r2 = status_r2.get(CALIBRATION_GENERATION_KEY)
+        assert isinstance(gen_r2, str) and gen_r2 != gen_r1
+
+        view_r2 = ViewTokenResolver(cm).get_view_data_by_token(task["view_token"])
+        assert view_r2["transcript_source"] == "calibrated"
+        assert view_r2["transcript"] == "Alice：Round two calibrated body"
+        assert view_r2["transcript_structured"] is None
+    finally:
+        cm.close()
