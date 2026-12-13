@@ -7,19 +7,21 @@
 3. 仅在全部来源成功后原子发布快照（内存与磁盘同时换）
 4. 部分来源失败或写盘失败时保留上一份完整快照
 
-职责与并发模型：每次构造创建独立实例（不跨生命周期共享进程全局单例），
-由 RuntimeContext 在启动时装配一次并持有实例；实例上的发布锁覆盖该实例的
-全部刷新路径，保证内存快照与磁盘缓存原子同步。跨进程只有一个刷新者
-（API 服务进程）是缓存文件不被并发替换的前提，其他进程只读缓存。
+发布者唯一：同一缓存路径在进程内只有一个词库管理器实例与发布锁，
+由 RuntimeContext（或独立 CLI）构造并由风控与检测器共享。若同一缓存路径
+以新的来源配置重新初始化，则在持该路径发布锁下更新来源配置并重新发布，
+保证内存快照与磁盘缓存原子同步。跨进程只有一个刷新者（API 服务进程）
+是缓存文件不被并发替换的前提，其他进程只读缓存。
 """
 
 import os
 import stat
 import tempfile
 import threading
+from contextlib import nullcontext
 
 import requests
-from typing import Optional, Set
+from typing import Dict, Optional, Set, Tuple
 from ..utils.logging import setup_logger
 
 logger = setup_logger("sensitive_words_manager")
@@ -34,6 +36,11 @@ def _configured_urls(config: dict) -> list:
     return list(config.get("sensitive_word_urls", []))
 
 
+def _cache_identity(config: dict) -> str:
+    """发布者身份的判据：缓存文件路径。"""
+    return os.path.abspath(config.get("cache_file", _DEFAULT_CACHE_FILE))
+
+
 def _default_file_mode() -> int:
     """按当前 umask 得到一个新建文件应有的权限（0o666 & ~umask）。
 
@@ -45,7 +52,46 @@ def _default_file_mode() -> int:
     return 0o666 & ~current_umask
 
 
-class SensitiveWordsManager:
+class _WordlistOwnerMeta(type):
+    """按缓存路径保证进程内只有一个词库管理器实例。
+
+    同一 cache_file 路径只保留一个发布者实例与一把发布锁。若同一路径以
+    不同的来源配置重新初始化，则在持该实例发布锁下更新来源与缓存路径并
+    清空待刷新词集，确保后续 load_words() 同步更新内存与磁盘快照。
+    """
+
+    _registry: Dict[str, Tuple["SensitiveWordsManager", list]] = {}
+    _registry_lock = threading.Lock()
+
+    def __call__(cls, config: dict):
+        identity = _cache_identity(config)
+        urls = _configured_urls(config)
+        cache_file = config.get("cache_file", _DEFAULT_CACHE_FILE)
+        with cls._registry_lock:
+            owner = cls._registry.get(identity)
+            if owner is not None:
+                instance, owner_urls = owner
+                if owner_urls != urls:
+                    logger.warning(
+                        "wordlist-manager-reused-with-other-sources "
+                        f"path={identity} configured_sources={len(urls)} "
+                        f"active_sources={len(owner_urls)}"
+                    )
+                    with getattr(instance, "_publish_lock", nullcontext()):
+                        instance.urls = list(urls)
+                        instance.cache_file = cache_file
+                        instance.sensitive_words = set()
+                        os.makedirs(
+                            os.path.dirname(instance.cache_file), exist_ok=True
+                        )
+                    cls._registry[identity] = (instance, list(urls))
+                return instance
+            instance = super().__call__(config)
+            cls._registry[identity] = (instance, list(urls))
+            return instance
+
+
+class SensitiveWordsManager(metaclass=_WordlistOwnerMeta):
     """敏感词库管理器"""
 
     def __init__(self, config: dict):

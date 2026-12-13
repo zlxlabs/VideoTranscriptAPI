@@ -570,3 +570,48 @@ def test_funasr_client_uses_injected_terminology_db(monkeypatch, tmp_path):
 
     request = next(message for message in ws.sent if message["type"] == "upload_request")
     assert "InjectedFunASRTerm" in request["data"]["terms"]
+
+
+def test_funasr_client_skips_get_terminology_db_when_send_terms_disabled(tmp_path, monkeypatch):
+    """When send_terms is False, default TerminologyDB must not be loaded."""
+    clock = FakeClock()
+    events = []
+    ws = uploaded_session(events)
+    config = {
+        "funasr_spk_server": {
+            "server_url": "ws://fake:8767",
+            "max_retries": 3,
+            "retry_delay": 1,
+            "poll_interval": 1,
+            "poll_recv_timeout": 60,
+            "total_timeout": 3600,
+            "first_delay_fallback": 1,
+            "send_terms": False,
+        }
+    }
+    monkeypatch.setattr(fc, "load_config", lambda: config)
+    monkeypatch.setattr(
+        fc,
+        "get_terminology_db",
+        lambda *a, **kw: (_ for _ in ()).throw(
+            AssertionError("get_terminology_db must not be called when send_terms=False")
+        ),
+    )
+
+    async def fake_connect(*args, **kwargs):
+        return ws
+
+    async def fake_get(client, url):
+        return FakeHTTPResponse(CAPS)
+
+    monkeypatch.setattr(fc.websockets, "connect", fake_connect)
+    monkeypatch.setattr(fc.asyncio, "sleep", clock.sleep)
+    monkeypatch.setattr(fc, "time", SimpleNamespace(monotonic=clock.now))
+    monkeypatch.setattr(httpx.AsyncClient, "get", fake_get)
+
+    client = FunASRSpeakerClient()
+    run(client, audio_file(tmp_path))
+
+    request = next(message for message in ws.sent if message["type"] == "upload_request")
+    assert "terms" not in request["data"]
+    assert client._requested_terms == []

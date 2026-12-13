@@ -723,16 +723,15 @@ class FunASRSpeakerClient:
         file_size = audio_path.stat().st_size
         file_hash = self.calculate_file_hash(audio_path)
 
-        term_db = (
-            self.terminology_db
-            if self.terminology_db is not None
-            else get_terminology_db()
-        )
-        self._requested_terms = (
-            self._prepare_terms(term_db.export_correct_terms())
-            if self.server_config.get("send_terms", False)
-            else []
-        )
+        if self.server_config.get("send_terms", False):
+            term_db = (
+                self.terminology_db
+                if self.terminology_db is not None
+                else get_terminology_db()
+            )
+            self._requested_terms = self._prepare_terms(term_db.export_correct_terms())
+        else:
+            self._requested_terms = []
         self._terms_count_sent = 0
 
         task_id = None          # 已入队任务；断线重连时保留以避免重传

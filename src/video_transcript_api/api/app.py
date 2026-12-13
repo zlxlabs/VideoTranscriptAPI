@@ -36,6 +36,7 @@ from .context import (
     load_and_validate_config,
     run_with_runtime,
     unbind_runtime,
+    unregister_active_runtime,
 )
 from .routes import audit, health, metadata, tasks, uploads, users, views
 from .services.transcription import process_llm_queue, process_task_queue
@@ -452,7 +453,8 @@ def create_app(
                 )
             finally:
                 if background_started:
-                    set_default_config(None)
+                    set_default_config(None, owner=runtime)
+                unregister_active_runtime(runtime)
                 unbind_runtime(token)
 
     app = FastAPI(
@@ -626,7 +628,11 @@ def create_app(
             logger.exception("启动审计快照修复失败: {}", exc)
 
         # 设置 LLM 模块默认配置（复用 RuntimeContext 已加载的风控快照）
-        set_default_config(config, risk_control=app.state.runtime.risk_control)
+        set_default_config(
+            config,
+            risk_control=app.state.runtime.risk_control,
+            owner=app.state.runtime,
+        )
         logger.info("LLM default config set")
 
         # 打印每任务 provider+model+thinking 摘要（set_default_config 已注入 custom_patterns）

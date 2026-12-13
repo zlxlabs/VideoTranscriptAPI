@@ -554,7 +554,44 @@ class TestRiskControlRuntimeIsolation:
         rc_module._words_manager = None
         rc_module._text_sanitizer = None
 
-    def test_risk_control_instances_isolate_different_configs_sharing_cache_path(self, tmp_path):
+    def test_risk_control_instances_isolate_different_cache_paths(self, tmp_path):
+        from src.video_transcript_api.risk_control import RiskControl
+
+        cache_a = str(tmp_path / "rc_a.txt")
+        cache_b = str(tmp_path / "rc_b.txt")
+        url_a = "https://fixtures.invalid/a.txt"
+        url_b = "https://fixtures.invalid/b.txt"
+
+        def fake_get(url, timeout=30, **_kwargs):
+            resp = MagicMock()
+            resp.raise_for_status = MagicMock()
+            resp.text = "alphaonly\n" if url == url_a else "betaonly\n"
+            return resp
+
+        with patch("requests.get", side_effect=fake_get):
+            rc_a = RiskControl({
+                "risk_control": {
+                    "enabled": True,
+                    "sensitive_word_urls": [url_a],
+                    "cache_file": cache_a,
+                }
+            })
+            rc_b = RiskControl({
+                "risk_control": {
+                    "enabled": True,
+                    "sensitive_word_urls": [url_b],
+                    "cache_file": cache_b,
+                }
+            })
+
+        assert rc_a.is_enabled() is True
+        assert rc_b.is_enabled() is True
+        assert rc_a.sanitize_text("see alphaonly")["has_sensitive"] is True
+        assert rc_a.sanitize_text("see betaonly")["has_sensitive"] is False
+        assert rc_b.sanitize_text("see betaonly")["has_sensitive"] is True
+        assert rc_b.sanitize_text("see alphaonly")["has_sensitive"] is False
+
+    def test_shared_cache_reconfig_updates_single_owner_without_divergence(self, tmp_path):
         from src.video_transcript_api.risk_control import RiskControl
 
         shared_cache = str(tmp_path / "shared_words.txt")
@@ -583,12 +620,13 @@ class TestRiskControlRuntimeIsolation:
                 }
             })
 
-        assert rc_a.is_enabled() is True
-        assert rc_b.is_enabled() is True
-        assert rc_a.sanitize_text("see alphaonly")["has_sensitive"] is True
-        assert rc_a.sanitize_text("see betaonly")["has_sensitive"] is False
+        assert rc_b._words_manager is rc_a._words_manager
+        assert rc_b.get_words() == {"betaonly"}
         assert rc_b.sanitize_text("see betaonly")["has_sensitive"] is True
         assert rc_b.sanitize_text("see alphaonly")["has_sensitive"] is False
+        disk_text = (tmp_path / "shared_words.txt").read_text(encoding="utf-8")
+        assert "betaonly" in disk_text
+        assert "alphaonly" not in disk_text
 
     def test_init_risk_control_clears_state_when_subsequently_disabled(self, tmp_path):
         from src.video_transcript_api.risk_control import init_risk_control, is_enabled, sanitize_text

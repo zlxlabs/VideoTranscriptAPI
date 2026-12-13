@@ -420,3 +420,151 @@ def test_consecutive_runtimes_isolate_terminology_risk_control_and_user_manager(
             assert client_two.get("/api/users/profile", headers={"Authorization": "Bearer tok-two"}).status_code == 200
             assert client_two.get("/api/users/profile", headers={"Authorization": "Bearer tok-one"}).status_code == 401
             assert run_with_runtime(rt2, lambda: get_user_manager().validate_token("tok-two")["user_id"]) == "user_two"
+
+
+def test_wordlist_refresh_updates_llm_detector_and_notification_sanitizer_together(tmp_path, monkeypatch):
+    """Live refresh on shared RiskControl manager updates both LLM detector and notifiers."""
+    from unittest.mock import MagicMock, patch
+    from fastapi.testclient import TestClient
+    from video_transcript_api.api.app import create_app
+    from video_transcript_api.llm import llm as llm_mod
+    from video_transcript_api.utils.notifications.channel import _apply_risk_control_safe
+
+    monkeypatch.setenv("VTA_BUSY_LOCK_PATH", "disabled")
+    monkeypatch.setattr(
+        "video_transcript_api.utils.asr_monitor.start_asr_monitor",
+        lambda _cfg: None,
+    )
+
+    state = {"words": "initialword\n"}
+
+    def fake_get(url, timeout=30, **_kwargs):
+        resp = MagicMock()
+        resp.raise_for_status = MagicMock()
+        resp.text = state["words"]
+        return resp
+
+    cfg = _minimal_config(tmp_path / "refresh_app")
+    cfg["risk_control"] = {
+        "enabled": True,
+        "sensitive_word_urls": ["https://fixtures.invalid/live.txt"],
+        "cache_file": str(tmp_path / "live_cache.txt"),
+    }
+
+    with patch("requests.get", side_effect=fake_get):
+        app = create_app(config_loader=lambda: cfg, start_background=True)
+        with TestClient(app):
+            detector = llm_mod.get_sync_client()._sensitive_detector
+            assert detector is not None
+            assert detector.contains_any(["initialword text"]) is True
+            assert detector.contains_any(["refreshedword text"]) is False
+            assert _apply_risk_control_safe("has refreshedword") == "has refreshedword"
+
+            state["words"] = "refreshedword\n"
+            app.state.runtime.risk_control._words_manager.load_words()
+
+            assert detector.contains_any(["refreshedword text"]) is True
+            assert detector.contains_any(["initialword text"]) is False
+            assert _apply_risk_control_safe("has refreshedword") != "has refreshedword"
+            assert _apply_risk_control_safe("has initialword") == "has initialword"
+
+
+def test_unbound_background_thread_reads_active_runtime_risk_control(tmp_path, monkeypatch):
+    """A worker thread without ContextVar sees the active runtime risk_control until shutdown."""
+    import threading
+    from unittest.mock import MagicMock, patch
+    from fastapi.testclient import TestClient
+    from video_transcript_api import risk_control
+    from video_transcript_api.api.app import create_app
+
+    monkeypatch.setenv("VTA_BUSY_LOCK_PATH", "disabled")
+    monkeypatch.setattr(
+        "video_transcript_api.utils.asr_monitor.start_asr_monitor",
+        lambda _cfg: None,
+    )
+
+    def fake_get(url, timeout=30, **_kwargs):
+        resp = MagicMock()
+        resp.raise_for_status = MagicMock()
+        resp.text = "threadsecret\n"
+        return resp
+
+    cfg = _minimal_config(tmp_path / "thread_rc")
+    cfg["risk_control"] = {
+        "enabled": True,
+        "sensitive_word_urls": ["https://fixtures.invalid/thread.txt"],
+        "cache_file": str(tmp_path / "thread_cache.txt"),
+    }
+
+    with patch("requests.get", side_effect=fake_get):
+        app = create_app(config_loader=lambda: cfg, start_background=True)
+        with TestClient(app):
+            result = {}
+
+            def worker():
+                result["enabled"] = risk_control.is_enabled()
+                result["sanitized"] = risk_control.sanitize_text("leak threadsecret now")
+
+            t = threading.Thread(target=worker)
+            t.start()
+            t.join()
+
+            assert result["enabled"] is True
+            assert result["sanitized"]["has_sensitive"] is True
+
+    # After shutdown, no active runtime remains and risk control is no longer reported active.
+    assert risk_control.is_enabled() is False
+
+
+def test_overlapping_app_shutdown_preserves_other_app_llm_config(tmp_path, monkeypatch):
+    """Shutting down app1 must not clear app2's default LLM config or active runtime."""
+    from unittest.mock import MagicMock, patch
+    from fastapi.testclient import TestClient
+    from video_transcript_api import risk_control
+    from video_transcript_api.api.app import create_app
+    from video_transcript_api.llm import llm as llm_mod
+
+    monkeypatch.setenv("VTA_BUSY_LOCK_PATH", "disabled")
+    monkeypatch.setattr(
+        "video_transcript_api.utils.asr_monitor.start_asr_monitor",
+        lambda _cfg: None,
+    )
+
+    def fake_get(url, timeout=30, **_kwargs):
+        resp = MagicMock()
+        resp.raise_for_status = MagicMock()
+        resp.text = "app1word\n" if "app1" in url else "app2word\n"
+        return resp
+
+    cfg1 = _minimal_config(tmp_path / "overlap1")
+    cfg1["risk_control"] = {
+        "enabled": True,
+        "sensitive_word_urls": ["https://fixtures.invalid/app1.txt"],
+        "cache_file": str(tmp_path / "overlap1.txt"),
+    }
+    cfg2 = _minimal_config(tmp_path / "overlap2")
+    cfg2["risk_control"] = {
+        "enabled": True,
+        "sensitive_word_urls": ["https://fixtures.invalid/app2.txt"],
+        "cache_file": str(tmp_path / "overlap2.txt"),
+    }
+
+    with patch("requests.get", side_effect=fake_get):
+        app1 = create_app(config_loader=lambda: cfg1, start_background=True)
+        app2 = create_app(config_loader=lambda: cfg2, start_background=True)
+
+        client1 = TestClient(app1)
+        client1.__enter__()
+        client2 = TestClient(app2)
+        client2.__enter__()
+        try:
+            client1.__exit__(None, None, None)
+            assert llm_mod.get_default_config() is app2.state.runtime.config
+            client = llm_mod.get_sync_client()
+            assert "app2word" in client._sensitive_detector._words
+            assert risk_control.sanitize_text("see app2word")["has_sensitive"] is True
+        finally:
+            client2.__exit__(None, None, None)
+
+    assert llm_mod.get_default_config() is None
+    assert risk_control.is_enabled() is False

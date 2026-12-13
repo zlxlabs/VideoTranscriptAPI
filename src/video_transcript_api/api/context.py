@@ -179,6 +179,25 @@ TASK_WALLCLOCK_EXCEEDED = "TASK-WALLCLOCK-EXCEEDED"
 _runtime_var: contextvars.ContextVar[RuntimeContext | None] = contextvars.ContextVar(
     "video_transcript_runtime", default=None
 )
+_active_runtimes: list[RuntimeContext] = []
+_active_runtimes_lock = threading.Lock()
+
+
+def register_active_runtime(runtime: RuntimeContext) -> None:
+    """Register a started RuntimeContext for unbound background thread lookups."""
+    with _active_runtimes_lock:
+        if runtime in _active_runtimes:
+            _active_runtimes.remove(runtime)
+        _active_runtimes.append(runtime)
+
+
+def unregister_active_runtime(runtime: RuntimeContext) -> None:
+    """Unregister a closing RuntimeContext without disturbing other active runtimes."""
+    with _active_runtimes_lock:
+        if runtime in _active_runtimes:
+            _active_runtimes.remove(runtime)
+
+
 def bind_runtime(runtime: RuntimeContext):
     return _runtime_var.set(runtime)
 
@@ -188,7 +207,14 @@ def unbind_runtime(token) -> None:
 
 
 def get_active_runtime() -> RuntimeContext | None:
-    return _runtime_var.get()
+    runtime = _runtime_var.get()
+    if runtime is not None:
+        return runtime
+    with _active_runtimes_lock:
+        for candidate in reversed(_active_runtimes):
+            if not getattr(candidate, "closed", False):
+                return candidate
+    return None
 
 
 def get_runtime() -> RuntimeContext:

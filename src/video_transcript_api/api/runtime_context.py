@@ -201,7 +201,26 @@ class RuntimeContext(_RuntimeShutdownMixin):
         self.maintenance_executor = concurrent.futures.ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="maintenance"
         )
+        from . import context as context_module
+
         self.started = True
+        context_module.register_active_runtime(self)
+
+    def close(self) -> bool:
+        from . import context as context_module
+
+        try:
+            return super().close()
+        finally:
+            context_module.unregister_active_runtime(self)
+
+    async def aclose(self, deadline: float | None = None) -> bool:
+        from . import context as context_module
+
+        try:
+            return await super().aclose(deadline=deadline)
+        finally:
+            context_module.unregister_active_runtime(self)
 
     def reserve_upload_temp(
         self, task_id: str, byte_count: int, budget_bytes: int, temp_dir: str

@@ -471,3 +471,11 @@ class UserManager:
             # 单token回退模式算作1个用户
             fallback_token = self.fallback_config.get("api", {}).get("auth_token")
             return 1 if fallback_token else 0
+
+
+def get_user_manager(*_args, **_kwargs):
+    """Legacy module-global UserManager singleton has been removed."""
+    raise RuntimeError(
+        "legacy_user_manager_singleton_removed: instantiate UserManager(...) "
+        "explicitly or read runtime.user_manager via RuntimeContext"
+    )
