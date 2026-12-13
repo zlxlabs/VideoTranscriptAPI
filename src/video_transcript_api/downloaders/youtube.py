@@ -1,4 +1,5 @@
 import os
+import html
 import re
 import json
 import math
@@ -919,10 +920,12 @@ class YoutubeDownloader(BaseDownloader):
             # （两者都会走 except 分支，最终落到 None，不影响文本提取）。
             raw_items = []
             for text_element in root.findall(".//text"):
+                # XML has already decoded its own entities; decode the remaining
+                # HTML layer once, preserving any further literal entity text.
                 raw_items.append({
                     "start_raw": text_element.get("start"),
                     "dur_raw": text_element.get("dur"),
-                    "content": (text_element.text or "").strip(),
+                    "content": html.unescape(text_element.text or "").strip(),
                 })
 
             # 按开始时间排序；无法解析为数字的 start（含属性缺失的 None）视为

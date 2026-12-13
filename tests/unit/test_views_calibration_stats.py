@@ -8,6 +8,8 @@ path had any visibility via llm_processed.json).
 All console output must be in English only (no emoji, no Chinese).
 """
 
+from unittest.mock import Mock as _UsageRecorderMock
+
 import hashlib
 import json
 import re
@@ -685,6 +687,7 @@ def test_two_round_recalibrate_uses_new_calibrated_across_view_and_exports(
             },
             cache_dir=str(tmp_path / f"llm-cache-{mode}"),
             media_cache_manager=cm,
+            usage_recorder=_UsageRecorderMock(),
         )
 
         def _fake_llm_call(**kwargs):

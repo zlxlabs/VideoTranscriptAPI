@@ -1,5 +1,7 @@
 """Check coordinator provenance through cached bytes and the reader CLI."""
 
+from unittest.mock import Mock as _UsageRecorderMock
+
 import hashlib
 import json
 import subprocess
@@ -49,6 +51,7 @@ def _coordinator(tmp_path):
     ):
         coordinator = LLMCoordinator(
             _config(), str(tmp_path), media_cache_manager=object(),
+            usage_recorder=_UsageRecorderMock(),
         )
     coordinator.speaker_aware_processor.process = Mock()
     coordinator.plain_text_processor.process = Mock()

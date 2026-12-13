@@ -12,6 +12,8 @@ Covers:
 All console output must be in English only (no emoji, no Chinese).
 """
 
+from unittest.mock import Mock as _UsageRecorderMock
+
 from unittest.mock import patch, MagicMock
 
 import pytest
@@ -36,6 +38,7 @@ def client():
         base_url="https://api.test.com",
         max_retries=2,
         retry_delay=1,
+        usage_recorder=_UsageRecorderMock(),
     )
 
 

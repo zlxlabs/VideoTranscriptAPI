@@ -31,6 +31,8 @@ All external clients (LLM/CapsWriter/FunASR/TikHub/WeCom) are mocked or
 never touched; caches live under pytest tmp_path. Console output is ASCII.
 """
 
+from unittest.mock import Mock as _UsageRecorderMock
+
 import json
 import re
 from pathlib import Path
@@ -111,6 +113,7 @@ def _make_coordinator(tmp_path):
         },
         cache_dir=str(tmp_path / "llm_core_cache"),
         media_cache_manager=object(),
+        usage_recorder=_UsageRecorderMock(),
     )
     return coordinator
 

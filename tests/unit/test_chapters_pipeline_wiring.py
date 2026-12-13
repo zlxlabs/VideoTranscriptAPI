@@ -11,6 +11,8 @@ Console output must be English only (no emoji, no Chinese).
 
 from __future__ import annotations
 
+from unittest.mock import Mock as _UsageRecorderMock
+
 from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -827,6 +829,7 @@ class TestSingleSpeakerNoCalibrationTimeline:
             },
             cache_dir=str(tmp_path / "llm_cache"),
             media_cache_manager=cm,
+            usage_recorder=_UsageRecorderMock(),
         )
 
         def _fake_call(**kwargs):
@@ -1032,7 +1035,7 @@ def test_unusable_persisted_timeline_does_not_fall_back_to_memory(tmp_path):
         "api_key": "test-key", "base_url": "https://example.invalid",
         "calibrate_model": "test-model", "summary_model": "test-model",
         "min_chapters_threshold": 20, "contradiction_scan_enabled": False,
-    }}, cache_dir=str(tmp_path / "cache"), media_cache_manager=MagicMock())
+    }}, cache_dir=str(tmp_path / "cache"), media_cache_manager=MagicMock(), usage_recorder=_UsageRecorderMock())
     content = [
         {"text": "First in-memory segment with enough text.", "start_time": 0, "end_time": 10},
         {"text": "Second in-memory segment with enough text.", "start_time": 10, "end_time": 20},

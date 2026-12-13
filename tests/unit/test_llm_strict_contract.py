@@ -8,6 +8,8 @@ goes out as ``json_schema`` must be strict-clean (closed objects with a complete
 ``json_object`` instead of pretending to fit strict.
 """
 
+from unittest.mock import Mock as _UsageRecorderMock
+
 import json
 from unittest.mock import patch
 
@@ -101,6 +103,7 @@ class TestProductionStrictContract:
             api_key="test-key",
             base_url="https://example.invalid/v1",
             config={},
+            usage_recorder=_UsageRecorderMock(),
         )
 
     def _patch(self, recorder):
@@ -240,6 +243,88 @@ class TestProductionStrictContract:
                 title="Title",
             )
 
+        assert result["source"] == "llm"
         assert set(result["mapping"]) == {"Speaker1", "Speaker2"}
         formats = recorder.response_formats()
         assert formats and all(fmt == {"type": "json_object"} for fmt in formats)
+
+
+def test_prefixed_models_use_compatible_mode():
+    from video_transcript_api.llm.llm import _get_json_mode_for_model
+
+    for model in ("deepseek/deepseek-chat", "openrouter/qwen-2", "gateway/GLM-4"):
+        assert _get_json_mode_for_model(model, {}) == "json_object"
+    assert _get_json_mode_for_model("gateway/gpt-4o", {}) == "json_schema"
+
+
+def test_json_object_recursively_enforces_schema():
+    from video_transcript_api.llm.llm import _validate_required_fields
+
+    schema = {
+        "type": "object", "required": ["entries"], "additionalProperties": False,
+        "properties": {"entries": {"type": "array", "items": {
+            "type": "object", "required": ["kind", "value"],
+            "properties": {"kind": {"enum": ["a", "b"]},
+                           "value": {"anyOf": [{"type": "integer"}, {"type": "null"}]}},
+            "additionalProperties": False,
+        }}, "mapping": {"type": "object", "additionalProperties": {"type": "string"}}},
+    }
+    valid = {"entries": [{"kind": "a", "value": None}], "mapping": {"x": "ok"}}
+    assert _validate_required_fields(valid, schema) == (True, "")
+    for invalid in (
+        {"entries": "bad"}, {"entries": [{"kind": "c", "value": 1}]},
+        {"entries": [{"kind": "a", "value": True}]}, {"entries": [{}]},
+        {"entries": [{"kind": "a", "value": 1, "extra": 1}]},
+        {"entries": [], "mapping": {"x": 3}},
+    ):
+        assert not _validate_required_fields(invalid, schema)[0], invalid
+
+
+def test_prefixed_json_object_rejects_invalid_payload_then_accepts_correction():
+    from video_transcript_api.llm.llm import call_llm_api
+
+    schema = {"type": "object", "required": ["items"], "properties": {
+        "items": {"type": "array", "items": {"type": "integer"}},
+    }}
+    recorder = _RecordingSyncClient([{"items": ["bad"]}, {"items": [2]}])
+    with patch("video_transcript_api.llm.llm.get_sync_client", return_value=recorder):
+        result = call_llm_api("deepseek/deepseek-chat", "prompt", response_schema=schema,
+                              config={"llm": {"json_output": {"max_retries": 1}}})
+    assert result.success is True
+    assert result.data == {"items": [2]}
+    assert recorder.response_formats() == [{"type": "json_object"}] * 2
+    assert "Format error:" in recorder.calls[1]["messages"][-1]["content"]
+
+
+def test_model_mode_mapping_preserves_qualified_patterns_and_order():
+    from video_transcript_api.llm.llm import _get_json_mode_for_model
+
+    config = {"llm": {"json_output": {"mode_by_model": {
+        "vendor/deepseek*": "json_schema", "deepseek*": "json_object",
+        "*/specific": "json_object", "gateway*": "json_object",
+    }}}}
+    assert _get_json_mode_for_model("vendor/deepseek-chat", config) == "json_schema"
+    assert _get_json_mode_for_model("other/deepseek-chat", config) == "json_object"
+    assert _get_json_mode_for_model("gateway/other", config) == "json_object"
+    assert _get_json_mode_for_model("a/vendor/deepseek-chat", config) == "json_object"
+    assert _get_json_mode_for_model("other/specific", config) == "json_object"
+
+
+def test_schema_enum_numeric_equality_excludes_boolean_even_when_nested():
+    from video_transcript_api.llm.llm import _validate_required_fields
+
+    def valid(value, enum, field_type=None):
+        field = {"enum": enum}
+        if field_type is not None:
+            field["type"] = field_type
+        return _validate_required_fields({"value": value}, {"properties": {"value": field}})[0]
+
+    assert valid(1.0, [1], "integer")
+    assert valid(1, [1.0], "number")
+    assert valid({"a": [1.0]}, [{"a": [1]}])
+    assert not valid(True, [1])
+    assert not valid(False, [0])
+    assert not valid(1, [True])
+    assert not valid(True, [1], "integer")
+    assert not valid(False, [0], "number")
+    assert not valid({"a": [True]}, [{"a": [1]}])

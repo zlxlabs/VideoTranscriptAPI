@@ -1,4 +1,5 @@
 import html as html_stdlib
+import ipaddress
 import re
 from urllib.parse import urlsplit
 import markdown
@@ -7,6 +8,27 @@ import pymdownx.emoji
 from ..logging import setup_logger
 
 logger = setup_logger("markdown_renderer")
+
+def _normalize_image_hostname(hostname: str) -> str | None:
+    """Normalize only hosts whose IDNA mapping cannot disagree with a browser."""
+    try:
+        if ":" in hostname:
+            if "%" in hostname:
+                return None
+            return ipaddress.IPv6Address(hostname).compressed
+        ascii_host = hostname.encode("idna").decode("ascii")
+        if not hostname.isascii() and ascii_host.encode("ascii").decode("idna") != hostname:
+            return None
+        labels = ascii_host.rstrip(".").split(".")
+        if len(ascii_host) > 253 or any(
+            len(label) > 63 or not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?", label)
+            for label in labels
+        ):
+            return None
+        return ascii_host
+    except (UnicodeError, ValueError):
+        return None
+
 
 def _fix_indented_tables(text: str) -> str:
     """
@@ -377,28 +399,30 @@ def render_markdown_to_html(markdown_text: str) -> str:
                                     try:
                                         parsed_origin = urlsplit(get_base_url())
                                         origin_port = parsed_origin.port
-                                    except ValueError:
+                                        origin_hostname = _normalize_image_hostname(parsed_origin.hostname) if parsed_origin.hostname else None
+                                    except (ValueError, UnicodeError):
                                         # Malformed base URL treats absolute images as external.
                                         parsed_origin = None
                                     if (
                                         parsed_origin is not None
                                         and parsed_origin.scheme in ("http", "https")
-                                        and parsed_origin.hostname is not None
+                                        and origin_hostname is not None
                                     ):
                                         default_port = 443 if parsed_origin.scheme == "https" else 80
                                         origin_key = (
                                             parsed_origin.scheme,
-                                            parsed_origin.hostname,
+                                            origin_hostname,
                                             origin_port if origin_port is not None else default_port,
                                         )
                                 if origin_key is not None:
                                     default_port = 443 if parsed.scheme == "https" else 80
+                                    source_hostname = _normalize_image_hostname(parsed.hostname)
                                     source_key = (
                                         parsed.scheme,
-                                        parsed.hostname,
+                                        source_hostname,
                                         source_port if source_port is not None else default_port,
                                     )
-                                    local = source_key == origin_key
+                                    local = source_hostname is not None and source_key == origin_key
                         if not local:
                             text = image.get("alt", "") + (image.tail or "")
                             if index:

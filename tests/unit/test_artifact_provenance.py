@@ -1,5 +1,7 @@
 """Tests for input envelopes attached to saved LLM artifact provenance."""
 
+from unittest.mock import Mock as _UsageRecorderMock
+
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -48,6 +50,7 @@ def test_coordinator_fingerprints_actual_calibration_and_summary_processor_input
     ):
         coordinator = LLMCoordinator(
             _config(), str(tmp_path), media_cache_manager=object(),
+            usage_recorder=_UsageRecorderMock(),
         )
 
     content = [
@@ -138,6 +141,7 @@ def test_dict_segments_fingerprint_matches_the_list_sent_to_processor(tmp_path):
     ):
         coordinator = LLMCoordinator(
             _config(), str(tmp_path), media_cache_manager=object(),
+            usage_recorder=_UsageRecorderMock(),
         )
     segments = [{"speaker": "S1", "text": "dialog"}]
     coordinator.speaker_aware_processor.process = Mock(

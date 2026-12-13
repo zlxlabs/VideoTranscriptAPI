@@ -16,6 +16,8 @@ the real _save_llm_results / _handle_llm_task path, then read file bytes.
 Console output is ASCII English only.
 """
 
+from unittest.mock import Mock as _UsageRecorderMock
+
 import json
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -597,6 +599,7 @@ def _real_coordinator(tmp_path, cm, *, calibrate_model, speaker, text, status):
         },
         cache_dir=str(tmp_path / f"llm-{calibrate_model}-{status}"),
         media_cache_manager=cm,
+        usage_recorder=_UsageRecorderMock(),
     )
     if speaker:
         coordinator.speaker_aware_processor.process = MagicMock(

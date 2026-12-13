@@ -1,5 +1,7 @@
 """测试 LLM Coordinator 的内容路由功能"""
 
+from unittest.mock import Mock as _UsageRecorderMock
+
 import pytest
 from unittest.mock import Mock, MagicMock, patch
 from video_transcript_api.llm.coordinator import LLMCoordinator
@@ -62,6 +64,7 @@ def coordinator(mock_config_dict, tmp_path):
             config_dict=mock_config_dict,
             cache_dir=str(tmp_path),
             media_cache_manager=object(),
+            usage_recorder=_UsageRecorderMock(),
         )
 
         # Mock processor results

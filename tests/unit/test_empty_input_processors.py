@@ -13,6 +13,8 @@ Ensures that:
    is_valid validation failure without issuing LLM calls.
 """
 
+from unittest.mock import Mock as _UsageRecorderMock
+
 from unittest.mock import MagicMock, Mock
 import pytest
 
@@ -239,6 +241,7 @@ class TestEmptyInputProcessors:
         }
         coord = LLMCoordinator(
             cfg, cache_dir=str(tmp_path), media_cache_manager=object(),
+            usage_recorder=_UsageRecorderMock(),
         )
 
         res_str = coord.process(

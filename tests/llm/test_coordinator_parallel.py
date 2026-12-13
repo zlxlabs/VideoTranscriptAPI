@@ -18,6 +18,8 @@ Console output must be English only.
 
 from __future__ import annotations
 
+from unittest.mock import Mock as _UsageRecorderMock
+
 import threading
 from unittest.mock import Mock, patch
 
@@ -120,6 +122,7 @@ def _make_coordinator():
             config_dict=CONFIG_DICT,
             cache_dir="./test_cache_dir",
             media_cache_manager=object(),
+            usage_recorder=_UsageRecorderMock(),
         )
 
 

@@ -1,3 +1,4 @@
+from unittest.mock import Mock as _UsageRecorderMock
 import inspect
 import json
 from types import SimpleNamespace
@@ -42,7 +43,7 @@ def _path(cache, snapshot):
 def _coordinator(cache):
     return LLMCoordinator({"llm": {"api_key": "test-key", "base_url": "http://test.invalid",
                                   "calibrate_model": "test-model", "summary_model": "test-model"}},
-                          str(cache.cache_dir), media_cache_manager=cache)
+                          str(cache.cache_dir), media_cache_manager=cache, usage_recorder=_UsageRecorderMock())
 
 
 def _process(cache, snapshot, name, before_model_return=None):
