@@ -359,6 +359,17 @@ class _LocalUploadStoreMixin:
             if cursor.rowcount != 1:
                 raise ValueError("local upload does not exist")
 
+    def release_unaccepted_local_upload(self, upload_id: str) -> bool:
+        """Delete one receiving-only upload intent if it has not been accepted."""
+        with self._get_cursor() as cursor:
+            cursor.execute("BEGIN IMMEDIATE")
+            cursor.execute(
+                """DELETE FROM local_uploads
+                   WHERE upload_id = ? AND state = 'receiving' AND root_task_id IS NULL""",
+                (upload_id,),
+            )
+            return cursor.rowcount == 1
+
     def get_local_upload_by_id(self, upload_id: str) -> Optional[Dict[str, Any]]:
         with self._get_cursor() as cursor:
             cursor.execute(

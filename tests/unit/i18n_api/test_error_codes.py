@@ -235,6 +235,7 @@ def test_api_errors_are_english_without_cjk(language_config, source_detail, expe
         "upload_record_not_found",
         "upload_share_closed",
         "upload_share_unavailable",
+        "upload_speaker_recognition_unsupported",
         "upload_temp_budget",
     ],
 )
@@ -717,6 +718,7 @@ def test_error_catalog_keys_exist_for_each_language():
                 "upload_observed_size_limit",
                 "upload_queue_full",
                 "upload_receiver_limit",
+                "upload_speaker_recognition_unsupported",
                 "upload_temp_budget",
             ]
         }

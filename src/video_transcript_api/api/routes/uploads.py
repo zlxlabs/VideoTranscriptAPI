@@ -12,7 +12,7 @@ import uuid
 from pathlib import PurePosixPath
 from urllib.parse import urlsplit
 
-from fastapi import APIRouter, Depends, Header, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, Header, Request
 from fastapi.responses import JSONResponse
 
 from ..context import (
@@ -41,6 +41,10 @@ _OPTIONAL_NOTIFICATION_METADATA = {
 }
 _ALLOWED_METADATA = _REQUIRED_METADATA | _OPTIONAL_NOTIFICATION_METADATA
 _MIB = 1024 * 1024
+
+
+class _UnsupportedUploadSpeakerError(ValueError):
+    """Raised when upload metadata explicitly enables speaker recognition."""
 
 
 def decode_upload_metadata(value: str) -> dict:
@@ -103,8 +107,14 @@ def decode_upload_metadata(value: str) -> dict:
     options = data["processing_options"]
     if not isinstance(options, dict):
         raise ValueError("processing_options must be an object")
+    if options.get("infer_speaker_names") is True:
+        raise _UnsupportedUploadSpeakerError(
+            "infer_speaker_names is not supported for local uploads"
+        )
+    options_for_normalization = dict(options)
+    options_for_normalization.setdefault("infer_speaker_names", False)
     try:
-        normalized_options = normalize_processing_options(options)
+        normalized_options = normalize_processing_options(options_for_normalization)
     except (TypeError, ValueError) as exc:
         raise ValueError(f"invalid processing_options: {exc}") from exc
 
@@ -187,6 +197,43 @@ def _reject(reason: str, error: ApiError) -> ApiError:
     return error
 
 
+def _send_upload_accepted_notification(
+    *,
+    accepted_record: dict,
+    task_id: str,
+    notification_webhooks: dict,
+) -> None:
+    from ...utils.notifications.task_formatter import local_upload_notification_fields
+
+    try:
+        notification_fields = local_upload_notification_fields(accepted_record)
+        notification_result = get_notification_router().send_view_link(
+            title=notification_fields["title"],
+            view_token=accepted_record["view_token"],
+            original_url=notification_fields["source_url"],
+            source_label=notification_fields["source_label"],
+            task_id=task_id,
+            webhooks=notification_webhooks,
+        )
+    except Exception as exc:
+        logger.exception(
+            "upload_background_notification_failed task_id={} upload_id={} error={}",
+            task_id,
+            accepted_record.get("upload_id"),
+            exc,
+        )
+        return
+
+    if not isinstance(notification_result, dict) or not any(
+        result is True for result in notification_result.values()
+    ):
+        logger.error(
+            "UPLOAD_ACCEPTED_NOTIFICATION_FAILED task_id={} result={}",
+            task_id,
+            notification_result,
+        )
+
+
 def _receipt(upload: dict) -> dict:
     accepted = upload.get("state") == "accepted" and not upload.get("error_code")
     state = upload.get("state") if not upload.get("error_code") else "failed"
@@ -236,18 +283,18 @@ async def upload_capabilities(
 )
 async def receive_upload(
     request: Request,
+    background_tasks: BackgroundTasks,
     idempotency_key: str | None = Header(None, alias="Idempotency-Key"),
     metadata_header: str | None = Header(None, alias="X-Upload-Metadata"),
     user_info: dict = Depends(verify_token),
 ):
     """Receive one durable upload and publish its already-committed receipt.
 
-    SQL acceptance and queue publication are the受理 boundary. Notification is
-    deliberately outside that transaction: an unexpected router/formatting/send
-    exception remains visible as HTTP 500 after the accepted row and queue item
-    exist, while an explicit channel ``False`` keeps the normal HTTP 202 and
-    emits the existing grepable failure log. There is no rollback or replay
-    path tied to notification delivery.
+    SQL acceptance and queue publication are the受理 boundary. Notification runs
+    in FastAPI ``BackgroundTasks`` after acceptance: failures are logged via
+    ``upload_background_notification_failed`` without overriding HTTP 202 or
+    rolling back acceptance, while an explicit channel ``False`` emits the
+    existing grepable failure log.
     """
     # No body parameter: FastAPI resolves auth and these bounded headers before streaming.
     config = get_config()
@@ -261,6 +308,11 @@ async def receive_upload(
         raise _reject("idempotency_key", ApiError(400, "upload_idempotency_key"))
     try:
         metadata = decode_upload_metadata(metadata_header or "")
+    except _UnsupportedUploadSpeakerError as exc:
+        raise _reject(
+            "speaker_recognition_unsupported",
+            ApiError(400, "upload_speaker_recognition_unsupported"),
+        ) from exc
     except ValueError as exc:
         raise _reject("metadata", ApiError(400, "upload_metadata", detail=str(exc))) from exc
     max_bytes = int(limits["max_file_mib"] * _MIB)
@@ -280,7 +332,10 @@ async def receive_upload(
         status = 409 if "metadata conflicts" in message else 410 if "24-hour" in message else 400
         raise _reject("idempotency", ApiError(status, "upload_idempotency", detail=message)) from exc
     if not intent["_created"]:
-        return JSONResponse(_receipt(cache_manager.get_local_upload_by_id(intent["upload_id"])), status_code=200)
+        existing = cache_manager.get_local_upload_by_id(intent["upload_id"])
+        if existing is None:
+            raise _reject("transient_intent_released", ApiError(503, "service_unavailable"))
+        return JSONResponse(_receipt(existing), status_code=200)
 
     upload_id = intent["upload_id"]
     task_id = cache_manager.generate_task_id()
@@ -291,13 +346,14 @@ async def receive_upload(
     budget_acquired = False
     body_started = False
     transferred = False
+    intent_retired = False
     failure_code = None
     temp_manager = get_temp_manager()
     task_dir = None
     media_path = None
     if not receiver_acquired:
         failure_code = "receiver_limit"
-        cache_manager.set_local_upload_error(upload_id, failure_code)
+        cache_manager.release_unaccepted_local_upload(upload_id)
         raise _reject(failure_code, ApiError(503, "upload_receiver_limit"))
     try:
         # 准入即持锁（#428）：上传入口与其它四个入口共用同一个判定，
@@ -305,11 +361,13 @@ async def receive_upload(
         denial = admit_new_task(inflight, "transcription", task_id)
         if denial == "task_capacity_reached":
             failure_code = "inflight_limit"
-            cache_manager.set_local_upload_error(upload_id, failure_code)
+            cache_manager.release_unaccepted_local_upload(upload_id)
+            intent_retired = True
             raise _reject(failure_code, ApiError(503, "upload_inflight_limit"))
         if denial == "service_busy":
             failure_code = "busy_lock"
-            cache_manager.set_local_upload_error(upload_id, failure_code)
+            cache_manager.release_unaccepted_local_upload(upload_id)
+            intent_retired = True
             raise _reject(failure_code, ApiError(503, "service_busy"))
         inflight_acquired = True
         declared_bytes = metadata["byte_size"]
@@ -332,7 +390,8 @@ async def receive_upload(
         task_queue = get_task_queue()
         if task_queue.full():
             failure_code = "queue_full"
-            cache_manager.set_local_upload_error(upload_id, failure_code)
+            cache_manager.release_unaccepted_local_upload(upload_id)
+            intent_retired = True
             raise _reject(failure_code, ApiError(503, "upload_queue_full"))
         body_started = True
         observed_bytes = 0
@@ -365,7 +424,8 @@ async def receive_upload(
 
         if task_queue.full():
             failure_code = "queue_full"
-            cache_manager.set_local_upload_error(upload_id, failure_code)
+            cache_manager.release_unaccepted_local_upload(upload_id)
+            intent_retired = True
             raise _reject(failure_code, ApiError(503, "upload_queue_full"))
         media_id = f"upload_{uuid.uuid4().hex}"
         notification_webhooks = resolve_notify_targets(user_info, metadata)
@@ -392,29 +452,19 @@ async def receive_upload(
                 raise _reject(failure_code, ApiError(410, "upload_acceptance_window_expired")) from exc
             raise
         transferred = True
-        from ...utils.notifications.task_formatter import local_upload_notification_fields
-
         accepted_record = cache_manager.get_local_upload_by_id(accepted["upload_id"])
-        notification_fields = local_upload_notification_fields(accepted_record)
-        notification_result = get_notification_router().send_view_link(
-            title=notification_fields["title"],
-            view_token=accepted_record["view_token"],
-            original_url=notification_fields["source_url"],
-            source_label=notification_fields["source_label"],
+        receipt = _receipt(accepted_record)
+        background_tasks.add_task(
+            _send_upload_accepted_notification,
+            accepted_record=dict(accepted_record),
             task_id=task_id,
-            webhooks=notification_webhooks,
+            notification_webhooks=dict(notification_webhooks),
         )
-        if not isinstance(notification_result, dict) or not any(
-            result is True for result in notification_result.values()
-        ):
-            logger.error(
-                "UPLOAD_ACCEPTED_NOTIFICATION_FAILED task_id={} result={}",
-                task_id,
-                notification_result,
-            )
-        return JSONResponse(_receipt(accepted_record), status_code=202)
+        return JSONResponse(receipt, status_code=202)
     except asyncio.QueueFull as exc:
         failure_code = "queue_full"
+        cache_manager.release_unaccepted_local_upload(upload_id)
+        intent_retired = True
         raise _reject(failure_code, ApiError(503, "upload_queue_full")) from exc
     finally:
         # Ownership: a failure in one cleanup step must not short-circuit the
@@ -424,7 +474,7 @@ async def receive_upload(
         # disk (no false reclamation). Errors still propagate as HTTP 500.
         try:
             try:
-                if body_started and not transferred:
+                if body_started and not transferred and not intent_retired:
                     failure_code = failure_code or "receive_incomplete"
                     cache_manager.set_local_upload_error(upload_id, failure_code)
                     logger.warning(

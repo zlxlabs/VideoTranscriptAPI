@@ -35,6 +35,7 @@ let currentTask = null;
 let isAdvancedSettingsExpanded = false;
 let webhookSaveTimer = null;
 let currentMode = 'url';
+let urlSpeakerRecognition = false;
 let selectedUploadFile = null;
 let uploadCapabilities = null;
 let uploadCapabilitiesIdentity = null;
@@ -1227,7 +1228,7 @@ function buildUploadMetadata(file, options = {}) {
     const processingOptions = options.processingOptions || {
         calibrate: typeof document !== 'undefined' ? (document.getElementById('calibrate-option')?.checked ?? true) : true,
         summarize: typeof document !== 'undefined' ? (document.getElementById('summarize-option')?.checked ?? true) : true,
-        infer_speaker_names: typeof document !== 'undefined' ? (document.getElementById('speaker-recognition')?.checked ?? false) : false,
+        infer_speaker_names: false,
         chapters: typeof document !== 'undefined' ? (document.getElementById('summarize-option')?.checked ?? true) : true,
     };
 
@@ -1243,7 +1244,7 @@ function buildUploadMetadata(file, options = {}) {
         processing_options: {
             calibrate: Boolean(processingOptions.calibrate),
             summarize: Boolean(processingOptions.summarize),
-            infer_speaker_names: Boolean(processingOptions.infer_speaker_names),
+            infer_speaker_names: false,
             chapters: Boolean(processingOptions.chapters),
         }
     };
@@ -1388,9 +1389,47 @@ function clearUploadFile() {
 }
 
 /**
+ * 同步说话人识别选项与提示（上传模式禁用，切回链接模式恢复记忆）
+ */
+function syncSpeakerRecognitionMode(previousMode, nextMode) {
+    if (typeof document === 'undefined') return;
+    const speakerCheckbox = document.getElementById('speaker-recognition');
+    const speakerGroup = document.getElementById('speaker-recognition-group');
+    const speakerHint = document.getElementById('speaker-upload-hint');
+    const summary = document.getElementById('transcription-options-summary');
+
+    if (nextMode === 'upload') {
+        if (previousMode !== 'upload' && speakerCheckbox) {
+            urlSpeakerRecognition = Boolean(speakerCheckbox.checked);
+        }
+        if (speakerCheckbox) {
+            speakerCheckbox.checked = false;
+            speakerCheckbox.disabled = true;
+        }
+        if (speakerGroup) speakerGroup.classList.add('is-disabled');
+        if (speakerHint) speakerHint.hidden = false;
+        if (summary) summary.textContent = window.t('web.index.speaker_upload_disabled');
+        return;
+    }
+
+    if (speakerCheckbox) {
+        speakerCheckbox.disabled = false;
+        speakerCheckbox.checked = Boolean(urlSpeakerRecognition);
+    }
+    if (speakerGroup) speakerGroup.classList.remove('is-disabled');
+    if (speakerHint) speakerHint.hidden = true;
+    if (summary) {
+        summary.textContent = (speakerCheckbox && speakerCheckbox.checked)
+            ? window.t('web.index.speaker_on')
+            : window.t('web.index.speaker_off');
+    }
+}
+
+/**
  * 切换转录模式 (url / upload)
  */
 function switchMode(mode) {
+    const previousMode = currentMode;
     if (mode !== currentMode) {
         sharePrefillActive = false;
         sharePrefillPending = false;
@@ -1427,6 +1466,8 @@ function switchMode(mode) {
             if (urlPanel) urlPanel.hidden = false;
         }
     }
+
+    syncSpeakerRecognitionMode(previousMode, mode);
 
     if (typeof UIManager !== 'undefined') {
         UIManager.updateSubmitButton();
@@ -1748,8 +1789,9 @@ function initializePage() {
         document.getElementById('wechat-webhook').value = savedWebhook;
     }
 
+    urlSpeakerRecognition = Boolean(savedSpeakerRecognition);
     if (savedSpeakerRecognition !== null) {
-        document.getElementById('speaker-recognition').checked = savedSpeakerRecognition;
+        document.getElementById('speaker-recognition').checked = urlSpeakerRecognition;
     }
     
     // 绑定事件监听器
@@ -1840,15 +1882,17 @@ function initializePage() {
     });
 
     document.getElementById('speaker-recognition').addEventListener('change', (e) => {
+        if (currentMode === 'upload') {
+            e.target.checked = false;
+            return;
+        }
+        urlSpeakerRecognition = e.target.checked;
         StorageManager.set(APP_CONFIG.STORAGE_KEYS.SPEAKER_RECOGNITION, e.target.checked);
         const summary = document.getElementById('transcription-options-summary');
         if (summary) summary.textContent = e.target.checked ? window.t('web.index.speaker_on') : window.t('web.index.speaker_off');
     });
 
-    const speakerSummary = document.getElementById('transcription-options-summary');
-    if (speakerSummary && savedSpeakerRecognition) {
-        speakerSummary.textContent = window.t('web.index.speaker_on');
-    }
+    syncSpeakerRecognitionMode(currentMode, currentMode);
     
     // 渲染任务历史
     TaskHistoryManager.renderHistory();

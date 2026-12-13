@@ -527,3 +527,50 @@ test('upload in flight: selecting replacement file binds original snapshot to up
   await expect(historyItem).toBeVisible();
   await expect(historyItem.locator('.history-title')).toHaveText('原文件.mp3');
 });
+
+test('speaker recognition disables with hint in upload mode, never sends true, and restores URL mode preference', async ({ page }) => {
+  await page.goto('/add_task_by_web');
+  await page.locator('#advanced-toggle').click();
+  await page.locator('#bearer-token').fill('browser-fixture-token');
+
+  // Enable speaker recognition in URL mode
+  await page.locator('#transcription-options-toggle').click();
+  const speakerCheckbox = page.locator('#speaker-recognition');
+  await speakerCheckbox.check();
+  await expect(speakerCheckbox).toBeEnabled();
+  await expect(speakerCheckbox).toBeChecked();
+  await expect(page.locator('#speaker-upload-hint')).toBeHidden();
+
+  // Switch to upload mode: checkbox becomes disabled, unchecked, and hint becomes visible
+  await page.locator('#mode-tab-upload').click();
+  await expect(speakerCheckbox).toBeDisabled();
+  await expect(speakerCheckbox).not.toBeChecked();
+  await expect(page.locator('#speaker-upload-hint')).toBeVisible();
+  await expect(page.locator('#speaker-upload-hint')).toContainText('本地上传暂不支持说话人识别');
+  await expect(page.locator('#transcription-options-summary')).toContainText('本地上传暂不支持说话人识别');
+
+  // Upload a file and verify the serialized X-Upload-Metadata header does not set infer_speaker_names: true
+  const fileBytes = Buffer.from('禁用说话人识别上传测试', 'utf-8');
+  await page.locator('#upload-file-input').setInputFiles({
+    name: '无说话人.mp3',
+    mimeType: 'audio/mp3',
+    buffer: fileBytes,
+  });
+
+  const submitted = page.waitForRequest((req) =>
+    req.url().endsWith('/api/uploads') && req.method() === 'POST');
+  await page.locator('#submit-btn').click();
+  const req = await submitted;
+  const rawMetadata = req.headers()['x-upload-metadata'];
+  const padded = rawMetadata + '='.repeat((4 - (rawMetadata.length % 4)) % 4);
+  const metadataJson = JSON.parse(Buffer.from(padded, 'base64url').toString('utf-8'));
+  expect(metadataJson.processing_options.infer_speaker_names).toBe(false);
+  await expect(page.locator('#status-content')).toContainText('文件上传成功，任务已受理！');
+
+  // Switch back to URL mode: checkbox is re-enabled and restores checked state
+  await page.locator('#mode-tab-url').click();
+  await expect(speakerCheckbox).toBeEnabled();
+  await expect(speakerCheckbox).toBeChecked();
+  await expect(page.locator('#speaker-upload-hint')).toBeHidden();
+  await expect(page.locator('#transcription-options-summary')).toContainText('已启用说话人识别');
+});

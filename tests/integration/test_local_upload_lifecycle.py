@@ -309,12 +309,24 @@ def test_upload_notification_exception_keeps_acceptance_and_receipt(
     def fail_notification(**_kwargs):
         raise RuntimeError("notification formatter failure")
 
+    exception_logs = []
+    error_logs = []
     monkeypatch.setenv("VTA_UPLOADS_ENABLED", "true")
     monkeypatch.setattr(uploads_routes, "get_cache_manager", lambda: cache)
     monkeypatch.setattr(uploads_routes, "get_config", lambda: config)
     monkeypatch.setattr(uploads_routes, "get_task_queue", lambda: task_queue)
     monkeypatch.setattr(uploads_routes, "get_temp_manager", lambda: temp_manager)
     monkeypatch.setattr(uploads_routes, "get_inflight_registry", lambda: registry)
+    monkeypatch.setattr(
+        uploads_routes.logger,
+        "exception",
+        lambda *args: exception_logs.append(args),
+    )
+    monkeypatch.setattr(
+        uploads_routes.logger,
+        "error",
+        lambda *args: error_logs.append(args),
+    )
     monkeypatch.setattr(
         uploads_routes,
         "get_notification_router",
@@ -345,18 +357,116 @@ def test_upload_notification_exception_keeps_acceptance_and_receipt(
     app.state.queue_processor = ReadyProcessor()
     app.include_router(uploads_routes.router)
     app.dependency_overrides[verify_token] = lambda: OWNER
-    with TestClient(app, raise_server_exceptions=False) as client:
+    with TestClient(app) as client:
         response = client.post("/api/uploads", content=raw, headers=headers)
         duplicate = client.post("/api/uploads", content=b"wrong body", headers=headers)
 
-    assert response.status_code == 500
+    assert response.status_code == 202, response.text
+    receipt = response.json()
     accepted = cache.get_local_upload_by_owner_key("alice", key)
     assert accepted["state"] == "accepted"
     assert accepted["root_task_id"]
-    assert response.text == "Internal Server Error"
+    assert receipt["upload_id"] == accepted["upload_id"]
+    assert receipt["state"] == "accepted"
+    assert receipt["task_id"] == accepted["root_task_id"]
+    assert receipt["view_token"] == accepted["view_token"]
+    assert receipt["error_code"] is None
     assert duplicate.status_code == 200
-    assert duplicate.json()["task_id"] == accepted["root_task_id"]
+    assert duplicate.json() == receipt
     assert task_queue.qsize() == 1
+    assert len(exception_logs) == 1
+    assert "upload_background_notification_failed" in exception_logs[0][0]
+    assert exception_logs[0][1] == accepted["root_task_id"]
+    assert exception_logs[0][2] == accepted["upload_id"]
+    assert isinstance(exception_logs[0][3], RuntimeError)
+    assert error_logs == []
+
+
+def test_http_upload_acceptance_normal_notification_emits_no_failure_logs(
+    lifecycle_client, monkeypatch
+):
+    _client, cache, _llm_queue, _user = lifecycle_client
+    temp_manager = TempFileManager(str(cache.cache_dir.parent / "notification-ok-temp"))
+    task_queue = asyncio.Queue(maxsize=2)
+    registry = SimpleNamespace(
+        try_register=lambda *_args: True,
+        release=lambda *_args: None,
+    )
+    notifications = []
+    exception_logs = []
+    error_logs = []
+    runtime = SimpleNamespace(
+        started=True,
+        upload_receiver_slots=threading.BoundedSemaphore(1),
+        reserve_upload_temp=lambda _task, size, budget, _dir: size <= budget,
+        release_upload_temp=lambda _task: None,
+    )
+    config = {
+        "storage": {
+            "temp_dir": str(temp_manager.base_dir),
+            "upload_limits": {
+                "max_file_mib": 1,
+                "max_media_hours": 1,
+                "receive_concurrency": 1,
+                "upload_temp_budget_mib": 4,
+            },
+        }
+    }
+
+    class ReadyProcessor:
+        done = lambda _self: False
+        get_coro = staticmethod(lambda: transcription.process_task_queue)
+
+    monkeypatch.setenv("VTA_UPLOADS_ENABLED", "true")
+    monkeypatch.setattr(uploads_routes, "get_cache_manager", lambda: cache)
+    monkeypatch.setattr(uploads_routes, "get_config", lambda: config)
+    monkeypatch.setattr(uploads_routes, "get_task_queue", lambda: task_queue)
+    monkeypatch.setattr(uploads_routes, "get_temp_manager", lambda: temp_manager)
+    monkeypatch.setattr(uploads_routes, "get_inflight_registry", lambda: registry)
+    monkeypatch.setattr(uploads_routes.logger, "exception", lambda *args: exception_logs.append(args))
+    monkeypatch.setattr(uploads_routes.logger, "error", lambda *args: error_logs.append(args))
+    monkeypatch.setattr(
+        uploads_routes,
+        "get_notification_router",
+        lambda: SimpleNamespace(
+            send_view_link=lambda **kwargs: notifications.append(kwargs) or {"test": True}
+        ),
+    )
+
+    raw = b"accepted with successful notification"
+    metadata = {
+        "filename": "ok.mp4",
+        "byte_size": len(raw),
+        "title": "OK notice",
+        "source_url": None,
+        "retention": "30d",
+        "processing_options": {},
+    }
+    key = f"{int(datetime.datetime.now(datetime.timezone.utc).timestamp() * 1000)}-{uuid.uuid4()}"
+    app = FastAPI()
+    app.state.runtime = runtime
+    app.state.queue_processor = ReadyProcessor()
+    app.include_router(uploads_routes.router)
+    app.dependency_overrides[verify_token] = lambda: OWNER
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/uploads",
+            content=raw,
+            headers={
+                "Authorization": "Bearer test-owner",
+                "Content-Type": "application/octet-stream",
+                "Idempotency-Key": key,
+                "X-Upload-Metadata": base64.urlsafe_b64encode(
+                    json.dumps(metadata, ensure_ascii=False, separators=(",", ":")).encode()
+                ).decode().rstrip("="),
+            },
+        )
+
+    assert response.status_code == 202, response.text
+    assert len(notifications) == 1
+    assert exception_logs == []
+    assert error_logs == []
+    assert task_queue.get_nowait()["id"] == response.json()["task_id"]
 
 
 def test_upload_reprocess_routes_use_owner_gate_and_never_persist_legacy_token(
