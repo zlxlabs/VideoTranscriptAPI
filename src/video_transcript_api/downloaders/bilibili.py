@@ -3,7 +3,6 @@ import re
 import json
 import time
 import uuid
-import datetime
 import subprocess
 import platform
 import shutil
@@ -11,17 +10,15 @@ import signal
 import threading
 from collections import deque
 import requests
-from .base import BaseDownloader, get_temp_manager
+from .base import BaseDownloader
 from .models import VideoMetadata, DownloadInfo
 from ..utils.logging import setup_logger
 from ..utils.outbound_request_policy import (
     DownloadSizeLimitExceeded,
     check_written_bytes,
 )
-from ..utils import create_debug_dir
 
 logger = setup_logger("bilibili_downloader")
-DEBUG_DIR = create_debug_dir()
 
 # 官方 view API 的风控/瞬时错误码，遇到这些值时重试而非直接放弃
 #   -412 请求被拦截（风控）  -799 请求过于频繁  -509 请求过于频繁(过载)
@@ -590,227 +587,9 @@ class BilibiliDownloader(BaseDownloader):
             except (OSError, TypeError):
                 logger.warning(f"取消跟踪BBDown临时目录失败: {temp_dir}")
 
-    def _get_video_info_api(self, url):
-        """
-        使用API获取视频信息（原方法）
-
-        参数:
-            url: 视频URL
-
-        返回:
-            dict: 包含视频信息的字典
-        TikHub 请求使用裸 BV 号，CID 按 URL 中的分 P 选择。
-        """
-        try:
-            video_id = self._extract_video_id(url)
-            page_match = re.search(r"_p(\d+)$", video_id)
-            page_num = int(page_match.group(1)) if page_match else self._extract_page_number(url)
-            bv_id = re.sub(r"_p\d+$", "", video_id)
-
-            # 调用API获取视频信息
-            endpoint = f"/api/v1/bilibili/web/fetch_one_video"
-            params = {"bv_id": bv_id}
-
-            logger.info(f"调用TikHub API获取Bilibili视频信息: bv_id={bv_id}")
-            response = self.make_api_request(endpoint, params)
-
-            # 生成时间戳前缀
-            timestamp_prefix = datetime.datetime.now().strftime("%y%m%d-%H%M%S")
-
-            # 记录API响应摘要，帮助调试
-            if isinstance(response, dict):
-                response_code = response.get("code")
-                response_msg = response.get("message", "无消息")
-                logger.info(f"API响应状态: {response_code}, 消息: {response_msg}")
-
-                # 保存完整响应到文件，用于调试
-                debug_file = os.path.join(
-                    DEBUG_DIR, f"{timestamp_prefix}_debug_bilibili_{bv_id}.json"
-                )
-                with open(debug_file, "w", encoding="utf-8") as f:
-                    json.dump(response, f, ensure_ascii=False, indent=2)
-                logger.debug(f"API完整响应已保存到: {debug_file}")
-
-            # 检查响应格式并提供详细错误信息
-            if not isinstance(response, dict):
-                logger.error(f"API返回格式错误，预期字典，实际: {type(response)}")
-                raise ValueError("API返回格式错误，无法解析响应")
-
-            # TikHub API成功响应时返回code=200
-            if response.get("code") != 200:
-                error_msg = response.get("message", "未知错误")
-                logger.error(
-                    f"API返回错误代码: {response.get('code')}, 错误信息: {error_msg}"
-                )
-
-                # 保存错误响应到文件
-                error_file = os.path.join(
-                    DEBUG_DIR, f"{timestamp_prefix}_error_bilibili_{bv_id}.json"
-                )
-                with open(error_file, "w", encoding="utf-8") as f:
-                    json.dump(response, f, ensure_ascii=False, indent=2)
-                logger.debug(f"错误响应已保存到: {error_file}")
-
-                raise ValueError(f"获取Bilibili视频信息失败: {error_msg}")
-
-            # 检查data字段
-            if not response.get("data") or not isinstance(response.get("data"), dict):
-                logger.error("API响应中缺少data字段或格式不正确")
-                raise ValueError("API响应数据格式错误，缺少必要字段")
-
-            # 提取必要信息
-            data = response.get("data", {}).get("data", {})
-
-            if not data:
-                logger.error("无法获取视频详情数据")
-
-                # 保存错误响应到文件
-                error_file = os.path.join(
-                    DEBUG_DIR, f"{timestamp_prefix}_error_data_bilibili_{bv_id}.json"
-                )
-                with open(error_file, "w", encoding="utf-8") as f:
-                    json.dump(response, f, ensure_ascii=False, indent=2)
-
-                logger.debug(
-                    f"API完整响应: {json.dumps(response, ensure_ascii=False)[:500]}..."
-                )
-                raise ValueError("获取视频详情失败，API返回数据结构不符合预期")
-
-            # 视频标题
-            video_title = data.get("title", "")
-            if not video_title or video_title.strip() == "":
-                video_title = f"bilibili_{bv_id}"
-                logger.warning(f"未找到视频标题，使用ID作为标题: {video_title}")
-
-            # 视频作者
-            author = data.get("owner", {}).get("name", "未知作者")
-
-            logger.info(f"获取到视频信息: 标题='{video_title}', 作者='{author}'")
-
-            pages = data.get("pages") or []
-            page = next((item for item in pages if item.get("page") == page_num), None)
-            cid = page.get("cid") if page else None
-            if not pages and page_num == 1:
-                cid = data.get("cid")
-            if not cid:
-                raise ValueError(f"BILIBILI_PAGE_NOT_FOUND: video_id={video_id}, page={page_num}")
-
-            # 调用API获取视频流地址
-            endpoint = f"/api/v1/bilibili/web/fetch_video_playurl"
-            params = {"bv_id": bv_id, "cid": cid}
-
-            logger.info(
-                f"调用TikHub API获取Bilibili视频播放地址: bv_id={bv_id}, cid={cid}"
-            )
-            playurl_response = self.make_api_request(endpoint, params)
-
-            # 更新时间戳前缀
-            timestamp_prefix = datetime.datetime.now().strftime("%y%m%d-%H%M%S")
-
-            # 记录API响应摘要
-            if isinstance(playurl_response, dict):
-                response_code = playurl_response.get("code")
-                response_msg = playurl_response.get("message", "无消息")
-                logger.info(
-                    f"播放地址API响应状态: {response_code}, 消息: {response_msg}"
-                )
-
-                # 保存完整响应到文件
-                debug_file = os.path.join(
-                    DEBUG_DIR, f"{timestamp_prefix}_debug_bilibili_playurl_{bv_id}.json"
-                )
-                with open(debug_file, "w", encoding="utf-8") as f:
-                    json.dump(playurl_response, f, ensure_ascii=False, indent=2)
-                logger.debug(f"播放地址API完整响应已保存到: {debug_file}")
-
-            # 检查响应格式
-            if not isinstance(playurl_response, dict):
-                logger.error(
-                    f"播放地址API返回格式错误，预期字典，实际: {type(playurl_response)}"
-                )
-                raise ValueError("播放地址API返回格式错误，无法解析响应")
-
-            # 检查响应状态
-            if playurl_response.get("code") != 200:
-                error_msg = playurl_response.get("message", "未知错误")
-                logger.error(
-                    f"获取播放地址API返回错误代码: {playurl_response.get('code')}, 错误信息: {error_msg}"
-                )
-
-                # 保存错误响应到文件
-                error_file = os.path.join(
-                    DEBUG_DIR, f"{timestamp_prefix}_error_bilibili_playurl_{bv_id}.json"
-                )
-                with open(error_file, "w", encoding="utf-8") as f:
-                    json.dump(playurl_response, f, ensure_ascii=False, indent=2)
-                logger.debug(f"播放地址错误响应已保存到: {error_file}")
-
-                raise ValueError(f"获取Bilibili视频播放地址失败: {error_msg}")
-
-            # 提取音频下载地址
-            playurl_data = playurl_response.get("data", {}).get("data", {})
-
-            if not playurl_data:
-                logger.error("播放地址API响应中缺少data.data字段")
-
-                # 保存错误响应到文件
-                error_file = os.path.join(
-                    DEBUG_DIR,
-                    f"{timestamp_prefix}_error_playurl_data_bilibili_{bv_id}.json",
-                )
-                with open(error_file, "w", encoding="utf-8") as f:
-                    json.dump(playurl_response, f, ensure_ascii=False, indent=2)
-
-                raise ValueError("播放地址API响应数据格式错误，缺少必要字段")
-
-            # 尝试获取音频下载地址
-            download_url = None
-            file_ext = "mp4"  # 默认扩展名
-
-            if playurl_data.get("dash") and playurl_data["dash"].get("audio"):
-                audio_list = playurl_data["dash"]["audio"]
-                if audio_list and len(audio_list) > 0:
-                    download_url = audio_list[0].get("baseUrl")
-                    file_ext = "m4s"  # B站音频格式通常为m4s
-                    logger.info(f"找到音频下载URL: {download_url[:50]}...")
-
-            if not download_url:
-                logger.error("无法获取Bilibili视频下载地址")
-
-                # 保存错误数据到文件
-                error_file = os.path.join(
-                    DEBUG_DIR,
-                    f"{timestamp_prefix}_error_no_download_url_bilibili_{bv_id}.json",
-                )
-                with open(error_file, "w", encoding="utf-8") as f:
-                    json.dump(playurl_data, f, ensure_ascii=False, indent=2)
-
-                raise ValueError(f"无法获取Bilibili视频下载地址: {url}")
-
-            # 清理文件名中的非法字符
-            filename = f"bilibili_{bv_id}_{int(time.time())}.{file_ext}"
-
-            result = {
-                "video_id": video_id,
-                "cid": cid,
-                "video_title": video_title,
-                "author": author,
-                "download_url": download_url,
-                "filename": filename,
-                "platform": "bilibili",
-                "downloaded": False,  # 标记为未下载
-            }
-
-            logger.info(f"成功获取Bilibili视频信息: ID={bv_id}, 文件类型={file_ext}")
-            return result
-
-        except Exception as e:
-            logger.exception(f"获取Bilibili视频信息异常: {str(e)}")
-            raise
-
     def get_video_info(self, url):
         """
-        获取视频信息
+        获取视频信息并通过 BBDown 下载媒体
 
         参数:
             url: 视频URL
@@ -823,15 +602,8 @@ class BilibiliDownloader(BaseDownloader):
             logger.debug(f"[实例缓存命中] 使用缓存的视频信息: {video_id}")
             return self._cached_video_info[video_id]
 
-        # 判断是否使用BBDown下载
-        use_bbdown = self.config.get("bbdown", {}).get("use_bbdown", False)
-
-        if use_bbdown:
-            logger.info("使用BBDown下载Bilibili视频")
-            result = self._get_video_info_bbdown(url)
-        else:
-            logger.info("使用API获取Bilibili视频信息")
-            result = self._get_video_info_api(url)
+        logger.info("使用BBDown下载Bilibili视频")
+        result = self._get_video_info_bbdown(url)
 
         self._cached_video_info[video_id] = result
         return result
@@ -872,63 +644,47 @@ class BilibiliDownloader(BaseDownloader):
         """
         获取视频元数据
 
-        以 B 站官方 API 为标题/作者/简介的主数据源（廉价、无下载）。
+        以 B 站官方 API 为标题/作者/简介的唯一数据源（廉价、无下载）。
 
         关键设计（L1 解耦）：
-            BBDown 模式下，get_video_info() 会触发整段音频「下载」，绝不能放进
+            get_video_info() 会触发 BBDown 整段音频「下载」，绝不能放进
             元数据阶段——否则 BBDown 抖动/超时抛出的异常会连累已经成功拿到的官方
             元数据，导致标题/作者退化成短链码 / "Unknown"（历史 bug）。
-            因此 BBDown 模式下元数据阶段零下载，实际下载由 _fetch_download_info 负责。
-            TikHub 模式下 get_video_info() 是轻量元数据调用（且提供 cid），保留，
-            但用 try/except 包住，使其失败同样不会拖垮元数据。
+            因此元数据阶段零下载，实际下载统一由 _fetch_download_info 负责。
 
         参数:
             url: 视频URL
-            video_id: 视频ID（BV号）
+            video_id: 视频ID（BV号或 BV_pN）
 
         返回:
             VideoMetadata: 标准化的视频元数据对象
         """
-        # 1. 主数据源：官方 API（内置 cookie + 重试加固）
         official_metadata = self._fetch_bilibili_official_metadata(
             re.sub(r"_p\d+$", "", video_id)
         )
 
-        # 2. 仅 TikHub 模式才在元数据阶段调用 get_video_info（轻量 + 提供 cid）
-        use_bbdown = self.config.get("bbdown", {}).get("use_bbdown", False)
-        info: dict = {}
-        if not use_bbdown:
-            try:
-                info = self.get_video_info(url)
-            except Exception as e:
-                logger.warning(f"TikHub get_video_info 失败，降级使用官方API元数据: {e}")
-                info = {}
-
-        # 3. 字段级合并：优先官方 API；官方失败时回退到 BV 号（稳定），而非短链垃圾
-        title = official_metadata.get("title") or info.get("video_title") or video_id
-        author = official_metadata.get("author") or info.get("author") or ""
-        description = official_metadata.get("description", "")  # description 只能从官方API获取
+        # 官方 API 失败时回退到稳定 video_id（BV 号或 BV_pN），绝不触发下载或 TikHub 请求
+        title = official_metadata.get("title") or video_id
+        author = official_metadata.get("author") or ""
+        description = official_metadata.get("description", "")
         duration = official_metadata.get("duration")
 
-        # 构造 extra 字段
         extra = {}
-        if info.get("cid"):
-            extra["cid"] = info.get("cid")
         if official_metadata.get("author_id"):
             extra["author_id"] = official_metadata.get("author_id")
         if official_metadata.get("pubdate"):
             extra["pubdate"] = official_metadata.get("pubdate")
 
         logger.info(
-            f"合并元数据完成: 标题='{title[:30]}', "
+            f"获取元数据完成: 标题='{title[:30]}', "
             f"作者='{author}', "
             f"简介={'有' if description else '无'}, "
             f"来源={'官方API' if official_metadata.get('title') else '回退'}"
         )
 
         return VideoMetadata(
-            video_id=info.get("video_id", video_id),
-            platform=info.get("platform", "bilibili"),
+            video_id=video_id,
+            platform="bilibili",
             title=title,
             author=author,
             description=description,

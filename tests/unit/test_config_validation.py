@@ -5,6 +5,8 @@ once at startup into the single canonical URL the clients and the monitor both
 consume; unsupported spellings are rejected here, not at connect time.
 #457: removed dead keys must surface a migration diagnostic instead of silently
 doing nothing.
+#459: Bilibili has a single download path (BBDown); the shipped example config
+must not advertise the retired ``bbdown.use_bbdown`` switch any more.
 
 Console output is ASCII English only.
 """
@@ -12,6 +14,7 @@ Console output is ASCII English only.
 from contextlib import contextmanager
 from pathlib import Path
 
+import commentjson
 import pytest
 from loguru import logger as loguru_logger
 
@@ -24,6 +27,15 @@ from video_transcript_api.llm.core.config import LLMConfig
 
 ENDPOINT_INVALID_MARKER = "asr-endpoint-invalid"
 REMOVED_KEY_MARKER = "asr-config-key-removed"
+_EXAMPLE_CONFIG = Path(__file__).resolve().parents[2] / "config" / "config.example.jsonc"
+_BBDOWN_KEYS = {
+    "executable",
+    "executable_linux",
+    "executable_mac",
+    "audio_only",
+    "timeout",
+    "bilibili_cookie",
+}
 
 
 @contextmanager
@@ -208,3 +220,13 @@ def test_validate_config_rejects_non_string_funasr_auth_token(tmp_path):
         ConfigError, match=r"funasr_spk_server\.auth_token must be a string"
     ):
         validate_config(config)
+
+
+def test_shipped_example_config_retired_bbdown_switch_is_gone():
+    """``bbdown.use_bbdown`` selects nothing since Bilibili always uses BBDown.
+    The shipped example must stop advertising it while keeping every BBDown
+    setting and the shared ``tikhub`` section the other platforms still use."""
+    example = commentjson.loads(_EXAMPLE_CONFIG.read_text(encoding="utf-8"))
+
+    assert set(example["bbdown"]) == _BBDOWN_KEYS
+    assert "api_key" in example["tikhub"]

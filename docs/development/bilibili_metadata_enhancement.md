@@ -1,39 +1,44 @@
 # Bilibili 元数据增强实现报告
 
-> **2026-07-22 更新（下载阶段解耦）**：普通转录流程不再在下载状态通知前预取
-> `get_download_info()`。BBDown 模式下该调用可能直接执行完整下载，因此预取会造成用户长时间看不到
-> “正在下载”，并可能在异常后再次触发一次下载。现在下载信息只在实际下载阶段获取一次；元数据仍由
-> Bilibili 官方 API 提供，避免元数据和下载相互拖累。
+> **2026-12-13 更新（移除 B 站 TikHub 旧下载路径，统一走 BBDown）**：`BilibiliDownloader`
+> 已彻底移除退役的 TikHub 旧直连分支（`_get_video_info_api`）及 `bbdown.use_bbdown` 分流开关，
+> B 站下载统一走 BBDown（共享 `tikhub` 配置继续服务于抖音/小红书/YouTube，不动）。无论配置省略
+> `bbdown`、`bbdown.use_bbdown` 或遗留 `use_bbdown: false`，元数据阶段均只调用 Bilibili 官方
+> API（零下载、零 TikHub 出站请求），不再写入旧 TikHub 专有的 `cid` 字段；下载阶段统一走
+> BBDown 进程监督与 `-p` 分 P 下载。
 
-> **2026-06-09 更新（解耦 + 加固）**：本文档下方"解决方案/数据合并策略/对现有流程的影响"等章节描述的是 2026-01-28 的初版设计（元数据阶段同时调用官方 API 和 `get_video_info`）。该设计存在一个耦合 bug，已于 2026-06-09 修复。**当前实现以本节为准**，下方历史章节保留作背景参考。
+> **2026-07-22 更新（下载阶段解耦）**：普通转录流程不再在下载状态通知前预取
+> `get_download_info()`。由于 B 站下载统一由 BBDown 直接执行完整下载，预取会造成用户长时间
+> 看不到“正在下载”，并可能在异常后再次触发一次下载。现在下载信息只在实际下载阶段获取一次；元数据
+> 仍由 Bilibili 官方 API 提供，避免元数据和下载相互拖累。
+
+> **2026-06-09 更新（解耦 + 加固）**：本文档下方"解决方案/数据合并策略/对现有流程的影响"等章节描述的是 2026-01-28 的初版设计（元数据阶段同时调用官方 API 和 `get_video_info`）。该设计存在一个耦合 bug，已于 2026-06-09 修复；此后 2026-12-13 又移除了原 TikHub 分支。**当前实现以本节及上方更新为准**，下方历史章节保留作背景参考。
 >
 > ## 修复背景：标题/作者偶发解析失败
 >
-> 初版 `_fetch_metadata` 在拿到官方 API 元数据后，**无条件**再调用 `get_video_info(url)`。而在 **BBDown 模式**下 `get_video_info` 等价于"把整段音频下载下来"——一旦 BBDown 获取 aid 超时（`net_http_request_timedout, 120`，未登录受限），异常会冒泡，导致整个 `_fetch_metadata` 失败，连**已经成功拿到的官方 API 标题/作者一起被丢弃**，最终回退成短链码（如 `SJyImI4`）+ 作者 `Unknown`。BBDown 时好时坏，因此现象表现为"偶发"。
+> 初版 `_fetch_metadata` 在拿到官方 API 元数据后，**无条件**再调用 `get_video_info(url)`。而在 BBDown 下载路径下 `get_video_info` 等价于"把整段音频下载下来"——一旦 BBDown 获取 aid 超时（`net_http_request_timedout, 120`，未登录受限），异常会冒泡，导致整个 `_fetch_metadata` 失败，连**已经成功拿到的官方 API 标题/作者一起被丢弃**，最终回退成短链码（如 `SJyImI4`）+ 作者 `Unknown`。BBDown 时好时坏，因此现象表现为"偶发"。
 >
 > ## L1 解耦：元数据阶段与下载彻底分离
 >
-> - **BBDown 模式**：元数据阶段**零下载**，标题/作者/简介只取自官方 API；官方 API 完全失败时回退到 **BV 号**（稳定），而非短链垃圾。真正的音频下载交由 `_fetch_download_info`（下载阶段）负责，其失败只影响"下不下得来"，与标题/作者解耦。
-> - **TikHub 模式**：仍在元数据阶段调用 `get_video_info`（轻量、且提供 `cid`），但用 `try/except` 包住，使其失败同样不会拖垮元数据。
-> - 这同时把 Bilibili 拉回与其他 5 个下载器一致的基类契约：`get_metadata`（廉价）与 `get_download_info`（重活）两条独立链路。
+> - **统一 BBDown 路径**：元数据阶段**零下载、零 TikHub 请求**，标题/作者/简介/时长等字段仅取自官方 API；官方 API 完全失败时回退到 **page-aware `video_id`（BV 号或 `BV_pN`）**（稳定），而非短链垃圾。真正的音频下载交由 `_fetch_download_info`（下载阶段）调用 BBDown 负责，其失败只影响"下不下得来"，与标题/作者解耦。
+> - 这同时把 Bilibili 拉回与其他下载器一致的基类契约：`get_metadata`（廉价）与 `get_download_info`（重活）两条独立链路。
 >
 > ## L2 加固官方 API：cookie + 重试
 >
 > - **随机 buvid3 指纹 cookie**：B 站对"完全无 cookie"的服务器 IP 风控最严，附带一个随机 `buvid3`（`<大写UUID>infoc`）即可显著降低 `-412/-799` 拦截概率，**零维护**（无需真实账号）。可选 `config.bbdown.bilibili_cookie` 覆盖为真实 Cookie。
 > - **指数退避重试**：对超时/网络异常，以及风控码 `-412 / -799 / -509` 做重试（最多 3 次，退避基数 0.5s）。注意 B 站风控是 `HTTP 200 + body code 异常`，必须判 `code` 而非 HTTP 状态码。
 >
-> ## 当前字段合并优先级
+> ## 当前字段优先级
 >
 > | 字段 | 来源（优先级从高到低） |
 > |------|------------------------|
-> | title | 官方 API → (仅 TikHub) `get_video_info` → **BV 号** |
-> | author | 官方 API → (仅 TikHub) `get_video_info` → `""` |
+> | title | 官方 API → `video_id`（BV 号或 `BV_pN`） |
+> | author | 官方 API → `""` |
 > | description / duration / author_id / pubdate | 仅官方 API |
-> | cid | 仅 TikHub 模式 `get_video_info` |
 >
 > ## 测试
 >
-> 单测：`tests/unit/test_bilibili_metadata.py`（7 个用例），含精确复现本 bug 的回归用例 `test_official_ok_bbdown_would_fail_regression`（官方 API 成功但 BBDown 失败 → 标题/作者仍正确）。
+> 单测：`tests/unit/test_bilibili_metadata.py`，含精确复现本 bug 的回归用例 `test_official_ok_bbdown_would_fail_regression`（官方 API 成功但 BBDown 失败 → 标题/作者仍正确），以及缺省/遗留配置下零下载且零 TikHub 出站请求的回归断言。
 >
 > ---
 
