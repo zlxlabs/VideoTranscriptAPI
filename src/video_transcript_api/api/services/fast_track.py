@@ -16,11 +16,9 @@ from typing import Any, Callable, Optional
 from ..processing_options import normalize_processing_options
 from ...utils.llm_status import (
     CALIBRATION_PENDING_TASK_ID_KEY,
-    TRANSCRIPT_SOURCE_FINGERPRINT_KEY,
     CalibrationStatus,
     calibration_backfill_inflight_id,
     calibration_content_fingerprint,
-    resolve_task_transcript_fingerprint,
 )
 from ...utils.logging import setup_logger
 
@@ -112,7 +110,7 @@ def is_fast_track_eligible(
 
 
 def build_backfill_llm_task(
-    llm_task: dict, *, recompute_chapters: bool
+    llm_task: dict, *, plain_structured_active: bool
 ) -> dict:
     """构造后台补校对任务。不修改调用方传入的 dict，并丢掉 perf_tracker。"""
     task = dict(llm_task)
@@ -121,7 +119,7 @@ def build_backfill_llm_task(
     options = {} if raw_options is None else dict(raw_options)
     options["calibrate"] = True
     options["summarize"] = False
-    options["chapters"] = recompute_chapters
+    options["chapters"] = plain_structured_active
     task["processing_options"] = options
     task["calibration_backfill"] = True
     inflight_id = calibration_backfill_inflight_id(
@@ -131,7 +129,7 @@ def build_backfill_llm_task(
         task["inflight_task_id"] = inflight_id
     task["queue_priority"] = PRIORITY_BACKFILL
     task["calibrate_only"] = True
-    task["recompute_chapters_on_backfill"] = recompute_chapters
+    task["recompute_chapters_on_backfill"] = plain_structured_active
     return task
 
 
@@ -236,7 +234,6 @@ def handle_calibration_backfill(
             llm_task, llm_task["transcript"], use_speaker_recognition
         )
         round_content_fingerprint = calibration_content_fingerprint(llm_task["transcript"])
-        transcript_source_fp = resolve_task_transcript_fingerprint(llm_task)
         plain_structured_active = (
             not use_speaker_recognition and isinstance(content, list)
         )
@@ -278,8 +275,6 @@ def handle_calibration_backfill(
             "expected_files_loc": expected_files_loc,
             "calibration_content_fingerprint": round_content_fingerprint,
         }
-        if transcript_source_fp is not None:
-            result_dict[TRANSCRIPT_SOURCE_FINGERPRINT_KEY] = transcript_source_fp
         effective_status = publish_inflight_result(
             cache_manager,
             task_id,
