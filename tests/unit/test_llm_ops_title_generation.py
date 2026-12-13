@@ -173,16 +173,14 @@ class TestGenerateTitleUsageAudit:
 
         audit_logger = AuditLogger(db_path=str(tmp_path / "audit.db"))
         recorder = UsageRecorder(audit_logger=audit_logger)
+        fake_coordinator.llm_client.usage_recorder = recorder
 
         # Mirrors the real call context nesting: _handle_llm_task binds
         # task_id once via bind_task_id() at the thread entry point, and our
         # fix's set_context(stage="title") only refines the stage on top of
         # it. Using the `with` form here (rather than bind_task_id) keeps
         # this test's context change from leaking into later tests.
-        with usage_context.set_context(task_id="title-task-123"), patch(
-            "video_transcript_api.llm.core.llm_client.get_usage_recorder",
-            return_value=recorder,
-        ):
+        with usage_context.set_context(task_id="title-task-123"):
             llm_ops._generate_title_if_needed(
                 generic_llm_task, "", "some transcript content"
             )

@@ -541,10 +541,11 @@ def run_terminal_notification_dispatcher() -> None:
     from ..context import get_cache_manager, get_runtime
 
     logger.info("terminal notification dispatcher starting")
-    cache_manager = get_cache_manager()
-    runtime = get_runtime()
-    stop_event = getattr(runtime, "terminal_notify_stop_event", None)
+    cache_manager = None
     try:
+        cache_manager = get_cache_manager()
+        runtime = get_runtime()
+        stop_event = getattr(runtime, "terminal_notify_stop_event", None)
         delivered = deliver_pending_terminal_notifications(cache_manager)
         if delivered:
             logger.info(f"terminal notification replay sent {delivered} pending row(s)")
@@ -553,8 +554,12 @@ def run_terminal_notification_dispatcher() -> None:
             if stop_event is None:
                 break
             stop_event.wait(DISPATCH_POLL_SECONDS)
+    except Exception as exc:
+        logger.critical(f"terminal notification dispatcher exited unexpectedly: {exc!r}")
+        raise
     finally:
-        cache_manager.close()
+        if cache_manager is not None:
+            cache_manager.close()
         logger.info("terminal notification dispatcher stopped")
 
 

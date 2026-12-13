@@ -3,14 +3,21 @@
 提供系统健康状态检查端点，检查 SQLite、ASR 服务、磁盘空间等组件状态。
 """
 
+import asyncio
+from contextlib import closing
 import os
 import sqlite3
-import asyncio
 from typing import Dict, Any
 
 from fastapi import APIRouter
 
-from ..context import get_cache_manager, get_config, get_logger, lazy_resource
+from ..context import (
+    get_cache_manager,
+    get_config,
+    get_logger,
+    get_runtime,
+    lazy_resource,
+)
 
 logger = lazy_resource(get_logger)
 config = lazy_resource(get_config)
@@ -45,6 +52,7 @@ async def health_check():
 
     # 并发检查各组件
     checks["sqlite"] = _check_sqlite()
+    checks["terminal_notify"] = _check_terminal_notify_consumer()
     checks["capswriter"] = await _check_websocket_service(
         config.get("capswriter", {}).get("server_url", "ws://localhost:6016"),
         "CapsWriter",
@@ -68,15 +76,47 @@ def _check_sqlite() -> Dict[str, Any]:
     """检查 SQLite 数据库连通性"""
     try:
         cache_manager = get_cache_manager()
-        conn = sqlite3.connect(str(cache_manager.db_path))
-        cursor = conn.cursor()
-        cursor.execute("SELECT 1")
-        cursor.close()
-        conn.close()
+        with closing(sqlite3.connect(str(cache_manager.db_path))) as conn:
+            with closing(conn.cursor()) as cursor:
+                cursor.execute("SELECT 1")
         return {"healthy": True}
     except Exception as e:
         logger.warning(f"SQLite health check failed: {e}")
         return {"healthy": False, "error": str(e)}
+
+
+def _check_terminal_notify_consumer() -> Dict[str, Any]:
+    """检查终态通知消费者线程存活状态。
+
+    区分「未启动 / 运行中 / 有序关闭」与「已启动但未触发 stop_event 即异常退出」。
+    """
+    try:
+        runtime = get_runtime()
+    except RuntimeError:
+        return {"healthy": True, "state": "not_started"}
+
+    thread = getattr(runtime, "terminal_notify_thread", None)
+    if thread is None:
+        return {"healthy": True, "state": "not_started"}
+
+    stop_event = getattr(runtime, "terminal_notify_stop_event", None)
+    if thread.is_alive():
+        if stop_event is not None and stop_event.is_set():
+            return {"healthy": True, "state": "stopping"}
+        return {"healthy": True, "state": "running"}
+
+    if stop_event is not None and stop_event.is_set():
+        return {"healthy": True, "state": "stopped"}
+
+    logger.error(
+        f"terminal_status_consumer_exited thread_name={getattr(thread, 'name', None)} "
+        f"thread_ident={getattr(thread, 'ident', None)}"
+    )
+    return {
+        "healthy": False,
+        "state": "exited",
+        "error": "terminal_status_consumer_exited",
+    }
 
 
 async def _check_websocket_service(url: str, name: str) -> Dict[str, Any]:

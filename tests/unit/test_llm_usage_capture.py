@@ -47,10 +47,11 @@ def recorder(audit_logger):
 
 
 @pytest.fixture
-def client():
+def client(recorder):
     return LLMClient(
         api_key="test-key",
         base_url="https://api.test.com",
+        usage_recorder=recorder,
     )
 
 
@@ -82,9 +83,6 @@ class TestUsageExtractionAndRecording:
         with patch(
             "video_transcript_api.llm.llm.get_sync_client",
             return_value=_fake_sync_client(chat_result),
-        ), patch(
-            "video_transcript_api.llm.core.llm_client.get_usage_recorder",
-            return_value=recorder,
         ), usage_context.set_context(task_id="task-abc", stage="calibration"):
             result = client.call(
                 model="requested-model",
@@ -114,9 +112,6 @@ class TestUsageExtractionAndRecording:
         with patch(
             "video_transcript_api.llm.llm.get_sync_client",
             return_value=_fake_sync_client(chat_result),
-        ), patch(
-            "video_transcript_api.llm.core.llm_client.get_usage_recorder",
-            return_value=recorder,
         ):
             client.call(model="m", system_prompt="s", user_prompt="u")
 
@@ -135,9 +130,6 @@ class TestUsageExtractionAndRecording:
         with patch(
             "video_transcript_api.llm.llm.get_sync_client",
             return_value=_fake_sync_client(chat_result),
-        ), patch(
-            "video_transcript_api.llm.core.llm_client.get_usage_recorder",
-            return_value=recorder,
         ):
             client.call(model="requested-model", system_prompt="s", user_prompt="u")
 
@@ -160,9 +152,6 @@ class TestUsageMissing:
         with patch(
             "video_transcript_api.llm.llm.get_sync_client",
             return_value=_fake_sync_client(chat_result),
-        ), patch(
-            "video_transcript_api.llm.core.llm_client.get_usage_recorder",
-            return_value=recorder,
         ):
             result = client.call(model="some-model", system_prompt="s", user_prompt="u")
 
@@ -181,7 +170,7 @@ class TestUsageMissing:
 class TestRecordingFailOpen:
     """Verify recording-layer failures never affect call()'s outcome."""
 
-    def test_broken_usage_recorder_does_not_break_successful_call(self, client):
+    def test_broken_usage_recorder_does_not_break_successful_call(self):
         chat_result = ChatResult(
             content="ok",
             usage=TokenUsage(prompt_tokens=1, completion_tokens=1, total_tokens=2),
@@ -190,16 +179,18 @@ class TestRecordingFailOpen:
 
         broken_recorder = MagicMock()
         broken_recorder.record.side_effect = RuntimeError("DB is on fire")
+        broken_client = LLMClient(
+            api_key="test-key",
+            base_url="https://api.test.invalid",
+            usage_recorder=broken_recorder,
+        )
 
         with patch(
             "video_transcript_api.llm.llm.get_sync_client",
             return_value=_fake_sync_client(chat_result),
-        ), patch(
-            "video_transcript_api.llm.core.llm_client.get_usage_recorder",
-            return_value=broken_recorder,
         ):
             # Should not raise despite the recorder blowing up internally
-            result = client.call(model="m", system_prompt="s", user_prompt="u")
+            result = broken_client.call(model="m", system_prompt="s", user_prompt="u")
 
         assert result.text == "ok"
 
@@ -221,23 +212,25 @@ class TestRecordingFailOpen:
 
         assert result.text == "ok"
 
-    def test_broken_recorder_does_not_swallow_original_exception(self, client):
+    def test_broken_recorder_does_not_swallow_original_exception(self):
         """When call_llm_api itself raises, the original error must still propagate
         even if the usage-recording hook (in the finally block) also fails."""
         from video_transcript_api.llm.core.errors import FatalError
 
         broken_recorder = MagicMock()
         broken_recorder.record.side_effect = RuntimeError("DB is on fire")
+        broken_client = LLMClient(
+            api_key="test-key",
+            base_url="https://api.test.invalid",
+            usage_recorder=broken_recorder,
+        )
 
         with patch(
             "video_transcript_api.llm.core.llm_client.call_llm_api",
             side_effect=FatalError("401 Unauthorized"),
-        ), patch(
-            "video_transcript_api.llm.core.llm_client.get_usage_recorder",
-            return_value=broken_recorder,
         ):
             with pytest.raises(FatalError):
-                client.call(model="m", system_prompt="s", user_prompt="u")
+                broken_client.call(model="m", system_prompt="s", user_prompt="u")
 
 
 class TestStaleUsageSlotNotMisattributed:
@@ -272,9 +265,6 @@ class TestStaleUsageSlotNotMisattributed:
         with patch(
             "video_transcript_api.llm.core.llm_client.call_llm_api",
             side_effect=FatalError("401 Unauthorized"),
-        ), patch(
-            "video_transcript_api.llm.core.llm_client.get_usage_recorder",
-            return_value=recorder,
         ):
             with pytest.raises(FatalError):
                 client.call(model="m", system_prompt="s", user_prompt="u")
@@ -307,9 +297,6 @@ class TestStaleUsageSlotNotMisattributed:
         with patch(
             "video_transcript_api.llm.llm.get_sync_client",
             return_value=_fake_sync_client(chat_result),
-        ), patch(
-            "video_transcript_api.llm.core.llm_client.get_usage_recorder",
-            return_value=recorder,
         ):
             result = client.call(model="requested-model", system_prompt="s", user_prompt="u")
 
@@ -355,9 +342,6 @@ class TestSelfCorrectionRetryUsageAggregation:
         with patch(
             "video_transcript_api.llm.core.llm_client.call_llm_api",
             side_effect=fake_call_llm_api,
-        ), patch(
-            "video_transcript_api.llm.core.llm_client.get_usage_recorder",
-            return_value=recorder,
         ):
             result = client.call(model="requested-model", system_prompt="s", user_prompt="u")
 
@@ -401,9 +385,6 @@ class TestSelfCorrectionRetryUsageAggregation:
         with patch(
             "video_transcript_api.llm.core.llm_client.call_llm_api",
             side_effect=fake_call_llm_api,
-        ), patch(
-            "video_transcript_api.llm.core.llm_client.get_usage_recorder",
-            return_value=recorder,
         ):
             client.call(model="requested-model", system_prompt="s", user_prompt="u")
 
@@ -418,3 +399,126 @@ class TestSelfCorrectionRetryUsageAggregation:
         # lower bound, but usage_missing=1 makes clear the total is
         # incomplete -- attempt 1's real cost is unaccounted for.
         assert row == ("attempt-2-model", 50, 10, 60, 1)
+
+
+class TestExplicitUsageRecorderInjection:
+    """#427: LLMClient must use injected UsageRecorder and never fall back to global default DB."""
+
+    def test_usage_recorder_none_does_not_write_global_default_db(self, tmp_path, monkeypatch):
+        from video_transcript_api.utils.logging import usage_recorder as ur_module
+
+        default_audit = AuditLogger(db_path=str(tmp_path / "default_audit.db"))
+        default_recorder = UsageRecorder(audit_logger=default_audit)
+        monkeypatch.setattr(ur_module, "_usage_recorder", default_recorder)
+
+        no_recorder_client = LLMClient(
+            api_key="test-key",
+            base_url="https://api.test.invalid",
+            usage_recorder=None,
+        )
+        chat_result = ChatResult(
+            content="ok",
+            usage=TokenUsage(prompt_tokens=11, completion_tokens=22, total_tokens=33),
+            model="m",
+        )
+        with patch(
+            "video_transcript_api.llm.llm.get_sync_client",
+            return_value=_fake_sync_client(chat_result),
+        ):
+            result = no_recorder_client.call(model="m", system_prompt="s", user_prompt="u")
+
+        assert result.text == "ok"
+        with default_audit._get_cursor() as cursor:
+            cursor.execute("SELECT COUNT(*) FROM llm_usage")
+            assert cursor.fetchone()[0] == 0
+
+    def test_usage_recorder_none_logs_warning_and_skips_global_default_db(
+        self, tmp_path, monkeypatch
+    ):
+        from video_transcript_api.utils.logging import usage_recorder as ur_module
+
+        default_audit = AuditLogger(db_path=str(tmp_path / "default_audit.db"))
+        default_recorder = UsageRecorder(audit_logger=default_audit)
+        monkeypatch.setattr(ur_module, "_usage_recorder", default_recorder)
+
+        no_recorder_client = LLMClient(
+            api_key="test-key",
+            base_url="https://api.test.invalid",
+            usage_recorder=None,
+        )
+        chat_result = ChatResult(
+            content="ok",
+            usage=TokenUsage(prompt_tokens=11, completion_tokens=22, total_tokens=33),
+            model="actual-model-warn",
+        )
+        mock_logger = MagicMock()
+        with patch(
+            "video_transcript_api.llm.llm.get_sync_client",
+            return_value=_fake_sync_client(chat_result),
+        ), patch(
+            "video_transcript_api.llm.core.llm_client.logger",
+            mock_logger,
+        ), usage_context.set_context(task_id="task-warn", stage="calibration"):
+            result = no_recorder_client.call(
+                model="requested-model", system_prompt="s", user_prompt="u"
+            )
+
+        assert result.text == "ok"
+        with default_audit._get_cursor() as cursor:
+            cursor.execute("SELECT COUNT(*) FROM llm_usage")
+            assert cursor.fetchone()[0] == 0
+
+        mock_logger.warning.assert_called_once()
+        warn_msg = mock_logger.warning.call_args[0][0]
+        assert "llm_usage_recorder_unconfigured" in warn_msg
+        assert "actual-model-warn" in warn_msg
+        assert "calibration" in warn_msg
+
+    def test_coordinator_injects_usage_recorder_into_llm_client(self, tmp_path, monkeypatch):
+        from video_transcript_api.llm.coordinator import LLMCoordinator
+        from video_transcript_api.utils.logging import usage_recorder as ur_module
+
+        default_audit = AuditLogger(db_path=str(tmp_path / "default_audit.db"))
+        default_recorder = UsageRecorder(audit_logger=default_audit)
+        monkeypatch.setattr(ur_module, "_usage_recorder", default_recorder)
+
+        custom_audit = AuditLogger(db_path=str(tmp_path / "custom_audit.db"))
+        custom_recorder = UsageRecorder(audit_logger=custom_audit)
+
+        config = {
+            "llm": {
+                "api_key": "test-key",
+                "base_url": "https://api.test.invalid",
+                "calibrate_model": "m-cal",
+                "summary_model": "m-sum",
+            }
+        }
+        coordinator = LLMCoordinator(
+            config_dict=config,
+            cache_dir=str(tmp_path / "cache"),
+            media_cache_manager=MagicMock(),
+            usage_recorder=custom_recorder,
+        )
+
+        chat_result = ChatResult(
+            content="ok",
+            usage=TokenUsage(prompt_tokens=40, completion_tokens=10, total_tokens=50),
+            model="m-cal",
+        )
+        with patch(
+            "video_transcript_api.llm.llm.get_sync_client",
+            return_value=_fake_sync_client(chat_result),
+        ), usage_context.set_context(task_id="task-coord", stage="calibration"):
+            coordinator.llm_client.call(model="m-cal", system_prompt="s", user_prompt="u")
+
+        with custom_audit._get_cursor() as cursor:
+            cursor.execute(
+                "SELECT task_id, stage, total_tokens FROM llm_usage"
+            )
+            custom_rows = cursor.fetchall()
+        with default_audit._get_cursor() as cursor:
+            cursor.execute("SELECT COUNT(*) FROM llm_usage")
+            default_count = cursor.fetchone()[0]
+
+        assert custom_rows == [("task-coord", "calibration", 50)]
+        assert default_count == 0
