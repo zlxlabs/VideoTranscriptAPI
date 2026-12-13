@@ -287,3 +287,20 @@ def test_capswriter_client_rejects_disabled_configuration(monkeypatch):
     monkeypatch.setattr(capswriter_client, "load_config", lambda: {"capswriter": {"enabled": False}})
     with pytest.raises(RuntimeError, match="asr-endpoint-disabled"):
         capswriter_client.CapsWriterClient()
+
+
+def test_capswriter_failure_detail_redacts_endpoint(monkeypatch, tmp_path):
+    from video_transcript_api.transcriber import capswriter_client
+    url = "wss://asr.example:443/path?token=SECRET"
+    monkeypatch.setattr(capswriter_client, "load_config", lambda: {"capswriter": {"server_url": url}})
+    def fail(*args, **kwargs):
+        raise ValueError(f"connection failed: {url}")
+    monkeypatch.setattr(capswriter_client, "transcribe_file_sync", fail)
+    client = capswriter_client.CapsWriterClient(output_dir=str(tmp_path), max_retries=1)
+    messages = []
+    monkeypatch.setattr(client, "log", lambda message, *args: messages.append(message))
+    success, _ = client.transcribe_file(str(tmp_path / "audio.wav"), output_base="audio")
+    assert not success
+    assert "wss://asr.example:443/path" in client.last_failure_detail
+    assert "SECRET" not in client.last_failure_detail
+    assert all("SECRET" not in message for message in messages)

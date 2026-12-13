@@ -1,4 +1,5 @@
 import os
+import re
 import sys
 import json
 import shutil
@@ -194,6 +195,7 @@ class Transcriber:
                 error_msg = f"转录文件失败: {audio_path}"
                 detail = self.capswriter_client.last_failure_detail
                 if detail:
+                    detail = re.sub(r"wss?://[^\s\'\"]+", lambda match: redact_asr_endpoint(match.group()), detail)
                     error_msg += f", {detail}"
                 logger.error(error_msg)
                 raise RuntimeError(error_msg)

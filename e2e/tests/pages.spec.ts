@@ -717,7 +717,7 @@ test.describe('real FastAPI + Chromium cross-boundary regression (#422, #438, #4
     await page.locator('#transcription-options-toggle').click();
     await page.locator('#calibrate-option').uncheck();
     await page.locator('#summarize-option').uncheck();
-    await page.locator('#share-content').fill('https://www.youtube.com/watch?v=real-opt-off');
+    await page.locator('#share-content').fill('https://www.youtube.com/watch?v=realopt1234');
     await expect(page.locator('.url-option').first()).toBeVisible();
 
     const reqPromise = page.waitForRequest(
@@ -730,7 +730,7 @@ test.describe('real FastAPI + Chromium cross-boundary regression (#422, #438, #4
     const [req, res] = await Promise.all([reqPromise, resPromise]);
 
     expect(JSON.parse(req.postData() ?? '{}')).toEqual({
-      url: 'https://www.youtube.com/watch?v=real-opt-off',
+      url: 'https://www.youtube.com/watch?v=realopt1234',
       use_speaker_recognition: false,
       processing_options: { calibrate: false, summarize: false, chapters: false },
     });

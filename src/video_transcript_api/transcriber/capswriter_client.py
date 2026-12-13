@@ -23,7 +23,7 @@ from loguru import logger
 
 # 添加项目根目录到系统路径
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from ..utils.asr_monitor import ASR_ENDPOINT_DISABLED, asr_endpoint_enabled, resolve_asr_endpoint
+from ..utils.asr_monitor import ASR_ENDPOINT_DISABLED, asr_endpoint_enabled, redact_asr_endpoint, resolve_asr_endpoint
 from ..utils.logging import load_config
 # 长度兜底的唯一实现（issue #142）：上限不可放弃这条不变式只靠一份代码成立
 from ..utils.text_split import split_oversized_text
@@ -1026,6 +1026,7 @@ class CapsWriterClient:
         detail_parts = []
         if last_error_code is not None:
             detail_parts.append(f"code={last_error_code}")
+        last_error = re.sub(r"wss?://[^\s\'\"]+", lambda match: redact_asr_endpoint(match.group()), str(last_error))
         detail_parts.append(f"原因: {last_error}")
         detail = ", ".join(detail_parts)
         error_msg = f"转录文件失败: {file_path}, {detail}"

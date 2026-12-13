@@ -303,9 +303,9 @@ def managed_request(method: str, url: str, **kwargs) -> requests.Response:
             ips = (_verified_ips(current, trusted_origin=trusted_origin)
                    if trusted_origin is not None else _verified_ips(current))
             settings = session.merge_environment_settings(prepared.url, proxies.copy(), kwargs.get("stream"), kwargs.get("verify"), kwargs.get("cert"))
-            for proxy in settings.get("proxies", {}).values():
-                if proxy and urlparse(proxy).scheme.lower() not in ("http", "https"):
-                    _reject(current, "unsupported proxy scheme")
+            proxy = requests.utils.select_proxy(prepared.url, settings.get("proxies", {}))
+            if proxy and urlparse(proxy).scheme.lower() not in ("http", "https"):
+                _reject(current, "unsupported proxy scheme")
             send_kwargs = dict(kwargs)
             send_kwargs.update(settings)
             original_url = prepared.url
