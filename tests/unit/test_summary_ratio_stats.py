@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -191,7 +192,8 @@ def test_summary_ratio_endpoint_ok_when_audit_db_config_missing(tmp_path):
   try:
     with patch.object(audit, "get_config", return_value={"storage": {}}), \
          patch.object(audit, "get_audit_logger", return_value=al), \
-         patch.object(audit, "get_cache_manager", return_value=cm):
+         patch.object(audit, "get_cache_manager", return_value=cm), \
+         patch.object(audit, "user_manager", SimpleNamespace(is_multi_user_mode=lambda: False)):
       client = TestClient(app)
       resp = client.get("/api/audit/summary-ratio")
   finally:

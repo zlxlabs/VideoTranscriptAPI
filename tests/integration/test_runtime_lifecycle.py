@@ -254,3 +254,169 @@ def test_health_reports_degraded_when_terminal_notify_thread_crashes_and_livez_s
         assert after_shutdown["state"] == "stopped"
     finally:
         unbind_runtime(token)
+
+
+def test_get_user_manager_raises_runtime_user_manager_unbound_when_no_runtime_bound():
+    """Calling api.context.get_user_manager without a bound RuntimeContext must fail explicitly."""
+    import pytest
+    from video_transcript_api.api.context import get_user_manager
+
+    with pytest.raises(RuntimeError, match="runtime_user_manager_unbound"):
+        get_user_manager()
+
+
+def test_runtime_risk_control_loads_once_and_isolates_consecutive_apps(tmp_path, monkeypatch):
+    """Enabled RuntimeContext loads risk words once and isolates consecutive apps."""
+    from unittest.mock import MagicMock, patch
+    from fastapi.testclient import TestClient
+    from video_transcript_api.api.app import create_app
+    from video_transcript_api.api.context import bind_runtime, unbind_runtime
+    from video_transcript_api.llm import llm as llm_mod
+    from video_transcript_api.utils.notifications.channel import _apply_risk_control_safe
+    from video_transcript_api.utils.notifications.wechat import WechatNotifier
+
+    monkeypatch.setenv("VTA_BUSY_LOCK_PATH", "disabled")
+    monkeypatch.setattr(
+        "video_transcript_api.utils.asr_monitor.start_asr_monitor",
+        lambda _cfg: None,
+    )
+
+    shared_cache = str(tmp_path / "shared_rc.txt")
+    url_one = "https://fixtures.invalid/rc-one.txt"
+    url_two = "https://fixtures.invalid/rc-two.txt"
+    fetch_calls = []
+
+    def fake_get(url, timeout=30, **_kwargs):
+        fetch_calls.append(url)
+        resp = MagicMock()
+        resp.raise_for_status = MagicMock()
+        resp.text = "firstsecretword\n" if url == url_one else "secondsecretword\n"
+        return resp
+
+    cfg_one = _minimal_config(tmp_path / "app1")
+    cfg_one["risk_control"] = {
+        "enabled": True,
+        "sensitive_word_urls": [url_one],
+        "cache_file": shared_cache,
+    }
+
+    with patch("requests.get", side_effect=fake_get):
+        app_one = create_app(config_loader=lambda: cfg_one, start_background=True)
+        with TestClient(app_one):
+            assert fetch_calls == [url_one]
+            detector = llm_mod.get_sync_client()._sensitive_detector
+            assert detector is not None
+            assert "firstsecretword" in detector._words
+
+            token = bind_runtime(app_one.state.runtime)
+            try:
+                assert _apply_risk_control_safe("contains firstsecretword") != "contains firstsecretword"
+                assert (
+                    WechatNotifier(webhook="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=k1")
+                    ._apply_risk_control_safe("contains firstsecretword")
+                    != "contains firstsecretword"
+                )
+            finally:
+                unbind_runtime(token)
+
+    # Second app with risk_control disabled must not inherit app_one's snapshot.
+    cfg_disabled = _minimal_config(tmp_path / "app2")
+    cfg_disabled["risk_control"] = {"enabled": False}
+    app_disabled = create_app(config_loader=lambda: cfg_disabled, start_background=True)
+    with TestClient(app_disabled):
+        assert llm_mod.get_sync_client()._sensitive_detector is None
+        token = bind_runtime(app_disabled.state.runtime)
+        try:
+            assert _apply_risk_control_safe("contains firstsecretword") == "contains firstsecretword"
+        finally:
+            unbind_runtime(token)
+
+    # Third app sharing cache_file with a new URL must fetch its own snapshot once (no first-wins).
+    fetch_calls.clear()
+    cfg_two = _minimal_config(tmp_path / "app3")
+    cfg_two["risk_control"] = {
+        "enabled": True,
+        "sensitive_word_urls": [url_two],
+        "cache_file": shared_cache,
+    }
+    with patch("requests.get", side_effect=fake_get):
+        app_two = create_app(config_loader=lambda: cfg_two, start_background=True)
+        with TestClient(app_two):
+            assert fetch_calls == [url_two]
+            detector = llm_mod.get_sync_client()._sensitive_detector
+            assert detector is not None
+            assert "secondsecretword" in detector._words
+            assert "firstsecretword" not in detector._words
+
+            token = bind_runtime(app_two.state.runtime)
+            try:
+                assert _apply_risk_control_safe("contains secondsecretword") != "contains secondsecretword"
+                assert _apply_risk_control_safe("contains firstsecretword") == "contains firstsecretword"
+            finally:
+                unbind_runtime(token)
+
+
+def test_consecutive_runtimes_isolate_terminology_risk_control_and_user_manager(tmp_path, monkeypatch):
+    """E2E: consecutive RuntimeContext instances isolate terminology, risk_control, and UserManager."""
+    import json
+    from unittest.mock import MagicMock, patch
+    from fastapi.testclient import TestClient
+    from video_transcript_api.api.app import create_app
+    from video_transcript_api.api.context import get_user_manager, run_with_runtime
+
+    monkeypatch.setenv("VTA_BUSY_LOCK_PATH", "disabled")
+    monkeypatch.setattr(
+        "video_transcript_api.utils.asr_monitor.start_asr_monitor",
+        lambda _cfg: None,
+    )
+
+    users_one = tmp_path / "users_one.json"
+    users_one.write_text(
+        json.dumps({"users": {"tok-one": {"user_id": "user_one", "name": "One", "permissions": []}}}),
+        encoding="utf-8",
+    )
+    users_two = tmp_path / "users_two.json"
+    users_two.write_text(
+        json.dumps({"users": {"tok-two": {"user_id": "user_two", "name": "Two", "permissions": []}}}),
+        encoding="utf-8",
+    )
+
+    def fake_get(url, timeout=30, **_kwargs):
+        resp = MagicMock()
+        resp.raise_for_status = MagicMock()
+        resp.text = "wordone\n" if "one" in url else "wordtwo\n"
+        return resp
+
+    monkeypatch.setenv("VTAPI_USERS_JSON", str(users_one))
+    cfg_one = _minimal_config(tmp_path / "rt1")
+    cfg_one["risk_control"] = {
+        "enabled": True,
+        "sensitive_word_urls": ["https://fixtures.invalid/one.txt"],
+        "cache_file": str(tmp_path / "rc1.txt"),
+    }
+    with patch("requests.get", side_effect=fake_get):
+        app_one = create_app(config_loader=lambda: cfg_one, start_background=True)
+        with TestClient(app_one) as client_one:
+            rt1 = app_one.state.runtime
+            assert client_one.get("/api/users/profile", headers={"Authorization": "Bearer tok-one"}).status_code == 200
+            assert client_one.get("/api/users/profile", headers={"Authorization": "Bearer tok-two"}).status_code == 401
+            assert run_with_runtime(rt1, lambda: get_user_manager().validate_token("tok-one")["user_id"]) == "user_one"
+
+    monkeypatch.setenv("VTAPI_USERS_JSON", str(users_two))
+    cfg_two = _minimal_config(tmp_path / "rt2")
+    cfg_two["risk_control"] = {
+        "enabled": True,
+        "sensitive_word_urls": ["https://fixtures.invalid/two.txt"],
+        "cache_file": str(tmp_path / "rc2.txt"),
+    }
+    with patch("requests.get", side_effect=fake_get):
+        app_two = create_app(config_loader=lambda: cfg_two, start_background=True)
+        with TestClient(app_two) as client_two:
+            rt2 = app_two.state.runtime
+            assert rt2 is not rt1
+            assert rt2.terminology_db is not rt1.terminology_db
+            assert rt2.user_manager is not rt1.user_manager
+            assert rt2.risk_control is not rt1.risk_control
+            assert client_two.get("/api/users/profile", headers={"Authorization": "Bearer tok-two"}).status_code == 200
+            assert client_two.get("/api/users/profile", headers={"Authorization": "Bearer tok-one"}).status_code == 401
+            assert run_with_runtime(rt2, lambda: get_user_manager().validate_token("tok-two")["user_id"]) == "user_two"

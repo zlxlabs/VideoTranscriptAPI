@@ -187,6 +187,10 @@ def unbind_runtime(token) -> None:
     _runtime_var.reset(token)
 
 
+def get_active_runtime() -> RuntimeContext | None:
+    return _runtime_var.get()
+
+
 def get_runtime() -> RuntimeContext:
     runtime = _runtime_var.get()
     if runtime is None:
@@ -274,11 +278,12 @@ def get_config():
 
 def get_user_manager():
     runtime = _runtime_var.get()
-    if runtime:
-        return runtime.user_manager
-    from ..utils.accounts import get_user_manager as legacy_get
-
-    return legacy_get(fallback_config=get_config())
+    if runtime is None or getattr(runtime, "user_manager", None) is None:
+        raise RuntimeError(
+            "runtime_user_manager_unbound: RuntimeContext is not active; "
+            "user_manager requires a started RuntimeContext"
+        )
+    return runtime.user_manager
 
 
 def get_audit_logger():
@@ -325,6 +330,15 @@ def get_workspace_dir() -> str:
     return runtime.workspace_dir if runtime else get_config()["storage"]["workspace_dir"]
 
 
+def get_terminology_db():
+    runtime = _runtime_var.get()
+    if runtime is not None and getattr(runtime, "terminology_db", None) is not None:
+        return runtime.terminology_db
+    from ..terminology import TerminologyDB
+
+    return TerminologyDB()
+
+
 def get_llm_coordinator():
     runtime = _runtime_var.get()
     if runtime:
@@ -339,6 +353,7 @@ def get_llm_coordinator():
             cache_dir=config["storage"]["cache_dir"],
             media_cache_manager=get_cache_manager(),
             usage_recorder=get_usage_recorder(),
+            terminology_db=get_terminology_db(),
         )
     return _legacy_llm_coordinator
 

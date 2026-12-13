@@ -87,25 +87,25 @@ class TestRecalibratePermissionCheckUsesBoundRuntimeUserManager:
         headers = _Headers()
         client = None
 
-    def test_permission_check_follows_bound_runtime_not_legacy_singleton(
+    def test_permission_check_follows_bound_runtime_not_other_runtime(
         self, monkeypatch,
     ):
         import video_transcript_api.api.context as context_module
         from video_transcript_api.api.routes import tasks as tasks_route
         from video_transcript_api.api.services.transcription import RecalibrateRequest
-        from video_transcript_api.utils.accounts import user_manager as legacy_module
 
-        # Poison the legacy singleton: if recalibrate still consulted it
-        # (the pre-fix behavior), permission would incorrectly PASS.
-        allow_all = MagicMock(name="legacy_singleton_allow_all")
+        allow_all = MagicMock(name="other_runtime_allow_all")
         allow_all.check_permission.return_value = True
-        monkeypatch.setattr(legacy_module, "_user_manager", allow_all)
 
         # The actively bound runtime's own UserManager denies recalibrate.
         deny_all = MagicMock(name="bound_runtime_deny_all")
         deny_all.check_permission.return_value = False
 
-        class _FakeRuntime:
+        class _AllowRuntime:
+            user_manager = allow_all
+            logger = MagicMock()
+
+        class _DenyRuntime:
             user_manager = deny_all
             logger = MagicMock()
 
@@ -113,7 +113,10 @@ class TestRecalibratePermissionCheckUsesBoundRuntimeUserManager:
         user_info = {"user_id": "u1", "api_key": "k1"}
 
         async def scenario():
-            token = context_module.bind_runtime(_FakeRuntime())
+            allow_token = context_module.bind_runtime(_AllowRuntime())
+            context_module.unbind_runtime(allow_token)
+
+            token = context_module.bind_runtime(_DenyRuntime())
             try:
                 with pytest.raises(HTTPException) as exc_info:
                     await tasks_route.recalibrate(
@@ -130,8 +133,7 @@ class TestRecalibratePermissionCheckUsesBoundRuntimeUserManager:
         assert exc.status_code == 403, (
             "recalibrate must be rejected by the bound runtime's UserManager "
             "(deny_all) -- a 404 here would mean it fell through past the "
-            "permission check because it consulted the legacy singleton "
-            "(allow_all) instead"
+            "permission check"
         )
         deny_all.check_permission.assert_called_once_with(user_info, "recalibrate")
         allow_all.check_permission.assert_not_called()

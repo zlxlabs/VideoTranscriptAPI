@@ -16,6 +16,7 @@ point at the temp instances.
 All console output must be in English only (no emoji, no Chinese).
 """
 
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -55,8 +56,13 @@ def stats_client(tmp_path):
     app.include_router(audit.router)
     app.dependency_overrides[verify_token] = _fake_verify_token
 
+    fake_user_manager = SimpleNamespace(
+        is_multi_user_mode=lambda: False,
+        get_user_count=lambda: 1,
+    )
     with patch("video_transcript_api.api.routes.audit.audit_logger", al), \
-         patch("video_transcript_api.api.routes.audit.usage_recorder", recorder):
+         patch("video_transcript_api.api.routes.audit.usage_recorder", recorder), \
+         patch("video_transcript_api.api.routes.audit.user_manager", fake_user_manager):
         yield TestClient(app), al, recorder
 
 
@@ -182,8 +188,8 @@ class TestLLMUsageCrossTenantIsolation:
         with patch("video_transcript_api.api.routes.audit.audit_logger", al), \
              patch("video_transcript_api.api.routes.audit.usage_recorder", recorder), \
              patch(
-                 "video_transcript_api.api.routes.audit.user_manager.is_multi_user_mode",
-                 return_value=True,
+                 "video_transcript_api.api.routes.audit.user_manager",
+                 SimpleNamespace(is_multi_user_mode=lambda: True, get_user_count=lambda: 2),
              ):
             client = TestClient(app)
             resp = client.get("/api/audit/stats")
@@ -214,8 +220,8 @@ class TestLLMUsageCrossTenantIsolation:
         with patch("video_transcript_api.api.routes.audit.audit_logger", al), \
              patch("video_transcript_api.api.routes.audit.usage_recorder", recorder), \
              patch(
-                 "video_transcript_api.api.routes.audit.user_manager.is_multi_user_mode",
-                 return_value=True,
+                 "video_transcript_api.api.routes.audit.user_manager",
+                 SimpleNamespace(is_multi_user_mode=lambda: True, get_user_count=lambda: 2),
              ):
             client = TestClient(app)
             resp = client.get("/api/audit/stats")
@@ -242,8 +248,8 @@ class TestLLMUsageCrossTenantIsolation:
         with patch("video_transcript_api.api.routes.audit.audit_logger", al), \
              patch("video_transcript_api.api.routes.audit.usage_recorder", recorder), \
              patch(
-                 "video_transcript_api.api.routes.audit.user_manager.is_multi_user_mode",
-                 return_value=False,
+                 "video_transcript_api.api.routes.audit.user_manager",
+                 SimpleNamespace(is_multi_user_mode=lambda: False, get_user_count=lambda: 1),
              ):
             client = TestClient(app)
             resp = client.get("/api/audit/stats")

@@ -108,3 +108,13 @@ def test_missing_file_is_the_only_legacy_fallback(tmp_path):
     empty.write_text("", encoding="utf-8")
     with pytest.raises(UserConfigError):
         UserManager(str(empty), fallback_config={"api": {"auth_token": "legacy"}})
+
+
+def test_utils_accounts_has_no_global_user_manager_singleton():
+    """utils.accounts must not expose a process-global get_user_manager singleton."""
+    import video_transcript_api.utils.accounts as accounts_pkg
+    import video_transcript_api.utils.accounts.user_manager as user_manager_mod
+
+    assert not hasattr(accounts_pkg, "get_user_manager")
+    assert not hasattr(user_manager_mod, "get_user_manager")
+    assert not hasattr(user_manager_mod, "_user_manager")

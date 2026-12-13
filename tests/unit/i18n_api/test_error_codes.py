@@ -325,13 +325,19 @@ def test_get_task_status_message_is_localized(language_config, monkeypatch, lang
 
 def test_real_authentication_and_transcription_errors_are_localized(language_config, monkeypatch):
     language_config("en")
+    from types import SimpleNamespace
     from video_transcript_api.api.routes import task_status_view, tasks
-    from video_transcript_api.api.services.transcription import user_manager, verify_token
+    from video_transcript_api.api.services import transcription
+    from video_transcript_api.api.services.transcription import verify_token
 
     authenticated_app = FastAPI()
     install_api_error_handlers(authenticated_app)
     authenticated_app.include_router(tasks.router)
-    monkeypatch.setattr(user_manager, "validate_token", lambda token: None)
+    monkeypatch.setattr(
+        transcription,
+        "user_manager",
+        SimpleNamespace(validate_token=lambda token: None),
+    )
     auth_response = TestClient(authenticated_app).get(
         "/api/task/private-task",
         headers={"Authorization": "Bearer invalid-token"},
