@@ -10,9 +10,11 @@
 - 跨平台兼容性
 """
 
+import os
 import time
 import shutil
 import tempfile
+import signal
 import atexit
 import threading
 from pathlib import Path
@@ -59,7 +61,7 @@ class TempFileManager:
         # 惰性扫描节流时间戳
         self._last_sweep_ts: float = 0.0
 
-        # 设置退出清理钩子
+        # 设置信号处理和清理钩子
         self._setup_cleanup_handlers()
 
         logger.info(
@@ -436,6 +438,14 @@ class TempFileManager:
         # 程序正常退出时清理
         atexit.register(self._atexit_cleanup)
 
+        # 捕获退出信号（仅在主进程中）
+        if os.getpid() == os.getppid():
+            try:
+                signal.signal(signal.SIGTERM, self._signal_handler)
+                signal.signal(signal.SIGINT, self._signal_handler)
+            except Exception as e:
+                logger.warning(f"设置信号处理失败: {e}")
+
     def _atexit_cleanup(self) -> None:
         """atexit 清理回调"""
         try:
@@ -443,6 +453,18 @@ class TempFileManager:
         except Exception as e:
             # atexit 中不能记录日志，静默处理
             pass
+
+    def _signal_handler(self, signum, frame) -> None:
+        """信号处理回调"""
+        try:
+            logger.info(f"收到退出信号 {signum}，清理临时文件...")
+            self.clean_up()
+        except Exception as e:
+            logger.error(f"信号处理失败: {e}")
+        finally:
+            # 恢复默认信号处理并退出
+            signal.signal(signum, signal.SIG_DFL)
+            os.kill(os.getpid(), signum)
 
     @contextmanager
     def temp_directory(self, prefix: str = None):
