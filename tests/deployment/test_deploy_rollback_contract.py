@@ -96,6 +96,11 @@ if [ "$#" -ge 1 ] && [ "$1" = "inspect" ]; then
   if [ "$target" = "{CONTAINER_NAME}" ]; then
     val="$(read_state container_image)"
     [ -n "$val" ] || exit 1
+    switch_after="$(read_state switch_container_on_inspect)"
+    if [ -n "$switch_after" ]; then
+      printf '%s' "$switch_after" > "${{STATE_DIR}}/container_image"
+      rm -f "${{STATE_DIR}}/switch_container_on_inspect"
+    fi
     printf '%s\\n' "$val"
     exit 0
   elif [ "$target" = "{IMAGE_NAME}:latest" ]; then
@@ -195,9 +200,19 @@ def test_no_temporary_run_38834509231_diagnostics_and_strict_ssh_host_checking()
 
 
 def test_rollback_timeout_budget_derived_and_strictly_within_job_timeout():
-    """Sub-budgets must derive from a single total timeout and stay < timeout-minutes."""
+    """Sub-budgets must derive from a single total timeout, enforce verify timeout, and serialize deploys."""
     workflow = _load_workflow()
+    concurrency = workflow.get("concurrency", {})
+    assert concurrency.get("cancel-in-progress") is False
+    group = concurrency.get("group", "")
+    assert isinstance(group, str) and group and "${{" not in group
+
     job = workflow["jobs"]["verify-busy-lock-inode"]
+    verify_step = _get_step(job, step_id="verify")
+    assert verify_step.get("timeout-minutes") == 2, (
+        "verify step must enforce timeout-minutes: 2 so it cannot starve Rollback"
+    )
+
     timeout_minutes = job["timeout-minutes"]
     job_env = job.get("env", {})
 
@@ -219,6 +234,7 @@ def test_rollback_timeout_budget_derived_and_strictly_within_job_timeout():
 
     total_s = int(timeout_minutes) * 60
     verify_s = int(job_env["VERIFY_STEP_BUDGET_SECONDS"])
+    assert verify_s >= int(verify_step["timeout-minutes"]) * 60
     rollback_ops_s = int(job_env["ROLLBACK_SSH_DOCKER_BUDGET_SECONDS"])
     probe_s = int(job_env["ROLLBACK_PROBE_ATTEMPTS"]) * (
         int(job_env["ROLLBACK_PROBE_CURL_TIMEOUT_SECONDS"])
@@ -241,7 +257,10 @@ def test_rollback_timeout_budget_derived_and_strictly_within_job_timeout():
 
 
 def _run_verify_script(
-    tmp_path: Path, docker_state: dict[str, str]
+    tmp_path: Path,
+    docker_state: dict[str, str],
+    extra_env: dict[str, str] | None = None,
+    extra_bin_setup: dict[str, str] | None = None,
 ) -> tuple[subprocess.CompletedProcess[str], Path, Path]:
     workflow = _load_workflow()
     verify_step = _get_step(workflow["jobs"]["verify-busy-lock-inode"], step_id="verify")
@@ -250,6 +269,11 @@ def _run_verify_script(
     deploy_dir, _, inode = _prepare_deploy_state(tmp_path)
     state = {"container_lock_exists": "1", "container_inode": inode, **docker_state}
     bin_dir, log_path = _make_stub_docker(tmp_path, state)
+    if extra_bin_setup:
+        for name, content in extra_bin_setup.items():
+            tool_path = bin_dir / name
+            tool_path.write_text(content, encoding="utf-8")
+            tool_path.chmod(0o755)
     env = {
         "PATH": f"{bin_dir}{os.pathsep}/usr/bin{os.pathsep}/bin",
         "DEPLOY_DIR": str(deploy_dir),
@@ -258,6 +282,7 @@ def _run_verify_script(
         "ACR_REGISTRY": ACR_REGISTRY,
         "ACR_NAMESPACE": ACR_NAMESPACE,
         "GIT_SHA": FULL_SHA,
+        **(extra_env or {}),
     }
     proc = subprocess.run(
         ["bash", "-s"],
@@ -327,7 +352,7 @@ def test_verify_fails_without_writing_anchor_when_latest_mismatches_sha(tmp_path
 
 
 def test_verify_fails_without_writing_anchor_when_container_switches_midway(tmp_path: Path):
-    """If the running container changes mid-verify before anchor write, fail and do not write anchor."""
+    """If the running container changes mid-verify before anchor write, fail, do not write anchor, and revoke rollback."""
     proc, deploy_dir, _ = _run_verify_script(
         tmp_path,
         {
@@ -340,17 +365,90 @@ def test_verify_fails_without_writing_anchor_when_container_switches_midway(tmp_
     anchor_file = deploy_dir / ".deploy-state" / "last_verified_good"
     assert proc.returncode != 0
     assert "deploy_anchor_sha_mismatch" in proc.stdout + proc.stderr
-    assert "verify_rollback_eligible=true" not in proc.stdout
+    eligible_lines = [
+        line for line in proc.stdout.splitlines() if line.startswith("verify_rollback_eligible=")
+    ]
+    assert not eligible_lines or eligible_lines[-1] == "verify_rollback_eligible=false"
     assert not anchor_file.exists()
 
 
+def test_verify_anchor_write_serializes_under_deploy_anchor_lock_and_fails_on_contention(
+    tmp_path: Path,
+):
+    """Anchor write must take deploy-anchor.lock and fail cleanly if lock is held."""
+    deploy_dir, _, _ = _prepare_deploy_state(tmp_path)
+    anchor_file = deploy_dir / ".deploy-state" / "last_verified_good"
+    anchor_file.write_text(f"{OTHER_IMAGE_ID}\n", encoding="utf-8")
+    anchor_lock = deploy_dir / ".deploy-state" / "deploy-anchor.lock"
+    anchor_lock.write_text("", encoding="utf-8")
+
+    locker = subprocess.Popen(
+        ["bash", "-c", f'exec 9<"{anchor_lock}"; flock -x 9; echo LOCKED; sleep 4'],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert locker.stdout is not None
+        assert locker.stdout.readline().strip() == "LOCKED"
+        proc, _, _ = _run_verify_script(
+            tmp_path,
+            {
+                "sha_ref_id": GOOD_IMAGE_ID,
+                "latest_id": GOOD_IMAGE_ID,
+                "container_image": GOOD_IMAGE_ID,
+            },
+            extra_env={"DEPLOY_ANCHOR_LOCK_TIMEOUT_SECONDS": "1"},
+        )
+    finally:
+        locker.terminate()
+        locker.wait(timeout=5)
+
+    assert proc.returncode != 0
+    assert "deploy_anchor_lock_failed" in proc.stdout + proc.stderr
+    assert anchor_file.read_text(encoding="utf-8") == f"{OTHER_IMAGE_ID}\n"
+    eligible_lines = [
+        line for line in proc.stdout.splitlines() if line.startswith("verify_rollback_eligible=")
+    ]
+    assert not eligible_lines or eligible_lines[-1] == "verify_rollback_eligible=false"
+
+
+def test_verify_stat_failure_after_identity_check_preserves_rollback_eligibility(
+    tmp_path: Path,
+):
+    """If host `stat` fails under set -e after SHA identity passes, rollback_eligible=true and expected_sha_image still emit."""
+    proc, deploy_dir, _ = _run_verify_script(
+        tmp_path,
+        {
+            "sha_ref_id": GOOD_IMAGE_ID,
+            "latest_id": GOOD_IMAGE_ID,
+            "container_image": GOOD_IMAGE_ID,
+        },
+        extra_bin_setup={
+            "stat": "#!/bin/sh\necho 'stat: simulated permission error' >&2\nexit 1\n"
+        },
+    )
+    anchor_file = deploy_dir / ".deploy-state" / "last_verified_good"
+    assert proc.returncode != 0
+    assert not anchor_file.exists()
+    eligible_lines = [
+        line for line in proc.stdout.splitlines() if line.startswith("verify_rollback_eligible=")
+    ]
+    assert eligible_lines and eligible_lines[-1] == "verify_rollback_eligible=true"
+    assert f"verify_expected_sha_image={GOOD_IMAGE_ID}" in proc.stdout.splitlines()
+
+
 def test_rollback_gating_refuses_unrelated_container_and_allows_inode_failure(tmp_path: Path):
-    """Rollback must require verified SHA identity (rollback_eligible=true) before invoking SSH."""
+    """Rollback must require verified SHA identity (rollback_eligible=true + expected_sha_image) before invoking SSH."""
     workflow = _load_workflow()
     job = workflow["jobs"]["verify-busy-lock-inode"]
     rollback_step = _get_step(job, name_contains="Rollback")
 
     assert "steps.verify.outputs.rollback_eligible" in rollback_step["run"]
+    assert (
+        rollback_step["env"].get("EXPECTED_SHA_IMAGE")
+        == "${{ steps.verify.outputs.expected_sha_image }}"
+    )
 
     _, _, inode = _prepare_deploy_state(tmp_path)
     proc, _, _ = _run_verify_script(
@@ -364,6 +462,7 @@ def test_rollback_gating_refuses_unrelated_container_and_allows_inode_failure(tm
     )
     assert proc.returncode != 0
     assert "verify_rollback_eligible=true" in proc.stdout
+    assert f"verify_expected_sha_image={GOOD_IMAGE_ID}" in proc.stdout
 
     # Execute runner-side rollback script with rollback_eligible=false and a failing ssh shim
     bin_dir = tmp_path / "ssh_shim_bin"
@@ -379,6 +478,7 @@ def test_rollback_gating_refuses_unrelated_container_and_allows_inode_failure(tm
         rollback_step["run"]
         .replace("${{ steps.verify.outcome }}", "failure")
         .replace("${{ steps.verify.outputs.rollback_eligible }}", "false")
+        .replace("${{ steps.verify.outputs.expected_sha_image }}", "")
     )
     runner_env = {
         "PATH": f"{bin_dir}{os.pathsep}/usr/bin{os.pathsep}/bin",
@@ -386,6 +486,7 @@ def test_rollback_gating_refuses_unrelated_container_and_allows_inode_failure(tm
         "SSH_USER": "deployuser",
         **{k: str(v) for k, v in job["env"].items()},
         **{k: str(v) for k, v in rollback_step["env"].items()},
+        "EXPECTED_SHA_IMAGE": "",
         "DEPLOY_HOST": "fixture.invalid",
     }
     gate_proc = subprocess.run(
@@ -398,6 +499,61 @@ def test_rollback_gating_refuses_unrelated_container_and_allows_inode_failure(tm
     )
     assert gate_proc.returncode == 0
     assert not ssh_log.exists(), "Rollback invoked SSH despite rollback_eligible=false"
+
+
+def test_rollback_refuses_when_container_changes_after_verification_under_busy_lock(
+    tmp_path: Path,
+):
+    """After acquiring busy.lock, Rollback must re-verify container .Image == EXPECTED_SHA_IMAGE before docker tag/compose up."""
+    workflow = _load_workflow()
+    job = workflow["jobs"]["verify-busy-lock-inode"]
+    rollback_step = _get_step(job, name_contains="Rollback")
+    remote_script = _extract_remote_script(rollback_step["run"])
+
+    deploy_dir, _, inode = _prepare_deploy_state(tmp_path)
+    (deploy_dir / ".deploy-state" / "last_verified_good").write_text(
+        f"{GOOD_IMAGE_ID}\n", encoding="utf-8"
+    )
+    bin_dir, log_path = _make_stub_docker(
+        tmp_path,
+        {
+            "sha_ref_id": OTHER_IMAGE_ID,
+            "latest_id": OTHER_IMAGE_ID,
+            "container_image": OTHER_IMAGE_ID,
+            "switch_container_on_inspect": THIRD_IMAGE_ID,
+            "container_lock_exists": "1",
+            "container_inode": inode,
+        },
+    )
+    env = {
+        "PATH": f"{bin_dir}{os.pathsep}/usr/bin{os.pathsep}/bin",
+        "DEPLOY_DIR": str(deploy_dir),
+        "CONTAINER_NAME": CONTAINER_NAME,
+        "IMAGE_NAME": IMAGE_NAME,
+        "EXPECTED_SHA_IMAGE": OTHER_IMAGE_ID,
+        "JOB_TIMEOUT_MINUTES": "1",
+        "VERIFY_STEP_BUDGET_SECONDS": "5",
+        "ROLLBACK_SSH_DOCKER_BUDGET_SECONDS": "5",
+        "ROLLBACK_DOCKER_TIMEOUT_SECONDS": "3",
+        "ROLLBACK_PROBE_ATTEMPTS": "1",
+        "ROLLBACK_PROBE_CURL_TIMEOUT_SECONDS": "1",
+        "ROLLBACK_PROBE_INTERVAL_SECONDS": "1",
+        "ROLLBACK_HEADROOM_SECONDS": "47",
+        "ROLLBACK_HEALTHCHECK_URL": "http://127.0.0.1:1/livez",
+    }
+    proc = subprocess.run(
+        ["bash", "-s"],
+        input=remote_script,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert proc.returncode != 0
+    assert "rollback_aborted_target_changed" in proc.stdout + proc.stderr
+    calls = log_path.read_text(encoding="utf-8")
+    assert "tag " not in calls
+    assert "compose up" not in calls
 
 
 def test_rollback_real_flock_busy_timeout_defers_without_docker_mutation(tmp_path: Path):
@@ -437,6 +593,7 @@ def test_rollback_real_flock_busy_timeout_defers_without_docker_mutation(tmp_pat
             "DEPLOY_DIR": str(deploy_dir),
             "CONTAINER_NAME": CONTAINER_NAME,
             "IMAGE_NAME": IMAGE_NAME,
+            "EXPECTED_SHA_IMAGE": OTHER_IMAGE_ID,
             "JOB_TIMEOUT_MINUTES": "1",
             "VERIFY_STEP_BUDGET_SECONDS": "5",
             "ROLLBACK_SSH_DOCKER_BUDGET_SECONDS": "5",
@@ -528,6 +685,7 @@ def test_rollback_real_flock_succeeds_after_lock_release_and_probes_livez(tmp_pa
             "DEPLOY_DIR": str(deploy_dir),
             "CONTAINER_NAME": CONTAINER_NAME,
             "IMAGE_NAME": IMAGE_NAME,
+            "EXPECTED_SHA_IMAGE": OTHER_IMAGE_ID,
             "JOB_TIMEOUT_MINUTES": "1",
             "VERIFY_STEP_BUDGET_SECONDS": "5",
             "ROLLBACK_SSH_DOCKER_BUDGET_SECONDS": "5",
