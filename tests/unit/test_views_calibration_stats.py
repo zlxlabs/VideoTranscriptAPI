@@ -1015,6 +1015,9 @@ def test_writer_stamps_same_calibration_generation_and_rejects_stale_structured(
     llm_status.json and llm_processed.json; a later round mints a new tag so
     view/exports reject stale structured artifacts even when stats match."""
     from src.video_transcript_api.api.services import llm_ops
+    from src.video_transcript_api.api.services.view_token_resolver import (
+        ViewTokenResolver,
+    )
     from src.video_transcript_api.utils.llm_status import (
         CALIBRATION_GENERATION_KEY,
         TRANSCRIPT_SOURCE_FINGERPRINT_KEY,
@@ -1049,7 +1052,7 @@ def test_writer_stamps_same_calibration_generation_and_rejects_stale_structured(
         cm.update_task_status(
             task["task_id"], "success", platform=platform, media_id=media_id,
         )
-        cache_dir = Path(published["file_path"])
+        cache_dir = Path(cm.cache_dir) / published["files_loc"]
         shared_stats = {
             "total_chunks": 1,
             "success_count": 1,

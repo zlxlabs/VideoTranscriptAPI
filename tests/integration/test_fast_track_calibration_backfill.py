@@ -1187,11 +1187,13 @@ class TestSpeakerBackfillChaptersAndNotesConsistency:
 
         view_data = ViewTokenResolver(cm).get_view_data_by_token(view_token)
         assert view_data["transcript_source"] == "structured"
+        prepared_view = dict(view_data)
         with patch.object(views_mod, "get_config", return_value={"llm": {}}):
-            prepared = views_mod._prepare_success_view(dict(view_data))
-        assert prepared["chapters_data"] is not None
-        assert prepared["chapters_data"]["chapters"]
-        assert all(ch["jump_ok"] is True for ch in prepared["chapters_data"]["chapters"])
+            views_mod._prepare_success_view(prepared_view)
+        assert prepared_view["chapters_data"] is not None
+        parsed_chapters = json.loads(prepared_view["chapters_data"])
+        assert parsed_chapters
+        assert all(ch["jump_ok"] is True for ch in parsed_chapters)
 
     def test_backfill_skips_chapters_when_chapters_not_generated(self, cm, tmp_path):
         # 1. Plain-structured with chapters=False must NOT generate chapters on

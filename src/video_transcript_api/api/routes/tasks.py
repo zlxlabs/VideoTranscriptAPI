@@ -31,7 +31,12 @@ from ..services.transcription import (
     verify_token,
 )
 from ..services.view_token_resolver import ViewTokenResolver
-from ...utils.llm_status import ChaptersStatus
+from ...utils.llm_status import (
+    CALIBRATION_PENDING_TASK_ID_KEY,
+    ChaptersStatus,
+    LayerValidity,
+    artifact_layer_validity,
+)
 from ...cache.variant_isolation import (
     generation_from_exact_snapshot,
     resolve_media_storage_identity,
@@ -1089,6 +1094,23 @@ async def generate_notes(
         logger.warning(f"详细笔记依赖的章节层尚未生成: {view_token}")
         raise ApiError(409, "notes_chapters_required")
 
+    from ..context import get_inflight_registry, get_llm_queue
+
+    inflight_registry = get_inflight_registry()
+    if (
+        artifact_layer_validity(
+            cache_data,
+            layer="calibration",
+            inflight_task_ids=inflight_registry.all_task_ids(),
+        )
+        is LayerValidity.INFLIGHT
+    ):
+        logger.warning(
+            f"notes-blocked-by-pending-backfill view_token={view_token} "
+            f"pending_task_id={llm_status.get(CALIBRATION_PENDING_TASK_ID_KEY)}"
+        )
+        raise ApiError(409, "notes_pending_backfill")
+
     platform = cache_data.get("platform")
     media_id = cache_data.get("media_id")
     use_speaker_recognition = cache_data.get("use_speaker_recognition", False)
@@ -1106,10 +1128,7 @@ async def generate_notes(
         "notes": True,
     }
 
-    from ..context import get_inflight_registry, get_llm_queue
-
     task_id = cache_manager.generate_task_id()
-    inflight_registry = get_inflight_registry()
     registration_owned = False
     try:
         notes_webhooks = resolve_notify_targets(user_info, request_body)
