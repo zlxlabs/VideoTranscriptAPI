@@ -1,6 +1,7 @@
 """有说话人文本处理器"""
 
 import contextvars
+from bisect import bisect_right
 from contextlib import nullcontext
 from copy import copy
 from functools import partial
@@ -22,6 +23,7 @@ from ..core.speaker_inferencer import SpeakerInferencer
 from ..core.speaker_inferencer import build_speaker_risk_flags
 from ..core.usage_context import set_context
 from ..validators.unified_quality_validator import UnifiedQualityValidator
+from .chapters_processor import has_usable_chapter_anchors
 from ..segmenters.dialog_segmenter import DialogSegmenter
 from ..prompts import (
     STRUCTURED_CALIBRATE_SYSTEM_PROMPT,
@@ -238,6 +240,24 @@ class SpeakerAwareProcessor:
         normalized_dialogs = self._normalize_and_merge_dialogs(
             base_dialogs, speaker_mapping, has_speaker=has_speaker
         )
+        # Keep per-segment timeline granularity when skip_calibration would otherwise
+        # collapse a diarized multi-segment single-speaker timeline into one dialog.
+        has_named_speaker = any(
+            d.get("speaker") not in (None, "", "unknown") for d in base_dialogs
+        )
+        if (
+            skip_calibration
+            and has_speaker
+            and has_named_speaker
+            and not has_usable_chapter_anchors(normalized_dialogs)
+            and has_usable_chapter_anchors(base_dialogs)
+        ):
+            normalized_dialogs = self._normalize_and_merge_dialogs(
+                base_dialogs,
+                speaker_mapping,
+                has_speaker=has_speaker,
+                merge_same_speaker=False,
+            )
 
         if skip_calibration:
             # 校对已禁用：跳过分段与逐块 LLM 校对调用，直接使用规范化后的对话作为
@@ -530,20 +550,25 @@ class SpeakerAwareProcessor:
         return coerced
 
     def _normalize_and_merge_dialogs(
-        self, dialogs: List[Dict], speaker_mapping: Dict[str, str], has_speaker: bool = True
+        self,
+        dialogs: List[Dict],
+        speaker_mapping: Dict[str, str],
+        has_speaker: bool = True,
+        merge_same_speaker: bool = True,
     ) -> List[Dict]:
-        """应用说话人映射、规范化时间字段并合并连续同说话人对话（has_speaker=False 时仅逐条规范化，不合并）"""
+        """应用说话人映射、规范化时间字段并合并连续同说话人对话（has_speaker=False 或禁合并时逐条规范化）"""
         normalized = []
-        if not has_speaker:
+        if not has_speaker or not merge_same_speaker:
             for dialog in dialogs:
                 normalized_dialog, _, _ = self._normalize_dialog(
-                    dialog, speaker_mapping, has_speaker=False
+                    dialog, speaker_mapping, has_speaker=has_speaker
                 )
                 if normalized_dialog:
-                    normalized_dialog.pop("_segment_start_seconds", None)
-                    normalized_dialog.pop("_segment_end_seconds", None)
+                    if not has_speaker:
+                        normalized_dialog.pop("_segment_start_seconds", None)
+                        normalized_dialog.pop("_segment_end_seconds", None)
                     normalized.append(normalized_dialog)
-            return normalized
+            return self._assign_dialog_segment_ids(normalized) if has_speaker else normalized
 
         current = None
         current_start_seconds = None
@@ -1366,7 +1391,11 @@ class SpeakerAwareProcessor:
         )
 
         has_estimated = any(d.get("time_estimated") for d in calibrated_dialogs)
-        cursor = 0
+        if has_estimated:
+            source_compact, end_offsets, src_indices = self._build_compact_offset_index(
+                calibrated_dialogs
+            )
+            compact_cursor = 0
         final_dialogs = []
         for paragraph in paragraphs:
             dialog = {
@@ -1388,50 +1417,58 @@ class SpeakerAwareProcessor:
             if "original_text" in paragraph:
                 dialog["original_text"] = paragraph["original_text"]
             if has_estimated:
-                members, cursor = self._match_paragraph_slice(
-                    calibrated_dialogs, cursor, paragraph["text"]
+                matched_estimated, compact_cursor = self._paragraph_boundaries_estimated(
+                    calibrated_dialogs,
+                    source_compact,
+                    end_offsets,
+                    src_indices,
+                    compact_cursor,
+                    paragraph["text"],
                 )
-                if members and (
-                    members[0].get("time_estimated")
-                    or members[-1].get("time_estimated")
-                ):
+                if matched_estimated:
                     dialog["time_estimated"] = True
             final_dialogs.append(dialog)
         return final_dialogs
 
     @staticmethod
-    def _match_paragraph_slice(
-        dialogs: List[Dict], cursor: int, target_text: str
-    ) -> tuple[List[Dict], int]:
-        """Match paragraph text back to the contiguous slice of input dialogs."""
-        n = len(dialogs)
-        memo: Dict[tuple[int, int], Optional[int]] = {}
+    def _build_compact_offset_index(
+        dialogs: List[Dict],
+    ) -> tuple[str, List[int], List[int]]:
+        """Build whitespace-stripped concatenation with cumulative end offsets per dialog."""
+        parts: List[str] = []
+        end_offsets: List[int] = []
+        src_indices: List[int] = []
+        total = 0
+        for idx, dlg in enumerate(dialogs):
+            compact = re.sub(r"\s+", "", dlg.get("text") or "")
+            if compact:
+                parts.append(compact)
+                total += len(compact)
+                end_offsets.append(total)
+                src_indices.append(idx)
+        return "".join(parts), end_offsets, src_indices
 
-        def _solve(idx: int, pos: int) -> Optional[int]:
-            state = (idx, pos)
-            if state in memo:
-                return memo[state]
-            if pos == len(target_text) and idx > cursor:
-                return idx
-            if idx >= n or pos > len(target_text):
-                memo[state] = None
-                return None
-
-            part = dialogs[idx].get("text", "")
-            seps = ("",) if idx == cursor else ("", " ")
-            for sep in seps:
-                end_pos = pos + len(sep)
-                if sep and target_text[pos:end_pos] != sep:
-                    continue
-                if target_text.startswith(part, end_pos):
-                    solved = _solve(idx + 1, end_pos + len(part))
-                    if solved is not None:
-                        memo[state] = solved
-                        return solved
-            memo[state] = None
-            return None
-
-        end_idx = _solve(cursor, 0)
-        if end_idx is None:
-            return [], cursor
-        return dialogs[cursor:end_idx], end_idx
+    @staticmethod
+    def _paragraph_boundaries_estimated(
+        dialogs: List[Dict],
+        source_compact: str,
+        end_offsets: List[int],
+        src_indices: List[int],
+        compact_cursor: int,
+        target_text: str,
+    ) -> tuple[bool, int]:
+        """Iteratively map paragraph start/end boundaries to source dialog intervals."""
+        p_compact = re.sub(r"\s+", "", target_text or "")
+        if not p_compact or not end_offsets:
+            return False, compact_cursor
+        pos = source_compact.find(p_compact, compact_cursor)
+        if pos == -1:
+            return False, compact_cursor
+        end_pos = pos + len(p_compact)
+        first_idx = src_indices[bisect_right(end_offsets, pos)]
+        last_idx = src_indices[bisect_right(end_offsets, end_pos - 1)]
+        estimated = bool(
+            dialogs[first_idx].get("time_estimated")
+            or dialogs[last_idx].get("time_estimated")
+        )
+        return estimated, end_pos

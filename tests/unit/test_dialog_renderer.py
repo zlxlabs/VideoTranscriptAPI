@@ -325,3 +325,47 @@ def test_estimated_timestamp_omits_data_start_time_and_marks_estimated(tmp_path)
     assert "data-start-time" not in dlg2_block
     assert "time-tag" not in dlg2_block
     assert 'data-time-estimated="true"' in dlg2_block
+
+
+def test_raw_segment_chapter_indices_render_all_chapters_when_dialogs_merged(tmp_path):
+    """#456: when source.kind='segments' chapters outnumber merged dialogs,
+    chapters with start_seg >= len(dialogs) must map by start_time instead of being dropped."""
+    import json
+
+    processed = {
+        "dialogs": [
+            {
+                "speaker": "Alice",
+                "speaker_id": "S1",
+                "segment_id": "seg_00000000_s1",
+                "start_time": "00:00:00",
+                "end_time": "00:01:30",
+                "text": "Merged part one and two.",
+            },
+            {
+                "speaker": "Alice",
+                "speaker_id": "S1",
+                "segment_id": "seg_00090000_s1",
+                "start_time": "00:01:30",
+                "end_time": "00:03:00",
+                "text": "Merged part three and four.",
+            },
+        ]
+    }
+    (tmp_path / "llm_processed.json").write_text(
+        json.dumps(processed, ensure_ascii=False), encoding="utf-8"
+    )
+    chapters = [
+        {"index": 0, "title": "Opening", "gist": "First", "start_time": 0.0, "start_seg": 0, "jump_ok": True},
+        {"index": 1, "title": "Deep Dive", "gist": "Middle", "start_time": 45.0, "start_seg": 2, "jump_ok": True},
+        {"index": 2, "title": "Conclusion", "gist": "Final", "start_time": 120.0, "start_seg": 4, "jump_ok": True},
+    ]
+
+    html_out = DialogRenderer()._render_from_structured_data(str(tmp_path), chapters=chapters)
+
+    a0 = html_out.find('id="chapter-anchor-0"')
+    a1 = html_out.find('id="chapter-anchor-1"')
+    dlg0 = html_out.find('id="dlg-0"')
+    a2 = html_out.find('id="chapter-anchor-2"')
+    dlg1 = html_out.find('id="dlg-1"')
+    assert -1 < a0 < a1 < dlg0 < a2 < dlg1

@@ -155,6 +155,42 @@ class DialogSegmenter:
         start_ms = int(round((start_sec or 0.0) * 1000))
         return f"seg_{start_ms:08d}_{str(raw_speaker).lower()}"
 
+    @staticmethod
+    def _decompose_joined_segments(
+        source_segments: List[Dict[str, Any]],
+    ) -> List[tuple[str, str]]:
+        """Decompose ``_join_segment_texts(source_segments)`` into exact (sep, core) slices."""
+        pieces: List[tuple[str, str]] = []
+        acc = ""
+        for seg in source_segments:
+            raw = seg.get("text", "")
+            if not acc:
+                next_acc = raw if not pieces else raw.strip()
+                pieces.append(("", next_acc))
+                acc = next_acc
+                continue
+            next_acc = f"{acc} {raw}".strip()
+            if len(pieces) == 1:
+                acc_stripped = acc.lstrip()
+                if acc != acc_stripped:
+                    pieces[0] = ("", acc_stripped)
+                    acc = acc_stripped
+            if next_acc == acc:
+                pieces.append(("", ""))
+                continue
+            if len(next_acc) < len(acc):
+                pieces[0] = ("", next_acc)
+                pieces.append(("", ""))
+                acc = next_acc
+                continue
+            delta = next_acc[len(acc) :]
+            if delta.startswith(" "):
+                pieces.append((" ", delta[1:]))
+            else:
+                pieces.append(("", delta))
+            acc = next_acc
+        return pieces
+
     def _build_group_dialog(
         self,
         template: Dict[str, Any],
@@ -162,6 +198,7 @@ class DialogSegmenter:
         text: str,
         *,
         is_first_group: bool,
+        used_ids: set[str],
     ) -> Dict[str, Any]:
         fragment = self._dialog_copy_without_internal(template)
         fragment["text"] = text
@@ -172,8 +209,20 @@ class DialogSegmenter:
             fragment["time_estimated"] = True
         else:
             fragment.pop("time_estimated", None)
-        if not is_first_group and "segment_id" in fragment:
-            fragment["segment_id"] = self._segment_id_for_source(group[0])
+        if "segment_id" in fragment:
+            if is_first_group:
+                used_ids.add(str(fragment["segment_id"]))
+            else:
+                base_id = str(
+                    group[0].get("segment_id") or self._segment_id_for_source(group[0])
+                )
+                candidate_id = base_id
+                suffix = 2
+                while candidate_id in used_ids:
+                    candidate_id = f"{base_id}-{suffix}"
+                    suffix += 1
+                fragment["segment_id"] = candidate_id
+                used_ids.add(candidate_id)
         return fragment
 
     def _split_by_source_segments(
@@ -181,40 +230,64 @@ class DialogSegmenter:
     ) -> List[Dict[str, Any]]:
         """Split an oversized merged dialog along original segment boundaries first."""
         sub_dialogs: List[Dict[str, Any]] = []
+        used_ids: set[str] = set()
         current_group: List[Dict[str, Any]] = []
         current_text = ""
+        pending_sep = ""
 
-        for src in source_segments:
-            src_text = src.get("text", "")
-            candidate_text = (
-                f"{current_text} {src_text}".strip() if current_text else src_text
-            )
-            if current_group and len(candidate_text) > self.max_chunk_length:
+        for src, (sep, core) in zip(
+            source_segments, self._decompose_joined_segments(source_segments)
+        ):
+            if current_group:
+                candidate_text = f"{current_text}{sep}{core}"
+                if len(candidate_text) <= self.max_chunk_length:
+                    current_group.append(src)
+                    current_text = candidate_text
+                    continue
+
+                if sep and len(current_text) + len(sep) <= self.max_chunk_length:
+                    flushed_text = current_text + sep
+                    next_sep = ""
+                else:
+                    flushed_text = current_text
+                    next_sep = sep
                 sub_dialogs.append(
                     self._build_group_dialog(
                         dialog,
                         current_group,
-                        current_text,
+                        flushed_text,
                         is_first_group=not sub_dialogs,
+                        used_ids=used_ids,
                     )
                 )
                 current_group = []
                 current_text = ""
+                pending_sep = next_sep
+            else:
+                pending_sep = sep
+                if (
+                    pending_sep
+                    and sub_dialogs
+                    and len(sub_dialogs[-1]["text"]) + len(pending_sep)
+                    <= self.max_chunk_length
+                ):
+                    sub_dialogs[-1]["text"] += pending_sep
+                    pending_sep = ""
 
-            if not current_group and len(src_text) > self.max_chunk_length:
+            unit_text = f"{pending_sep}{core}"
+            pending_sep = ""
+            if len(unit_text) > self.max_chunk_length:
                 single_base = self._build_group_dialog(
                     dialog,
                     [src],
-                    src_text,
+                    unit_text,
                     is_first_group=not sub_dialogs,
+                    used_ids=used_ids,
                 )
                 sub_dialogs.extend(self._split_single_dialog(single_base))
-            elif current_group:
-                current_group.append(src)
-                current_text = candidate_text
             else:
                 current_group = [src]
-                current_text = src_text
+                current_text = unit_text
 
         if current_group:
             sub_dialogs.append(
@@ -223,6 +296,7 @@ class DialogSegmenter:
                     current_group,
                     current_text,
                     is_first_group=not sub_dialogs,
+                    used_ids=used_ids,
                 )
             )
         return sub_dialogs

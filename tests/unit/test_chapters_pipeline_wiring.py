@@ -901,10 +901,11 @@ class TestSingleSpeakerNoCalibrationTimeline:
         self, tmp_path, monkeypatch
     ):
         import json
+        from video_transcript_api.api.routes import views as views_module
         from video_transcript_api.llm.processors.notes_processor import (
             compute_notes_anchor_fingerprint,
         )
-        from video_transcript_api.transcriber.segments import load_segments
+        from video_transcript_api.utils.rendering import render_calibrated_content_smart
 
         raw_segments = [
             {"speaker": "Speaker1", "start_time": 0.0, "end_time": 60.0, "text": "Welcome to part one of this single speaker lecture."},
@@ -916,10 +917,10 @@ class TestSingleSpeakerNoCalibrationTimeline:
         )
         assert seed_kind == "segments"
         assert coord_result["stats"]["chapters_status"] == ChaptersStatus.GENERATED
-        assert coord_result["stats"]["chapters_source_kind"] == "segments"
+        assert coord_result["stats"]["chapters_source_kind"] == "dialogs"
         assert coord_result["stats"]["chapters_segment_count"] == 3
         assert len(coord_result["stats"]["chapters"]) == 2
-        assert len(coord_result["structured_data"]["dialogs"]) == 1
+        assert len(coord_result["structured_data"]["dialogs"]) == 3
 
         llm_ops._save_llm_results(
             task_id="t-single-spk", platform="youtube", media_id="single-spk-1",
@@ -928,10 +929,38 @@ class TestSingleSpeakerNoCalibrationTimeline:
             processing_options=normalize_processing_options({"calibrate": False, "summarize": False, "chapters": True}),
         )
         cache_dir = Path(cm.get_cache("youtube", "single-spk-1", use_speaker_recognition=True)["file_path"])
+        processed_on_disk = json.loads((cache_dir / "llm_processed.json").read_text(encoding="utf-8"))
         chapters_on_disk = json.loads((cache_dir / "llm_chapters.json").read_text(encoding="utf-8"))
-        assert chapters_on_disk["source"]["kind"] == "segments"
-        assert chapters_on_disk["source"]["fingerprint"] == compute_notes_anchor_fingerprint(load_segments(cache_dir))
+        assert chapters_on_disk["source"]["kind"] == "dialogs"
+        assert chapters_on_disk["source"]["fingerprint"] == compute_notes_anchor_fingerprint(
+            processed_on_disk["dialogs"]
+        )
+
+        view_chapters = [
+            {**ch, "jump_ok": views_module._compute_anchor_fingerprint(processed_on_disk["dialogs"]) == chapters_on_disk["source"]["fingerprint"]}
+            for ch in chapters_on_disk["chapters"]
+        ]
+        rendered = render_calibrated_content_smart(str(cache_dir), chapters=view_chapters)
+        assert rendered is not None
+        a0 = rendered.find('id="chapter-anchor-0"')
+        d0 = rendered.find('id="dlg-0"')
+        a1 = rendered.find('id="chapter-anchor-1"')
+        d1 = rendered.find('id="dlg-1"')
+        assert -1 < a0 < d0 < a1 < d1
         cm.close()
+
+    def test_mixed_exact_and_estimated_timeline_remains_usable_anchor_source(self):
+        from video_transcript_api.llm.processors.chapters_processor import (
+            has_usable_chapter_anchors,
+        )
+
+        mixed_two = [
+            {"text": "Opening exact anchor segment.", "start_time": "00:00:00", "end_time": "00:00:30"},
+            {"text": "Followup estimated segment.", "start_time": "00:00:30", "end_time": "00:01:00", "time_estimated": True},
+        ]
+        assert has_usable_chapter_anchors(mixed_two) is True
+        assert has_usable_chapter_anchors([mixed_two[0]]) is False
+        assert has_usable_chapter_anchors([mixed_two[1], {**mixed_two[1], "text": "Second est."}]) is False
 
     def test_single_speaker_no_calibration_single_raw_segment_still_skips(
         self, tmp_path, monkeypatch

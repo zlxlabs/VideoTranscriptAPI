@@ -281,11 +281,11 @@ def _sanitize_segment_time_fields(seg: Dict[str, Any], orig_idx: int) -> Dict[st
 
 
 def has_usable_chapter_anchors(segments: Any) -> bool:
-    """Return whether segments carry >= _MIN_CHAPTER_COUNT non-estimated entries
-    and at least one exact (non-estimated) parseable start_time."""
+    """Return whether segments satisfy ChaptersProcessor's timeline gates:
+    >= _MIN_CHAPTER_COUNT non-blank entries and >= 1 non-estimated parseable start_time."""
     if not isinstance(segments, list) or not segments:
         return False
-    non_estimated_usable = 0
+    usable_count = 0
     exact_timed = 0
     for seg in segments:
         if not isinstance(seg, dict):
@@ -293,15 +293,15 @@ def has_usable_chapter_anchors(segments: Any) -> bool:
         text = seg.get("text")
         if not isinstance(text, str) or not text.strip():
             continue
+        usable_count += 1
         if seg.get("time_estimated"):
             continue
-        non_estimated_usable += 1
         start_raw = seg.get("start_time")
         if start_raw is None:
             start_raw = seg.get("start")
         if parse_time_to_seconds(start_raw) is not None:
             exact_timed += 1
-    return non_estimated_usable >= _MIN_CHAPTER_COUNT and exact_timed >= 1
+    return usable_count >= _MIN_CHAPTER_COUNT and exact_timed >= 1
 
 
 def _compute_fingerprint(indexed_segments: List[Tuple[int, Dict[str, Any]]]) -> str:

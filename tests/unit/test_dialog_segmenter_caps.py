@@ -521,12 +521,69 @@ class TestMergedSourceBoundariesPreserved:
         fragments = [dialog for chunk in chunks for dialog in chunk]
 
         assert len(fragments) == 2
+        assert "".join(frag["text"] for frag in fragments) == normalized[0]["text"]
         assert fragments[0]["start_time"] == "00:00:00"
         assert fragments[0]["end_time"] == "00:00:01"
         assert not fragments[0].get("time_estimated")
         assert fragments[1]["start_time"] == "00:01:20"
         assert fragments[1]["end_time"] == "00:01:21"
         assert not fragments[1].get("time_estimated")
+
+    def test_merged_source_split_preserves_joining_whitespace_and_segment_ids(self):
+        segmenter = _make_segmenter(max_chunk_length=25)
+        source_segments = [
+            {
+                "speaker_id": "S1",
+                "segment_id": "orig_seg_1",
+                "text": "Alpha beta gamma.",
+                "start_time": "00:00:00",
+                "end_time": "00:00:05",
+            },
+            {
+                "speaker_id": "S1",
+                "segment_id": "orig_seg_2",
+                "text": "1234567890123456789012345",
+                "start_time": "00:00:10",
+                "end_time": "00:00:20",
+            },
+            {
+                "speaker_id": "S1",
+                "segment_id": "orig_seg_3",
+                "text": "Delta epsilon zeta.",
+                "start_time": "00:00:30",
+                "end_time": "00:00:40",
+            },
+            {
+                "speaker_id": "S1",
+                "segment_id": "orig_seg_3",
+                "text": "Theta iota kappa lambda.",
+                "start_time": "00:00:50",
+                "end_time": "00:01:00",
+            },
+        ]
+        merged = {
+            "speaker_id": "S1",
+            "segment_id": "orig_seg_1",
+            "start_time": "00:00:00",
+            "end_time": "00:01:00",
+            "text": segmenter._join_segment_texts(source_segments),
+            "_source_segments": source_segments,
+        }
+
+        chunks = segmenter.segment([merged])
+        fragments = [dialog for chunk in chunks for dialog in chunk]
+
+        assert len(fragments) == 4
+        assert "".join(frag["text"] for frag in fragments) == merged["text"]
+        assert all(len(frag["text"]) <= 25 for frag in fragments)
+        # Reassembling words loses zero spaces around exact-cap or split boundaries.
+        assert " ".join(
+            " ".join(frag["text"].split()) for frag in fragments if frag["text"].strip()
+        ) == merged["text"]
+        assert fragments[0]["segment_id"] == "orig_seg_1"
+        assert fragments[1]["segment_id"] == "orig_seg_2"
+        assert fragments[2]["segment_id"] == "orig_seg_3"
+        assert fragments[3]["segment_id"] == "orig_seg_3-2"
 
     def test_merged_segments_oversized_single_member_interpolates_only_that_member(self):
         processor = _make_speaker_processor(max_chunk_length=150)

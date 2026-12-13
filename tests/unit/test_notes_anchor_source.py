@@ -512,13 +512,13 @@ class TestSingleSpeakerNoCalibrationNotesConsistency:
             use_speaker_recognition=True,
         )
 
-        assert result["stats"]["chapters_source_kind"] == "segments"
-        assert len(result["structured_data"]["dialogs"]) == 1
+        assert result["stats"]["chapters_source_kind"] == "dialogs"
+        assert len(result["structured_data"]["dialogs"]) == 3
         (tmp_path / "llm_processed.json").write_text(
             json.dumps(result["structured_data"], ensure_ascii=False), encoding="utf-8"
         )
         payload = _write_chapters_product(tmp_path, result)
-        assert payload["source"]["kind"] == "segments"
+        assert payload["source"]["kind"] == "dialogs"
         assert payload["source"]["segment_count"] == 3
 
         monkeypatch.setattr(

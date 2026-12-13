@@ -305,6 +305,79 @@ class TestSpeakerAwareProcessorStats(unittest.TestCase):
         self.assertGreater(len(out_dialogs), 1)
         self.assertTrue(all(d.get("time_estimated") is True for d in out_dialogs))
 
+    def test_no_speaker_paragraphize_handles_long_list_without_recursion_error(self):
+        config = LLMConfig(
+            api_key="k",
+            base_url="http://localhost",
+            calibrate_model="test-model",
+            summary_model="test-model",
+            paragraphization_target_chars=50000,
+            paragraphization_hard_max_chars=50000,
+        )
+        processor = SpeakerAwareProcessor(
+            config=config,
+            llm_client=MagicMock(),
+            key_info_extractor=MagicMock(),
+            speaker_inferencer=MagicMock(),
+            quality_validator=MagicMock(),
+        )
+
+        calibrated = [
+            {
+                "text": f"s{i} ",
+                "start_time": f"00:00:{i % 60:02d}",
+                "end_time": f"00:00:{i % 60:02d}",
+                **({"time_estimated": True} if i == 2499 else {}),
+            }
+            for i in range(2500)
+        ]
+        result = processor._paragraphize_no_speaker_dialogs(calibrated, time_snapshot=None)
+        self.assertGreaterEqual(len(result), 1)
+        self.assertTrue(result[-1].get("time_estimated"))
+
+    def test_no_speaker_paragraphize_handles_split_and_spanning_estimated_dialogs(self):
+        from unittest.mock import patch
+
+        config = LLMConfig(
+            api_key="k",
+            base_url="http://localhost",
+            calibrate_model="test-model",
+            summary_model="test-model",
+        )
+        processor = SpeakerAwareProcessor(
+            config=config,
+            llm_client=MagicMock(),
+            key_info_extractor=MagicMock(),
+            speaker_inferencer=MagicMock(),
+            quality_validator=MagicMock(),
+        )
+
+        calibrated = [
+            {"text": "Alpha one.", "start_time": "00:00:00", "end_time": "00:00:05"},
+            {
+                "text": "Estimated split head. Estimated split tail.",
+                "start_time": "00:00:05",
+                "end_time": "00:00:25",
+                "time_estimated": True,
+            },
+            {"text": "Omega end.", "start_time": "00:00:25", "end_time": "00:00:30"},
+        ]
+        mock_paragraphs = [
+            {"text": "Alpha one. Estimated split head.", "start_time": 0.0, "end_time": 15.0},
+            {"text": "Estimated split tail.", "start_time": 15.0, "end_time": 25.0},
+            {"text": "Omega end.", "start_time": 25.0, "end_time": 30.0},
+        ]
+        with patch(
+            "video_transcript_api.llm.processors.speaker_aware_processor.paragraphize_segments",
+            return_value=mock_paragraphs,
+        ):
+            out = processor._paragraphize_no_speaker_dialogs(calibrated, time_snapshot=None)
+
+        self.assertEqual(len(out), 3)
+        self.assertTrue(out[0].get("time_estimated"))
+        self.assertTrue(out[1].get("time_estimated"))
+        self.assertFalse(out[2].get("time_estimated"))
+
 
 if __name__ == "__main__":
     unittest.main()
