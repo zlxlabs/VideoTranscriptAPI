@@ -20,7 +20,7 @@ API Key 由服务管理员分配，格式为 `sk-<user>-xxxxxxxxxx`（在 `confi
 
 ## 统一响应格式
 
-所有 JSON 接口返回统一信封。查询任务状态时，`data.status` 给出**显式状态字符串**，`code` / HTTP 状态码与之一致（两者皆可用于判断）：
+所有正常 JSON 接口返回 HTTP **200** 与统一信封。查询任务状态时，业务状态由 JSON 响应体中的 `code` 与 `data.status` 判定（HTTP 层除 `task_id` 不存在返回 404 外均为 200）：
 
 ```json
 {
@@ -30,7 +30,7 @@ API Key 由服务管理员分配，格式为 `sk-<user>-xxxxxxxxxx`（在 `confi
 }
 ```
 
-错误同样走这个信封：`{"code": <http_code>, "message": "<错误描述>", "data": null}`。
+HTTP 错误响应（如 400/401/404/422/500/503）格式为 `{"detail": "<localized string>", "error_code": "<snake_case>"}`（FastAPI 请求校验 422 保持默认形状），完整错误码清单见 [`error-codes.md`](./error-codes.md)。
 
 ---
 
@@ -50,8 +50,8 @@ queued ──► processing ──► calibrating ──► success
                                           └──► failed (任一阶段失败)
 ```
 
-> ✅ **状态语义**：`/api/task` 返回 `success`(HTTP 200) 表示**全流程已完成**（含 LLM 校对/总结，产物已落盘），此时 `?raw=calibrated` 可直接取到内容。
-> `calibrating` 表示转录已完成、校对/总结仍在进行（仍返回 202，继续轮询）。
+> ✅ **状态语义**：`/api/task` 返回 `success`（HTTP 200，JSON `code=200`）表示**全流程已完成**（含 LLM 校对/总结，产物已落盘），此时通过 `/view/{view_token}?raw=calibrated` 可直接取到内容（状态接口本身不内联正文）。
+> `calibrating` 表示转录已完成、校对/总结仍在进行（HTTP 200 + JSON `code=202`，继续轮询）。
 > 状态以服务端数据库为准，**服务重启不丢**；崩溃中断的任务会在重启时被标记为 `failed`。
 > 如果只想被动接收结果，配置 webhook 即可——任务全部完成后会推送「任务完成」消息和查看链接。
 
@@ -96,7 +96,7 @@ curl -X POST https://your-domain.com/api/transcribe \
 
 > webhook URL 会做 SSRF 安全校验，内网 / 非法地址会被拒绝（HTTP 422）。
 
-**响应示例**（HTTP 202）：
+**响应示例**（HTTP 200，`code=202`）：
 
 ```json
 {
@@ -130,21 +130,25 @@ curl https://your-domain.com/api/task/task_abc123... \
     "title": "示例标题",
     "author": "示例作者",
     "platform": "youtube",
-    "completed_at": null
+    "completed_at": null,
+    "progress": {
+      "stage": "llm_calibration",
+      "stage_state": "running"
+    }
   }
 }
 ```
 
-状态由 `data.status` 显式给出，`code` / HTTP 状态码与之对应：
+业务状态由 JSON `code` 与 `data.status` 判定（HTTP 层除不存在返回 404 外均为 200）：
 
-| `data.status` | HTTP Code | 含义 | 客户端动作 |
-|---------------|-----------|------|------------|
-| `queued` | 202 | 排队中 | 继续轮询 |
-| `processing` | 202 | 下载 + 转录中 | 继续轮询 |
-| `calibrating` | 202 | 转录完成，LLM 校对/总结中 | 继续轮询 |
-| `success` | 200 | **全流程完成**，内容已就绪 | 拉取结果（步骤 3） |
-| `failed` | 500 | 失败 | 读取 `data.error` 错误详情 |
-| （不存在） | 404 | task_id 无效 | 停止 |
+| `data.status` | HTTP 状态码 | JSON `code` | 含义 | 客户端动作 |
+|---------------|-----------|-------------|------|------------|
+| `queued` | 200 | 202 | 排队中 | 继续轮询 |
+| `processing` | 200 | 202 | 下载 + 转录中 | 继续轮询 |
+| `calibrating` | 200 | 202 | 转录完成，LLM 校对/总结中 | 继续轮询 |
+| `success` | 200 | 200 | **全流程完成**，返回元信息（不含正文） | 凭 `view_token` 拉取结果（步骤 3） |
+| `failed` | 200 | 500 | 失败 | 读取 `data.error` 错误详情 |
+| （不存在） | 404 | — | `task_id` 无效（`error_code="task_id_not_found"`） | 停止 |
 
 `status=failed` 时 `data.error` 给出失败原因（如 `"LLM处理失败: ..."`）。
 
@@ -170,14 +174,16 @@ https://your-domain.com/view/{view_token}?page=calibrated
 https://your-domain.com/export/{view_token}/{type}   # type: calibrated/summary/transcript
 ```
 
-当 `/api/task` 已返回 `success` 后，`?raw=calibrated` 直接返回 **200** 和正文。各状态码：
+当 `/api/task` 已返回 `success` 后，`?raw=calibrated` 直接返回 **200** 和正文。各状态码与响应头 `X-VTA-Error-Code`（仅异常时返回）：
 
-| HTTP Code | 含义 | 客户端动作 |
-|-----------|------|------------|
-| 200 | 内容就绪，响应体即正文（顶部含 YAML front matter 元数据） | 取用结果 |
-| 202 | 任务仍在处理（未到 success 就提前访问时） | 等 `/api/task` 到 success |
-| 404 | 该类型文件不存在（如未启用总结 / 说话人识别） | 放弃该类型 |
-| 410 | 文件已被清理 | 需重新提交任务 |
+| HTTP Code | `X-VTA-Error-Code`（异常时） | 含义 | 客户端动作 |
+|-----------|------------------------------|------|------------|
+| 200 | — | 内容就绪，响应体即正文（顶部含 YAML front matter 元数据） | 取用结果 |
+| 202 | — | 任务仍在处理（未到 success 就提前访问时） | 等 `/api/task` 到 success |
+| 400 | `abnormal_task_status` / `unsupported_export_type` | 任务状态异常或不支持的导出类型 | 停止或修正 type |
+| 404 | `view_token_not_found` / `notes_not_generated` / `cache_missing` / `artifact_missing` | `view_token` 无效，或该类型产物/缓存/笔记不存在 | 根据错误码区分处理 |
+| 410 | `file_cleaned` | 文件已被清理 | 需重新提交任务 |
+| 500 | `task_failed` / `export_read_failed` | 任务业务失败（`task_failed`）或服务端读取失败（`export_read_failed`） | 任务失败停止；读取失败可稍后重试 |
 
 > 纯文本响应顶部带 `---` 包裹的元数据头（Title / Platform / Type / Source / Export-Date），并通过 `X-Document-Title`、`X-Platform` 等响应头透出（值完全由可打印 ASCII 字符构成、首尾无空格/Tab 且不含 `%` 时原样输出；否则整体采用 UTF-8 百分号编码，且编码后长度上限为 512 字节）。
 

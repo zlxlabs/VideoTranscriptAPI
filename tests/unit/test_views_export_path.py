@@ -232,3 +232,85 @@ def test_audit_summary_failed_without_payload_keeps_202():
     assert payload["code"] == 202
     assert payload["data"]["summary"] == ""
     assert payload["data"]["status"] == "failed"
+
+
+def test_raw_export_emits_stable_error_code_headers(tmp_path):
+    """Raw export route sets X-VTA-Error-Code without changing status codes or body contract."""
+    from video_transcript_api.api.routes import views
+
+    app = FastAPI()
+    app.include_router(views.router)
+    client = TestClient(app)
+
+    empty_cache = tmp_path / "empty_cache"
+    empty_cache.mkdir()
+    missing_cache = tmp_path / "does_not_exist"
+
+    scenarios = {
+        "vt-failed": {
+            "status": "failed",
+            "cache_dir": str(empty_cache),
+            "title": "Failed",
+        },
+        "vt-cleaned": {
+            "status": "file_cleaned",
+            "cache_dir": str(empty_cache),
+            "title": "Cleaned",
+        },
+        "vt-notes-missing": {
+            "status": "success",
+            "cache_dir": str(empty_cache),
+            "title": "Notes",
+            "notes_state": "failed",
+        },
+        "vt-cache-missing": {
+            "status": "success",
+            "cache_dir": str(missing_cache),
+            "title": "NoCache",
+        },
+        "vt-artifact-missing": {
+            "status": "success",
+            "cache_dir": str(empty_cache),
+            "title": "NoSummary",
+        },
+        "vt-read-error": {
+            "status": "success",
+            "cache_dir": str(empty_cache),
+            "title": "ReadErr",
+        },
+    }
+
+    fake_resolver = MagicMock()
+    fake_resolver.get_view_data_by_token.side_effect = lambda token: scenarios.get(token)
+
+    with patch.object(views, "ViewTokenResolver", return_value=fake_resolver):
+        r_missing_token = client.get("/view/vt-unknown?raw=summary")
+        assert r_missing_token.status_code == 404
+        assert r_missing_token.headers.get("X-VTA-Error-Code") == "view_token_not_found"
+
+        r_failed = client.get("/view/vt-failed?raw=summary")
+        assert r_failed.status_code == 500
+        assert r_failed.headers.get("X-VTA-Error-Code") == "task_failed"
+
+        r_cleaned = client.get("/view/vt-cleaned?raw=summary")
+        assert r_cleaned.status_code == 410
+        assert r_cleaned.headers.get("X-VTA-Error-Code") == "file_cleaned"
+
+        r_notes = client.get("/view/vt-notes-missing?raw=notes")
+        assert r_notes.status_code == 404
+        assert r_notes.headers.get("X-VTA-Error-Code") == "notes_not_generated"
+
+        r_cache = client.get("/view/vt-cache-missing?raw=summary")
+        assert r_cache.status_code == 404
+        assert r_cache.headers.get("X-VTA-Error-Code") == "cache_missing"
+
+        r_artifact = client.get("/view/vt-artifact-missing?raw=summary")
+        assert r_artifact.status_code == 404
+        assert r_artifact.headers.get("X-VTA-Error-Code") == "artifact_missing"
+
+        with patch.object(
+            views, "_read_export_content", side_effect=OSError("disk i/o failure")
+        ):
+            r_read_err = client.get("/view/vt-read-error?raw=summary")
+        assert r_read_err.status_code == 500
+        assert r_read_err.headers.get("X-VTA-Error-Code") == "export_read_failed"

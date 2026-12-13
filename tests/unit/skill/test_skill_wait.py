@@ -207,3 +207,189 @@ class TestWaitMarkdownOutput:
 
         assert exit_code == 0
         assert "success" in out
+
+
+def test_real_asgi_task_status_and_wait_render_real_fields(monkeypatch, capsys):
+    """Feed real FastAPI GET /api/task/{task_id} responses into CLI status and wait."""
+    import http.client
+    import io
+    from unittest.mock import MagicMock, patch
+    from urllib import error as urlerror
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from video_transcript_api.api.context import install_api_error_handlers
+    from video_transcript_api.api.routes import task_status_view, tasks
+    from video_transcript_api.api.services.transcription import verify_token
+
+    app = FastAPI()
+    install_api_error_handlers(app)
+    app.include_router(tasks.router)
+
+    async def _fake_verify_token():
+        return {"user_id": "test-user", "api_key": "sk-test", "wechat_webhook": None}
+
+    app.dependency_overrides[verify_token] = _fake_verify_token
+
+    rows = {
+        "task-queued": {
+            "task_id": "task-queued",
+            "view_token": "vt-q",
+            "status": "queued",
+            "title": "Queued Title",
+            "author": "Alice",
+            "platform": "youtube",
+            "completed_at": None,
+            "progress": {"stage": "queued", "stage_state": "running"},
+            "error_message": None,
+        },
+        "task-processing": {
+            "task_id": "task-processing",
+            "view_token": "vt-p",
+            "status": "processing",
+            "title": "Processing Title",
+            "author": "Bob",
+            "platform": "bilibili",
+            "completed_at": None,
+            "progress": {"stage": "asr", "stage_state": "running"},
+            "error_message": None,
+        },
+        "task-calibrating": {
+            "task_id": "task-calibrating",
+            "view_token": "vt-c",
+            "status": "calibrating",
+            "title": "Calibrating Title",
+            "author": "Carol",
+            "platform": "xiaoyuzhou",
+            "completed_at": None,
+            "progress": {"stage": "llm_calibration", "stage_state": "running"},
+            "error_message": None,
+        },
+        "task-success": {
+            "task_id": "task-success",
+            "view_token": "vt-s",
+            "status": "success",
+            "title": "Real Success Title",
+            "author": "Dave",
+            "platform": "youtube",
+            "completed_at": "2026-12-13T10:00:00Z",
+            "progress": None,
+            "error_message": None,
+        },
+        "task-failed": {
+            "task_id": "task-failed",
+            "view_token": "vt-f",
+            "status": "failed",
+            "title": "Failed Title",
+            "author": "Eve",
+            "platform": "douyin",
+            "completed_at": "2026-12-13T10:01:00Z",
+            "progress": None,
+            "error_message": "LLM calibration failed",
+        },
+    }
+
+    mock_cache = MagicMock()
+    mock_cache.get_task_by_id.side_effect = lambda tid: rows.get(tid)
+    mock_audit = MagicMock()
+
+    client = TestClient(app)
+    monkeypatch.setenv("VIDEO_TRANSCRIPT_API_BASE_URL", "http://fixture.invalid")
+    monkeypatch.setenv("VIDEO_TRANSCRIPT_API_TOKEN", "sk-fixture-token")
+    mod = _load_skill_module()
+
+    def _to_http_headers(hdrs):
+        msg = http.client.HTTPMessage()
+        for k, v in hdrs.multi_items():
+            msg.add_header(k, v)
+        return msg
+
+    class _AsgiUrlopenResponse:
+        def __init__(self, asgi_resp):
+            self._status = asgi_resp.status_code
+            self._body = asgi_resp.content
+            self.headers = _to_http_headers(asgi_resp.headers)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def getcode(self):
+            return self._status
+
+        def read(self):
+            return self._body
+
+    def asgi_urlopen(req, timeout=None):
+        parsed = urlparse(req.full_url)
+        target = parsed.path + (f"?{parsed.query}" if parsed.query else "")
+        asgi_resp = client.request(
+            req.get_method(),
+            target,
+            headers=dict(req.header_items()),
+            content=req.data,
+        )
+        if asgi_resp.status_code >= 400:
+            raise urlerror.HTTPError(
+                req.full_url,
+                asgi_resp.status_code,
+                "error",
+                hdrs=_to_http_headers(asgi_resp.headers),
+                fp=io.BytesIO(asgi_resp.content),
+            )
+        return _AsgiUrlopenResponse(asgi_resp)
+
+    monkeypatch.setattr(mod.urlrequest, "urlopen", asgi_urlopen)
+    monkeypatch.setattr(task_status_view, "TASK_WAIT_POLL_INTERVAL_SECONDS", 0.05)
+
+    with patch.object(task_status_view, "cache_manager", mock_cache), patch.object(
+        task_status_view, "audit_logger", mock_audit
+    ):
+        # queued
+        assert mod.main(["status", "task-queued"]) == 0
+        out_q = capsys.readouterr().out
+        assert "queued" in out_q
+        assert "Queued Title" in out_q
+        assert '"stage": "queued"' in out_q
+
+        # processing
+        assert mod.main(["status", "task-processing"]) == 0
+        out_p = capsys.readouterr().out
+        assert "processing" in out_p
+        assert "Processing Title" in out_p
+        assert '"stage": "asr"' in out_p
+
+        # calibrating: must render progress and wait must not treat it as terminal
+        assert mod.main(["status", "task-calibrating"]) == 0
+        out_c = capsys.readouterr().out
+        assert "calibrating" in out_c
+        assert "Calibrating Title" in out_c
+        assert "llm_calibration" in out_c
+
+        assert mod.main(["wait", "task-calibrating", "--timeout", "1"]) == 1
+        out_cw = capsys.readouterr().out
+        assert "calibrating" in out_cw
+        assert "llm_calibration" in out_cw
+
+        # success: must render real title, author, platform, completed_at, view_token
+        assert mod.main(["status", "task-success"]) == 0
+        out_s = capsys.readouterr().out
+        assert "Real Success Title" in out_s
+        assert "Dave" in out_s
+        assert "youtube" in out_s
+        assert "2026-12-13T10:00:00Z" in out_s
+        assert "vt-s" in out_s
+        assert "video_title" not in out_s
+
+        # failed
+        assert mod.main(["status", "task-failed"]) == 1
+        out_f = capsys.readouterr().out
+        assert "failed" in out_f
+        assert "LLM calibration failed" in out_f
+
+        # missing -> 404 -> exit 1
+        assert mod.main(["status", "task-missing"]) == 1
+        err_m = capsys.readouterr().err
+        assert "task-missing" in err_m

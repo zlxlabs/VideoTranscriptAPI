@@ -51,6 +51,7 @@ token 可能是 `config.jsonc` 中 `api.auth_token`（单用户），或 `config
   "use_speaker_recognition": false,            // 可选，默认 false
   "wechat_webhook": "https://qyapi...",        // 可选，企微 webhook
   "feishu_webhook": "https://open.feishu.cn/...", // 可选，飞书 webhook
+  "notify": "default",                         // 可选，"default" | "none"
   "download_url": "https://direct-link.mp4",   // 可选，绕过平台解析
   "metadata_override": {                       // 可选
     "title": "...",        // ≤ 200 字
@@ -60,7 +61,7 @@ token 可能是 `config.jsonc` 中 `api.auth_token`（单用户），或 `config
 }
 ```
 
-**Response 202**
+**Response (HTTP 200, `code=202`)**
 
 ```json
 {
@@ -83,31 +84,36 @@ token 可能是 `config.jsonc` 中 `api.auth_token`（单用户），或 `config
 
 ## GET /api/task/{task_id}
 
-**HTTP code 对应任务状态**
+**业务状态判定（HTTP 与 JSON `code`）**
 
-| HTTP | `data.status` | 含义 |
-|------|--------------|------|
-| 202 | `queued` \| `processing` | 还在队列里或处理中 |
-| 200 | `success` | 完成，`data` 含结果字段 |
-| 500 | `failed` | 失败，`data.error` 是失败文案文本（通常写入时按服务端语言本地化），不是 locale key；内容不稳定，不可用于分支 |
-| 404 | — | task_id 不存在 |
+除 `task_id` 不存在返回 HTTP 404（`error_code="task_id_not_found"`）外，其余查询均返回 **HTTP 200**，业务状态由 JSON `code` 与 `data.status` 判定：
+
+| HTTP | JSON `code` | `data.status` | 含义 |
+|------|-------------|---------------|------|
+| 200 | 202 | `queued` \| `processing` \| `calibrating` | 排队中 / 转录中 / LLM 校对与总结生成中 |
+| 200 | 200 | `success` | 完成，返回任务元信息；正文不内联返回，需通过 `/view/{view_token}?raw=<type>` 获取 |
+| 200 | 500 | `failed` | 失败，`data.error` 是失败文案文本（通常写入时按服务端语言本地化），不是 locale key；内容不稳定，不可用于分支 |
+| 404 | — | — | `task_id` 不存在 |
 
 **`status=success` 时的响应**
 
 ```json
 {
   "code": 200,
+  "message": "查询成功",
   "data": {
     "status": "success",
     "view_token": "vt_yyy",
-    "video_title": "...",
+    "title": "...",
     "author": "...",
-    "transcript": "...",          // 转录正文
-    "cached": false,              // 是否命中缓存
-    "speaker_recognition": false
+    "platform": "bilibili",
+    "completed_at": "2026-04-20T12:34:56",
+    "progress": null
   }
 }
 ```
+
+> 进行中（`queued` / `processing` / `calibrating`）时 `data.progress` 包含阶段进度对象（如 `{"stage": "llm_calibration", "stage_state": "running", ...}`）或 `null`。接口不返回 `video_title`、`cached`、`speaker_recognition` 或内联正文；正文通过下方 `GET /view/{view_token}?raw=...` 获取。
 
 ## GET /view/{view_token}
 
@@ -116,17 +122,19 @@ token 可能是 `config.jsonc` 中 `api.auth_token`（单用户），或 `config
 | Query | Content-Type | 用途 |
 |-------|--------------|------|
 | 无 | `text/html` | 交互式查看页 |
-| `?raw=calibrated\|summary\|transcript` | `text/plain; charset=utf-8` | 纯文本（推荐给 agent） |
-| `?page=calibrated\|summary\|transcript` | `text/html` | 爬虫友好 HTML |
+| `?raw=calibrated\|summary\|transcript\|notes` | `text/plain; charset=utf-8` | 纯文本（推荐给 agent） |
+| `?page=calibrated\|summary\|transcript\|notes` | `text/html` | 爬虫友好 HTML |
 
-**HTTP code**
+**HTTP code 与机器可读原因（`X-VTA-Error-Code`）**
 
-| HTTP | 含义 |
-|------|------|
-| 200 | 正常返回 |
-| 202 | 任务仍在处理 |
-| 404 | view_token 无效 |
-| 410 | 结果已清理 |
+| HTTP | `X-VTA-Error-Code`（异常时） | 含义 |
+|------|------------------------------|------|
+| 200 | — | 正常返回 |
+| 202 | — | 任务仍在处理 |
+| 400 | `abnormal_task_status` \| `unsupported_export_type` | 任务状态异常或不支持的导出类型 |
+| 404 | `view_token_not_found` \| `notes_not_generated` \| `cache_missing` \| `artifact_missing` | `view_token` 无效，或对应产物/缓存/笔记不存在 |
+| 410 | `file_cleaned` | 结果已清理 |
+| 500 | `task_failed` \| `export_read_failed` | 任务本身失败（`task_failed`）或服务端读取文件失败（`export_read_failed`） |
 
 **`type` 说明**
 
@@ -147,7 +155,7 @@ token 可能是 `config.jsonc` 中 `api.auth_token`（单用户），或 `config
 | `start_date` / `end_date` | `YYYY-MM-DD` |
 | `platform` | `youtube` / `bilibili` / `douyin` / `xiaohongshu` / `xiaoyuzhou` |
 | `author` | 频道/作者名（支持逗号分隔多选） |
-| `status` | `success` / `failed` / `processing` |
+| `status` | `all` / `success` / `failed`（默认 `success`，终态历史不含 `processing`） |
 | `webhook` | webhook URL |
 | `q` | 关键词（命中标题/作者/内容） |
 | `limit` | 默认 20，上限 10000 |
@@ -206,12 +214,18 @@ Query：`view_token=...`。返回摘要前 300 字（快速预览用）。
 ```json
 {
   "code": 200,
+  "message": "获取用户配置成功",
   "data": {
-    "user_id": "...",
-    "api_key_masked": "sk-xxx***",
-    "wechat_webhook": "...",
-    "permissions": ["recalibrate", ...],
-    "multi_user_mode": true
+    "user_info": {
+      "user_id": "...",
+      "name": "...",
+      "api_key": "sk-xxx***",
+      "wechat_webhook": "...",
+      "feishu_webhook": "...",
+      "enabled": true,
+      "is_legacy": false
+    },
+    "is_multi_user_mode": true
   }
 }
 ```
@@ -229,16 +243,6 @@ Query：`view_token=...`。返回摘要前 300 字（快速预览用）。
     "funasr": "ok",
     "disk": "ok"
   }
-}
-```
-
-## 错误响应通用结构
-
-```json
-{
-  "code": 4xx|5xx,
-  "message": "错误描述",
-  "data": null
 }
 ```
 

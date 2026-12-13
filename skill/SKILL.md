@@ -153,7 +153,7 @@ python3 scripts/videotranscript.py result <view_token> --type <summary|calibrate
 - `calibrated`：LLM 校对过的完整文字稿（去除 ASR 错别字、加标点、分段）
 - `transcript`：原始 ASR 输出（FunASR JSON 或 CapsWriter 纯文本，一般不用）
 
-任务还没完成时会返回 exit 0 + 一行提示"仍在处理中"；拿不到结果时返回 exit 1。
+任务还没完成时会返回 exit 0 + 一行提示"仍在处理中"；任务失败、view_token 无效或产物缺失/已清理/为空时返回 exit 1；服务端内部故障（5xx 且非 `task_failed`）或网络/鉴权错误返回 exit 2。
 
 ### wait — 等任务结束（推荐代替轮询）
 
@@ -162,8 +162,7 @@ python3 scripts/videotranscript.py wait <task_id> [--timeout 秒]
 ```
 
 服务端长轮询：单次请求最多挂起 30 秒，任务进终态立即返回，脚本内部自动循环
-直到拿到结果或总超时（`--timeout`，默认 600 秒）。输出与 `status` 一致，不必
-自己反复调 `status`。
+直到拿到结果或总超时（`--timeout`，默认 600 秒）。输出与 `status` 一致，只展示任务真实元信息（`title`/`author`/`platform`/`progress`/`completed_at`/`view_token`/`error`），不包含正文；拿到 `view_token` 后再调 `result` 获取正文。
 
 - exit 0 = 任务成功（markdown 里带 view_token；json 里 `task_status: "success"`）
 - exit 1 = 任务失败或总超时（json 里 `timed_out: true` 表示超时，`task_status`
@@ -178,7 +177,7 @@ python3 scripts/videotranscript.py wait <task_id> [--timeout 秒]
 python3 scripts/videotranscript.py history [options]
 ```
 
-Options：`--platform youtube`、`--author 作者名`、`--q 关键词`、`--start 2026-01-01 --end 2026-01-31`、`--status success`、`--limit 20 --offset 0`。
+Options：`--platform youtube`、`--author 作者名`、`--q 关键词`、`--start 2026-01-01 --end 2026-01-31`、`--status success|failed|all`（终态历史仅支持 `all`/`success`/`failed`，不支持 `processing`）、`--limit 20 --offset 0`。
 
 ### 辅助命令
 
@@ -216,8 +215,8 @@ Options：`--platform youtube`、`--author 作者名`、`--q 关键词`、`--sta
 | Exit | 含义 |
 |------|------|
 | 0 | 成功 |
-| 1 | 业务失败（任务 failed、view_token 无效、结果为空） |
-| 2 | 传输/基础设施问题（网络、5xx、401/403 鉴权失败） |
+| 1 | 业务失败（任务 failed、view_token 无效、产物缺失/已清理、结果为空） |
+| 2 | 传输/基础设施问题（网络、服务端内部 5xx、401/403 鉴权失败） |
 | 3 | 配置问题（缺 env、参数非法） |
 
 遇到 exit 2 时别无脑重试 —— 先看 stderr，通常是 token 错或服务没起。遇到 503（队列满）可以隔 1–2 分钟退避重试。
@@ -233,10 +232,10 @@ curl -X POST "$BASE_URL/api/transcribe" \
   -H "Content-Type: application/json" \
   -d '{"url":"https://..."}'
 
-# 查任务状态（需要 token）
+# 查任务状态（需要 token；HTTP 200 信封，通过 JSON code=202/200/500 与 data.status 判状态，缺失时 HTTP 404）
 curl -s -H "Authorization: Bearer $TOKEN" "$BASE_URL/api/task/$TASK_ID"
 
-# 拉总结（不需要 token）
+# 拉总结（不需要 token；正文只从 /view/{view_token} 获取）
 curl -s "$BASE_URL/view/$VIEW_TOKEN?raw=summary"
 
 # 拉校对后全文（不需要 token）
