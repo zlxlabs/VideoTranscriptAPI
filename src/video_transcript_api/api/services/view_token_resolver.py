@@ -198,7 +198,7 @@ class ViewTokenResolver:
         self._plain_structured_enabled = plain_structured_enabled
 
     def _resolve_task_cache(
-        self, platform: str, media_id: str, use_speaker_recognition: Any
+        self, platform: str, media_id: str, use_speaker_recognition: Any, *, exact_only: bool = False
     ) -> Optional[Dict[str, Any]]:
         """Resolve a task's own cache variant before legacy read-side reuse."""
         variant = bool(use_speaker_recognition)
@@ -208,13 +208,61 @@ class ViewTokenResolver:
             use_speaker_recognition=variant,
             exact_variant=True,
         )
-        if cache_data is None and not variant:
+        if cache_data is None and not variant and not exact_only:
             return self._cache_manager.get_cache(
                 platform=platform,
                 media_id=media_id,
                 use_speaker_recognition=False,
             )
         return cache_data
+
+    def _lookup_task_info(self, view_token: str) -> Optional[Dict[str, Any]]:
+        """Resolve task metadata for either an upload_ token or a regular view token."""
+        if view_token.startswith("upload_"):
+            return self._local_upload_task_info(view_token)
+        return self._cache_manager.get_task_by_view_token(view_token)
+
+    def _resolve_cache_for_task(
+        self, task_info: Dict[str, Any], *, exact_only: bool = False
+    ) -> tuple[Optional[str], Optional[str], Optional[Dict[str, Any]]]:
+        """Resolve storage identity and look up cache with legacy generic fallback."""
+        raw_platform, raw_media_id = task_info.get("platform"), task_info.get("media_id")
+        platform, media_id = resolve_media_storage_identity(
+            raw_platform, raw_media_id, download_url=task_info.get("download_url")
+        )
+        if not platform or not media_id:
+            return platform, media_id, None
+
+        use_speaker = task_info.get("use_speaker_recognition", False)
+        cache_data = self._resolve_task_cache(platform, media_id, use_speaker, exact_only=exact_only)
+        if exact_only and cache_data is not None and not self._cache_has_usable_payload(cache_data):
+            cache_data = None
+        # Only historical generic rows with an explicit non-empty media_id and
+        # matching source URL may fall back to legacy ("generic", raw_media_id).
+        if (
+            cache_data is None
+            and raw_platform == "generic"
+            and raw_media_id
+            and (platform, media_id) != ("generic", raw_media_id)
+        ):
+            fallback = self._resolve_task_cache("generic", raw_media_id, use_speaker, exact_only=exact_only)
+            if fallback is not None:
+                cache_url = str(fallback.get("url") or "").strip()
+                task_url = str(task_info.get("url") or "").strip()
+                if not cache_url or not task_url or cache_url != task_url:
+                    logger.warning(
+                        "legacy-generic-download-url-view-url-mismatch: "
+                        f"task_id={task_info.get('task_id')} raw_media_id={raw_media_id}"
+                    )
+                    return platform, media_id, None
+                if exact_only and not self._cache_has_usable_payload(fallback):
+                    return platform, media_id, None
+                logger.info(
+                    "legacy-generic-download-url-view-fallback: "
+                    f"task_id={task_info.get('task_id')} raw_media_id={raw_media_id} storage_media_id={media_id}"
+                )
+                return "generic", raw_media_id, fallback
+        return platform, media_id, cache_data
 
     def _resolve_summary_state(
         self, task_info: Dict[str, Any], cache_data: Dict[str, Any]
@@ -629,11 +677,7 @@ class ViewTokenResolver:
         if not view_token:
             return None
         try:
-            task_info = (
-                self._local_upload_task_info(view_token)
-                if view_token.startswith("upload_")
-                else self._cache_manager.get_task_by_view_token(view_token)
-            )
+            task_info = self._lookup_task_info(view_token)
             if not task_info:
                 return None
 
@@ -664,50 +708,24 @@ class ViewTokenResolver:
                 }
 
             if task_info["status"] == "failed":
-                platform, media_id = resolve_media_storage_identity(
-                    task_info.get("platform"),
-                    task_info.get("media_id"),
-                    download_url=task_info.get("download_url"),
-                )
-                if platform and media_id:
-                    cache_data = self._cache_manager.get_cache(
-                        platform=platform,
-                        media_id=media_id,
-                        use_speaker_recognition=task_info["use_speaker_recognition"],
-                        exact_variant=True,
+                _, _, cache_data = self._resolve_cache_for_task(task_info, exact_only=True)
+                if cache_data:
+                    return self._assemble_content_view(
+                        task_info, cache_data, display_url, status="interrupted"
                     )
-                    if cache_data and self._cache_has_usable_payload(cache_data):
-                        return self._assemble_content_view(
-                            task_info,
-                            cache_data,
-                            display_url,
-                            status="interrupted",
-                        )
                 return {
                     "status": "failed",
                     "title": task_info.get("title", "转录失败"),
                     "url": display_url,
-                    "message": task_info.get("error_message")
-                    or "转录任务失败，请重新提交",
+                    "message": task_info.get("error_message") or "转录任务失败，请重新提交",
                 }
 
-            platform, media_id = resolve_media_storage_identity(
-                task_info.get("platform"),
-                task_info.get("media_id"),
-                download_url=task_info.get("download_url"),
-            )
+            platform, media_id, cache_data = self._resolve_cache_for_task(task_info)
             if platform and media_id:
-                cache_data = self._resolve_task_cache(
-                    platform=platform,
-                    media_id=media_id,
-                    use_speaker_recognition=task_info["use_speaker_recognition"],
-                )
-
                 if cache_data:
                     return self._assemble_content_view(
                         task_info, cache_data, display_url, status="success"
                     )
-
                 return {
                     "status": "file_cleaned",
                     "title": task_info.get("title", "视频转录"),
@@ -730,21 +748,12 @@ class ViewTokenResolver:
         if not view_token:
             return None
         try:
-            task_info = (
-                self._local_upload_task_info(view_token)
-                if view_token.startswith("upload_")
-                else self._cache_manager.get_task_by_view_token(view_token)
-            )
+            task_info = self._lookup_task_info(view_token)
             if not task_info:
                 logger.warning(f"未找到 view_token 对应的任务: {view_token}")
                 return None
 
-            platform, media_id = resolve_media_storage_identity(
-                task_info.get("platform"),
-                task_info.get("media_id"),
-                download_url=task_info.get("download_url"),
-            )
-            use_speaker_recognition = task_info.get("use_speaker_recognition", False)
+            platform, media_id, cache_data = self._resolve_cache_for_task(task_info)
             if not platform or not media_id:
                 logger.warning(
                     "任务信息不完整，缺少 platform 或 media_id: "
@@ -752,16 +761,9 @@ class ViewTokenResolver:
                 )
                 return None
 
-            cache_data = self._resolve_task_cache(
-                platform=platform,
-                media_id=media_id,
-                use_speaker_recognition=use_speaker_recognition,
-            )
             if cache_data:
                 cache_data["task_info"] = task_info
-                logger.info(
-                    f"通过 view_token 获取缓存成功: platform={platform}, media_id={media_id}"
-                )
+                logger.info(f"通过 view_token 获取缓存成功: platform={platform}, media_id={media_id}")
             return cache_data
         except Exception as exc:
             logger.error(f"通过 view_token 获取缓存失败: {exc}")
@@ -786,8 +788,6 @@ class ViewTokenResolver:
                 )
                 row = cursor.fetchone()
                 if row and row["llm_config"]:
-                    import json
-
                     return json.loads(row["llm_config"])
                 return None
         except Exception as exc:

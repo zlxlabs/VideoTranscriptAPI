@@ -1503,3 +1503,235 @@ class TestDownloadSourceViewTokenIsolation:
         assert resolver.get_cache_by_view_token("view_vtr_legacy_ok") is None
         assert fail_view["status"] == "failed"
         assert "transcript" not in fail_view
+
+    @staticmethod
+    def _insert_legacy_task_row(
+        cm,
+        *,
+        task_id: str,
+        view_token: str,
+        url: str,
+        download_url: str,
+        status: str,
+        platform: str,
+        media_id: str,
+        error_message: str = None,
+        use_speaker_recognition: int = 0,
+    ):
+        """Insert a legacy task_status row + issued source URL directly."""
+        with cm._get_cursor() as cursor:
+            cursor.execute(
+                """INSERT INTO task_status
+                   (task_id, view_token, url, download_url, use_speaker_recognition,
+                    status, platform, media_id, error_message)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    task_id,
+                    view_token,
+                    url,
+                    download_url,
+                    use_speaker_recognition,
+                    status,
+                    platform,
+                    media_id,
+                    error_message,
+                ),
+            )
+            cursor.execute(
+                "INSERT INTO view_token_issued_source (view_token, issued_url) VALUES (?, ?)",
+                (view_token, url),
+            )
+
+    def test_legacy_generic_download_url_success_reads_generic_cache_and_logs(
+        self, cm, resolver, monkeypatch
+    ):
+        page_url = "https://page.example.com/item/legacy-generic"
+        dl_url = "https://cdn.example.com/media/legacy-generic.mp4?token=secret_legacy"
+        old_hex16 = "a1b2c3d4e5f60718"
+
+        saved = cm.save_cache(
+            platform="generic",
+            url=page_url,
+            media_id=old_hex16,
+            use_speaker_recognition=False,
+            transcript_data="legacy generic transcript body",
+            transcript_type="capswriter",
+            title="Legacy Generic Video",
+        )
+        cm.save_llm_result(
+            platform="generic",
+            media_id=old_hex16,
+            use_speaker_recognition=False,
+            expected_files_loc=saved["files_loc"],
+            llm_type="summary",
+            content="legacy generic summary body",
+        )
+        cm.save_llm_status(
+            platform="generic",
+            media_id=old_hex16,
+            use_speaker_recognition=False,
+            expected_files_loc=saved["files_loc"],
+            summary_status="generated",
+        )
+        self._insert_legacy_task_row(
+            cm,
+            task_id="task_legacy_gen_ok",
+            view_token="view_legacy_gen_ok",
+            url=page_url,
+            download_url=dl_url,
+            status="success",
+            platform="generic",
+            media_id=old_hex16,
+        )
+
+        info_messages = []
+        monkeypatch.setattr(
+            "src.video_transcript_api.api.services.view_token_resolver.logger.info",
+            lambda message, *args: info_messages.append(str(message)),
+        )
+
+        view_data = resolver.get_view_data_by_token("view_legacy_gen_ok")
+        cache_data = resolver.get_cache_by_view_token("view_legacy_gen_ok")
+
+        assert view_data["status"] == "success"
+        assert view_data["transcript"] == "legacy generic transcript body"
+        assert view_data["summary_state"] == "generated"
+        assert view_data["summary"] == "legacy generic summary body"
+        assert view_data["url"] == page_url
+        assert cache_data is not None
+        assert cache_data["platform"] == "generic"
+        assert cache_data["media_id"] == old_hex16
+        assert cache_data["transcript_data"] == "legacy generic transcript body"
+        assert cache_data["task_info"]["task_id"] == "task_legacy_gen_ok"
+        assert any(
+            "legacy-generic-download-url-view-fallback" in msg
+            for msg in info_messages
+        )
+        assert all("secret_legacy" not in msg for msg in info_messages)
+
+    def test_legacy_generic_download_url_failed_with_cache_returns_interrupted(
+        self, cm, resolver
+    ):
+        page_url = "https://page.example.com/item/legacy-generic-fail"
+        dl_url = "https://cdn.example.com/media/legacy-generic-fail.mp4"
+        old_hex16 = "1122334455667788"
+
+        cm.save_cache(
+            platform="generic",
+            url=page_url,
+            media_id=old_hex16,
+            use_speaker_recognition=False,
+            transcript_data="legacy interrupted transcript",
+            transcript_type="capswriter",
+            title="Legacy Generic Interrupted",
+        )
+        self._insert_legacy_task_row(
+            cm,
+            task_id="task_legacy_gen_fail",
+            view_token="view_legacy_gen_fail",
+            url=page_url,
+            download_url=dl_url,
+            status="failed",
+            platform="generic",
+            media_id=old_hex16,
+            error_message="summary timeout",
+        )
+
+        # Exact-variant boundary: failed plain task with only legacy speaker cache stays failed
+        speaker_only_id = "2233445566778899"
+        cm.save_cache(
+            platform="generic",
+            url=page_url,
+            media_id=speaker_only_id,
+            use_speaker_recognition=True,
+            transcript_data={"segments": [{"speaker": "spk1", "text": "speaker only"}]},
+            transcript_type="funasr",
+            title="Speaker Only",
+        )
+        self._insert_legacy_task_row(
+            cm,
+            task_id="task_legacy_gen_fail_spk",
+            view_token="view_legacy_gen_fail_spk",
+            url=page_url,
+            download_url="https://cdn.example.com/media/legacy-generic-fail-spk.mp4",
+            status="failed",
+            platform="generic",
+            media_id=speaker_only_id,
+            error_message="failed before plain",
+            use_speaker_recognition=0,
+        )
+
+        view_data = resolver.get_view_data_by_token("view_legacy_gen_fail")
+        speaker_only_view = resolver.get_view_data_by_token("view_legacy_gen_fail_spk")
+
+        assert view_data["status"] == "interrupted"
+        assert view_data["transcript"] == "legacy interrupted transcript"
+        assert view_data["interrupted_reason"] == "summary timeout"
+        assert speaker_only_view["status"] == "failed"
+        assert "transcript" not in speaker_only_view
+
+    def test_legacy_generic_fallback_yields_to_new_download_source_cache(
+        self, cm, resolver, monkeypatch
+    ):
+        page_url = "https://page.example.com/item/generic-both-ns"
+        dl_url = "https://cdn.example.com/media/both-ns.mp4"
+        old_hex16 = "99aabbccddeeff00"
+
+        cm.save_cache(
+            platform="generic",
+            url=page_url,
+            media_id=old_hex16,
+            use_speaker_recognition=False,
+            transcript_data="old generic namespace body",
+            transcript_type="capswriter",
+            title="Old Generic",
+        )
+        self._insert_legacy_task_row(
+            cm,
+            task_id="task_gen_both_ns",
+            view_token="view_gen_both_ns",
+            url=page_url,
+            download_url=dl_url,
+            status="success",
+            platform="generic",
+            media_id=old_hex16,
+        )
+
+        info_messages = []
+        monkeypatch.setattr(
+            "src.video_transcript_api.api.services.view_token_resolver.logger.info",
+            lambda message, *args: info_messages.append(str(message)),
+        )
+
+        # Before new namespace exists, legacy generic cache is served
+        legacy_view = resolver.get_view_data_by_token("view_gen_both_ns")
+        assert legacy_view["status"] == "success"
+        assert legacy_view["transcript"] == "old generic namespace body"
+        assert any(
+            "legacy-generic-download-url-view-fallback" in msg for msg in info_messages
+        )
+
+        # Once download_source cache exists, it takes precedence without fallback
+        info_messages.clear()
+        cm.save_cache(
+            platform="generic",
+            url=page_url,
+            media_id=old_hex16,
+            use_speaker_recognition=False,
+            transcript_data="new download_source namespace body",
+            transcript_type="capswriter",
+            title="New Download Source",
+            download_url=dl_url,
+        )
+
+        view_data = resolver.get_view_data_by_token("view_gen_both_ns")
+        cache_data = resolver.get_cache_by_view_token("view_gen_both_ns")
+
+        assert view_data["status"] == "success"
+        assert view_data["transcript"] == "new download_source namespace body"
+        assert cache_data is not None
+        assert cache_data["platform"] == "download_source"
+        assert cache_data["transcript_data"] == "new download_source namespace body"
+        assert not any(
+            "legacy-generic-download-url-view-fallback" in msg for msg in info_messages
+        )
