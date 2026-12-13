@@ -1553,10 +1553,6 @@ async def _render_view_transcript(
             view_data["created_at_display"] = format_datetime_for_display(
                 view_data["created_at"]
             )
-        if view_data.get("interrupted_at"):
-            view_data["interrupted_at_display"] = format_datetime_for_display(
-                view_data["interrupted_at"]
-            )
 
         if view_data["status"] == "processing":
             return templates.TemplateResponse(
