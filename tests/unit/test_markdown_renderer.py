@@ -251,3 +251,14 @@ def run_all_tests():
 if __name__ == "__main__":
     success = run_all_tests()
     sys.exit(0 if success else 1)
+
+
+def test_idna_equivalent_image_hosts_are_same_origin(monkeypatch):
+    import video_transcript_api.utils.rendering.markdown_renderer as renderer
+
+    for origin, image in (("https://例子.测试", "https://xn--fsqu00a.xn--0zwm56d/a.png"),
+                          ("https://xn--fsqu00a.xn--0zwm56d", "https://例子.测试/a.png")):
+        monkeypatch.setattr(renderer, "get_base_url", lambda: origin)
+        assert "<img" in render_markdown_to_html(f"![alt]({image})")
+    monkeypatch.setattr(renderer, "get_base_url", lambda: "https://other.example")
+    assert "<img" not in render_markdown_to_html("![alt](https://例子.测试/a.png)")

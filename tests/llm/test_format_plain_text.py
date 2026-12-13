@@ -6,6 +6,8 @@ Test scenarios:
 - Type C: Reasonable paragraphs (should keep original)
 """
 
+from unittest.mock import Mock as _UsageRecorderMock
+
 import sys
 from pathlib import Path
 
@@ -36,6 +38,7 @@ def create_test_processor():
     llm_client = LLMClient(
         api_key="test",
         base_url="http://test",
+        usage_recorder=_UsageRecorderMock(),
     )
     key_info_extractor = KeyInfoExtractor(llm_client=llm_client, model="test-model")
     quality_validator = UnifiedQualityValidator(

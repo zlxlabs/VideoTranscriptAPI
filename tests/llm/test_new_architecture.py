@@ -1,5 +1,7 @@
 """测试新架构 LLMCoordinator"""
 
+from unittest.mock import Mock as _UsageRecorderMock
+
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -31,6 +33,7 @@ class TestNewArchitecture(unittest.TestCase):
             config_dict=self.config_dict,
             cache_dir=self.cache_dir,
             media_cache_manager=SimpleNamespace(get_speaker_mapping=lambda *a, **k: None, save_speaker_mapping=lambda *a, **k: None),
+            usage_recorder=_UsageRecorderMock(),
         )
 
         self.assertIsNotNone(coordinator)
@@ -57,6 +60,7 @@ class TestNewArchitecture(unittest.TestCase):
             config_dict=self.config_dict,
             cache_dir=self.cache_dir,
             media_cache_manager=SimpleNamespace(get_speaker_mapping=lambda *a, **k: None, save_speaker_mapping=lambda *a, **k: None),
+            usage_recorder=_UsageRecorderMock(),
         )
 
         # 测试短文本（不需要分段）
@@ -108,6 +112,7 @@ class TestNewArchitecture(unittest.TestCase):
             config_dict=self.config_dict,
             cache_dir=self.cache_dir,
             media_cache_manager=SimpleNamespace(get_speaker_mapping=lambda *a, **k: None, save_speaker_mapping=lambda *a, **k: None),
+            usage_recorder=_UsageRecorderMock(),
         )
 
         # 测试对话列表处理

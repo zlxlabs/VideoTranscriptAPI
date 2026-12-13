@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from unittest.mock import Mock as _UsageRecorderMock
+
 import json
 from io import StringIO
 from unittest.mock import MagicMock, Mock, patch
@@ -114,7 +116,7 @@ def llm_http_default_retries():
 
 def _summary_processor() -> SummaryProcessor:
     return SummaryProcessor(
-        llm_client=LLMClient(api_key="test-key", base_url="https://api.test.invalid/v1"),
+        llm_client=LLMClient(api_key="test-key", base_url="https://api.test.invalid/v1", usage_recorder=_UsageRecorderMock()),
         config=LLMConfig(
             api_key="test-key",
             base_url="https://api.test.invalid/v1",
@@ -400,7 +402,7 @@ _LENGTH_BODIES = [_chat_body(_CORR_JSON, "length")] * 3
 
 
 def _http_speaker(*, validate: bool = False) -> SpeakerAwareProcessor:
-    client = LLMClient(api_key="test-key", base_url="https://api.test.invalid/v1")
+    client = LLMClient(api_key="test-key", base_url="https://api.test.invalid/v1", usage_recorder=_UsageRecorderMock())
     weights = {
         "accuracy": 0.4, "completeness": 0.3, "fluency": 0.2, "format": 0.1,
     }

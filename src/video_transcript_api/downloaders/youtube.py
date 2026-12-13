@@ -1,4 +1,5 @@
 import os
+import html
 import re
 import json
 import math
@@ -922,7 +923,7 @@ class YoutubeDownloader(BaseDownloader):
                 raw_items.append({
                     "start_raw": text_element.get("start"),
                     "dur_raw": text_element.get("dur"),
-                    "content": (text_element.text or "").strip(),
+                    "content": html.unescape(text_element.text or "").strip(),
                 })
 
             # 按开始时间排序；无法解析为数字的 start（含属性缺失的 None）视为

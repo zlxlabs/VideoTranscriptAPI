@@ -377,7 +377,8 @@ def render_markdown_to_html(markdown_text: str) -> str:
                                     try:
                                         parsed_origin = urlsplit(get_base_url())
                                         origin_port = parsed_origin.port
-                                    except ValueError:
+                                        origin_hostname = parsed_origin.hostname.encode("idna").decode("ascii") if parsed_origin.hostname else None
+                                    except (ValueError, UnicodeError):
                                         # Malformed base URL treats absolute images as external.
                                         parsed_origin = None
                                     if (
@@ -388,14 +389,18 @@ def render_markdown_to_html(markdown_text: str) -> str:
                                         default_port = 443 if parsed_origin.scheme == "https" else 80
                                         origin_key = (
                                             parsed_origin.scheme,
-                                            parsed_origin.hostname,
+                                            origin_hostname,
                                             origin_port if origin_port is not None else default_port,
                                         )
                                 if origin_key is not None:
                                     default_port = 443 if parsed.scheme == "https" else 80
+                                    try:
+                                        source_hostname = parsed.hostname.encode("idna").decode("ascii")
+                                    except UnicodeError:
+                                        source_hostname = None
                                     source_key = (
                                         parsed.scheme,
-                                        parsed.hostname,
+                                        source_hostname,
                                         source_port if source_port is not None else default_port,
                                     )
                                     local = source_key == origin_key

@@ -31,6 +31,8 @@ llm_status.json is read straight from disk (cross-publish-boundary check).
 All console output is ASCII English.
 """
 
+from unittest.mock import Mock as _UsageRecorderMock
+
 import json
 import re
 from pathlib import Path
@@ -132,6 +134,7 @@ def _make_coordinator(tmp_path, media_cache_manager):
         },
         cache_dir=str(tmp_path / "llm_core_cache"),
         media_cache_manager=media_cache_manager,
+        usage_recorder=_UsageRecorderMock(),
     )
 
 

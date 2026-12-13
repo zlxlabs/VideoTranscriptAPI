@@ -1,3 +1,4 @@
+from unittest.mock import Mock as _UsageRecorderMock
 import datetime
 import json
 import shutil
@@ -740,6 +741,7 @@ def test_all_processing_features_disabled_make_zero_llm_calls(tmp_path):
         },
         cache_dir=str(tmp_path),
         media_cache_manager=SimpleNamespace(get_speaker_mapping=lambda *a, **k: None, save_speaker_mapping=lambda *a, **k: None),
+        usage_recorder=_UsageRecorderMock(),
     )
     coordinator.llm_client.call = MagicMock()
 
@@ -774,6 +776,7 @@ def test_infer_speaker_names_alone_still_calls_llm_for_name_inference(tmp_path):
         },
         cache_dir=str(tmp_path),
         media_cache_manager=SimpleNamespace(get_speaker_mapping=lambda *a, **k: None, save_speaker_mapping=lambda *a, **k: None),
+        usage_recorder=_UsageRecorderMock(),
     )
 
     def _fake_llm_call(**kwargs):

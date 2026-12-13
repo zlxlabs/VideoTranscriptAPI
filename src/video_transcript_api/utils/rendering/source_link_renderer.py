@@ -14,11 +14,15 @@ def is_http_source_url(source_url: object) -> bool:
     """Return True when source_url is an absolute http or https URL."""
     if not isinstance(source_url, str) or not source_url:
         return False
+    if any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in source_url):
+        return False
     try:
         parsed = urlsplit(source_url)
+        hostname = parsed.hostname
+        parsed.port  # Access validates the port.
     except ValueError:
         return False
-    return parsed.scheme.lower() in _ALLOWED_SOURCE_SCHEMES and bool(parsed.netloc)
+    return parsed.scheme.lower() in _ALLOWED_SOURCE_SCHEMES and bool(parsed.netloc) and bool(hostname)
 
 
 def render_source_link_html(

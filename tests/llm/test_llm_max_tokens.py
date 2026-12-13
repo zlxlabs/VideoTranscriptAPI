@@ -1,5 +1,7 @@
 """Tests for max_tokens propagation into llm-compat chat payload."""
 
+from unittest.mock import Mock as _UsageRecorderMock
+
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -69,7 +71,7 @@ class TestMaxTokensPayload:
     from video_transcript_api.llm.core.llm_client import LLMClient
 
     mock_call.return_value = "text"
-    client = LLMClient(api_key="k", base_url="http://test")
+    client = LLMClient(api_key="k", base_url="http://test", usage_recorder=_UsageRecorderMock())
     client.call(
       model="m",
       system_prompt="s",
@@ -83,6 +85,6 @@ class TestMaxTokensPayload:
     from video_transcript_api.llm.core.llm_client import LLMClient
 
     mock_call.return_value = "text"
-    client = LLMClient(api_key="k", base_url="http://test")
+    client = LLMClient(api_key="k", base_url="http://test", usage_recorder=_UsageRecorderMock())
     client.call(model="m", system_prompt="s", user_prompt="u")
     assert mock_call.call_args.kwargs.get("max_tokens") is None

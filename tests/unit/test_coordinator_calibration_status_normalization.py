@@ -13,6 +13,8 @@ are looking at -- coordinator.process() must always expose:
 All console output must be in English only (no emoji, no Chinese).
 """
 
+from unittest.mock import Mock as _UsageRecorderMock
+
 from unittest.mock import Mock, patch
 
 import pytest
@@ -43,6 +45,7 @@ def coordinator(config_dict, tmp_path):
             config_dict=config_dict,
             cache_dir=str(tmp_path),
             media_cache_manager=object(),
+            usage_recorder=_UsageRecorderMock(),
         )
         yield c
 

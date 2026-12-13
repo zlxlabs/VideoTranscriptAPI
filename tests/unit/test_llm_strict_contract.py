@@ -8,6 +8,8 @@ goes out as ``json_schema`` must be strict-clean (closed objects with a complete
 ``json_object`` instead of pretending to fit strict.
 """
 
+from unittest.mock import Mock as _UsageRecorderMock
+
 import json
 from unittest.mock import patch
 
@@ -101,6 +103,7 @@ class TestProductionStrictContract:
             api_key="test-key",
             base_url="https://example.invalid/v1",
             config={},
+            usage_recorder=_UsageRecorderMock(),
         )
 
     def _patch(self, recorder):
@@ -240,6 +243,54 @@ class TestProductionStrictContract:
                 title="Title",
             )
 
+        assert result["source"] == "llm"
         assert set(result["mapping"]) == {"Speaker1", "Speaker2"}
         formats = recorder.response_formats()
         assert formats and all(fmt == {"type": "json_object"} for fmt in formats)
+
+
+def test_prefixed_models_use_compatible_mode():
+    from video_transcript_api.llm.llm import _get_json_mode_for_model
+
+    for model in ("deepseek/deepseek-chat", "openrouter/qwen-2", "gateway/GLM-4"):
+        assert _get_json_mode_for_model(model, {}) == "json_object"
+    assert _get_json_mode_for_model("gateway/gpt-4o", {}) == "json_schema"
+
+
+def test_json_object_recursively_enforces_schema():
+    from video_transcript_api.llm.llm import _validate_required_fields
+
+    schema = {
+        "type": "object", "required": ["entries"], "additionalProperties": False,
+        "properties": {"entries": {"type": "array", "items": {
+            "type": "object", "required": ["kind", "value"],
+            "properties": {"kind": {"enum": ["a", "b"]},
+                           "value": {"anyOf": [{"type": "integer"}, {"type": "null"}]}},
+            "additionalProperties": False,
+        }}, "mapping": {"type": "object", "additionalProperties": {"type": "string"}}},
+    }
+    valid = {"entries": [{"kind": "a", "value": None}], "mapping": {"x": "ok"}}
+    assert _validate_required_fields(valid, schema) == (True, "")
+    for invalid in (
+        {"entries": "bad"}, {"entries": [{"kind": "c", "value": 1}]},
+        {"entries": [{"kind": "a", "value": True}]}, {"entries": [{}]},
+        {"entries": [{"kind": "a", "value": 1, "extra": 1}]},
+        {"entries": [], "mapping": {"x": 3}},
+    ):
+        assert not _validate_required_fields(invalid, schema)[0], invalid
+
+
+def test_prefixed_json_object_rejects_invalid_payload_then_accepts_correction():
+    from video_transcript_api.llm.llm import call_llm_api
+
+    schema = {"type": "object", "required": ["items"], "properties": {
+        "items": {"type": "array", "items": {"type": "integer"}},
+    }}
+    recorder = _RecordingSyncClient([{"items": ["bad"]}, {"items": [2]}])
+    with patch("video_transcript_api.llm.llm.get_sync_client", return_value=recorder):
+        result = call_llm_api("deepseek/deepseek-chat", "prompt", response_schema=schema,
+                              config={"llm": {"json_output": {"max_retries": 1}}})
+    assert result.success is True
+    assert result.data == {"items": [2]}
+    assert recorder.response_formats() == [{"type": "json_object"}] * 2
+    assert "Format error:" in recorder.calls[1]["messages"][-1]["content"]

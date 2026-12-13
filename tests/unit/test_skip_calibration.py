@@ -13,6 +13,8 @@ Covers three layers:
 All console output must be in English only (no emoji, no Chinese).
 """
 
+from unittest.mock import Mock as _UsageRecorderMock
+
 from unittest.mock import MagicMock, Mock, patch
 
 import pytest
@@ -161,6 +163,7 @@ class TestCoordinatorSkipCalibration:
                 config_dict=config_dict,
                 cache_dir=str(tmp_path),
                 media_cache_manager=object(),
+                usage_recorder=_UsageRecorderMock(),
             )
             yield c
 

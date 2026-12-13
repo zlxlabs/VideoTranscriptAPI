@@ -13,6 +13,8 @@ production failure (product 518 anchors / reader 556 segments).
 
 from __future__ import annotations
 
+from unittest.mock import Mock as _UsageRecorderMock
+
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -216,6 +218,7 @@ def _produce_chapters_product(monkeypatch, cache_dir: Path) -> Dict[str, Any]:
 
     coordinator = LLMCoordinator(
         _coordinator_config(), str(cache_dir), media_cache_manager=object(),
+        usage_recorder=_UsageRecorderMock(),
     )
     coordinator.chapters_processor = ChaptersProcessor(
         llm_client=FakeChaptersClient(CHAPTER_OUTLINE),
@@ -484,6 +487,7 @@ class TestSingleSpeakerNoCalibrationNotesConsistency:
                 get_speaker_mapping=lambda *a, **k: None,
                 save_speaker_mapping=lambda *a, **k: None,
             ),
+            usage_recorder=_UsageRecorderMock(),
         )
         coordinator.config.contradiction_scan_enabled = False
         coordinator.speaker_aware_processor.config.contradiction_scan_enabled = False

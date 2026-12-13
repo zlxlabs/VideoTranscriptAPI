@@ -76,8 +76,11 @@ class LLMClient:
         max_retries: int = 3,
         retry_delay: int = 5,
         config: Optional[Dict] = None,
-        usage_recorder: Optional[UsageRecorder] = None,
+        *,
+        usage_recorder: UsageRecorder,
     ):
+        if usage_recorder is None:
+            raise TypeError("usage_recorder is required")
         self.config = config or {}
         self.usage_recorder = usage_recorder
 
@@ -187,14 +190,6 @@ class LLMClient:
         try:
             snapshots = pop_chat_result_usage()
             context = get_context()
-            if self.usage_recorder is None:
-                final_model = (snapshots[-1].model or model) if snapshots else model
-                stage = context.get("stage") or "unknown"
-                logger.warning(
-                    f"llm_usage_recorder_unconfigured model={final_model} stage={stage}"
-                )
-                return
-
             if not snapshots:
                 # call_llm_api() 从未走到任何真实 API 往返（如参数构建阶段就失败），
                 # 仍记一行，flag usage_missing，避免静默丢弃这次调用尝试。

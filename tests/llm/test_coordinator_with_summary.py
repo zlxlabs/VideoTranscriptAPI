@@ -1,5 +1,7 @@
 """Test Coordinator integration with summary functionality"""
 
+from unittest.mock import Mock as _UsageRecorderMock
+
 import unittest
 from unittest.mock import Mock, patch
 from video_transcript_api.llm import LLMCoordinator
@@ -33,6 +35,7 @@ class TestCoordinatorWithSummary(unittest.TestCase):
             config_dict=self.config_dict,
             cache_dir=self.cache_dir,
             media_cache_manager=object(),
+            usage_recorder=_UsageRecorderMock(),
         )
 
         self.assertIsNotNone(coordinator.summary_processor)
@@ -42,6 +45,7 @@ class TestCoordinatorWithSummary(unittest.TestCase):
             config_dict=self.config_dict,
             cache_dir=self.cache_dir,
             media_cache_manager=object(),
+            usage_recorder=_UsageRecorderMock(),
         )
         with patch(
             "video_transcript_api.llm.prompts.localized.get_language",
@@ -97,6 +101,7 @@ class TestCoordinatorWithSummary(unittest.TestCase):
             config_dict=self.config_dict,
             cache_dir=self.cache_dir,
             media_cache_manager=object(),
+            usage_recorder=_UsageRecorderMock(),
         )
 
         result = coordinator.process(
@@ -147,6 +152,7 @@ class TestCoordinatorWithSummary(unittest.TestCase):
             config_dict=self.config_dict,
             cache_dir=self.cache_dir,
             media_cache_manager=object(),
+            usage_recorder=_UsageRecorderMock(),
         )
 
         with patch(
@@ -198,6 +204,7 @@ class TestCoordinatorWithSummary(unittest.TestCase):
             config_dict=self.config_dict,
             cache_dir=self.cache_dir,
             media_cache_manager=object(),
+            usage_recorder=_UsageRecorderMock(),
         )
 
         result = coordinator.process(
@@ -244,6 +251,7 @@ class TestCoordinatorWithSummary(unittest.TestCase):
             config_dict=self.config_dict,
             cache_dir=self.cache_dir,
             media_cache_manager=object(),
+            usage_recorder=_UsageRecorderMock(),
         )
 
         # Test plain text input
@@ -260,6 +268,7 @@ class TestCoordinatorWithSummary(unittest.TestCase):
             config_dict=self.config_dict,
             cache_dir=self.cache_dir,
             media_cache_manager=object(),
+            usage_recorder=_UsageRecorderMock(),
         )
 
         # Test dialog list input

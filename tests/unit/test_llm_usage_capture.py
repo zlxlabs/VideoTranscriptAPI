@@ -404,75 +404,19 @@ class TestSelfCorrectionRetryUsageAggregation:
 class TestExplicitUsageRecorderInjection:
     """#427: LLMClient must use injected UsageRecorder and never fall back to global default DB."""
 
-    def test_usage_recorder_none_does_not_write_global_default_db(self, tmp_path, monkeypatch):
-        from video_transcript_api.utils.logging import usage_recorder as ur_module
+    @pytest.mark.parametrize("provided", [False, True])
+    def test_client_rejects_missing_recorder(self, provided):
+        kwargs = {"usage_recorder": None} if provided else {}
+        with pytest.raises(TypeError, match="usage_recorder"):
+            LLMClient(api_key="key", base_url="https://example.invalid", **kwargs)
 
-        default_audit = AuditLogger(db_path=str(tmp_path / "default_audit.db"))
-        default_recorder = UsageRecorder(audit_logger=default_audit)
-        monkeypatch.setattr(ur_module, "_usage_recorder", default_recorder)
+    @pytest.mark.parametrize("provided", [False, True])
+    def test_coordinator_rejects_missing_recorder(self, tmp_path, provided):
+        from video_transcript_api.llm.coordinator import LLMCoordinator
 
-        no_recorder_client = LLMClient(
-            api_key="test-key",
-            base_url="https://api.test.invalid",
-            usage_recorder=None,
-        )
-        chat_result = ChatResult(
-            content="ok",
-            usage=TokenUsage(prompt_tokens=11, completion_tokens=22, total_tokens=33),
-            model="m",
-        )
-        with patch(
-            "video_transcript_api.llm.llm.get_sync_client",
-            return_value=_fake_sync_client(chat_result),
-        ):
-            result = no_recorder_client.call(model="m", system_prompt="s", user_prompt="u")
-
-        assert result.text == "ok"
-        with default_audit._get_cursor() as cursor:
-            cursor.execute("SELECT COUNT(*) FROM llm_usage")
-            assert cursor.fetchone()[0] == 0
-
-    def test_usage_recorder_none_logs_warning_and_skips_global_default_db(
-        self, tmp_path, monkeypatch
-    ):
-        from video_transcript_api.utils.logging import usage_recorder as ur_module
-
-        default_audit = AuditLogger(db_path=str(tmp_path / "default_audit.db"))
-        default_recorder = UsageRecorder(audit_logger=default_audit)
-        monkeypatch.setattr(ur_module, "_usage_recorder", default_recorder)
-
-        no_recorder_client = LLMClient(
-            api_key="test-key",
-            base_url="https://api.test.invalid",
-            usage_recorder=None,
-        )
-        chat_result = ChatResult(
-            content="ok",
-            usage=TokenUsage(prompt_tokens=11, completion_tokens=22, total_tokens=33),
-            model="actual-model-warn",
-        )
-        mock_logger = MagicMock()
-        with patch(
-            "video_transcript_api.llm.llm.get_sync_client",
-            return_value=_fake_sync_client(chat_result),
-        ), patch(
-            "video_transcript_api.llm.core.llm_client.logger",
-            mock_logger,
-        ), usage_context.set_context(task_id="task-warn", stage="calibration"):
-            result = no_recorder_client.call(
-                model="requested-model", system_prompt="s", user_prompt="u"
-            )
-
-        assert result.text == "ok"
-        with default_audit._get_cursor() as cursor:
-            cursor.execute("SELECT COUNT(*) FROM llm_usage")
-            assert cursor.fetchone()[0] == 0
-
-        mock_logger.warning.assert_called_once()
-        warn_msg = mock_logger.warning.call_args[0][0]
-        assert "llm_usage_recorder_unconfigured" in warn_msg
-        assert "actual-model-warn" in warn_msg
-        assert "calibration" in warn_msg
+        kwargs = {"usage_recorder": None} if provided else {}
+        with pytest.raises(TypeError, match="usage_recorder"):
+            LLMCoordinator({}, str(tmp_path), MagicMock(), **kwargs)
 
     def test_coordinator_injects_usage_recorder_into_llm_client(self, tmp_path, monkeypatch):
         from video_transcript_api.llm.coordinator import LLMCoordinator

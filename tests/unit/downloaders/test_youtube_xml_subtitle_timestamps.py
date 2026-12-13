@@ -324,3 +324,12 @@ def test_start_plus_dur_sum_overflow_yields_none_end_time():
         {"start_time": 1.5, "end_time": 3.5, "text": "World"},
         {"start_time": 1e308, "end_time": None, "text": "Overflowing"},
     ]
+
+
+def test_html_entities_are_decoded_in_text_and_segments():
+    result = _make_downloader()._parse_youtube_subtitle_xml(
+        '<transcript><text start="0" dur="1">I&#39;m</text>'
+        '<text start="1" dur="1">I&amp;#39;m</text></transcript>'
+    )
+    assert result.text == "I'm I'm"
+    assert [segment["text"] for segment in result.segments] == ["I'm", "I'm"]

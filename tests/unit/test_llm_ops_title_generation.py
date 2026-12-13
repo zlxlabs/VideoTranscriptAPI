@@ -18,6 +18,8 @@ by the token-usage audit trail.
 All console output must be in English only (no emoji, no Chinese).
 """
 
+from unittest.mock import Mock as _UsageRecorderMock
+
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -47,7 +49,7 @@ def real_llm_client():
     the "usage 记账产生 stage=title 记录" requirement, not just that some
     mock got called.
     """
-    return LLMClient(api_key="test-key", base_url="https://api.test.com")
+    return LLMClient(api_key="test-key", base_url="https://api.test.com", usage_recorder=_UsageRecorderMock())
 
 
 @pytest.fixture

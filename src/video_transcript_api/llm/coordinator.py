@@ -61,7 +61,7 @@ class LLMCoordinator:
         config_dict: dict,
         cache_dir: str,
         media_cache_manager,
-        usage_recorder: Optional[UsageRecorder] = None,
+        usage_recorder: UsageRecorder,
     ):
         """初始化协调器
 
@@ -69,10 +69,12 @@ class LLMCoordinator:
             config_dict: 完整的配置字典
             cache_dir: 调用方仍传入的存储目录。关键信息不再写入该目录。
             media_cache_manager: 媒体缓存（说话人映射只认这一份）。必传，不得为 None。
-            usage_recorder: 可选的 LLM 用量记录器实例；由运行时显式注入。
+            usage_recorder: 必填的 LLM 用量记录器实例；由运行时显式注入。
         """
         if media_cache_manager is None:
             raise TypeError("media_cache_manager is required")
+        if usage_recorder is None:
+            raise TypeError("usage_recorder is required")
         # 保存完整配置字典
         self.config_dict = config_dict
         self.usage_recorder = usage_recorder

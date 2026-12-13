@@ -1,5 +1,7 @@
 """Test new architecture integration"""
 
+from unittest.mock import Mock as _UsageRecorderMock
+
 import sys
 from pathlib import Path
 
@@ -54,6 +56,7 @@ def _run_coordinator_init_cases():
             config_dict=config,
             cache_dir=cache_dir,
             media_cache_manager=object(),
+            usage_recorder=_UsageRecorderMock(),
         )
         # 真断言：配置字段真的到位，而不是「构造过程恰好没抛异常」
         assert coordinator.config is not None, "coordinator.config 为空"

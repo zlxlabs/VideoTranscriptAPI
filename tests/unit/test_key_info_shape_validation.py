@@ -8,6 +8,8 @@ inject one instead of falling through to the deleted month-keyed cache.
 Console output is English only.
 """
 
+from unittest.mock import Mock as _UsageRecorderMock
+
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -170,6 +172,7 @@ def test_coordinator_none_media_cache_manager_raises(tmp_path):
             config_dict=_llm_config(),
             cache_dir=str(tmp_path),
             media_cache_manager=None,
+            usage_recorder=_UsageRecorderMock(),
         )
 
 
