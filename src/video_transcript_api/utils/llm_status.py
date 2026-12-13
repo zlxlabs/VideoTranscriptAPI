@@ -16,6 +16,7 @@
     utils/task_status.py 的先例)。
 """
 
+from collections.abc import Collection
 import hashlib
 import re
 from enum import StrEnum
@@ -214,3 +215,115 @@ def calibration_content_matches_published(
     if stored is None:
         return True
     return stored == incoming
+
+
+ARTIFACT_VALIDITY_NOT_SATISFIED = "artifact-validity-not-satisfied"
+CALIBRATION_BACKFILL_INFLIGHT_PREFIX = "calibration-backfill:"
+CALIBRATION_PENDING_TASK_ID_KEY = "calibration_pending_task_id"
+
+
+class LayerValidity(StrEnum):
+    """Single-judge verdict for whether a cached calibration/summary layer is valid.
+
+    * ``SATISFIED``: trusted terminal status + non-empty cached text + matching
+      language.
+    * ``INFLIGHT``: ``calibration_status == pending`` AND an active inflight
+      registration matching this exact pending round (task_id + generation)
+      is present in ``inflight_task_ids``.
+    * ``DISABLED``: user explicitly turned the layer off; callers decide
+      whether to keep it closed (recalibrate) or run it (explicit request).
+    * ``REDO``: unmatched/stale PENDING, FAILED, NONE, missing/unrecognized
+      status, missing/empty artifact, or language mismatch.
+    """
+
+    SATISFIED = "satisfied"
+    INFLIGHT = "inflight"
+    DISABLED = "disabled"
+    REDO = "redo"
+
+
+_TRUSTED_TERMINAL_LAYER_STATUSES = {
+    "calibration": frozenset({CalibrationStatus.FULL, CalibrationStatus.PARTIAL}),
+    "summary": frozenset({SummaryStatus.GENERATED, SummaryStatus.SKIPPED_SHORT}),
+}
+
+_DISABLED_LAYER_STATUSES = {
+    "calibration": frozenset({CalibrationStatus.DISABLED}),
+    "summary": frozenset({SummaryStatus.DISABLED}),
+}
+
+_LAYER_ARTIFACT_KEYS = {
+    "calibration": "llm_calibrated",
+    "summary": "llm_summary",
+}
+
+
+def calibration_backfill_inflight_id(
+    task_id: str | None,
+    files_loc: str | None = None,
+) -> str | None:
+    """Build the process-local inflight key bound to one backfill round."""
+    if not isinstance(task_id, str) or not task_id.strip():
+        return None
+    generation = files_loc.strip() if isinstance(files_loc, str) else ""
+    if generation:
+        return f"{CALIBRATION_BACKFILL_INFLIGHT_PREFIX}{generation}:{task_id.strip()}"
+    return f"{CALIBRATION_BACKFILL_INFLIGHT_PREFIX}{task_id.strip()}"
+
+
+def _has_non_empty_artifact(cache_data, layer: str) -> bool:
+    if not isinstance(cache_data, dict):
+        return False
+    value = cache_data.get(_LAYER_ARTIFACT_KEYS[layer])
+    return isinstance(value, str) and value.strip() != ""
+
+
+def artifact_layer_validity(
+    cache_data,
+    *,
+    layer: str,
+    inflight_task_ids: Collection[str] | None = None,
+    language_mismatch: bool = False,
+) -> LayerValidity:
+    """Single judge deciding whether cached calibration/summary layers need redo.
+
+    Reads only the current media/variant's honest status (never infers
+    completion from file presence alone) plus same-round inflight registration
+    for PENDING calibration (#417 #442).
+    """
+    if layer not in _TRUSTED_TERMINAL_LAYER_STATUSES:
+        raise ValueError(f"artifact_layer_validity: unknown layer {layer!r}")
+
+    status_obj = cache_data.get("llm_status") if isinstance(cache_data, dict) else None
+    status = status_obj.get(f"{layer}_status") if isinstance(status_obj, dict) else None
+
+    if status in _DISABLED_LAYER_STATUSES[layer]:
+        return LayerValidity.DISABLED
+
+    if layer == "calibration" and status == CalibrationStatus.PENDING:
+        pending_task_id = (
+            status_obj.get(CALIBRATION_PENDING_TASK_ID_KEY)
+            if isinstance(status_obj, dict)
+            else None
+        )
+        files_loc = (
+            cache_data.get("files_loc") if isinstance(cache_data, dict) else None
+        )
+        expected_id = calibration_backfill_inflight_id(pending_task_id, files_loc)
+        if (
+            expected_id is not None
+            and inflight_task_ids
+            and expected_id in inflight_task_ids
+        ):
+            return LayerValidity.INFLIGHT
+        return LayerValidity.REDO
+
+    if language_mismatch:
+        return LayerValidity.REDO
+
+    if status in _TRUSTED_TERMINAL_LAYER_STATUSES[layer] and _has_non_empty_artifact(
+        cache_data, layer
+    ):
+        return LayerValidity.SATISFIED
+
+    return LayerValidity.REDO

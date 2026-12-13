@@ -15,7 +15,10 @@ from typing import Any, Callable, Optional
 
 from ..processing_options import normalize_processing_options
 from ...utils.llm_status import (
-    CalibrationStatus, calibration_content_fingerprint,
+    CALIBRATION_PENDING_TASK_ID_KEY,
+    CalibrationStatus,
+    calibration_backfill_inflight_id,
+    calibration_content_fingerprint,
 )
 from ...utils.logging import setup_logger
 
@@ -119,16 +122,35 @@ def build_backfill_llm_task(
     options["chapters"] = plain_structured_active
     task["processing_options"] = options
     task["calibration_backfill"] = True
+    inflight_id = calibration_backfill_inflight_id(
+        task.get("task_id"), task.get("expected_files_loc")
+    )
+    if inflight_id is not None:
+        task["inflight_task_id"] = inflight_id
     task["queue_priority"] = PRIORITY_BACKFILL
     task["calibrate_only"] = True
     task["recompute_chapters_on_backfill"] = plain_structured_active
     return task
 
 
-def enqueue_calibration_backfill(llm_queue: queue.Queue, backfill_task: dict) -> bool:
-    """非阻塞入队。队列满时记可 grep 的警告并返回 False，不把 Full 抛给调用方。"""
+def enqueue_calibration_backfill(
+    llm_queue: queue.Queue,
+    backfill_task: dict,
+    *,
+    inflight_registry: Any = None,
+) -> bool:
+    """非阻塞入队。提供 inflight_registry 时先登记再入队，队列满或异常立即释放。"""
+    inflight_id = (
+        backfill_task.get("inflight_task_id")
+        if isinstance(backfill_task, dict)
+        else None
+    )
+    if inflight_registry is not None and inflight_id:
+        inflight_registry.register_internal("llm", inflight_id)
+    enqueued = False
     try:
         llm_queue.put_nowait(backfill_task)
+        enqueued = True
     except queue.Full:
         task_id = (
             backfill_task.get("task_id")
@@ -140,6 +162,9 @@ def enqueue_calibration_backfill(llm_queue: queue.Queue, backfill_task: dict) ->
             task_id,
         )
         return False
+    finally:
+        if not enqueued and inflight_registry is not None and inflight_id:
+            inflight_registry.release("llm", inflight_id)
     return True
 
 
@@ -149,16 +174,21 @@ def fast_track_enabled(config: Any) -> bool:
     return bool((llm_section or {}).get("async_calibration_backfill", False))
 
 
-def mark_pending_calibration_status(result_dict: dict) -> None:
+def mark_pending_calibration_status(
+    result_dict: dict, *, task_id: Optional[str] = None
+) -> None:
     """快轨主链路落盘前标记：本轮 calibration_status 置为 PENDING（原地改 stats）。
 
     快轨轮 skip_calibration=True 时协调器输出 DISABLED；但快轨的语义不是
     「用户关闭校对」，而是「校对延后到低优先级后台补校对」，落盘诚实状态
     必须是 pending，否则与 DISABLED（用户主动关闭，根本没尝试）混淆。
+    同时记录本次补校对归属的 task_id，供缓存命中侧校验同代在途登记。
     """
     result_dict.setdefault("stats", {})["calibration_status"] = (
         CalibrationStatus.PENDING
     )
+    if isinstance(task_id, str) and task_id.strip():
+        result_dict[CALIBRATION_PENDING_TASK_ID_KEY] = task_id.strip()
 
 
 def handle_calibration_backfill(
