@@ -256,14 +256,8 @@ def _sanitize_segment_time_fields(seg: Dict[str, Any], orig_idx: int) -> Dict[st
         秒数（float 或 None，已经过 `_to_seconds` 解析），其余字段（text/
         speaker 等）原样保留
     """
-    start_raw = seg.get("start_time")
-    if start_raw is None:
-        start_raw = seg.get("start")
-    end_raw = seg.get("end_time")
-    if end_raw is None:
-        end_raw = seg.get("end")
-    start = _to_seconds(start_raw)
-    end = _to_seconds(end_raw)
+    start = _to_seconds(seg.get("start_time"))
+    end = _to_seconds(seg.get("end_time"))
     sanitized_start, sanitized_end = sanitize_time_pair(start, end)
     if sanitized_end is None and end is not None:
         # 到这里 start/end 都已经过 `_to_seconds`（负数已被解析为 None），
@@ -278,30 +272,6 @@ def _sanitize_segment_time_fields(seg: Dict[str, Any], orig_idx: int) -> Dict[st
     sanitized_seg["start_time"] = sanitized_start
     sanitized_seg["end_time"] = sanitized_end
     return sanitized_seg
-
-
-def has_usable_chapter_anchors(segments: Any) -> bool:
-    """Return whether segments satisfy ChaptersProcessor's timeline gates:
-    >= _MIN_CHAPTER_COUNT non-blank entries and >= 1 non-estimated parseable start_time."""
-    if not isinstance(segments, list) or not segments:
-        return False
-    usable_count = 0
-    exact_timed = 0
-    for seg in segments:
-        if not isinstance(seg, dict):
-            continue
-        text = seg.get("text")
-        if not isinstance(text, str) or not text.strip():
-            continue
-        usable_count += 1
-        if seg.get("time_estimated"):
-            continue
-        start_raw = seg.get("start_time")
-        if start_raw is None:
-            start_raw = seg.get("start")
-        if parse_time_to_seconds(start_raw) is not None:
-            exact_timed += 1
-    return usable_count >= _MIN_CHAPTER_COUNT and exact_timed >= 1
 
 
 def _compute_fingerprint(indexed_segments: List[Tuple[int, Dict[str, Any]]]) -> str:
@@ -367,20 +337,12 @@ def _compute_fingerprint(indexed_segments: List[Tuple[int, Dict[str, Any]]]) -> 
     """
     entries: List[Dict[str, Any]] = []
     for orig_idx, seg in indexed_segments:
-        start_raw = seg.get("start_time")
-        if start_raw is None:
-            start_raw = seg.get("start")
-        end_raw = seg.get("end_time")
-        if end_raw is None:
-            end_raw = seg.get("end")
         entry: Dict[str, Any] = {
             "i": orig_idx,
             "t": seg.get("text") or "",
-            "s": _to_seconds(start_raw),
-            "e": _to_seconds(end_raw),
+            "s": _to_seconds(seg.get("start_time")),
+            "e": _to_seconds(seg.get("end_time")),
         }
-        if seg.get("time_estimated"):
-            entry["te"] = True
         speaker = seg.get("speaker")
         if speaker is not None:
             # 显式区分"无 speaker 键"（缺失）与"speaker 为任意字符串"（含
@@ -504,11 +466,7 @@ def _build_segment_lines(indexed_segments: List[Tuple[int, Dict[str, Any]]]) -> 
     lines = []
     for i, seg in indexed_segments:
         text = _flatten_for_prompt(seg.get("text") or "")
-        timestamp = (
-            ""
-            if seg.get("time_estimated")
-            else _format_timestamp(_to_seconds(seg.get("start_time")))
-        )
+        timestamp = _format_timestamp(_to_seconds(seg.get("start_time")))
         speaker = seg.get("speaker")
 
         prefix = f"[{i}]"
@@ -682,17 +640,11 @@ def _derive_times(
         segment_by_index: 原始下标 -> 幸存 segment（时间字段已逐段清洗）的映射
     """
     for chapter in chapters:
-        start_seg_data = segment_by_index[chapter["start_seg"]]
-        end_seg_data = segment_by_index[chapter["end_seg"]]
-        chapter["start_time"] = (
-            None
-            if start_seg_data.get("time_estimated")
-            else _to_seconds(start_seg_data.get("start_time"))
+        chapter["start_time"] = _to_seconds(
+            segment_by_index[chapter["start_seg"]].get("start_time")
         )
-        chapter["end_time"] = (
-            None
-            if end_seg_data.get("time_estimated")
-            else _to_seconds(end_seg_data.get("end_time"))
+        chapter["end_time"] = _to_seconds(
+            segment_by_index[chapter["end_seg"]].get("end_time")
         )
 
 
@@ -982,8 +934,7 @@ class ChaptersProcessor:
         # 只要求"至少一条"，允许部分 segment 缺时间（下游 _derive_times 本就
         # 容忍单条 None）。必须在调用 LLM 之前判定，不能等生成完了再发现没用。
         has_any_start_time = any(
-            not seg.get("time_estimated") and _to_seconds(seg.get("start_time")) is not None
-            for seg in segments
+            _to_seconds(seg.get("start_time")) is not None for seg in segments
         )
         if not has_any_start_time:
             logger.info(

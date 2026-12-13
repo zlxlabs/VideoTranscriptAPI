@@ -19,7 +19,6 @@ from ...cache.cache_manager import language_mismatched_generation_layers
 from ...cache.variant_isolation import CacheGenerationMismatch
 from ...i18n import get_language
 from ...llm.core.usage_context import set_context
-from ...llm.processors.chapters_processor import has_usable_chapter_anchors
 from ...llm.processors.notes_processor import (
     compute_notes_anchor_fingerprint,
     load_notes_source_segments,
@@ -86,39 +85,27 @@ def _resolve_chapters_timeline_segments(
                 cache_snapshot = None
             if cache_snapshot:
                 processed = cache_snapshot.get("llm_processed") or {}
-                cached_dialogs = (
-                    processed.get("dialogs")
-                    if isinstance(processed, dict)
-                    else None
-                )
-                has_cached_dialogs = (
-                    isinstance(cached_dialogs, list) and bool(cached_dialogs)
-                )
-                if has_cached_dialogs and has_usable_chapter_anchors(cached_dialogs):
-                    return cached_dialogs, "cached_dialogs"
+                if isinstance(processed, dict):
+                    cached_dialogs = processed.get("dialogs")
+                    if isinstance(cached_dialogs, list) and cached_dialogs:
+                        return cached_dialogs, "cached_dialogs"
 
                 segs = cache_snapshot.get("segments")
-                if not (isinstance(segs, list) and segs):
-                    file_path = cache_snapshot.get("file_path")
-                    if file_path:
-                        try:
-                            from ...transcriber.segments import load_segments
-
-                            loaded = load_segments(file_path)
-                            if isinstance(loaded, list) and loaded:
-                                segs = loaded
-                        except Exception as exc:
-                            logger.warning(
-                                f"load_segments failed for chapters gradient: {exc}"
-                            )
-                            segs = None
-
                 if isinstance(segs, list) and segs:
-                    if not has_cached_dialogs or has_usable_chapter_anchors(segs):
-                        return segs, "segments"
+                    return segs, "segments"
 
-                if has_cached_dialogs:
-                    return cached_dialogs, "cached_dialogs"
+                file_path = cache_snapshot.get("file_path")
+                if file_path:
+                    try:
+                        from ...transcriber.segments import load_segments
+
+                        loaded = load_segments(file_path)
+                        if isinstance(loaded, list) and loaded:
+                            return loaded, "segments"
+                    except Exception as exc:
+                        logger.warning(
+                            f"load_segments failed for chapters gradient: {exc}"
+                        )
 
     return None, "none"
 
