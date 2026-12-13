@@ -172,3 +172,120 @@ class TestTerminologyPromptFormat:
         text = default_db.format_for_prompt(matched)
         assert "tech" in text
         assert "brand" in text
+
+
+class TestTerminologyIsolationAndInjection:
+    """Verify independent instances per path and explicit consumer injection."""
+
+    def test_get_terminology_db_respects_distinct_custom_paths_after_default(self, tmp_path):
+        """Constructing default DB first must not lock out subsequent custom_path calls."""
+        from video_transcript_api.terminology import get_terminology_db
+
+        file_a = tmp_path / "terms_a.json"
+        file_a.write_text(
+            json.dumps({
+                "version": 1,
+                "terms": [{"incorrect": "AlphaMistake", "correct": "AlphaFixed", "category": "tech"}],
+            }),
+            encoding="utf-8",
+        )
+        file_b = tmp_path / "terms_b.json"
+        file_b.write_text(
+            json.dumps({
+                "version": 1,
+                "terms": [{"incorrect": "BetaMistake", "correct": "BetaFixed", "category": "tech"}],
+            }),
+            encoding="utf-8",
+        )
+
+        default_db = get_terminology_db()
+        db_a = get_terminology_db(custom_path=str(file_a))
+        db_b = get_terminology_db(custom_path=str(file_b))
+
+        assert db_a is not default_db
+        assert db_b is not db_a
+        assert [t["correct"] for t in db_a.query("AlphaMistake BetaMistake")] == ["AlphaFixed"]
+        assert [t["correct"] for t in db_b.query("AlphaMistake BetaMistake")] == ["BetaFixed"]
+        assert default_db.query("AlphaMistake BetaMistake") == []
+
+    def test_llm_coordinator_injects_terminology_db_into_both_processors(self, tmp_path, monkeypatch):
+        """PlainTextProcessor and SpeakerAwareProcessor must consume injected TerminologyDB."""
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock
+        from video_transcript_api.llm.coordinator import LLMCoordinator
+        from video_transcript_api.llm.core.key_info_extractor import KeyInfo
+        from video_transcript_api.llm.core.llm_client import LLMResponse
+        import video_transcript_api.terminology as terminology_pkg
+
+        custom_file = tmp_path / "injected_terms.json"
+        custom_file.write_text(
+            json.dumps({
+                "version": 1,
+                "terms": [{"incorrect": "KubeletMistake", "correct": "KubeletFixed", "category": "tech"}],
+            }),
+            encoding="utf-8",
+        )
+        injected_db = TerminologyDB(custom_path=str(custom_file))
+
+        # Poison the module factory so falling back to get_terminology_db() fails loudly.
+        monkeypatch.setattr(
+            terminology_pkg,
+            "get_terminology_db",
+            lambda *a, **kw: (_ for _ in ()).throw(AssertionError("global terminology fallback used")),
+        )
+
+        config_dict = {
+            "llm": {
+                "api_key": "test-key",
+                "base_url": "https://api.test.invalid/v1",
+                "calibrate_model": "cal-model",
+                "summary_model": "sum-model",
+            }
+        }
+        coordinator = LLMCoordinator(
+            config_dict=config_dict,
+            cache_dir=str(tmp_path / "cache"),
+            media_cache_manager=MagicMock(),
+            terminology_db=injected_db,
+        )
+
+        recorded_prompts = []
+
+        def fake_call(**kwargs):
+            recorded_prompts.append(kwargs["user_prompt"])
+            if kwargs.get("response_schema") is not None:
+                return LLMResponse(
+                    text="",
+                    structured_output={"dialogs": [{"id": "0", "text": "KubeletFixed ok"}]},
+                )
+            return LLMResponse(text="KubeletFixed segment text long enough to pass ratio check")
+
+        monkeypatch.setattr(coordinator.llm_client, "call", fake_call)
+
+        key_info = KeyInfo([], [], [], [], [], [], [])
+        coordinator.plain_text_processor._calibrate_segments(
+            segments=["KubeletMistake segment text long enough to pass ratio check"],
+            key_info=key_info,
+            title="Test",
+            description="",
+            selected_models=None,
+            language="en",
+        )
+        plain_count = len(recorded_prompts)
+        assert plain_count >= 1
+        assert "KubeletMistake → KubeletFixed" in recorded_prompts[0]
+
+        coordinator.speaker_aware_processor._calibrate_chunks(
+            chunks=[[{"id": "d1", "speaker": "A", "text": "KubeletMistake ok"}]],
+            original_chunks=[[{"id": "d1", "speaker": "A", "text": "KubeletMistake ok"}]],
+            key_info=key_info,
+            speaker_mapping={},
+            title="Test",
+            description="",
+            selected_models=None,
+            language="en",
+            has_speaker=True,
+        )
+
+        assert len(recorded_prompts) > plain_count
+        assert "KubeletMistake → KubeletFixed" in recorded_prompts[plain_count]

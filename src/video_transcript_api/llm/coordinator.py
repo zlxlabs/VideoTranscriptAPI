@@ -8,6 +8,7 @@ from contextlib import nullcontext
 from typing import Dict, List, Optional, Any, Union
 from dataclasses import asdict
 
+from ..terminology import TerminologyDB
 from ..utils.logging import setup_logger
 from ..utils.logging.usage_recorder import UsageRecorder
 from ..utils.llm_status import CalibrationStatus, ChaptersStatus, SummaryStatus
@@ -58,6 +59,7 @@ class LLMCoordinator:
         cache_dir: str,
         media_cache_manager,
         usage_recorder: Optional[UsageRecorder] = None,
+        terminology_db: Optional[TerminologyDB] = None,
     ):
         """初始化协调器
 
@@ -66,12 +68,16 @@ class LLMCoordinator:
             cache_dir: 调用方仍传入的存储目录。关键信息不再写入该目录。
             media_cache_manager: 媒体缓存（说话人映射只认这一份）。必传，不得为 None。
             usage_recorder: 可选的 LLM 用量记录器实例；由运行时显式注入。
+            terminology_db: 可选的专有名词库实例；由运行时显式注入。
         """
         if media_cache_manager is None:
             raise TypeError("media_cache_manager is required")
         # 保存完整配置字典
         self.config_dict = config_dict
         self.usage_recorder = usage_recorder
+        self.terminology_db = (
+            terminology_db if terminology_db is not None else TerminologyDB()
+        )
 
         # 创建配置对象
         self.config = LLMConfig.from_dict(config_dict)
@@ -119,6 +125,7 @@ class LLMCoordinator:
             llm_client=self.llm_client,
             key_info_extractor=self.key_info_extractor,
             quality_validator=self.quality_validator,
+            terminology_db=self.terminology_db,
         )
 
         self.speaker_aware_processor = SpeakerAwareProcessor(
@@ -127,6 +134,7 @@ class LLMCoordinator:
             key_info_extractor=self.key_info_extractor,
             speaker_inferencer=self.speaker_inferencer,
             quality_validator=self.quality_validator,
+            terminology_db=self.terminology_db,
         )
 
         # 创建总结处理器

@@ -509,3 +509,64 @@ def test_existing_task_reconnect_only_polls_without_reprobe_or_reupload(monkeypa
     assert output["segments"][0]["text"] == "resumed"
     assert len(client._test_http_calls) == 1
     assert second.sent_types == ["task_status_batch"]
+
+
+def test_funasr_client_uses_injected_terminology_db(monkeypatch, tmp_path):
+    """FunASRSpeakerClient must consume an injected TerminologyDB without touching globals."""
+    from video_transcript_api.terminology import TerminologyDB
+
+    custom_file = tmp_path / "funasr_custom.json"
+    custom_file.write_text(
+        json.dumps({
+            "version": 1,
+            "terms": [{"incorrect": "WrongTerm", "correct": "InjectedFunASRTerm", "category": "tech"}],
+        }),
+        encoding="utf-8",
+    )
+    injected_db = TerminologyDB(custom_path=str(custom_file))
+
+    clock = FakeClock()
+    events = []
+    ws = uploaded_session(
+        events,
+        result={
+            "segments": [{"speaker": "A", "text": "done"}],
+            "speakers": ["A"],
+            "metadata": {"context_applied": True, "terms_count": len(injected_db.export_correct_terms())},
+        },
+    )
+    config = {
+        "funasr_spk_server": {
+            "server_url": "ws://fake:8767",
+            "max_retries": 3,
+            "retry_delay": 1,
+            "poll_interval": 1,
+            "poll_recv_timeout": 60,
+            "total_timeout": 3600,
+            "first_delay_fallback": 1,
+            "send_terms": True,
+        }
+    }
+    monkeypatch.setattr(fc, "load_config", lambda: config)
+    monkeypatch.setattr(
+        fc,
+        "get_terminology_db",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("global get_terminology_db must not be called")),
+    )
+
+    async def fake_connect(*args, **kwargs):
+        return ws
+
+    async def fake_get(client, url):
+        return FakeHTTPResponse(CAPS)
+
+    monkeypatch.setattr(fc.websockets, "connect", fake_connect)
+    monkeypatch.setattr(fc.asyncio, "sleep", clock.sleep)
+    monkeypatch.setattr(fc, "time", SimpleNamespace(monotonic=clock.now))
+    monkeypatch.setattr(httpx.AsyncClient, "get", fake_get)
+
+    client = FunASRSpeakerClient(terminology_db=injected_db)
+    run(client, audio_file(tmp_path))
+
+    request = next(message for message in ws.sent if message["type"] == "upload_request")
+    assert "InjectedFunASRTerm" in request["data"]["terms"]

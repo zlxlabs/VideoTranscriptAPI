@@ -19,7 +19,7 @@ from ...cache.variant_isolation import resolve_media_storage_identity
 from ...errors import InvalidMediaError
 from ...i18n import t
 from ...utils.notifications import slow_alert
-from ..context import publish_inflight_result
+from ..context import get_terminology_db, publish_inflight_result
 from .audio_admission import (
     _local_upload_write_admission,
     _rebuild_text_from_segments,
@@ -369,7 +369,9 @@ def _run_standard_download_and_asr(
                     if use_speaker_recognition:
                         # 使用 FunASR 说话人识别服务器
                         _facade.logger.info("使用 FunASR 说话人识别服务器进行转录")
-                        funasr_client = _facade.FunASRSpeakerClient()
+                        funasr_client = _facade.FunASRSpeakerClient(
+                            terminology_db=get_terminology_db()
+                        )
                         funasr_result = funasr_client.transcribe_sync(local_file)
 
                         # 获取格式化的转录文本

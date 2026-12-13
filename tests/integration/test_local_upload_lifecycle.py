@@ -1302,6 +1302,9 @@ def test_local_upload_funasr_branch_observes_source_only_before_llm(
     )
 
     class FakeFunASR:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
         def transcribe_sync(self, audio_path):
             assert Path(audio_path).read_bytes() == source_bytes
             assert sorted(path.name for path in task_dir.iterdir()) == [

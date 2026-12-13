@@ -200,6 +200,9 @@ def test_process_transcription_isolates_native_and_download_urls_without_log_lea
             return {"transcript": label}
 
     class _FakeFunASR:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
         def transcribe_sync(self, _local_file):
             return {
                 "formatted_text": "Speaker0: dl A speaker text",
