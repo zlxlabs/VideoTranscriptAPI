@@ -22,6 +22,8 @@ from ...i18n import get_language
 from ...utils.llm_status import (
     CALIBRATION_GENERATION_KEY,
     CALIBRATION_PENDING_TASK_ID_KEY,
+    CALIBRATION_TRANSCRIPT_FINGERPRINT_KEY,
+    SUMMARY_TRANSCRIPT_FINGERPRINT_KEY,
     TRANSCRIPT_SOURCE_FINGERPRINT_KEY,
     CalibrationStatus,
     ChaptersStatus,
@@ -758,10 +760,20 @@ def _save_llm_results(
                 exact_variant=True,
             )
             if artifact_cache_for_notes and artifact_cache_for_notes.get("file_path"):
-                notes_path = Path(artifact_cache_for_notes["file_path"]) / "llm_notes.txt"
-                if notes_path.exists():
-                    notes_path.unlink(missing_ok=True)
-                    notes_removed = True
+                resolved_files_loc = artifact_cache_for_notes.get("files_loc")
+                if expected_files_loc and resolved_files_loc != expected_files_loc:
+                    logger.warning(
+                        f"notes-invalidation-generation-mismatch task_id={task_id} "
+                        f"expected_files_loc={expected_files_loc} "
+                        f"resolved_files_loc={resolved_files_loc}"
+                    )
+                else:
+                    notes_path = (
+                        Path(artifact_cache_for_notes["file_path"]) / "llm_notes.txt"
+                    )
+                    if notes_path.exists():
+                        notes_path.unlink(missing_ok=True)
+                        notes_removed = True
             if notes_removed or prev_notes_status is not None:
                 logger.warning(
                     f"notes-invalidated-by-chapters-recompute task_id={task_id} "
@@ -769,13 +781,17 @@ def _save_llm_results(
                 )
         if calibrated_saved:
             status_base[CALIBRATION_GENERATION_KEY] = calibration_generation
+        for layer_saved, layer_fp_key in (
+            (calibrated_saved, CALIBRATION_TRANSCRIPT_FINGERPRINT_KEY),
+            (summary_saved, SUMMARY_TRANSCRIPT_FINGERPRINT_KEY),
+        ):
+            if not layer_saved:
+                continue
             if transcript_source_fp is not None:
-                status_base[TRANSCRIPT_SOURCE_FINGERPRINT_KEY] = transcript_source_fp
-            elif TRANSCRIPT_SOURCE_FINGERPRINT_KEY in status_base:
-                status_base.pop(TRANSCRIPT_SOURCE_FINGERPRINT_KEY, None)
-                clear_fields.append(TRANSCRIPT_SOURCE_FINGERPRINT_KEY)
-        elif summary_saved and transcript_source_fp is not None:
-            status_base[TRANSCRIPT_SOURCE_FINGERPRINT_KEY] = transcript_source_fp
+                status_base[layer_fp_key] = transcript_source_fp
+            elif layer_fp_key in status_base:
+                status_base.pop(layer_fp_key, None)
+                clear_fields.append(layer_fp_key)
         if calibrated_saved:
             if effective_calibration_status == CalibrationStatus.PENDING:
                 pending_task_id = (

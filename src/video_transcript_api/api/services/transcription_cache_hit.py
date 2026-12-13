@@ -17,7 +17,7 @@ from ...utils.llm_status import (
     ChaptersStatus,
     LayerValidity,
     artifact_layer_validity,
-    transcript_source_fingerprint,
+    compute_transcript_source_fingerprint,
 )
 from ...utils.task_status import TaskStatus
 from .audio_admission import _extract_speaker_labels
@@ -85,8 +85,10 @@ def _try_handle_cache_hit(
         transcript = cache_data["transcript_data"]
         _facade.logger.info("使用 CapsWriter 缓存文本")
 
-    current_transcript_fingerprint = transcript_source_fingerprint(
-        transcription_data if transcription_data is not None else transcript
+    current_transcript_fingerprint = compute_transcript_source_fingerprint(
+        use_speaker_recognition=has_speaker_recognition,
+        transcription_data=transcription_data,
+        transcript=transcript,
     )
 
     has_llm_calibrated = "llm_calibrated" in cache_data

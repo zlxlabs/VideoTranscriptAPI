@@ -33,6 +33,7 @@ from ..services.transcription import (
 from ..services.view_token_resolver import ViewTokenResolver
 from ...utils.llm_status import (
     CALIBRATION_PENDING_TASK_ID_KEY,
+    CalibrationStatus,
     ChaptersStatus,
     LayerValidity,
     artifact_layer_validity,
@@ -1097,19 +1098,22 @@ async def generate_notes(
     from ..context import get_inflight_registry, get_llm_queue
 
     inflight_registry = get_inflight_registry()
-    if (
-        artifact_layer_validity(
-            cache_data,
-            layer="calibration",
-            inflight_task_ids=inflight_registry.all_task_ids(),
-        )
-        is LayerValidity.INFLIGHT
-    ):
-        logger.warning(
-            f"notes-blocked-by-pending-backfill view_token={view_token} "
-            f"pending_task_id={llm_status.get(CALIBRATION_PENDING_TASK_ID_KEY)}"
-        )
-        raise ApiError(409, "notes_pending_backfill")
+    if llm_status.get("calibration_status") == CalibrationStatus.PENDING:
+        all_task_ids_fn = getattr(inflight_registry, "all_task_ids", None)
+        inflight_task_ids = all_task_ids_fn() if callable(all_task_ids_fn) else ()
+        if (
+            artifact_layer_validity(
+                cache_data,
+                layer="calibration",
+                inflight_task_ids=inflight_task_ids,
+            )
+            is LayerValidity.INFLIGHT
+        ):
+            logger.warning(
+                f"notes-blocked-by-pending-backfill view_token={view_token} "
+                f"pending_task_id={llm_status.get(CALIBRATION_PENDING_TASK_ID_KEY)}"
+            )
+            raise ApiError(409, "notes_pending_backfill")
 
     platform = cache_data.get("platform")
     media_id = cache_data.get("media_id")

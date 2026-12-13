@@ -7,6 +7,7 @@ import asyncio
 import queue
 import sqlite3
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -782,3 +783,46 @@ def test_generate_notes_rejects_with_409_when_calibration_backfill_is_inflight(
     response = _call_generate_notes(tasks_route, task["view_token"])
     assert response.code == 202
     assert llm_queue.qsize() == 1
+    llm_queue.get_nowait()
+    registry.release("llm", response.data["task_id"])
+    notes_cache.update_task_status(
+        response.data["task_id"],
+        TaskStatus.FAILED,
+        platform="youtube",
+        media_id="notes-media",
+    )
+
+    # Minimal stub without all_task_ids must work cleanly in both PENDING and FULL states.
+    minimal_registry = SimpleNamespace(try_register=lambda *_args, **_kwargs: True)
+    stub_route, stub_queue = _configure_notes_route(
+        notes_cache, monkeypatch, inflight_registry=minimal_registry
+    )
+    stub_resp = _call_generate_notes(stub_route, task["view_token"])
+    assert stub_resp.code == 202
+    assert stub_queue.qsize() == 1
+    stub_queue.get_nowait()
+    notes_cache.update_task_status(
+        stub_resp.data["task_id"],
+        TaskStatus.FAILED,
+        platform="youtube",
+        media_id="notes-media",
+    )
+
+    notes_cache.invalidate_llm_status(
+        platform="youtube",
+        media_id="notes-media",
+        use_speaker_recognition=False,
+        expected_files_loc=generation,
+    )
+    notes_cache.save_llm_status(
+        platform="youtube",
+        media_id="notes-media",
+        use_speaker_recognition=False,
+        expected_files_loc=generation,
+        chapters_status=ChaptersStatus.GENERATED,
+        calibration_status=CalibrationStatus.PENDING,
+        base_status={CALIBRATION_PENDING_TASK_ID_KEY: backfill_task_id},
+    )
+    stub_pending_resp = _call_generate_notes(stub_route, task["view_token"])
+    assert stub_pending_resp.code == 202
+    assert stub_queue.qsize() == 1

@@ -316,7 +316,13 @@ class TestSaveLlmResultsChapters:
         kwargs = mock_cm.save_llm_status.call_args.kwargs
         assert kwargs["chapters_status"] is None
         assert kwargs["chapters_error"] is None
-        assert kwargs["base_status"] == old
+        assert isinstance(kwargs["base_status"].get("calibration_generation"), str)
+        assert kwargs["base_status"]["calibration_generation"]
+        assert {
+            k: v
+            for k, v in kwargs["base_status"].items()
+            if k != "calibration_generation"
+        } == old
         assert kwargs.get("clear_fields") is None
 
     def test_skipped_does_not_write_chapters_file(self, monkeypatch):
@@ -384,7 +390,13 @@ class TestSaveLlmResultsChapters:
         assert result["chapters_status"] is None
         kwargs = mock_cm.save_llm_status.call_args.kwargs
         assert kwargs["chapters_status"] is None
-        assert kwargs["base_status"] == old
+        assert isinstance(kwargs["base_status"].get("calibration_generation"), str)
+        assert kwargs["base_status"]["calibration_generation"]
+        assert {
+            k: v
+            for k, v in kwargs["base_status"].items()
+            if k != "calibration_generation"
+        } == old
         assert kwargs.get("clear_fields") is None
         # calibration/summary still written (not wiped)
         assert kwargs["summary_status"] is not None
@@ -440,6 +452,63 @@ class TestSaveLlmResultsChapters:
         assert kwargs["calibration_status"] == "full"
         assert kwargs["summary_status"] == SummaryStatus.GENERATED
         assert kwargs["chapters_status"] == ChaptersStatus.GENERATED
+
+    def test_chapters_recompute_preserves_other_generation_notes(
+        self, monkeypatch, tmp_path
+    ):
+        """Recomputing chapters for stale expected_files_loc must never unlink
+        llm_notes.txt belonging to a newer cache generation."""
+        gen_v2_dir = tmp_path / "gen-v2"
+        gen_v2_dir.mkdir()
+        notes_path = gen_v2_dir / "llm_notes.txt"
+        notes_path.write_text("fresh v2 notes", encoding="utf-8")
+        snapshot = {
+            "file_path": str(gen_v2_dir),
+            "files_loc": "2026/youtube/m1-v2",
+            "llm_status": {"notes_status": "generated"},
+        }
+        self._patch_cm(
+            monkeypatch,
+            snapshot=snapshot,
+            old_status={"notes_status": "generated"},
+        )
+        warnings = []
+        monkeypatch.setattr(
+            llm_ops.logger, "warning", lambda msg, *_a, **_k: warnings.append(str(msg))
+        )
+
+        llm_ops._save_llm_results(
+            task_id="t-stale-gen",
+            platform="youtube",
+            media_id="m1",
+            use_speaker_recognition=False,
+            result_dict=self._base_result(
+                expected_files_loc="2026/youtube/m1-v1",
+                chapters_status=ChaptersStatus.GENERATED,
+                chapters=[
+                    {
+                        "index": 0,
+                        "title": "A",
+                        "gist": "g",
+                        "start_seg": 0,
+                        "end_seg": 1,
+                        "start_time": 0,
+                        "end_time": 1,
+                    }
+                ],
+                chapters_fingerprint="x",
+                chapters_segment_count=2,
+                chapters_source_kind="dialogs",
+            ),
+            calibrate_only=False,
+            processing_options=normalize_processing_options(None),
+        )
+
+        assert notes_path.exists()
+        assert notes_path.read_text(encoding="utf-8") == "fresh v2 notes"
+        assert any(
+            "notes-invalidation-generation-mismatch" in msg for msg in warnings
+        ), f"expected mismatch warning, got: {warnings}"
 
 
 # ---------------------------------------------------------------------------

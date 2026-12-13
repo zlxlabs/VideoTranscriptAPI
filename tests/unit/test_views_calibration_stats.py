@@ -1020,6 +1020,8 @@ def test_writer_stamps_same_calibration_generation_and_rejects_stale_structured(
     )
     from src.video_transcript_api.utils.llm_status import (
         CALIBRATION_GENERATION_KEY,
+        CALIBRATION_TRANSCRIPT_FINGERPRINT_KEY,
+        SUMMARY_TRANSCRIPT_FINGERPRINT_KEY,
         TRANSCRIPT_SOURCE_FINGERPRINT_KEY,
         CalibrationStatus,
         transcript_source_fingerprint,
@@ -1100,7 +1102,8 @@ def test_writer_stamps_same_calibration_generation_and_rejects_stale_structured(
         gen_r1 = status_r1.get(CALIBRATION_GENERATION_KEY)
         assert isinstance(gen_r1, str) and gen_r1
         assert processed_r1.get(CALIBRATION_GENERATION_KEY) == gen_r1
-        assert status_r1.get(TRANSCRIPT_SOURCE_FINGERPRINT_KEY) == raw_fp
+        assert status_r1.get(CALIBRATION_TRANSCRIPT_FINGERPRINT_KEY) == raw_fp
+        assert SUMMARY_TRANSCRIPT_FINGERPRINT_KEY not in status_r1
         assert processed_r1.get(TRANSCRIPT_SOURCE_FINGERPRINT_KEY) == raw_fp
 
         view_r1 = ViewTokenResolver(cm).get_view_data_by_token(task["view_token"])

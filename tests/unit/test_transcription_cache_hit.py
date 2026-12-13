@@ -458,3 +458,209 @@ def test_transcript_fingerprint_mismatch_marks_calibration_and_summary_redo(
         ARTIFACT_VALIDITY_NOT_SATISFIED in msg and "layer=summary" in msg
         for msg in warnings
     ), f"expected summary warning, got: {warnings}"
+
+
+def test_per_layer_fingerprint_isolation_and_speaker_parity(monkeypatch, tmp_path):
+    """Per-layer fingerprints stay isolated across single-layer updates, and
+    cache-hit + llm_ops hash the exact same consumed transcript representation."""
+    from unittest.mock import patch
+
+    from video_transcript_api.api.services import llm_ops
+    from video_transcript_api.cache.cache_manager import CacheManager
+    from video_transcript_api.utils.llm_status import (
+        CALIBRATION_TRANSCRIPT_FINGERPRINT_KEY,
+        SUMMARY_TRANSCRIPT_FINGERPRINT_KEY,
+        TRANSCRIPT_SOURCE_FINGERPRINT_KEY,
+        compute_transcript_source_fingerprint,
+        resolve_task_transcript_fingerprint,
+    )
+
+    segments = {
+        "segments": [
+            {"speaker": "Speaker1", "text": "Hello world", "start": 0.0, "end": 2.0}
+        ]
+    }
+    formatted_text = "formatted-text-speaker1: Hello world"
+
+    # 1. Parity between cache-hit and llm_ops for both use_speaker_recognition=False and True.
+    for speaker_flag in (False, True):
+        expected_fp = compute_transcript_source_fingerprint(
+            use_speaker_recognition=speaker_flag,
+            transcription_data=segments,
+            transcript=formatted_text,
+        )
+        task_fp = resolve_task_transcript_fingerprint(
+            {
+                "use_speaker_recognition": speaker_flag,
+                "transcription_data": segments,
+                "transcript": formatted_text,
+            }
+        )
+        assert task_fp == expected_fp
+
+        monkeypatch.setattr(
+            transcription,
+            "FunASRSpeakerClient",
+            lambda: SimpleNamespace(
+                format_transcript_with_speakers=lambda _data: formatted_text
+            ),
+        )
+        funasr_cache = {
+            "cache_id": 10 + int(speaker_flag),
+            "platform": "youtube",
+            "media_id": f"vid-funasr-{int(speaker_flag)}",
+            "files_loc": f"2026/youtube/vid-funasr-{int(speaker_flag)}",
+            "title": "Speaker Video",
+            "author": "Alice",
+            "description": "Demo",
+            "transcript_type": "funasr",
+            "transcript_data": segments,
+            "use_speaker_recognition": speaker_flag,
+            "llm_calibrated": "old calibrated",
+            "llm_summary": "old summary",
+            "llm_status": {
+                "calibration_status": CalibrationStatus.FULL,
+                "summary_status": SummaryStatus.GENERATED,
+                CALIBRATION_TRANSCRIPT_FINGERPRINT_KEY: "0" * 64,
+                SUMMARY_TRANSCRIPT_FINGERPRINT_KEY: "0" * 64,
+            },
+        }
+        registry = _InflightTaskRegistry({"transcription": 4, "llm": 4})
+        _result, queued, _logger, _fin = _invoke_cache_hit(
+            monkeypatch,
+            funasr_cache,
+            registry=registry,
+            processing_options={
+                "calibrate": True,
+                "summarize": False,
+                "chapters": False,
+                "use_speaker_recognition": speaker_flag,
+            },
+        )
+        assert queued[0][TRANSCRIPT_SOURCE_FINGERPRINT_KEY] == expected_fp
+
+    # 2. Per-layer isolation: re-saving calibration with fp_v2 must NOT mark stale summary current.
+    fp_v1 = compute_transcript_source_fingerprint(
+        use_speaker_recognition=False, transcription_data=None, transcript="transcript v1"
+    )
+    fp_v2 = compute_transcript_source_fingerprint(
+        use_speaker_recognition=False, transcription_data=None, transcript="transcript v2"
+    )
+    assert fp_v1 != fp_v2
+
+    cm = CacheManager(str(tmp_path / "cache"))
+    try:
+        platform, media_id = "youtube", "vid-layer-iso"
+        published = cm.save_cache(
+            url=f"https://www.youtube.com/watch?v={media_id}",
+            platform=platform,
+            media_id=media_id,
+            transcript_type="capswriter",
+            transcript_data="transcript v1",
+            use_speaker_recognition=False,
+            title="Layer Iso Test",
+            author="Host",
+        )
+        gen = published["files_loc"]
+        with patch.object(llm_ops, "cache_manager", cm):
+            llm_ops._save_llm_results(
+                task_id="t-v1",
+                platform=platform,
+                media_id=media_id,
+                use_speaker_recognition=False,
+                result_dict={
+                    "expected_files_loc": gen,
+                    "校对文本": "cal v1",
+                    "内容总结": "sum v1",
+                    "skip_summary": False,
+                    "summary_status": SummaryStatus.GENERATED,
+                    "stats": {"calibration_status": CalibrationStatus.FULL},
+                    TRANSCRIPT_SOURCE_FINGERPRINT_KEY: fp_v1,
+                },
+                calibrate_only=False,
+                processing_options={"calibrate": True, "summarize": True, "chapters": False},
+            )
+            llm_ops._save_llm_results(
+                task_id="t-cal-v2",
+                platform=platform,
+                media_id=media_id,
+                use_speaker_recognition=False,
+                result_dict={
+                    "expected_files_loc": gen,
+                    "校对文本": "cal v2",
+                    "内容总结": None,
+                    "skip_summary": True,
+                    "summary_status": None,
+                    "stats": {"calibration_status": CalibrationStatus.FULL},
+                    TRANSCRIPT_SOURCE_FINGERPRINT_KEY: fp_v2,
+                },
+                calibrate_only=True,
+                processing_options={"calibrate": True, "summarize": False, "chapters": False},
+            )
+
+        updated_cache = cm.get_cache(platform, media_id, exact_variant=True)
+        updated_status = updated_cache["llm_status"]
+        assert updated_status[CALIBRATION_TRANSCRIPT_FINGERPRINT_KEY] == fp_v2
+        assert updated_status[SUMMARY_TRANSCRIPT_FINGERPRINT_KEY] == fp_v1
+        assert (
+            artifact_layer_validity(
+                updated_cache,
+                layer="calibration",
+                current_transcript_fingerprint=fp_v2,
+            )
+            is LayerValidity.SATISFIED
+        )
+        assert (
+            artifact_layer_validity(
+                updated_cache,
+                layer="summary",
+                current_transcript_fingerprint=fp_v2,
+            )
+            is LayerValidity.REDO
+        )
+
+        # Reverse direction: summary-only update with fp_v3 leaves calibration at fp_v2 -> REDO.
+        fp_v3 = compute_transcript_source_fingerprint(
+            use_speaker_recognition=False, transcription_data=None, transcript="transcript v3"
+        )
+        with patch.object(llm_ops, "cache_manager", cm):
+            llm_ops._save_llm_results(
+                task_id="t-sum-v3",
+                platform=platform,
+                media_id=media_id,
+                use_speaker_recognition=False,
+                result_dict={
+                    "expected_files_loc": gen,
+                    "校对文本": None,
+                    "内容总结": "sum v3",
+                    "skip_summary": False,
+                    "summary_status": SummaryStatus.GENERATED,
+                    "stats": {},
+                    TRANSCRIPT_SOURCE_FINGERPRINT_KEY: fp_v3,
+                },
+                calibrate_only=False,
+                processing_options={"calibrate": False, "summarize": True, "chapters": False},
+            )
+
+        updated_cache_sum = cm.get_cache(platform, media_id, exact_variant=True)
+        updated_status_sum = updated_cache_sum["llm_status"]
+        assert updated_status_sum[CALIBRATION_TRANSCRIPT_FINGERPRINT_KEY] == fp_v2
+        assert updated_status_sum[SUMMARY_TRANSCRIPT_FINGERPRINT_KEY] == fp_v3
+        assert (
+            artifact_layer_validity(
+                updated_cache_sum,
+                layer="calibration",
+                current_transcript_fingerprint=fp_v3,
+            )
+            is LayerValidity.REDO
+        )
+        assert (
+            artifact_layer_validity(
+                updated_cache_sum,
+                layer="summary",
+                current_transcript_fingerprint=fp_v3,
+            )
+            is LayerValidity.SATISFIED
+        )
+    finally:
+        cm.close()
