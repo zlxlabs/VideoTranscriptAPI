@@ -2365,3 +2365,126 @@ class TestGetViewDataSummaryState:
         assert view_data["summary_state"] == "skipped_short"
         assert view_data["summary"] is None
         assert "处理中" not in (view_data.get("summary") or "")
+
+
+class TestDownloadSourceCacheNamespace:
+    """Cache read/write isolation and non-plaintext paths for download_url sources."""
+
+    def test_save_and_get_cache_isolate_download_source_and_native_namespaces(self, cm):
+        url = "https://www.youtube.com/watch?v=vid_cache_ns"
+        marker_a = "cache_query_marker_alpha"
+        marker_b = "cache_query_marker_beta"
+        dl_a = f"https://cdn.example.com/stream/a.mp4?sig={marker_a}"
+        dl_b = f"https://cdn.example.com/stream/b.mp4?sig={marker_b}"
+
+        dl_a_saved = cm.save_cache(
+            platform="youtube",
+            url=url,
+            media_id="vid_cache_ns",
+            use_speaker_recognition=False,
+            transcript_data="transcript from dl A",
+            transcript_type="capswriter",
+            title="Title A",
+            download_url=dl_a,
+        )
+        native_saved = cm.save_cache(
+            platform="youtube",
+            url=url,
+            media_id="vid_cache_ns",
+            use_speaker_recognition=False,
+            transcript_data="transcript from native",
+            transcript_type="capswriter",
+            title="Native Title",
+        )
+        dl_b_saved = cm.save_cache(
+            platform="youtube",
+            url=url,
+            media_id="vid_cache_ns",
+            use_speaker_recognition=False,
+            transcript_data="transcript from dl B",
+            transcript_type="capswriter",
+            title="Title B",
+            download_url=dl_b,
+        )
+        dl_a_speaker_saved = cm.save_cache(
+            platform="youtube",
+            url=url,
+            media_id="vid_cache_ns",
+            use_speaker_recognition=True,
+            transcript_data={"segments": [{"speaker": "spk0", "text": "dl A speaker"}]},
+            transcript_type="funasr",
+            title="Title A Speaker",
+            download_url=dl_a,
+        )
+
+        assert dl_a_saved["platform"] == "download_source"
+        assert dl_b_saved["platform"] == "download_source"
+        assert native_saved["platform"] == "youtube"
+        assert dl_a_saved["media_id"] != dl_b_saved["media_id"]
+        assert dl_a_saved["media_id"] == dl_a_speaker_saved["media_id"]
+        assert marker_a not in dl_a_saved["files_loc"]
+        assert "cdn.example.com" not in dl_a_saved["files_loc"]
+        assert marker_b not in dl_b_saved["files_loc"]
+
+        native_hit = cm.get_cache(
+            platform="youtube",
+            media_id="vid_cache_ns",
+            use_speaker_recognition=False,
+            exact_variant=True,
+        )
+        native_url_hit = cm.get_cache(url=url, use_speaker_recognition=False, exact_variant=True)
+        dl_a_hit = cm.get_cache(
+            platform="youtube",
+            media_id="vid_cache_ns",
+            use_speaker_recognition=False,
+            exact_variant=True,
+            download_url=dl_a,
+        )
+        dl_a_url_hit = cm.get_cache(
+            url=url,
+            use_speaker_recognition=False,
+            exact_variant=True,
+            download_url=dl_a,
+        )
+        dl_b_hit = cm.get_cache(
+            platform="youtube",
+            media_id="vid_cache_ns",
+            use_speaker_recognition=False,
+            exact_variant=True,
+            download_url=dl_b,
+        )
+        dl_a_speaker_hit = cm.get_cache(
+            platform="youtube",
+            media_id="vid_cache_ns",
+            use_speaker_recognition=True,
+            exact_variant=True,
+            download_url=dl_a,
+        )
+
+        assert native_hit["transcript_data"] == "transcript from native"
+        assert native_url_hit["transcript_data"] == "transcript from native"
+        assert dl_a_hit["transcript_data"] == "transcript from dl A"
+        assert dl_a_url_hit["transcript_data"] == "transcript from dl A"
+        assert dl_b_hit["transcript_data"] == "transcript from dl B"
+        assert dl_a_speaker_hit["transcript_data"]["segments"][0]["text"] == "dl A speaker"
+
+    def test_get_cache_by_url_does_not_hit_download_source_when_native_missing(self, cm):
+        url = "https://www.youtube.com/watch?v=vid_only_dl"
+        marker = "only_dl_query_marker"
+        dl_url = f"https://cdn.example.com/only.mp4?sig={marker}"
+
+        saved = cm.save_cache(
+            platform="youtube",
+            url=url,
+            media_id="vid_only_dl",
+            use_speaker_recognition=False,
+            transcript_data="only download source",
+            transcript_type="capswriter",
+            download_url=dl_url,
+        )
+
+        assert saved["platform"] == "download_source"
+        assert marker not in saved["files_loc"]
+        assert cm.get_cache(url=url) is None
+        assert cm.get_cache(platform="youtube", media_id="vid_only_dl") is None
+        assert cm.get_cache(url=url, download_url=dl_url)["transcript_data"] == "only download source"

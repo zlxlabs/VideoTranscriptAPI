@@ -8,6 +8,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ..utils.logging import setup_logger
 from ..utils.task_status import TaskStatus
+from .variant_isolation import resolve_media_storage_identity
 
 logger = setup_logger("cache_manager")
 
@@ -177,8 +178,13 @@ class _TaskStoreMixin:
             raise ValueError("processing_options values must be booleans")
 
         # 将空字符串转换为 None，避免存储无意义的空字符串
-        if download_url is not None and not download_url.strip():
-            download_url = None
+        if download_url is not None:
+            stripped_download_url = download_url.strip()
+            download_url = stripped_download_url or None
+
+        storage_platform, storage_media_id = resolve_media_storage_identity(
+            platform, media_id, download_url=download_url
+        )
 
         from ..api.services.task_dedup import TaskDedup
 
@@ -186,23 +192,26 @@ class _TaskStoreMixin:
         # None 表示这次提交复用了已有令牌，没有发生签发；非 None 就是本次
         # 签发的请求地址（可能为空字符串：签发时确实没有来源）。
         issued_url: Optional[str] = None
-        # 策略1: 精确 URL 匹配（现有行为）
+        # 策略1: 精确 URL 匹配（现有行为，限定在同命名空间内）
         existing_task = task_dedup.get_existing_task_by_url(
-            url, use_speaker_recognition
+            url, use_speaker_recognition, download_url=download_url
         )
         if existing_task:
             view_token = existing_task['view_token']
             logger.debug(f"通过URL精确匹配复用view_token: {view_token} (状态: {existing_task['status']}) for URL: {url}")
         else:
-            # 策略2: (platform, media_id) 语义匹配（解决同源视频不同URL格式的问题）
+            # 策略2: (platform, media_id) 语义匹配（限定在同命名空间内）
             media_task = task_dedup.get_existing_task_by_media(
-                platform, media_id, use_speaker_recognition
+                storage_platform,
+                storage_media_id,
+                use_speaker_recognition,
+                download_url=download_url,
             )
             if media_task:
                 view_token = media_task['view_token']
                 logger.info(
                     f"通过平台+媒体ID语义匹配复用view_token: {view_token} "
-                    f"(platform={platform}, media_id={media_id})"
+                    f"(platform={storage_platform}, media_id={storage_media_id})"
                 )
             else:
                 view_token = self.generate_view_token()
@@ -218,7 +227,7 @@ class _TaskStoreMixin:
                     VALUES (?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?)
                 ''', (
                     task_id, view_token, url, download_url, use_speaker_recognition,
-                    platform, media_id, json.dumps(normalized_options, sort_keys=True),
+                    storage_platform, storage_media_id, json.dumps(normalized_options, sort_keys=True),
                     submitted_by,
                     json.dumps(
                         notify_targets if notify_targets is not None else {},
@@ -235,7 +244,11 @@ class _TaskStoreMixin:
                         (view_token, issued_url),
                     )
 
-            logger.info(f"任务创建成功: {task_id}, view_token: {view_token}, download_url: {download_url}")
+            logger.info(
+                f"任务创建成功: {task_id}, view_token: {view_token}, "
+                f"platform: {storage_platform}, media_id: {storage_media_id}, "
+                f"has_download_url: {download_url is not None}"
+            )
             return {
                 "task_id": task_id,
                 "view_token": view_token
@@ -302,8 +315,11 @@ class _TaskStoreMixin:
         """
         try:
             # 将空字符串转换为 None，避免存储无意义的空字符串
-            if download_url is not None and isinstance(download_url, str) and not download_url.strip():
-                download_url = None
+            if download_url is not None and isinstance(download_url, str):
+                download_url = download_url.strip() or None
+            platform, media_id = resolve_media_storage_identity(
+                platform, media_id, download_url=download_url
+            )
 
             with self._get_cursor() as cursor:
                 # 构建更新语句
@@ -639,19 +655,23 @@ class _TaskStoreMixin:
 
         return ViewTokenResolver(self).get_cache_by_view_token(view_token)
 
-    def get_existing_task_by_url(self, url: str, use_speaker_recognition: bool = False) -> Optional[Dict[str, Any]]:
+    def get_existing_task_by_url(self, url: str, use_speaker_recognition: bool = False,
+                                 download_url: Optional[str] = None) -> Optional[Dict[str, Any]]:
         # Deprecated: use TaskDedup
         from ..api.services.task_dedup import TaskDedup
 
-        return TaskDedup(self).get_existing_task_by_url(url, use_speaker_recognition)
+        return TaskDedup(self).get_existing_task_by_url(
+            url, use_speaker_recognition, download_url=download_url
+        )
 
     def get_existing_task_by_media(self, platform: str, media_id: str,
-                                   use_speaker_recognition: bool = False) -> Optional[Dict[str, Any]]:
+                                   use_speaker_recognition: bool = False,
+                                   download_url: Optional[str] = None) -> Optional[Dict[str, Any]]:
         # Deprecated: use TaskDedup
         from ..api.services.task_dedup import TaskDedup
 
         return TaskDedup(self).get_existing_task_by_media(
-            platform, media_id, use_speaker_recognition
+            platform, media_id, use_speaker_recognition, download_url=download_url
         )
 
     def update_task_llm_config(self, task_id: str, llm_config: Dict[str, Any]) -> bool:

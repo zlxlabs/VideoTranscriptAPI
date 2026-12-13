@@ -1,10 +1,52 @@
 """Exact cache-variant and generation selection for write paths."""
+import hashlib
 from pathlib import Path
 from typing import Any, Optional
 
 from ..utils.logging import setup_logger
 
 logger = setup_logger("variant_isolation")
+
+DOWNLOAD_SOURCE_NAMESPACE = "download_source"
+
+
+def resolve_media_storage_identity(
+    platform: Optional[str],
+    media_id: Optional[str],
+    *,
+    download_url: Optional[str] = None,
+) -> tuple[Optional[str], Optional[str]]:
+    """Resolve the durable (platform, media_id) storage identity.
+
+    Native link submissions keep their parsed (platform, media_id). Local
+    uploads stay in their ``local_upload`` namespace. Requests carrying a
+    separate ``download_url`` are isolated into ``DOWNLOAD_SOURCE_NAMESPACE``
+    with a deterministic, path-safe, non-plaintext media_id derived from the
+    normalized download URL.
+    """
+    if platform == "local_upload":
+        return platform, media_id
+    if download_url is None:
+        return platform, media_id
+    if not isinstance(download_url, str):
+        raise TypeError("download_url must be a string or None")
+    normalized_download_url = download_url.strip()
+    if not normalized_download_url:
+        return platform, media_id
+
+    digest = hashlib.sha256(
+        normalized_download_url.encode("utf-8")
+    ).hexdigest()[:32]
+    storage_media_id = f"dl_{digest}"
+    if platform != DOWNLOAD_SOURCE_NAMESPACE or media_id != storage_media_id:
+        logger.info(
+            "download-source-namespace-isolated: source_platform={} "
+            "storage_platform={} storage_media_id={}",
+            platform or "unknown",
+            DOWNLOAD_SOURCE_NAMESPACE,
+            storage_media_id,
+        )
+    return DOWNLOAD_SOURCE_NAMESPACE, storage_media_id
 
 
 class CacheGenerationMismatch(RuntimeError):

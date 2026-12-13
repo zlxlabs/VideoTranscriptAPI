@@ -31,11 +31,13 @@ def _process_fixture(
     )
     media = tmp_path / "fixture.mp4"
     media.write_bytes(b"local fixture; external audio work is isolated")
+    download_url = None if route == "youtube-api" else "https://example.invalid/audio"
     if seed_cache:
         cache.save_cache(
             platform="youtube", url=url, media_id=media_id,
             use_speaker_recognition=False, transcript_data="previous valid transcript",
             transcript_type="capswriter", title="Existing", author="Fixture",
+            download_url=download_url,
         )
 
     task_id = cache.create_task(url=url)["task_id"]
@@ -83,7 +85,7 @@ def _process_fixture(
     result = transcription.process_transcription(
         task_id,
         url,
-        download_url=None if route == "youtube-api" else "https://example.invalid/audio",
+        download_url=download_url,
         metadata_override={"title": "Fixture", "author": "Fixture"},
         preparsed_url=SimpleNamespace(
             platform="youtube", video_id=media_id, normalized_url=url, is_short_url=False,
@@ -120,7 +122,13 @@ def test_empty_funasr_fails_before_cache_and_handoff(tmp_path, monkeypatch, rout
     task = cache.get_task_by_id(task_id)
     assert task["status"] == "failed"
     assert "Transcript is empty" in task["error_message"]
-    assert cache.get_cache("youtube", media_id, use_speaker_recognition=True) is None
+    download_url = None if route == "youtube-api" else "https://example.invalid/audio"
+    assert (
+        cache.get_cache(
+            "youtube", media_id, use_speaker_recognition=True, download_url=download_url
+        )
+        is None
+    )
     queue.put.assert_not_called()
 
 
@@ -139,7 +147,10 @@ def test_numeric_funasr_transcript_is_cached_and_handed_off(tmp_path, monkeypatc
 
     assert result["status"] == "success"
     assert cache.get_task_by_id(task_id)["status"] == "calibrating"
-    cached = cache.get_cache("youtube", media_id, use_speaker_recognition=True)
+    download_url = None if route == "youtube-api" else "https://example.invalid/audio"
+    cached = cache.get_cache(
+        "youtube", media_id, use_speaker_recognition=True, download_url=download_url
+    )
     assert cached["transcript_data"]["segments"] == [{"text": "123"}]
     assert queue.put.call_args.args[0]["transcript"] == "Unknown：123"
 
@@ -150,9 +161,17 @@ def test_empty_funasr_does_not_mask_existing_valid_cache(tmp_path, monkeypatch):
     )
 
     assert result["status"] == "failed"
-    existing = cache.get_cache("youtube", media_id, use_speaker_recognition=False)
+    download_url = "https://example.invalid/audio"
+    existing = cache.get_cache(
+        "youtube", media_id, use_speaker_recognition=False, download_url=download_url
+    )
     assert existing["transcript_data"] == "previous valid transcript"
-    assert cache.get_cache("youtube", media_id, use_speaker_recognition=True) is None
+    assert (
+        cache.get_cache(
+            "youtube", media_id, use_speaker_recognition=True, download_url=download_url
+        )
+        is None
+    )
     assert not list(Path(tmp_path / "cache").rglob("*_funasr.json"))
     queue.put.assert_not_called()
 

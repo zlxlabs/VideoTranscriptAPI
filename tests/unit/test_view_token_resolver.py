@@ -1224,3 +1224,169 @@ class TestViewTokenResolver:
         view_data = resolver.get_view_data_by_token(task["view_token"])
 
         assert view_data["status"] == "incomplete"
+
+
+class TestDownloadSourceViewTokenIsolation:
+    """ViewTokenResolver must read each download_source and native namespace separately."""
+
+    def test_view_tokens_read_their_own_namespace_and_keep_display_url(self, cm, resolver):
+        url = "https://www.youtube.com/watch?v=vid_vtr_iso"
+        secret_a = "vtr_secret_tok_a"
+        secret_b = "vtr_secret_tok_b"
+        dl_a = f"https://cdn.example.com/vtr/a.mp4?token={secret_a}"
+        dl_b = f"https://cdn.example.com/vtr/b.mp4?token={secret_b}"
+
+        native_task = cm.create_task(url=url, platform="youtube", media_id="vid_vtr_iso")
+        dl_a_task = cm.create_task(
+            url=url, platform="youtube", media_id="vid_vtr_iso", download_url=dl_a
+        )
+        dl_b_task = cm.create_task(
+            url=url, platform="youtube", media_id="vid_vtr_iso", download_url=dl_b
+        )
+        dl_a_spk_task = cm.create_task(
+            url=url,
+            platform="youtube",
+            media_id="vid_vtr_iso",
+            download_url=dl_a,
+            use_speaker_recognition=True,
+        )
+
+        cm.save_cache(
+            platform="youtube",
+            url=url,
+            media_id="vid_vtr_iso",
+            use_speaker_recognition=False,
+            transcript_data="native view body",
+            transcript_type="capswriter",
+            title="Native Title",
+        )
+        dl_a_cache = cm.save_cache(
+            platform="youtube",
+            url=url,
+            media_id="vid_vtr_iso",
+            use_speaker_recognition=False,
+            transcript_data="download A view body",
+            transcript_type="capswriter",
+            title="Download A Title",
+            download_url=dl_a,
+        )
+        dl_b_cache = cm.save_cache(
+            platform="youtube",
+            url=url,
+            media_id="vid_vtr_iso",
+            use_speaker_recognition=False,
+            transcript_data="download B view body",
+            transcript_type="capswriter",
+            title="Download B Title",
+            download_url=dl_b,
+        )
+        dl_a_spk_cache = cm.save_cache(
+            platform="youtube",
+            url=url,
+            media_id="vid_vtr_iso",
+            use_speaker_recognition=True,
+            transcript_data={"segments": [{"speaker": "spk1", "text": "download A speaker body"}]},
+            transcript_type="funasr",
+            title="Download A Speaker Title",
+            download_url=dl_a,
+        )
+
+        cm.update_task_status(
+            native_task["task_id"], "success", platform="youtube", media_id="vid_vtr_iso"
+        )
+        cm.update_task_status(
+            dl_a_task["task_id"],
+            "success",
+            platform=dl_a_cache["platform"],
+            media_id=dl_a_cache["media_id"],
+            download_url=dl_a,
+        )
+        cm.update_task_status(
+            dl_b_task["task_id"],
+            "success",
+            platform=dl_b_cache["platform"],
+            media_id=dl_b_cache["media_id"],
+            download_url=dl_b,
+        )
+        cm.update_task_status(
+            dl_a_spk_task["task_id"],
+            "success",
+            platform=dl_a_spk_cache["platform"],
+            media_id=dl_a_spk_cache["media_id"],
+            download_url=dl_a,
+        )
+
+        native_view = resolver.get_view_data_by_token(native_task["view_token"])
+        dl_a_view = resolver.get_view_data_by_token(dl_a_task["view_token"])
+        dl_b_view = resolver.get_view_data_by_token(dl_b_task["view_token"])
+        dl_a_spk_view = resolver.get_view_data_by_token(dl_a_spk_task["view_token"])
+
+        assert native_view["transcript"] == "native view body"
+        assert native_view["url"] == url
+        assert dl_a_view["transcript"] == "download A view body"
+        assert dl_a_view["url"] == url
+        assert secret_a not in (dl_a_view["cache_dir"] or "")
+        assert dl_b_view["transcript"] == "download B view body"
+        assert dl_b_view["url"] == url
+        assert secret_b not in (dl_b_view["cache_dir"] or "")
+        assert dl_a_spk_view["transcript"] == "download A speaker body"
+        assert bool(dl_a_spk_view["use_speaker_recognition"]) is True
+
+        assert (
+            resolver.get_cache_by_view_token(native_task["view_token"])["transcript_data"]
+            == "native view body"
+        )
+        assert (
+            resolver.get_cache_by_view_token(dl_a_task["view_token"])["transcript_data"]
+            == "download A view body"
+        )
+        assert (
+            resolver.get_cache_by_view_token(dl_b_task["view_token"])["transcript_data"]
+            == "download B view body"
+        )
+
+    def test_legacy_download_url_task_row_does_not_read_native_cache(self, cm, resolver):
+        url = "https://www.youtube.com/watch?v=vid_vtr_legacy"
+        legacy_dl = "https://cdn.example.com/vtr/legacy.mp4?sig=vtr_legacy_query_marker"
+
+        cm.save_cache(
+            platform="youtube",
+            url=url,
+            media_id="vid_vtr_legacy",
+            use_speaker_recognition=False,
+            transcript_data="native only content",
+            transcript_type="capswriter",
+            title="Native Only",
+        )
+        with cm._get_cursor() as cursor:
+            cursor.execute(
+                """INSERT INTO task_status
+                   (task_id, view_token, url, download_url, use_speaker_recognition,
+                    status, platform, media_id)
+                   VALUES (?, ?, ?, ?, 0, 'success', 'youtube', 'vid_vtr_legacy')""",
+                ("task_vtr_legacy_ok", "view_vtr_legacy_ok", url, legacy_dl),
+            )
+            cursor.execute(
+                """INSERT INTO task_status
+                   (task_id, view_token, url, download_url, use_speaker_recognition,
+                    status, platform, media_id, error_message)
+                   VALUES (?, ?, ?, ?, 0, 'failed', 'youtube', 'vid_vtr_legacy', 'dl failed')""",
+                ("task_vtr_legacy_fail", "view_vtr_legacy_fail", url, legacy_dl),
+            )
+            cursor.execute(
+                "INSERT INTO view_token_issued_source (view_token, issued_url) VALUES (?, ?)",
+                ("view_vtr_legacy_ok", url),
+            )
+            cursor.execute(
+                "INSERT INTO view_token_issued_source (view_token, issued_url) VALUES (?, ?)",
+                ("view_vtr_legacy_fail", url),
+            )
+
+        ok_view = resolver.get_view_data_by_token("view_vtr_legacy_ok")
+        fail_view = resolver.get_view_data_by_token("view_vtr_legacy_fail")
+
+        assert ok_view["status"] == "file_cleaned"
+        assert "transcript" not in ok_view
+        assert resolver.get_cache_by_view_token("view_vtr_legacy_ok") is None
+        assert fail_view["status"] == "failed"
+        assert "transcript" not in fail_view
