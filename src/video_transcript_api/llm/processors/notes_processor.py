@@ -188,9 +188,11 @@ def _chapter_time(
     chapter_value: Any = None,
 ) -> Optional[float]:
     if segments:
-        candidate = _segment_time(segments[0 if field == "start_time" else -1], field)
-        if candidate is not None:
-            return candidate
+        target = segments[0 if field == "start_time" else -1]
+        if not target.get("time_estimated"):
+            candidate = _segment_time(target, field)
+            if candidate is not None:
+                return candidate
     return parse_time_to_seconds(chapter_value)
 
 
@@ -337,9 +339,14 @@ def _format_notes_timestamp(seconds: Optional[float]) -> str:
 def _format_segment_time_range(segment: Mapping[str, Any]) -> str:
     start = _format_notes_timestamp(_segment_time(segment, "start_time"))
     end = _format_notes_timestamp(_segment_time(segment, "end_time"))
+    prefix = "~" if segment.get("time_estimated") else ""
     if start and end:
-        return f"{start} - {end}"
-    return start or end or "time unavailable"
+        return f"{prefix}{start} - {prefix}{end}"
+    if start:
+        return f"{prefix}{start}"
+    if end:
+        return f"{prefix}{end}"
+    return "time unavailable"
 
 
 def _segment_speaker(segment: Mapping[str, Any]) -> str:

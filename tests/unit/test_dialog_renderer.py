@@ -267,3 +267,122 @@ if __name__ == "__main__":
         print("- 不包含对话容器（正确）")
     
     print(f"生成HTML长度: {len(normal_html)} 字符")
+
+
+def test_estimated_timestamp_omits_data_start_time_and_marks_estimated(tmp_path):
+    """#446: dialogs with time_estimated=True must not emit an exact jumpable
+    data-start-time attribute and must visibly mark the rendered time tag."""
+    import json
+
+    processed = {
+        "dialogs": [
+            {
+                "speaker": "Alice",
+                "speaker_id": "S1",
+                "segment_id": "seg_00080000_s1",
+                "start_time": "00:01:20",
+                "end_time": "00:01:21",
+                "text": "Exact timestamp segment.",
+            },
+            {
+                "speaker": "Alice",
+                "speaker_id": "S1",
+                "segment_id": "seg_00040000_s1",
+                "start_time": "00:00:40",
+                "end_time": "00:01:20",
+                "time_estimated": True,
+                "text": "Interpolated timestamp segment.",
+            },
+            {
+                "speaker": "Alice",
+                "speaker_id": "S1",
+                "segment_id": "seg_00000000_s1",
+                "start_time": None,
+                "end_time": None,
+                "time_estimated": True,
+                "text": "Timeless estimated segment.",
+            },
+        ]
+    }
+    (tmp_path / "llm_processed.json").write_text(
+        json.dumps(processed, ensure_ascii=False), encoding="utf-8"
+    )
+
+    html_out = DialogRenderer()._render_from_structured_data(str(tmp_path))
+
+    dlg0_block = html_out.split('id="dlg-0"')[1].split('id="dlg-1"')[0]
+    dlg1_block = html_out.split('id="dlg-1"')[1].split('id="dlg-2"')[0]
+    dlg2_block = html_out.split('id="dlg-2"')[1]
+
+    assert 'data-start-time="00:01:20"' in dlg0_block
+    assert '<span class="time-tag">00:01:20</span>' in dlg0_block
+    assert "data-time-estimated" not in dlg0_block
+
+    assert "data-start-time" not in dlg1_block
+    assert 'data-time-estimated="true"' in dlg1_block
+    assert "~00:00:40" in dlg1_block
+
+    assert "data-start-time" not in dlg2_block
+    assert "time-tag" not in dlg2_block
+    assert 'data-time-estimated="true"' in dlg2_block
+
+
+def test_raw_segment_chapter_indices_render_all_chapters_when_dialogs_merged(tmp_path):
+    """#456: when source.kind='segments' chapters outnumber merged dialogs,
+    chapters with start_seg >= len(dialogs) must map by start_time instead of being dropped."""
+    import json
+
+    processed = {
+        "dialogs": [
+            {
+                "speaker": "Alice",
+                "speaker_id": "S1",
+                "segment_id": "seg_00000000_s1",
+                "start_time": "00:00:00",
+                "end_time": "00:01:30",
+                "text": "Merged part one and two.",
+            },
+            {
+                "speaker": "Alice",
+                "speaker_id": "S1",
+                "segment_id": "seg_00090000_s1",
+                "start_time": "00:01:30",
+                "end_time": "00:03:00",
+                "text": "Merged part three and four.",
+            },
+        ]
+    }
+    (tmp_path / "llm_processed.json").write_text(
+        json.dumps(processed, ensure_ascii=False), encoding="utf-8"
+    )
+    chapters = [
+        {"index": 0, "title": "Opening", "gist": "First", "start_time": 0.0, "start_seg": 0, "jump_ok": True},
+        {"index": 1, "title": "Deep Dive", "gist": "Middle", "start_time": 45.0, "start_seg": 2, "jump_ok": True},
+        {"index": 2, "title": "Conclusion", "gist": "Final", "start_time": 120.0, "start_seg": 4, "jump_ok": True},
+    ]
+
+    html_out = DialogRenderer()._render_from_structured_data(str(tmp_path), chapters=chapters)
+
+    a0 = html_out.find('id="chapter-anchor-0"')
+    a1 = html_out.find('id="chapter-anchor-1"')
+    dlg0 = html_out.find('id="dlg-0"')
+    a2 = html_out.find('id="chapter-anchor-2"')
+    dlg1 = html_out.find('id="dlg-1"')
+    assert -1 < a0 < a1 < dlg0 < a2 < dlg1
+
+
+def test_chapter_timestamps_override_in_range_raw_index_and_shared_boundary(tmp_path):
+    import json
+
+    dialogs = [
+        {"speaker": "A", "text": "first", "start_time": 0, "end_time": 10},
+        {"speaker": "A", "text": "second", "start_time": 10, "end_time": 20},
+    ]
+    (tmp_path / "llm_processed.json").write_text(json.dumps({"dialogs": dialogs}))
+    chapters = [
+        {"index": 0, "title": "Inside first", "start_seg": 1, "start_time": 5, "jump_ok": True},
+        {"index": 1, "title": "At boundary", "start_seg": 0, "start_time": 10, "jump_ok": True},
+    ]
+    html = DialogRenderer()._render_from_structured_data(str(tmp_path), chapters=chapters)
+    assert -1 < html.find('id="chapter-anchor-0"') < html.find('id="dlg-0"')
+    assert html.find('id="dlg-0"') < html.find('id="chapter-anchor-1"') < html.find('id="dlg-1"')
