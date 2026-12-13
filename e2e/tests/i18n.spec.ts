@@ -1,7 +1,11 @@
-import { mkdirSync, readFileSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
 import { resetBackend } from '../reset-backend';
+
+const REPO_ROOT = resolve(process.cwd(), '..');
 
 const staticTitles = JSON.parse(
   readFileSync('../tests/unit/i18n_web/fixtures/baselines/static_titles.json', 'utf8'),
@@ -303,4 +307,83 @@ test('history processing and failed badges use the active catalog', async ({ pag
   await page.locator('#historyQueryBtn').click();
   await expect(page.locator('.task-status-badge.status-processing')).toHaveText('处理中');
   await expect(page.locator('.task-status-badge.status-failed')).toHaveText('失败');
+});
+
+test('public interrupted view formats created_at and interrupted_at in the same configured timezone (#459)', async ({ page }) => {
+  const scratch = mkdtempSync(join(tmpdir(), 'vta-interrupted-view-'));
+  try {
+    const scriptPath = join(scratch, 'render_interrupted.py');
+    const htmlPath = join(scratch, 'interrupted.html');
+    writeFileSync(
+      scriptPath,
+      [
+        'import importlib.util',
+        'import sys',
+        'from pathlib import Path',
+        'from unittest.mock import patch',
+        'import commentjson',
+        'from fastapi import FastAPI',
+        'from fastapi.testclient import TestClient',
+        'repo_root = Path(sys.argv[1])',
+        'work_dir = Path(sys.argv[2])',
+        'out_path = Path(sys.argv[3])',
+        'sys.path.insert(0, str(repo_root / "src"))',
+        'with (repo_root / "config" / "config.example.jsonc").open(encoding="utf-8") as fh:',
+        '    cfg = commentjson.load(fh)',
+        'cfg["language"] = "zh-CN"',
+        'cfg["web"]["timezone"] = "Asia/Shanghai"',
+        '_logger_py = repo_root / "src" / "video_transcript_api" / "utils" / "logging" / "logger.py"',
+        '_spec = importlib.util.spec_from_file_location("video_transcript_api.utils.logging.logger", _logger_py)',
+        '_logger_mod = importlib.util.module_from_spec(_spec)',
+        '_spec.loader.exec_module(_logger_mod)',
+        '_logger_mod._config_cache = cfg',
+        'sys.modules["video_transcript_api.utils.logging.logger"] = _logger_mod',
+        'from video_transcript_api.api.routes import views as views_mod',
+        '(work_dir / "llm_calibrated.txt").write_text("中断前已生成的正文内容", encoding="utf-8")',
+        'payload = {',
+        '    "status": "interrupted",',
+        '    "title": "公开中断页时区回归示例",',
+        '    "platform": "youtube",',
+        '    "url": "https://example.com/interrupted-tz",',
+        '    "created_at": "2026-06-01 16:05:00",',
+        '    "interrupted_at": "2026-06-01T16:20:00+00:00",',
+        '    "interrupted_reason": "service restarted",',
+        '    "cache_dir": str(work_dir),',
+        '    "transcript": "中断前已生成的正文内容",',
+        '    "transcript_source": "calibrated",',
+        '    "summary": None,',
+        '    "summary_state": "failed",',
+        '    "llm_config": {},',
+        '}',
+        'app = FastAPI()',
+        'app.include_router(views_mod.router)',
+        'with patch.object(views_mod.ViewTokenResolver, "get_view_data_by_token", return_value=payload):',
+        '    resp = TestClient(app).get("/view/vt-interrupted-e2e")',
+        'assert resp.status_code == 200, resp.status_code',
+        'out_path.write_text(resp.text, encoding="utf-8")',
+      ].join('\n'),
+      'utf-8',
+    );
+    execFileSync(join(REPO_ROOT, '.venv', 'bin', 'python'), [scriptPath, REPO_ROOT, scratch, htmlPath], {
+      cwd: REPO_ROOT,
+      env: { ...process.env, PYTHONSAFEPATH: '1', VTA_BUSY_LOCK_PATH: 'disabled' },
+    });
+    const renderedHtml = readFileSync(htmlPath, 'utf-8');
+
+    await page.route('**/view/vt-interrupted-e2e', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'text/html; charset=utf-8',
+        body: renderedHtml,
+      });
+    });
+
+    await page.goto('/view/vt-interrupted-e2e');
+    await expect(page.locator('#interrupted-banner')).toBeVisible();
+    await expect(page.locator('.header')).toContainText('2026年06月02日 00:05 (UTC+8)');
+    await expect(page.locator('#interrupted-banner .interrupted-at')).toContainText('2026年06月02日 00:20 (UTC+8)');
+    await expect(page.locator('body')).not.toContainText('2026-06-01T16:20:00');
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
 });

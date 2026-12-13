@@ -450,9 +450,11 @@ class TestHistoryEndpoint:
         items = [i for i in data["items"] if i["task_id"] == "task-poll"]
         assert len(items) == 1
         item = items[0]
+        from video_transcript_api.utils.timeutil.timezone_helper import format_datetime_with_timezone
+
         assert item["video_url"] == "https://youtube.com/watch?v=poll-dedup"
         assert item["wechat_webhook"] == _WEBHOOK_A
-        assert item["request_time"] == submission_request_time
+        assert item["request_time"] == format_datetime_with_timezone(submission_request_time)
         assert data["total"] == 1
 
     def test_left_join_null_task_included_when_status_all(self, history_client):
@@ -1986,3 +1988,129 @@ class TestObserverAuditCapabilityEscalation:
         data = resp.json()["data"]
         assert "bilibili" in data["platforms"]
         assert "Author A" in data["authors"]
+
+
+class TestHistoryTimezoneAndAliasIdentity:
+    """Tests for #438 configured-timezone date filtering/display and #459 filter-options mask."""
+
+    def test_filter_options_returns_api_key_masked(self, history_client):
+        client, _ = history_client
+        resp = client.get("/api/audit/filter-options")
+        assert resp.status_code == 200
+        assert resp.json()["data"]["api_key_masked"] == _API_KEY_MASK
+
+    def test_url_history_date_filter_and_display_follow_configured_timezone(self, history_client):
+        import video_transcript_api.utils.timeutil.timezone_helper as th
+
+        client, setup = history_client
+        al = setup["audit_logger"]
+        insert = setup["insert_task"]
+
+        rows = [
+            ("before-shanghai-day", "2026-06-01 15:59:59"),
+            ("inside-shanghai-start", "2026-06-01 16:05:00"),
+            ("inside-shanghai-end", "2026-06-02 15:59:59"),
+            ("after-shanghai-day", "2026-06-02 16:00:00"),
+        ]
+        conn = sqlite3.connect(al.db_path)
+        try:
+            for tid, ts in rows:
+                conn.execute(
+                    "INSERT INTO api_audit_logs "
+                    "(api_key_masked, user_id, endpoint, task_id, wechat_webhook, request_time, status_code) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (_API_KEY_MASK, "test-user", "/api/transcribe", tid, _WEBHOOK_A, ts, 202),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+        for tid, _ in rows:
+            insert(tid, f"vt-{tid}", submitted_by="test-user")
+
+        config = th.load_config()
+        original_tz = config["web"]["timezone"]
+        try:
+            config["web"]["timezone"] = "Asia/Shanghai"
+            resp = client.get("/api/audit/history?source=url&start_date=2026-06-02&end_date=2026-06-02")
+            assert resp.status_code == 200
+            data = resp.json()["data"]
+            assert data["timezone"] == "Asia/Shanghai"
+            by_id = {item["task_id"]: item for item in data["items"]}
+            assert set(by_id) == {"inside-shanghai-start", "inside-shanghai-end"}
+            assert by_id["inside-shanghai-start"]["request_time"] == "2026-06-02 00:05:00"
+            assert by_id["inside-shanghai-end"]["request_time"] == "2026-06-02 23:59:59"
+
+            config["web"]["timezone"] = "UTC"
+            utc_resp = client.get("/api/audit/history?source=url&start_date=2026-06-02&end_date=2026-06-02")
+            assert utc_resp.status_code == 200
+            utc_data = utc_resp.json()["data"]
+            assert utc_data["timezone"] == "UTC"
+            utc_by_id = {item["task_id"]: item for item in utc_data["items"]}
+            assert set(utc_by_id) == {"inside-shanghai-end", "after-shanghai-day"}
+            assert utc_by_id["inside-shanghai-end"]["request_time"] == "2026-06-02 15:59:59"
+        finally:
+            config["web"]["timezone"] = original_tz
+
+    def test_upload_history_date_filter_and_display_follow_configured_timezone(self, history_client, tmp_path):
+        import datetime as _dt
+        import uuid
+        import video_transcript_api.utils.timeutil.timezone_helper as th
+
+        client, _ = history_client
+        cache = CacheManager(str(tmp_path / "upload_cache"))
+        now_ms = int(_dt.datetime.now(_dt.timezone.utc).timestamp() * 1000)
+        samples = [
+            ("upload-before", "2026-06-01 15:59:59"),
+            ("upload-after-midnight", "2026-06-01 16:05:00"),
+            ("upload-end-of-day", "2026-06-02 15:59:59"),
+            ("upload-next-day", "2026-06-02 16:00:00"),
+        ]
+        upload_ids = {}
+        for idx, (label, ts) in enumerate(samples):
+            intent = cache.register_local_upload(
+                owner_user_id="test-user",
+                idempotency_key=f"{now_ms + idx}-{uuid.uuid4()}",
+                retention="never",
+                intent_metadata={"filename": f"{label}.mp3", "title": label},
+            )
+            accepted = cache.accept_local_upload(
+                intent["upload_id"],
+                media_id=f"upload_{label}",
+                task_id=f"task-{label}",
+                filename=f"{label}.mp3",
+                title=label,
+                source_url=None,
+                request_metadata={"filename": f"{label}.mp3", "title": label},
+                media_path=str(tmp_path / f"{label}.mp3"),
+                byte_size=64,
+                sha256="a" * 64,
+            )
+            upload_ids[label] = accepted["upload_id"]
+            with cache._get_cursor() as cursor:
+                cursor.execute(
+                    "UPDATE task_status SET status = 'success', created_at = ?, completed_at = ? WHERE task_id = ?",
+                    (ts, ts, accepted["root_task_id"]),
+                )
+
+        config = th.load_config()
+        original_tz = config["web"]["timezone"]
+        try:
+            with patch("video_transcript_api.api.routes.audit.get_cache_manager", return_value=cache):
+                config["web"]["timezone"] = "Asia/Shanghai"
+                resp = client.get("/api/audit/history?source=upload&start_date=2026-06-02&end_date=2026-06-02")
+                assert resp.status_code == 200
+                data = resp.json()["data"]
+                assert data["timezone"] == "Asia/Shanghai"
+                by_title = {item["title"]: item for item in data["items"]}
+                assert set(by_title) == {"upload-after-midnight", "upload-end-of-day"}
+                assert by_title["upload-after-midnight"]["request_time"] == "2026-06-02 00:05:00"
+                assert by_title["upload-end-of-day"]["request_time"] == "2026-06-02 23:59:59"
+
+                config["web"]["timezone"] = "UTC"
+                utc_resp = client.get("/api/audit/history?source=upload&start_date=2026-06-02&end_date=2026-06-02")
+                assert utc_resp.status_code == 200
+                utc_by_title = {item["title"]: item for item in utc_resp.json()["data"]["items"]}
+                assert set(utc_by_title) == {"upload-end-of-day", "upload-next-day"}
+                assert utc_by_title["upload-next-day"]["request_time"] == "2026-06-02 16:00:00"
+        finally:
+            config["web"]["timezone"] = original_tz

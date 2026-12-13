@@ -198,6 +198,64 @@ def _run_edge_cases():
     return True
 
 
+def test_iana_timezone_parsing_and_iso_offset_formatting():
+    """IANA timezone names (e.g. Asia/Shanghai, America/New_York) and ISO +00:00 timestamps."""
+    import video_transcript_api.utils.timeutil.timezone_helper as th
+
+    shanghai = th.parse_timezone_offset("Asia/Shanghai")
+    assert shanghai is not None
+    assert shanghai.utcoffset(datetime(2026, 6, 2, 0, 0)) == timedelta(hours=8)
+
+    new_york = th.parse_timezone_offset("America/New_York")
+    assert new_york is not None
+    assert new_york.utcoffset(datetime(2026, 1, 15, 12, 0)) == timedelta(hours=-5)
+    assert new_york.utcoffset(datetime(2026, 7, 15, 12, 0)) == timedelta(hours=-4)
+
+    config = th.load_config()
+    original_tz = config["web"]["timezone"]
+    try:
+        config["web"]["timezone"] = "Asia/Shanghai"
+        assert th.format_datetime_with_timezone("2026-06-01 16:05:00") == "2026-06-02 00:05:00"
+        assert th.format_datetime_with_timezone("2026-06-01T16:20:00.123456+00:00") == "2026-06-02 00:20:00"
+        assert th.format_datetime_for_display("2026-06-01T16:20:00+00:00") == "2026年06月02日 00:20 (UTC+8)"
+
+        config["web"]["timezone"] = "America/New_York"
+        assert th.format_datetime_for_display("2026-01-15 12:00:00") == "2026年01月15日 07:00 (UTC-5)"
+        assert th.format_datetime_for_display("2026-07-15 12:00:00") == "2026年07月15日 08:00 (UTC-4)"
+    finally:
+        config["web"]["timezone"] = original_tz
+
+
+def test_local_date_range_to_utc_bounds_shanghai_and_utc():
+    """Configured calendar day maps to a half-open UTC [start, next_day) interval."""
+    import video_transcript_api.utils.timeutil.timezone_helper as th
+
+    config = th.load_config()
+    original_tz = config["web"]["timezone"]
+    try:
+        config["web"]["timezone"] = "Asia/Shanghai"
+        assert th.local_date_range_to_utc_bounds("2026-06-02", "2026-06-02") == (
+            "2026-06-01 16:00:00",
+            "2026-06-02 16:00:00",
+        )
+        assert th.local_date_range_to_utc_bounds("2026-06-02", None) == (
+            "2026-06-01 16:00:00",
+            None,
+        )
+        assert th.local_date_range_to_utc_bounds(None, "2026-06-02") == (
+            None,
+            "2026-06-02 16:00:00",
+        )
+
+        config["web"]["timezone"] = "UTC"
+        assert th.local_date_range_to_utc_bounds("2026-06-02", "2026-06-02") == (
+            "2026-06-02 00:00:00",
+            "2026-06-03 00:00:00",
+        )
+    finally:
+        config["web"]["timezone"] = original_tz
+
+
 if __name__ == "__main__":
     try:
         success = _run_timezone_cases()

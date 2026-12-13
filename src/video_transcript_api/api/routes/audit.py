@@ -5,11 +5,13 @@
 """
 
 import asyncio
+from datetime import date
 import sqlite3
 from pathlib import Path
-from typing import Optional
+from typing import Annotated, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import AfterValidator
 
 from ..context import (
     ApiError,
@@ -26,6 +28,21 @@ from ..services.transcription import TranscribeResponse, verify_token
 from ...llm.core.summary_budget import SummaryBudgetConfig
 from ..services.view_token_resolver import ViewTokenResolver
 from ...utils.llm_status import SummaryStatus
+from ...utils.timeutil.timezone_helper import (
+    format_datetime_with_timezone,
+    get_configured_timezone_name,
+    local_date_range_to_utc_bounds,
+)
+
+
+def _validate_iso_date(value: str) -> str:
+    if len(value) != 10:
+        raise ValueError("date must use YYYY-MM-DD format")
+    date.fromisoformat(value)
+    return value
+
+
+IsoDate = Annotated[str, AfterValidator(_validate_iso_date)]
 
 logger = lazy_resource(get_logger)
 audit_logger = lazy_resource(get_audit_logger)
@@ -241,8 +258,8 @@ async def get_audit_calls(
 
 @router.get("/history")
 async def get_history(
-    start_date: Optional[str] = Query(None, description="开始日期，ISO格式 YYYY-MM-DD"),
-    end_date: Optional[str] = Query(None, description="结束日期，ISO格式 YYYY-MM-DD"),
+    start_date: Optional[IsoDate] = Query(None, description="开始日期，配置时区日历日 YYYY-MM-DD"),
+    end_date: Optional[IsoDate] = Query(None, description="结束日期，配置时区日历日 YYYY-MM-DD"),
     webhook: Optional[str] = Query(None, description="webhook地址精确过滤"),
     platform: Optional[str] = Query(None, description="平台过滤: youtube/bilibili/xiaoyuzhou/apple_podcast/xiaohongshu/douyin"),
     author: Optional[str] = Query(None, description="频道/作者过滤，支持逗号分隔多选"),
@@ -263,6 +280,8 @@ async def get_history(
     user_id = user_info.get("user_id")
     if source not in (None, "upload", "url"):
         raise ApiError(400, "invalid_history_source")
+    utc_start, utc_end_exclusive = local_date_range_to_utc_bounds(start_date, end_date)
+    configured_tz = get_configured_timezone_name()
     if source == "upload":
         effective_status = _normalize_history_status(status)
 
@@ -275,12 +294,12 @@ async def get_history(
             if webhook or (author and author.strip()):
                 conditions.append("0")
             timestamp = "COALESCE(t.completed_at, t.created_at, u.created_at)"
-            if start_date:
-                conditions.append(f"{timestamp} >= ?")
-                params.append(f"{start_date} 00:00:00")
-            if end_date:
-                conditions.append(f"{timestamp} <= ?")
-                params.append(f"{end_date} 23:59:59")
+            if utc_start:
+                conditions.append(f"datetime({timestamp}) >= ?")
+                params.append(utc_start)
+            if utc_end_exclusive:
+                conditions.append(f"datetime({timestamp}) < ?")
+                params.append(utc_end_exclusive)
             if effective_status != "all":
                 conditions.append("t.status = ?")
                 params.append(effective_status)
@@ -308,7 +327,7 @@ async def get_history(
                         FROM local_uploads u
                         JOIN task_status t ON t.task_id = u.root_task_id
                         WHERE {where_clause}
-                        ORDER BY {timestamp} DESC, u.upload_id
+                        ORDER BY datetime({timestamp}) DESC, u.upload_id
                         LIMIT ? OFFSET ?""",
                     params + [limit, offset],
                 )
@@ -322,11 +341,20 @@ async def get_history(
                     inactive_reason = "expired"
                 else:
                     inactive_reason = None
+                raw_request_time = (
+                    row.get("root_completed_at")
+                    or row.get("root_created_at")
+                    or row.get("created_at")
+                )
                 items.append({
                     "task_id": row["root_task_id"],
                     "video_url": row.get("source_url") or "",
                     "wechat_webhook": None,
-                    "request_time": row.get("root_completed_at") or row.get("root_created_at"),
+                    "request_time": (
+                        format_datetime_with_timezone(raw_request_time)
+                        if raw_request_time
+                        else None
+                    ),
                     "api_key_masked": api_key_masked,
                     "view_token": None,
                     "upload_view_token": row.get("view_token") if active else None,
@@ -362,7 +390,8 @@ async def get_history(
             code=200,
             message="获取历史记录成功",
             data={"items": items, "total": total, "limit": limit,
-                  "offset": offset, "api_key_masked": api_key_masked},
+                  "offset": offset, "api_key_masked": api_key_masked,
+                  "timezone": configured_tz},
         )
 
     # 租户边界用 user_id 精确匹配，而非截断后的 api_key_masked（只保留前
@@ -475,13 +504,13 @@ async def get_history(
         conditions.append("wechat_webhook = ?")
         params.append(webhook)
 
-    if start_date:
-        conditions.append("request_time >= ?")
-        params.append(f"{start_date} 00:00:00")
+    if utc_start:
+        conditions.append("datetime(request_time) >= ?")
+        params.append(utc_start)
 
-    if end_date:
-        conditions.append("request_time <= ?")
-        params.append(f"{end_date} 23:59:59")
+    if utc_end_exclusive:
+        conditions.append("datetime(request_time) < ?")
+        params.append(utc_end_exclusive)
 
     if platform:
         conditions.append("platform = ?")
@@ -521,7 +550,7 @@ async def get_history(
             calibration_status, summary_status, chapters_status, content_expired
         FROM combined
         WHERE {where_clause}
-        ORDER BY request_time DESC
+        ORDER BY datetime(request_time) DESC
     """
 
     count_sql = combined_cte + f"""
@@ -550,7 +579,9 @@ async def get_history(
                     "task_id": row[0],
                     "video_url": row[1],
                     "wechat_webhook": row[2],
-                    "request_time": row[3],
+                    "request_time": (
+                        format_datetime_with_timezone(row[3]) if row[3] else None
+                    ),
                     "api_key_masked": row[4],
                     "view_token": row[5],
                     "title": row[6],
@@ -595,6 +626,7 @@ async def get_history(
             "limit": limit,
             "offset": offset,
             "api_key_masked": api_key_masked,
+            "timezone": configured_tz,
         },
     )
 
@@ -605,6 +637,8 @@ async def get_filter_options(user_info: dict = Depends(verify_token)):
     获取当前 API Key 下历史出现的所有 webhook、平台、频道名称，用于前端过滤下拉框。
     各选项按出现频次倒序，最多返回 50 条。
     """
+    api_key = user_info.get("api_key", "")
+    api_key_masked = audit_logger._mask_api_key(api_key)
     user_id = user_info.get("user_id")
     join_sql, join_params = _submission_log_join_condition()
     attribution_sql, attribution_params = _task_attribution_condition(user_id)
@@ -689,6 +723,8 @@ async def get_filter_options(user_info: dict = Depends(verify_token)):
             "webhooks": webhooks,
             "platforms": platforms,
             "authors": authors,
+            "api_key_masked": api_key_masked,
+            "timezone": get_configured_timezone_name(),
         },
     )
 
