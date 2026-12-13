@@ -193,7 +193,7 @@ def test_residual_summary_with_unsatisfied_status_is_requeued(real_cache, patch_
         real_cache.save_llm_status(summary_status=status, **generation)
     task = real_cache.create_task(url=url, **variant)
 
-    with patch.object(transcription.logger, "info", wraps=transcription.logger.info) as log_info:
+    with patch.object(transcription.logger, "warning", wraps=transcription.logger.warning) as log_warning:
         result = transcription.process_transcription(
             task_id=task["task_id"], url=url, use_speaker_recognition=False,
             processing_options={"calibrate": False, "summarize": True, "chapters": False},
@@ -205,8 +205,10 @@ def test_residual_summary_with_unsatisfied_status_is_requeued(real_cache, patch_
     assert queued["expected_files_loc"] == published["files_loc"]
     assert queued["processing_options"]["summarize"] is True
     assert queued["transcript"] == "calibrated text"
-    log_info.assert_any_call(
-        f"CACHE-LAYER-UNSATISFIED task_id={task['task_id']} layer=summary status={status}"
+    expected_validity = "disabled" if status == SummaryStatus.DISABLED else "redo"
+    log_warning.assert_any_call(
+        f"artifact-validity-not-satisfied task_id={task['task_id']} "
+        f"layer=summary validity={expected_validity}"
     )
 
 

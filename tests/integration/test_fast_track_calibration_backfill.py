@@ -40,7 +40,8 @@ from unittest.mock import MagicMock, patch
 import pytest
 from loguru import logger as loguru_logger
 
-from src.video_transcript_api.api.services import llm_ops
+from src.video_transcript_api.api.inflight_registry import _InflightTaskRegistry
+from src.video_transcript_api.api.services import llm_ops, transcription
 from src.video_transcript_api.api.services.fast_track import (
     PrioritizedLLMQueue,
     fast_track_enabled,
@@ -50,6 +51,7 @@ from src.video_transcript_api.api.services.fast_track import (
 )
 from src.video_transcript_api.cache.cache_manager import CacheManager
 from src.video_transcript_api.llm.coordinator import LLMCoordinator
+from src.video_transcript_api.utils.llm_status import CalibrationStatus
 from src.video_transcript_api.utils.task_status import TaskStatus
 
 PLATFORM = "youtube"
@@ -295,7 +297,7 @@ def _make_plain_task(task_id, files_loc):
     }
 
 
-def _drive_task(cm, task, *, router, config_llm):
+def _drive_task(cm, task, *, router, config_llm, inflight_registry=None):
     """Drive the REAL _handle_llm_task on a task the caller already dequeued
     (producer put / consumer get / finally task_done stay externally paired,
     matching the real pump semantics)."""
@@ -308,6 +310,15 @@ def _drive_task(cm, task, *, router, config_llm):
         patch.object(llm_ops, "_generate_title_if_needed", lambda t, title, tr: title),
         patch.object(llm_ops, "config", {"llm": config_llm}),
     ]
+    if inflight_registry is not None:
+        patches.append(
+            patch.object(
+                llm_ops,
+                "get_inflight_registry",
+                lambda: inflight_registry,
+                create=True,
+            )
+        )
     for p in patches:
         p.start()
     try:
@@ -320,14 +331,29 @@ def _drive_task(cm, task, *, router, config_llm):
 llm_queue_ref = {"value": None}
 
 
-def _run_phase(cm, llm_queue, task, *, router, config_llm, already_queued=False):
+def _run_phase(
+    cm,
+    llm_queue,
+    task,
+    *,
+    router,
+    config_llm,
+    already_queued=False,
+    inflight_registry=None,
+):
     """Producer put + consumer get + drive, unless already_queued=True (the
     task was enqueued by the main path itself, or the queue is full)."""
     llm_queue_ref["value"] = llm_queue
     if not already_queued:
         llm_queue.put_nowait(task)
         task = llm_queue.get_nowait()
-    _drive_task(cm, task, router=router, config_llm=config_llm)
+    _drive_task(
+        cm,
+        task,
+        router=router,
+        config_llm=config_llm,
+        inflight_registry=inflight_registry,
+    )
 
 
 _CURRENT_COORDINATOR = {"value": None}
@@ -700,3 +726,353 @@ class TestSwitchOffMatchesTrunk:
         assert llm_queue.qsize() == 0
         assert llm_queue.unfinished_tasks == 0
         assert len(router.calls) == 1
+
+
+def _submit_cached_request(cm, llm_queue, *, router, inflight_registry):
+    """Drive transcription.process_transcription against the seeded cache."""
+    next_task_id = cm.create_task(
+        url=URL,
+        platform=PLATFORM,
+        media_id=MEDIA_ID,
+        use_speaker_recognition=True,
+    )["task_id"]
+    preparsed = SimpleNamespace(
+        platform=PLATFORM,
+        video_id=MEDIA_ID,
+        normalized_url=URL,
+        is_short_url=False,
+    )
+    patches = [
+        patch.object(transcription, "cache_manager", cm),
+        patch.object(transcription, "llm_task_queue", llm_queue),
+        patch.object(transcription, "get_notification_router", lambda: router),
+        patch.object(
+            transcription, "get_inflight_registry", lambda: inflight_registry
+        ),
+        patch.object(
+            transcription,
+            "create_downloader",
+            MagicMock(side_effect=AssertionError("cache hit must not download")),
+        ),
+    ]
+    for p in patches:
+        p.start()
+    try:
+        result = transcription.process_transcription(
+            task_id=next_task_id,
+            url=URL,
+            use_speaker_recognition=True,
+            processing_options={
+                "calibrate": True,
+                "summarize": True,
+                "chapters": True,
+            },
+            preparsed_url=preparsed,
+        )
+    finally:
+        for p in patches:
+            p.stop()
+    return next_task_id, result
+
+
+class TestPendingIsNotDone:
+    """Issue #417: PENDING calibration is never treated as completed cache.
+
+    Only an active inflight registration belonging to the SAME pending round
+    (task_id + generation) counts as in-flight. Enqueue failure, worker crash,
+    cross-process restart, or a stale-generation registration must trigger a
+    real calibration round on the next request.
+    """
+
+    def test_enqueue_full_pending_recalibrates_on_next_request(self, cm, tmp_path):
+        _seed_multi_speaker_cache(cm)
+        task_id = _create_running_task(cm)
+        coordinator = _make_coordinator(tmp_path, cm)
+        _CURRENT_COORDINATOR["value"] = coordinator
+        seen = []
+        _install_llm_double(coordinator, seen)
+        router = NotificationSpy()
+        registry = _InflightTaskRegistry({"transcription": 16, "llm": 16})
+
+        full_queue = PrioritizedLLMQueue(maxsize=1)
+        full_queue.put_nowait({"task_id": "queue-blocker"})
+        snapshot = cm.get_cache(
+            PLATFORM, MEDIA_ID, use_speaker_recognition=True, exact_variant=True
+        )
+        _run_phase(
+            cm,
+            full_queue,
+            _make_multi_speaker_task(task_id, snapshot["files_loc"]),
+            router=router,
+            config_llm={"async_calibration_backfill": True},
+            already_queued=True,
+            inflight_registry=registry,
+        )
+        assert _read_llm_status(cm)["calibration_status"] == "pending"
+        assert registry.size("llm") == 0
+
+        next_queue = PrioritizedLLMQueue(maxsize=16)
+        sink = LogSink()
+        sink_id = loguru_logger.add(sink, level="WARNING")
+        try:
+            _next_id, _result = _submit_cached_request(
+                cm, next_queue, router=NotificationSpy(), inflight_registry=registry
+            )
+        finally:
+            loguru_logger.remove(sink_id)
+
+        assert next_queue.qsize() == 1, "enqueue-failed PENDING must re-queue calibration"
+        assert any("artifact-validity-not-satisfied" in line for line in sink.lines)
+        queued = next_queue.get_nowait()
+        assert queued["processing_options"]["calibrate"] is True
+        assert queued["processing_options"]["summarize"] is False
+
+        _run_phase(
+            cm,
+            next_queue,
+            queued,
+            router=NotificationSpy(),
+            config_llm={"async_calibration_backfill": True},
+            already_queued=True,
+            inflight_registry=registry,
+        )
+        assert "calibrate_chunk" in seen
+        status_after = _read_llm_status(cm)
+        assert status_after["calibration_status"] == "full"
+        assert "calibration_pending_task_id" not in status_after
+        assert len(router.calls) == 1
+
+    def test_backfill_failure_releases_inflight_and_next_request_recalibrates(
+        self, cm, tmp_path
+    ):
+        _seed_multi_speaker_cache(cm)
+        task_id = _create_running_task(cm)
+        coordinator = _make_coordinator(tmp_path, cm)
+        _CURRENT_COORDINATOR["value"] = coordinator
+        seen = []
+        _install_llm_double(coordinator, seen)
+        router = NotificationSpy()
+        registry = _InflightTaskRegistry({"transcription": 16, "llm": 16})
+        llm_queue = PrioritizedLLMQueue(maxsize=16)
+
+        snapshot = cm.get_cache(
+            PLATFORM, MEDIA_ID, use_speaker_recognition=True, exact_variant=True
+        )
+        _run_phase(
+            cm,
+            llm_queue,
+            _make_multi_speaker_task(task_id, snapshot["files_loc"]),
+            router=router,
+            config_llm={"async_calibration_backfill": True},
+            inflight_registry=registry,
+        )
+        backfill_task = llm_queue.get_nowait()
+
+        failing = MagicMock()
+        failing.process.side_effect = RuntimeError("simulated backfill outage")
+        _CURRENT_COORDINATOR["value"] = failing
+        _run_phase(
+            cm,
+            llm_queue,
+            backfill_task,
+            router=router,
+            config_llm={"async_calibration_backfill": True},
+            already_queued=True,
+            inflight_registry=registry,
+        )
+        assert registry.size("llm") == 0
+        assert _read_llm_status(cm)["calibration_status"] == "pending"
+
+        _CURRENT_COORDINATOR["value"] = coordinator
+        _next_id, _result = _submit_cached_request(
+            cm, llm_queue, router=NotificationSpy(), inflight_registry=registry
+        )
+        assert llm_queue.qsize() == 1, "failed backfill PENDING must re-queue calibration"
+        queued = llm_queue.get_nowait()
+        assert queued["processing_options"]["calibrate"] is True
+
+        _run_phase(
+            cm,
+            llm_queue,
+            queued,
+            router=NotificationSpy(),
+            config_llm={"async_calibration_backfill": True},
+            already_queued=True,
+            inflight_registry=registry,
+        )
+        assert "calibrate_chunk" in seen
+        assert _read_llm_status(cm)["calibration_status"] == "full"
+        assert len(router.calls) == 1
+
+    def test_cross_process_lost_queue_next_request_recalibrates(self, cm, tmp_path):
+        _seed_multi_speaker_cache(cm)
+        task_id = _create_running_task(cm)
+        coordinator = _make_coordinator(tmp_path, cm)
+        _CURRENT_COORDINATOR["value"] = coordinator
+        seen = []
+        _install_llm_double(coordinator, seen)
+        router = NotificationSpy()
+        process1_registry = _InflightTaskRegistry({"transcription": 16, "llm": 16})
+        process1_queue = PrioritizedLLMQueue(maxsize=16)
+
+        snapshot = cm.get_cache(
+            PLATFORM, MEDIA_ID, use_speaker_recognition=True, exact_variant=True
+        )
+        _run_phase(
+            cm,
+            process1_queue,
+            _make_multi_speaker_task(task_id, snapshot["files_loc"]),
+            router=router,
+            config_llm={"async_calibration_backfill": True},
+            inflight_registry=process1_registry,
+        )
+        assert _read_llm_status(cm)["calibration_status"] == "pending"
+
+        # Simulate process restart: new empty registry and new empty queue.
+        process2_registry = _InflightTaskRegistry({"transcription": 16, "llm": 16})
+        process2_queue = PrioritizedLLMQueue(maxsize=16)
+        _next_id, _result = _submit_cached_request(
+            cm,
+            process2_queue,
+            router=NotificationSpy(),
+            inflight_registry=process2_registry,
+        )
+        assert process2_queue.qsize() == 1, "lost-queue PENDING must re-queue calibration"
+        queued = process2_queue.get_nowait()
+        assert queued["processing_options"]["calibrate"] is True
+
+        _run_phase(
+            cm,
+            process2_queue,
+            queued,
+            router=NotificationSpy(),
+            config_llm={"async_calibration_backfill": True},
+            already_queued=True,
+            inflight_registry=process2_registry,
+        )
+        assert "calibrate_chunk" in seen
+        assert _read_llm_status(cm)["calibration_status"] == "full"
+        assert len(router.calls) == 1
+
+    def test_stale_generation_inflight_does_not_mask_current_pending(
+        self, cm, tmp_path
+    ):
+        _seed_multi_speaker_cache(cm)
+        task_1 = _create_running_task(cm)
+        coordinator = _make_coordinator(tmp_path, cm)
+        _CURRENT_COORDINATOR["value"] = coordinator
+        seen = []
+        _install_llm_double(coordinator, seen)
+        registry = _InflightTaskRegistry({"transcription": 16, "llm": 16})
+        gen1_queue = PrioritizedLLMQueue(maxsize=16)
+
+        gen1_snapshot = cm.get_cache(
+            PLATFORM, MEDIA_ID, use_speaker_recognition=True, exact_variant=True
+        )
+        _run_phase(
+            cm,
+            gen1_queue,
+            _make_multi_speaker_task(task_1, gen1_snapshot["files_loc"]),
+            router=NotificationSpy(),
+            config_llm={"async_calibration_backfill": True},
+            inflight_registry=registry,
+        )
+        # Generation 1 backfill stays registered in-flight while generation 2
+        # supersedes the cache and fails to enqueue its own backfill.
+        _seed_multi_speaker_cache(cm)
+        gen2_snapshot = cm.get_cache(
+            PLATFORM, MEDIA_ID, use_speaker_recognition=True, exact_variant=True
+        )
+        assert gen2_snapshot["files_loc"] != gen1_snapshot["files_loc"]
+        task_2 = _create_running_task(cm)
+        full_queue = PrioritizedLLMQueue(maxsize=1)
+        full_queue.put_nowait({"task_id": "queue-blocker"})
+        _run_phase(
+            cm,
+            full_queue,
+            _make_multi_speaker_task(task_2, gen2_snapshot["files_loc"]),
+            router=NotificationSpy(),
+            config_llm={"async_calibration_backfill": True},
+            already_queued=True,
+            inflight_registry=registry,
+        )
+        assert _read_llm_status(cm)["calibration_status"] == "pending"
+
+        next_queue = PrioritizedLLMQueue(maxsize=16)
+        _next_id, _result = _submit_cached_request(
+            cm, next_queue, router=NotificationSpy(), inflight_registry=registry
+        )
+        assert next_queue.qsize() == 1, (
+            "inflight backfill from old generation must not satisfy current PENDING"
+        )
+        assert next_queue.get_nowait()["processing_options"]["calibrate"] is True
+
+    def test_live_inflight_returns_pending_then_full_without_duplicate_original_notify(
+        self, cm, tmp_path
+    ):
+        _seed_multi_speaker_cache(cm)
+        task_1 = _create_running_task(cm)
+        coordinator = _make_coordinator(tmp_path, cm)
+        _CURRENT_COORDINATOR["value"] = coordinator
+        seen = []
+        _install_llm_double(coordinator, seen)
+        orig_router = NotificationSpy()
+        registry = _InflightTaskRegistry({"transcription": 16, "llm": 16})
+        llm_queue = PrioritizedLLMQueue(maxsize=16)
+
+        snapshot = cm.get_cache(
+            PLATFORM, MEDIA_ID, use_speaker_recognition=True, exact_variant=True
+        )
+        _run_phase(
+            cm,
+            llm_queue,
+            _make_multi_speaker_task(task_1, snapshot["files_loc"]),
+            router=orig_router,
+            config_llm={"async_calibration_backfill": True},
+            inflight_registry=registry,
+        )
+        assert len(orig_router.calls) == 1
+        status_pending = _read_llm_status(cm)
+        assert status_pending["calibration_status"] == "pending"
+        assert status_pending["calibration_pending_task_id"] == task_1
+        assert llm_queue.qsize() == 1
+        assert registry.size("llm") == 1
+
+        # Second request arrives while task_1's backfill is genuinely in-flight:
+        # must return immediately without waiting or queueing another calibration.
+        second_router = NotificationSpy()
+        task_2, second_result = _submit_cached_request(
+            cm, llm_queue, router=second_router, inflight_registry=registry
+        )
+        assert llm_queue.qsize() == 1, "live inflight must not enqueue duplicate work"
+        assert second_result["status"] == "success"
+        assert second_result["data"]["cached"] is True
+        assert second_result["data"]["calibration_status"] == CalibrationStatus.PENDING
+        assert cm.get_task_by_id(task_2)["calibration_status"] == CalibrationStatus.PENDING
+        assert len(orig_router.calls) == 1
+
+        # Backfill completes silently: original task notification count stays 1.
+        backfill_task = llm_queue.get_nowait()
+        _run_phase(
+            cm,
+            llm_queue,
+            backfill_task,
+            router=orig_router,
+            config_llm={"async_calibration_backfill": True},
+            already_queued=True,
+            inflight_registry=registry,
+        )
+        assert _read_llm_status(cm)["calibration_status"] == "full"
+        assert "calibration_pending_task_id" not in _read_llm_status(cm)
+        assert registry.size("llm") == 0
+        assert len(orig_router.calls) == 1
+
+        # Third request after completion hits the FULL cache with zero LLM work.
+        task_3, third_result = _submit_cached_request(
+            cm, llm_queue, router=NotificationSpy(), inflight_registry=registry
+        )
+        assert llm_queue.qsize() == 0
+        assert third_result["data"]["cached"] is True
+        assert third_result["data"]["calibration_status"] == CalibrationStatus.FULL
+        assert cm.get_task_by_id(task_3)["calibration_status"] == CalibrationStatus.FULL
+        assert len(orig_router.calls) == 1

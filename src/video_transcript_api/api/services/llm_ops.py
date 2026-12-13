@@ -21,6 +21,7 @@ from functools import partial
 from ..context import (
     get_cache_manager,
     get_config,
+    get_inflight_registry,
     get_llm_coordinator,
     get_llm_executor,
     get_llm_queue,
@@ -46,7 +47,8 @@ from .fast_track import (
     handle_calibration_backfill, is_fast_track_eligible, mark_pending_calibration_status,
 )
 from ...utils.llm_status import (
-    ChaptersStatus, NotesStatus, calibration_content_fingerprint,
+    ARTIFACT_VALIDITY_NOT_SATISFIED, ChaptersStatus, LayerValidity, NotesStatus,
+    artifact_layer_validity, calibration_content_fingerprint,
 )
 from ...i18n import t
 from ...cache.cache_manager import language_mismatched_generation_layers
@@ -64,7 +66,6 @@ from .speaker_refresh import (
 )
 from .llm_persistence import (
     CalibrationPublishDowngrade, _atomic_write_json, _save_llm_results,
-    _should_backfill_summary,
 )
 from .llm_presentation import (
     _build_calibration_warning, _build_result_dict, _generate_title_if_needed,
@@ -150,6 +151,10 @@ def process_llm_queue():
                 llm_task_queue.task_done()
                 return
 
+            inflight_task_id = (
+                llm_task.get("inflight_task_id") or llm_task.get("task_id")
+            )
+
             # 消费泵容量闸门（本地 codex review 第 14 轮，见本函数
             # docstring）：出队之后、submit 之前限制"已提交未完成"的量。
             acquired = runtime.llm_submit_semaphore.acquire(timeout=0.2)
@@ -170,10 +175,10 @@ def process_llm_queue():
                     f"提交到线程池（当前队列任务完成数: {getattr(llm_task_queue, 'completed', '未知')}）"
                 )
                 future = llm_executor.submit(
-                    run_inflight_with_runtime, runtime, "llm", llm_task.get("task_id"),
+                    run_inflight_with_runtime, runtime, "llm", inflight_task_id,
                     _handle_llm_task, llm_task,
                 )
-                runtime.track_future(future, kind="llm", task_id=llm_task.get("task_id"))
+                runtime.track_future(future, kind="llm", task_id=inflight_task_id)
             except Exception as exc:
                 logger.exception(f"提交LLM任务失败: {exc}")
                 # 提交失败意味着 _handle_llm_task 永远不会运行——此前转录阶段
@@ -192,13 +197,19 @@ def process_llm_queue():
                 # （如任务源自 transcription 的内部 handoff，见
                 # _InflightTaskRegistry 类文档）也只是静默 no-op。
                 submit_fail_task_id = llm_task.get("task_id")
-                inflight_registry.release("llm", submit_fail_task_id)
+                inflight_registry.release("llm", inflight_task_id)
                 # 容量闸门信号量同理必须显式 release（本地 codex review
                 # 第 14 轮）：上面 acquire 成功之后 submit() 才抛异常，
                 # future 从未真正创建，track_future 的完成回调（release
                 # 的主挂点）永远不会触发，不手动释放这个名额会永久无法
                 # 回收。
                 runtime.llm_submit_semaphore.release()
+                if llm_task.get("calibration_backfill") is True:
+                    logger.warning(
+                        f"FAST_TRACK_BACKFILL_SUBMIT_FAILED task_id={submit_fail_task_id}"
+                    )
+                    llm_task_queue.task_done()
+                    continue
                 try:
                     fail_status_written = finalize_terminal_status_and_notify(
                         submit_fail_task_id,
@@ -319,12 +330,17 @@ def _handle_llm_task(llm_task: dict):
                 # 后台静默补校对分支（卡 2B）：快轨 CAS 赢得 SUCCESS 后投递的
                 # 低优任务在此收口；执行主体与异常隔离在 fast_track（零循环依赖）。
                 if llm_task.get("calibration_backfill") is True:
-                    handle_calibration_backfill(llm_task, expected_files_loc=expected_files_loc,
-                        llm_coordinator=llm_coordinator, cache_manager=cache_manager,
-                        save_llm_results=_save_llm_results, prepare_llm_content=_prepare_llm_content,
-                        build_result_dict=_build_result_dict,
-                        resolve_timeline_segments=_resolve_chapters_timeline_segments,
-                        publish_inflight_result=publish_inflight_result, publication_guard=inflight_result_guard)
+                    try:
+                        handle_calibration_backfill(llm_task, expected_files_loc=expected_files_loc,
+                            llm_coordinator=llm_coordinator, cache_manager=cache_manager,
+                            save_llm_results=_save_llm_results, prepare_llm_content=_prepare_llm_content,
+                            build_result_dict=_build_result_dict,
+                            resolve_timeline_segments=_resolve_chapters_timeline_segments,
+                            publish_inflight_result=publish_inflight_result, publication_guard=inflight_result_guard)
+                    finally:
+                        backfill_inflight_id = llm_task.get("inflight_task_id")
+                        if backfill_inflight_id:
+                            get_inflight_registry().release("llm", backfill_inflight_id)
                     return
                 if raw_processing_options.get("notes") is True:
                     notes_attempted = True
@@ -407,14 +423,23 @@ def _handle_llm_task(llm_task: dict):
                         platform, media_id,
                         use_speaker_recognition=use_speaker_recognition, exact_variant=True,
                     )
-                    if _should_backfill_summary(
-                        cache_snapshot_for_flags or {}, calibrate_only=True
-                    ):
-                        summary_backfill = True
-                        logger.info(
-                            f"recalibrate: llm_summary missing for {task_id}, "
-                            f"auto-backfill enabled"
+                    if cache_snapshot_for_flags is not None:
+                        summary_validity = artifact_layer_validity(
+                            cache_snapshot_for_flags, layer="summary",
                         )
+                        summary_status = (cache_snapshot_for_flags.get("llm_status") or {}).get("summary_status")
+                        legacy_summary = cache_snapshot_for_flags.get("llm_summary")
+                        preserve_legacy = (
+                            summary_status is None
+                            and isinstance(legacy_summary, str)
+                            and bool(legacy_summary.strip())
+                        )
+                        if summary_validity is LayerValidity.REDO and not preserve_legacy:
+                            summary_backfill = True
+                            logger.warning(
+                                f"{ARTIFACT_VALIDITY_NOT_SATISFIED} task_id={task_id} "
+                                f"layer=summary validity={summary_validity}"
+                            )
                     # R6: recalibrate forces chapters recompute when prior
                     # chapters_status was GENERATED (unlike summary backfill).
                     old_status = (
@@ -541,7 +566,7 @@ def _handle_llm_task(llm_task: dict):
                 # 快轨轮校对实际延后到后台补校对，落盘诚实状态必须是 PENDING
                 # （协调器 skip_calibration 时给 DISABLED，语义不符，原地改标）。
                 if fast_track:
-                    mark_pending_calibration_status(result_dict)
+                    mark_pending_calibration_status(result_dict, task_id=task_id)
 
                 logger.info(f"LLM处理完成，开始保存结果和发送微信通知: {task_id}")
 
@@ -690,8 +715,14 @@ def _handle_llm_task(llm_task: dict):
                     # 完成通知已投出后再挂低优后台补校对；队列满只记
                     # FAST_TRACK_BACKFILL_ENQUEUE_FULL，SUCCESS 终态与通知不受影响。
                     if fast_track:
-                        enqueue_calibration_backfill(llm_task_queue, build_backfill_llm_task(
-                            llm_task, plain_structured_active=plain_structured_active))
+                        enqueue_calibration_backfill(
+                            llm_task_queue,
+                            build_backfill_llm_task(
+                                llm_task,
+                                plain_structured_active=plain_structured_active,
+                            ),
+                            inflight_registry=get_inflight_registry(),
+                        )
                 else:
                     current_task = cache_manager.get_task_by_id(task_id)
                     current_status = current_task.get("status") if current_task else "unknown"

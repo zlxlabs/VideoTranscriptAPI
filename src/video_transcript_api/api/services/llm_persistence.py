@@ -2,7 +2,6 @@
 
 包含：
 - `_atomic_write_json`：tmp + os.replace 的原子 JSON 写
-- `_should_backfill_summary`：recalibrate 是否顺手补跑 summary
 - `_save_llm_results`：分层缓存保护下的产物落盘与诚实状态合并
 
 被测试 monkeypatch 的门面属性（cache_manager / logger /
@@ -21,6 +20,7 @@ from typing import Optional
 
 from ...i18n import get_language
 from ...utils.llm_status import (
+    CALIBRATION_PENDING_TASK_ID_KEY,
     CalibrationStatus,
     ChaptersStatus,
     SummaryStatus,
@@ -48,36 +48,6 @@ def _atomic_write_json(path: Path, data: dict) -> None:
         os.replace(temp_path, path)
     finally:
         temp_path.unlink(missing_ok=True)
-
-
-def _should_backfill_summary(cache_data: dict, calibrate_only: bool) -> bool:
-    """判断是否需要在 recalibrate 流程里顺手补跑一次 summary。
-
-    触发条件：仅校对模式，且缓存目录里的 llm_summary.txt 缺失或为空字节。
-    空文件视为历史遗留占位，同样需要补跑。
-
-    Args:
-        cache_data: cache_manager.get_cache(...) 返回的数据字典
-        calibrate_only: 是否仅校对（recalibrate）流程
-
-    Returns:
-        True 表示应当补跑 summary，False 表示保留现状
-    """
-    if not calibrate_only:
-        return False
-
-    file_path = cache_data.get("file_path") if cache_data else None
-    if not file_path:
-        return False
-
-    summary_file = Path(file_path) / "llm_summary.txt"
-    if not summary_file.exists():
-        return True
-
-    try:
-        return summary_file.stat().st_size == 0
-    except OSError:
-        return True
 
 
 def _save_llm_results(
@@ -759,6 +729,20 @@ def _save_llm_results(
             if final_artifact_layers
             else {}
         )
+        status_base = dict(old_llm_status)
+        clear_fields = ["notes_status"] if chapters_saved else []
+        if calibrated_saved:
+            if effective_calibration_status == CalibrationStatus.PENDING:
+                pending_task_id = (
+                    result_dict.get(CALIBRATION_PENDING_TASK_ID_KEY) or task_id
+                )
+                if isinstance(pending_task_id, str) and pending_task_id.strip():
+                    status_base[CALIBRATION_PENDING_TASK_ID_KEY] = (
+                        pending_task_id.strip()
+                    )
+            elif CALIBRATION_PENDING_TASK_ID_KEY in status_base:
+                status_base.pop(CALIBRATION_PENDING_TASK_ID_KEY, None)
+                clear_fields.append(CALIBRATION_PENDING_TASK_ID_KEY)
         status_updates = {
             "platform": platform,
             "media_id": media_id,
@@ -768,8 +752,8 @@ def _save_llm_results(
             "summary_status": summary_status,
             "chapters_status": effective_chapters_status,
             "chapters_error": chapters_error,
-            "base_status": old_llm_status,
-            "clear_fields": ("notes_status",) if chapters_saved else None,
+            "base_status": status_base,
+            "clear_fields": tuple(clear_fields) if clear_fields else None,
         }
         if final_artifact_provenance or old_artifact_provenance is not None:
             status_updates["artifact_provenance"] = final_artifact_provenance
