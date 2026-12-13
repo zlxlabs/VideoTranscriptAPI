@@ -699,6 +699,7 @@ def handle_raw_export(
             content=t("web.export.raw_cleaned"),
             media_type="text/plain; charset=utf-8",
             status_code=410,
+            headers={"X-VTA-Error-Code": "file_cleaned"},
         )
 
     if status == "failed":
@@ -706,6 +707,7 @@ def handle_raw_export(
             content=t("web.export.raw_failed"),
             media_type="text/plain; charset=utf-8",
             status_code=500,
+            headers={"X-VTA-Error-Code": "task_failed"},
         )
 
     if status not in _CONTENT_VIEW_STATUSES:
@@ -713,12 +715,14 @@ def handle_raw_export(
             content=t("web.export.raw_status_abnormal", status=status),
             media_type="text/plain; charset=utf-8",
             status_code=400,
+            headers={"X-VTA-Error-Code": "abnormal_task_status"},
         )
     if not is_notes_export_generated(view_data, export_type):
         return Response(
             content=t("web.export.raw_notes_missing"),
             media_type="text/plain; charset=utf-8",
             status_code=404,
+            headers={"X-VTA-Error-Code": "notes_not_generated"},
         )
 
     # 2. 获取缓存目录
@@ -728,6 +732,7 @@ def handle_raw_export(
             content=t("web.export.raw_cache_missing"),
             media_type="text/plain; charset=utf-8",
             status_code=404,
+            headers={"X-VTA-Error-Code": "cache_missing"},
         )
 
     # 3. 根据导出类型确定文件路径（优先 FunASR JSON，降级 CapsWriter TXT）
@@ -737,6 +742,7 @@ def handle_raw_export(
             content=t("web.export.raw_unsupported", export_type=export_type),
             media_type="text/plain; charset=utf-8",
             status_code=400,
+            headers={"X-VTA-Error-Code": "unsupported_export_type"},
         )
 
     # 4. 读取导出正文；校对导出与查看页共用 resolver 选出的正文
@@ -748,6 +754,7 @@ def handle_raw_export(
             content=t("web.export.raw_read_failed"),
             media_type="text/plain; charset=utf-8",
             status_code=500,
+            headers={"X-VTA-Error-Code": "export_read_failed"},
         )
     if content is None:
         content_type_cn = _export_type_label(export_type)
@@ -755,6 +762,7 @@ def handle_raw_export(
             content=t("web.export.raw_file_missing", content_type=content_type_cn),
             media_type="text/plain; charset=utf-8",
             status_code=404,
+            headers={"X-VTA-Error-Code": "artifact_missing"},
         )
 
     # 5. 返回纯文本响应，附带元数据头
@@ -829,12 +837,14 @@ async def export_content(view_token: str, export_type: str, request: Request):
                 content=t("web.export.raw_page_missing"),
                 media_type="text/plain; charset=utf-8",
                 status_code=404,
+                headers={"X-VTA-Error-Code": "view_token_not_found"},
             )
         if not is_notes_export_generated(view_data, export_type):
             return Response(
                 content=t("web.export.raw_notes_missing"),
                 media_type="text/plain; charset=utf-8",
                 status_code=404,
+                headers={"X-VTA-Error-Code": "notes_not_generated"},
             )
 
         cache_dir = view_data.get("cache_dir")
@@ -843,6 +853,7 @@ async def export_content(view_token: str, export_type: str, request: Request):
                 content=t("web.export.raw_cache_missing"),
                 media_type="text/plain; charset=utf-8",
                 status_code=404,
+                headers={"X-VTA-Error-Code": "cache_missing"},
             )
 
         file_path = resolve_export_file_path(cache_dir, export_type)
@@ -851,6 +862,7 @@ async def export_content(view_token: str, export_type: str, request: Request):
                 content=t("web.export.raw_unsupported", export_type=export_type),
                 media_type="text/plain; charset=utf-8",
                 status_code=400,
+                headers={"X-VTA-Error-Code": "unsupported_export_type"},
             )
 
         try:
@@ -863,6 +875,7 @@ async def export_content(view_token: str, export_type: str, request: Request):
                 content=t("web.export.raw_read_failed"),
                 media_type="text/plain; charset=utf-8",
                 status_code=500,
+                headers={"X-VTA-Error-Code": "export_read_failed"},
             )
         if content is None:
             content_type_cn = _export_type_label(export_type)
@@ -870,6 +883,7 @@ async def export_content(view_token: str, export_type: str, request: Request):
                 content=t("web.export.raw_file_missing", content_type=content_type_cn),
                 media_type="text/plain; charset=utf-8",
                 status_code=404,
+                headers={"X-VTA-Error-Code": "artifact_missing"},
             )
 
         title = view_data.get("title", _untitled())
@@ -913,6 +927,7 @@ async def export_content(view_token: str, export_type: str, request: Request):
             content=t("web.export.raw_export_failed"),
             media_type="text/plain; charset=utf-8",
             status_code=500,
+            headers={"X-VTA-Error-Code": "export_failed"},
         )
 
 
@@ -1520,6 +1535,7 @@ async def _render_view_transcript(
                     content=t("web.export.raw_page_missing"),
                     media_type="text/plain; charset=utf-8",
                     status_code=404,
+                    headers={"X-VTA-Error-Code": "view_token_not_found"},
                 )
             elif page:
                 return HTMLResponse(

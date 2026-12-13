@@ -37,6 +37,7 @@ from urllib import request as urlrequest
 
 DEFAULT_TIMEOUT = 30
 RESULT_TYPES = ("calibrated", "summary", "transcript")
+HISTORY_STATUSES = ("all", "success", "failed")
 
 # `wait` subcommand: server-side long polling (GET /api/task/{id}?wait=N).
 # The client HTTP timeout must exceed the per-request wait slice.
@@ -142,6 +143,7 @@ def _public_url() -> str:
     场景：服务端实际跑在内网（如 tailnet / 局域网），但用户可能从公网打开 `/view/<token>` 页面。
     这时需要两个地址分离：API 请求走内网（快），给用户的链接用公网域名。
     """
+    _load_env_files()
     pub = os.environ.get("VIDEO_TRANSCRIPT_API_PUBLIC_URL")
     if pub:
         return pub.rstrip("/")
@@ -153,6 +155,36 @@ def _auth_headers() -> dict[str, str]:
     return {"Authorization": f"Bearer {token}"}
 
 
+def _response_headers(resp_or_err: Any) -> Any:
+    headers = getattr(resp_or_err, "headers", None)
+    if headers is not None:
+        return headers
+    headers = getattr(resp_or_err, "hdrs", None)
+    if headers is not None:
+        return headers
+    info_fn = getattr(resp_or_err, "info", None)
+    if callable(info_fn):
+        return info_fn()
+    return None
+
+
+def _get_header(headers: Any, name: str) -> str | None:
+    if headers is None:
+        return None
+    getter = getattr(headers, "get", None)
+    if callable(getter):
+        val = getter(name)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    target = name.lower()
+    items_fn = getattr(headers, "items", None)
+    if callable(items_fn):
+        for k, v in items_fn():
+            if str(k).lower() == target and isinstance(v, str) and v.strip():
+                return v.strip()
+    return None
+
+
 def _request(
     method: str,
     path: str,
@@ -162,11 +194,12 @@ def _request(
     query: dict | None = None,
     accept_text: bool = False,
     timeout: int = DEFAULT_TIMEOUT,
-) -> tuple[int, Any]:
-    """Send an HTTP request and return (status_code, parsed_body).
+    raise_on_5xx: bool = True,
+) -> tuple[int, Any, Any]:
+    """Send an HTTP request and return (status_code, parsed_body, headers).
 
     parsed_body is dict/list for JSON responses, str when accept_text=True.
-    Raises TransportError on network failures, 5xx, or 401/403.
+    Raises TransportError on network failures, 401/403, and (by default) 5xx.
     """
     url = f"{_base_url()}{path}"
     if query:
@@ -188,13 +221,16 @@ def _request(
         headers["Content-Type"] = "application/json; charset=utf-8"
 
     req = urlrequest.Request(url=url, data=data_bytes, method=method, headers=headers)
+    resp_headers: Any = None
     try:
         with urlrequest.urlopen(req, timeout=timeout) as resp:
             status = resp.getcode()
             raw = resp.read()
+            resp_headers = _response_headers(resp)
     except urlerror.HTTPError as e:
         status = e.code
         raw = e.read() if e.fp else b""
+        resp_headers = _response_headers(e)
     except urlerror.URLError as e:
         raise TransportError(f"网络错误: {e.reason}") from e
     except TimeoutError as e:
@@ -205,20 +241,20 @@ def _request(
         raise TransportError(
             f"认证失败 (HTTP {status})。检查 VIDEO_TRANSCRIPT_API_TOKEN 是否正确。"
         )
-    if status >= 500:
+    if raise_on_5xx and status >= 500:
         snippet = raw[:500].decode("utf-8", errors="replace")
         raise TransportError(f"服务端错误 (HTTP {status}): {snippet}")
 
     if accept_text:
-        return status, raw.decode("utf-8", errors="replace")
+        return status, raw.decode("utf-8", errors="replace"), resp_headers
 
     if not raw:
-        return status, None
+        return status, None, resp_headers
     try:
-        return status, json.loads(raw.decode("utf-8"))
+        return status, json.loads(raw.decode("utf-8")), resp_headers
     except json.JSONDecodeError:
         # Fallback: return raw text for non-JSON bodies
-        return status, raw.decode("utf-8", errors="replace")
+        return status, raw.decode("utf-8", errors="replace"), resp_headers
 
 
 # ---------- Output helpers ----------
@@ -242,6 +278,7 @@ def _emit_markdown_kv(title: str, kv: dict[str, Any]) -> None:
 
 
 def cmd_submit(args: argparse.Namespace) -> int:
+    _load_env_files()
     body: dict[str, Any] = {"url": args.url}
     if args.speaker:
         body["use_speaker_recognition"] = True
@@ -266,7 +303,7 @@ def cmd_submit(args: argparse.Namespace) -> int:
     if meta:
         body["metadata_override"] = meta
 
-    status, resp = _request("POST", "/api/transcribe", json_body=body)
+    status, resp, _ = _request("POST", "/api/transcribe", json_body=body)
 
     if status == 400:
         raise BusinessError(f"请求参数有误: {resp}")
@@ -323,7 +360,7 @@ def _lookup_view_token_by_task_id(task_id: str) -> str | None:
     出错/未找到时返回 None，由调用方兜底提示用户访问 web 页面。
     """
     try:
-        status, resp = _request(
+        status, resp, _ = _request(
             "GET",
             "/api/audit/history",
             query={"limit": 1000, "offset": 0, "status": "success"},
@@ -359,7 +396,7 @@ def _task_status_from_response(resp: Any) -> str:
 
 def _fetch_task(task_id: str) -> tuple[int, Any]:
     """GET /api/task/{task_id}；404 转 BusinessError，其余非 200 转 TransportError。"""
-    status, resp = _request("GET", f"/api/task/{urlparse.quote(task_id)}")
+    status, resp, _ = _request("GET", f"/api/task/{urlparse.quote(task_id)}")
     if status == 404:
         raise BusinessError(f"任务不存在: {task_id}")
     if status != 200:
@@ -408,16 +445,16 @@ def _render_status(
         "task_status": task_status,
         "message": message or data.get("message"),
         "view_token": view_token,
+        "title": data.get("title"),
+        "author": data.get("author"),
+        "platform": data.get("platform"),
     }
-    if task_status == "success":
-        kv["video_title"] = data.get("video_title")
-        kv["author"] = data.get("author")
-        kv["cached"] = data.get("cached")
-        kv["speaker_recognition"] = data.get("speaker_recognition")
+    if task_status in ("success", "failed"):
+        kv["completed_at"] = data.get("completed_at")
     if task_status == "failed":
         kv["error"] = data.get("error") or message
-    if task_status in ("queued", "processing"):
-        kv["progress"] = data.get("progress") or data.get("step")
+    if task_status in ("queued", "processing", "calibrating"):
+        kv["progress"] = data.get("progress")
     _emit_markdown_kv(f"任务状态: {task_status}", kv)
 
     if task_status == "success":
@@ -450,7 +487,7 @@ def cmd_wait(args: argparse.Namespace) -> int:
         if remaining <= 0:
             break
         slice_wait = max(1, min(WAIT_SLICE_SECONDS, int(remaining)))
-        status, resp = _request(
+        status, resp, _ = _request(
             "GET",
             f"/api/task/{urlparse.quote(args.task_id)}",
             query={"wait": slice_wait},
@@ -477,18 +514,45 @@ def cmd_result(args: argparse.Namespace) -> int:
         raise ConfigError(f"--type 必须是 {RESULT_TYPES} 之一，得到 {args.type!r}")
 
     path = f"/view/{urlparse.quote(args.view_token)}"
-    status, text = _request(
+    status, text, headers = _request(
         "GET",
         path,
         auth=False,
         query={"raw": args.type},
         accept_text=True,
+        raise_on_5xx=False,
     )
+    error_code = _get_header(headers, "X-VTA-Error-Code")
 
     if status == 404:
-        raise BusinessError(f"view_token 无效或已过期: {args.view_token}")
+        if error_code == "notes_not_generated":
+            raise BusinessError(
+                f"详细笔记尚未生成 (view_token={args.view_token}, type={args.type})"
+            )
+        if error_code == "cache_missing":
+            raise BusinessError(
+                f"任务缓存不存在或已被清理 (view_token={args.view_token}, type={args.type})"
+            )
+        if error_code == "artifact_missing":
+            raise BusinessError(
+                f"结果产物不存在 (type={args.type})。该任务可能未生成此类型内容。"
+            )
+        if error_code == "view_token_not_found":
+            raise BusinessError(f"view_token 无效或已过期: {args.view_token}")
+        raise BusinessError(f"未找到结果或 view_token 无效: {args.view_token}")
     if status == 410:
         raise BusinessError("结果已被清理 (HTTP 410)。原始文件已从服务器删除。")
+    if status == 400:
+        snippet = text[:300] if isinstance(text, str) else text
+        raise BusinessError(f"请求或任务状态异常 (HTTP 400): {snippet}")
+    if status == 500 and error_code == "task_failed":
+        snippet = text[:300] if isinstance(text, str) else text
+        raise BusinessError(
+            f"任务处理失败，无可用结果 (view_token={args.view_token}): {snippet}"
+        )
+    if status >= 500:
+        snippet = text[:500] if isinstance(text, str) else str(text)
+        raise TransportError(f"服务端错误 (HTTP {status}): {snippet}")
     if status == 202:
         # Still processing — surface to caller with exit 0 and a hint
         if args.format == "json":
@@ -510,6 +574,10 @@ def cmd_result(args: argparse.Namespace) -> int:
 
 
 def cmd_history(args: argparse.Namespace) -> int:
+    if args.status is not None and args.status not in HISTORY_STATUSES:
+        raise ConfigError(
+            f"--status 仅支持 {'/'.join(HISTORY_STATUSES)}（终态历史不支持 processing），得到 {args.status!r}"
+        )
     query = {
         "start_date": args.start,
         "end_date": args.end,
@@ -521,7 +589,7 @@ def cmd_history(args: argparse.Namespace) -> int:
         "limit": args.limit,
         "offset": args.offset,
     }
-    http_status, resp = _request("GET", "/api/audit/history", query=query)
+    http_status, resp, _ = _request("GET", "/api/audit/history", query=query)
 
     if http_status != 200:
         raise TransportError(f"历史查询失败 HTTP {http_status}: {resp}")
@@ -569,7 +637,7 @@ def cmd_history(args: argparse.Namespace) -> int:
 
 
 def cmd_filter_options(args: argparse.Namespace) -> int:
-    status, resp = _request("GET", "/api/audit/filter-options")
+    status, resp, _ = _request("GET", "/api/audit/filter-options")
     if status != 200:
         raise TransportError(f"获取过滤选项失败 HTTP {status}: {resp}")
     if args.format == "json":
@@ -581,7 +649,7 @@ def cmd_filter_options(args: argparse.Namespace) -> int:
 
 
 def cmd_profile(args: argparse.Namespace) -> int:
-    status, resp = _request("GET", "/api/users/profile")
+    status, resp, _ = _request("GET", "/api/users/profile")
     if status != 200:
         raise TransportError(f"获取 profile 失败 HTTP {status}: {resp}")
     if args.format == "json":
@@ -593,7 +661,7 @@ def cmd_profile(args: argparse.Namespace) -> int:
 
 
 def cmd_health(args: argparse.Namespace) -> int:
-    status, resp = _request("GET", "/health", auth=False)
+    status, resp, _ = _request("GET", "/health", auth=False)
     if args.format == "json":
         _emit_json({"http_status": status, "body": resp})
     else:
@@ -675,7 +743,7 @@ def _build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("history", help="查询历史任务")
     sp.add_argument("--platform", help="平台过滤（youtube/bilibili/...）")
     sp.add_argument("--author", help="作者/频道过滤（可多值，用逗号分隔）")
-    sp.add_argument("--status", help="状态过滤（success/failed/processing）")
+    sp.add_argument("--status", help="状态过滤（all/success/failed，默认 success）")
     sp.add_argument("--webhook", help="webhook URL 过滤")
     sp.add_argument("--q", help="关键词搜索（标题/作者/内容）")
     sp.add_argument("--start", help="起始日期 YYYY-MM-DD")
