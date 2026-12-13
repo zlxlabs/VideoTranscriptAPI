@@ -742,6 +742,7 @@ def test_generate_notes_rejects_with_409_when_calibration_backfill_is_inflight(
 
     assert exc_info.value.status_code == 409
     assert exc_info.value.error_code == "notes_pending_backfill"
+    assert "notes-blocked-by-pending-backfill" in exc_info.value.detail
     assert any("notes-blocked-by-pending-backfill" in line for line in warnings)
     assert llm_queue.empty()
 
