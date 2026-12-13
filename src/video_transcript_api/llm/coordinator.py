@@ -9,7 +9,6 @@ from typing import Dict, List, Optional, Any, Union
 from dataclasses import asdict
 
 from ..utils.logging import setup_logger
-from ..utils.logging.usage_recorder import UsageRecorder
 from ..utils.llm_status import CalibrationStatus, ChaptersStatus, SummaryStatus
 from .core.config import LLMConfig
 from .core.llm_client import LLMClient
@@ -52,26 +51,18 @@ class LLMCoordinator:
     负责场景路由，统一入口接口，集成两个处理器
     """
 
-    def __init__(
-        self,
-        config_dict: dict,
-        cache_dir: str,
-        media_cache_manager,
-        usage_recorder: Optional[UsageRecorder] = None,
-    ):
+    def __init__(self, config_dict: dict, cache_dir: str, media_cache_manager):
         """初始化协调器
 
         Args:
             config_dict: 完整的配置字典
             cache_dir: 调用方仍传入的存储目录。关键信息不再写入该目录。
             media_cache_manager: 媒体缓存（说话人映射只认这一份）。必传，不得为 None。
-            usage_recorder: 可选的 LLM 用量记录器实例；由运行时显式注入。
         """
         if media_cache_manager is None:
             raise TypeError("media_cache_manager is required")
         # 保存完整配置字典
         self.config_dict = config_dict
-        self.usage_recorder = usage_recorder
 
         # 创建配置对象
         self.config = LLMConfig.from_dict(config_dict)
@@ -83,7 +74,6 @@ class LLMCoordinator:
             max_retries=self.config.max_retries,
             retry_delay=self.config.retry_delay,
             config=config_dict,  # 传递完整配置，以便读取 JSON 输出模式等设置
-            usage_recorder=usage_recorder,
         )
 
         self.key_info_extractor = KeyInfoExtractor(
