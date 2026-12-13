@@ -44,9 +44,10 @@ def _transcript(text: str, task_id: str) -> Transcript:
 
 
 @pytest.mark.parametrize(
-    ("section", "host"), [({}, "localhost"), ({"server_url": "ws://asr.local"}, "asr.local")],
+    ("section", "url"),
+    [({}, "ws://localhost:6016"), ({"server_url": "ws://asr.local"}, "ws://asr.local:6016")],
 )
-def test_capswriter_clients_default_to_health_port(tmp_path, monkeypatch, section, host):
+def test_capswriter_clients_default_to_health_port(tmp_path, monkeypatch, section, url):
     isolated_config = type("IsolatedConfig", (cc.Config,), {})
     monkeypatch.setattr(cc, "Config", isolated_config)
     monkeypatch.setattr(transcriber_module, "ClientConfig", isolated_config)
@@ -55,9 +56,9 @@ def test_capswriter_clients_default_to_health_port(tmp_path, monkeypatch, sectio
     monkeypatch.setattr(cc, "load_config", lambda: config)
 
     CapsWriterClient(output_dir=str(tmp_path))
-    assert (cc.Config.server_addr, cc.Config.server_port) == (host, 6016)
+    assert cc.Config.server_url == url
     transcriber_module.Transcriber(config=config)
-    assert (cc.Config.server_addr, cc.Config.server_port) == (host, 6016)
+    assert cc.Config.server_url == url
 
 
 def _make_transcriber(monkeypatch, output_dir: Path):

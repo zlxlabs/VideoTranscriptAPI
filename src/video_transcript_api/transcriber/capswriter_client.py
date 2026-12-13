@@ -23,6 +23,7 @@ from loguru import logger
 
 # 添加项目根目录到系统路径
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from ..utils.asr_monitor import resolve_asr_endpoint
 from ..utils.logging import load_config
 # 长度兜底的唯一实现（issue #142）：上限不可放弃这条不变式只靠一份代码成立
 from ..utils.text_split import split_oversized_text
@@ -30,18 +31,13 @@ from ..utils.text_split import split_oversized_text
 from .segments import interpolate_segment_times, parse_time_to_seconds
 
 
-DEFAULT_SERVER_PORT = 6016
-
-
 class Config:
     """配置类"""
 
-    # 默认配置
-    server_addr = "localhost"
-    server_port = DEFAULT_SERVER_PORT
+    # 默认配置；端点只有一个值，不再拆成 addr + port 两半（issue #430）
+    server_url = resolve_asr_endpoint("capswriter")
     file_seg_duration = 25
     file_seg_overlap = 2
-    enable_hot_words = True
     generate_txt = True
     generate_merge_txt = False
     generate_json = False
@@ -50,41 +46,22 @@ class Config:
 
     @classmethod
     def load_from_project_config(cls):
-        """从项目配置文件加载配置"""
-        try:
-            config = load_config()
-            capswriter_config = config.get("capswriter", {})
+        """从项目配置文件加载配置
 
-            # 解析服务器URL
-            server_url = capswriter_config.get("server_url", "ws://localhost")
-            if server_url.startswith("ws://"):
-                server_url = server_url[5:]
-            if ":" in server_url:
-                cls.server_addr, port_str = server_url.split(":")
-                cls.server_port = int(port_str)
-            else:
-                cls.server_addr = server_url
-                cls.server_port = DEFAULT_SERVER_PORT
+        端点走 :func:`resolve_asr_endpoint` 唯一解析：不支持的写法在这里直接
+        fail fast，绝不静默回退到默认地址（回退会把一个配置错误变成连错对端）。
+        """
+        config = load_config()
+        capswriter_config = config.get("capswriter") or {}
 
-            # 其他配置
-            cls.file_seg_duration = capswriter_config.get("file_seg_duration", 25)
-            cls.file_seg_overlap = capswriter_config.get("file_seg_overlap", 2)
-            cls.enable_hot_words = capswriter_config.get("enable_hot_words", True)
+        cls.server_url = resolve_asr_endpoint(
+            "capswriter", capswriter_config.get("server_url")
+        )
+        cls.file_seg_duration = capswriter_config.get("file_seg_duration", 25)
+        cls.file_seg_overlap = capswriter_config.get("file_seg_overlap", 2)
 
-            # 日志配置
-            log_config = config.get("log", {})
-            cls.verbose = log_config.get("level", "INFO") != "ERROR"
-
-        except Exception as e:
-            print(f"加载项目配置失败，使用默认配置: {e}")
-
-    @classmethod
-    def update_server(cls, addr: str = None, port: int = None):
-        """更新服务器连接信息"""
-        if addr:
-            cls.server_addr = addr
-        if port:
-            cls.server_port = port
+        log_config = config.get("log") or {}
+        cls.verbose = log_config.get("level", "INFO") != "ERROR"
 
 
 # ============================================================================
@@ -737,8 +714,7 @@ class CapsWriterClient:
 
     def __init__(
         self,
-        server_addr: str = None,
-        server_port: int = None,
+        server_url: str = None,
         output_dir: str = None,
         max_retries: int = None,
         retry_delay: int = None,
@@ -748,10 +724,10 @@ class CapsWriterClient:
         初始化客户端
 
         参数:
-            server_addr: 服务器地址
-            server_port: 服务器端口
+            server_url: WebSocket 服务地址（经 resolve_asr_endpoint 规范化）
             output_dir: 输出目录
-            max_retries: 最大重试次数
+            max_retries: 总尝试次数上限（连接错误不重试，只有服务端 retryable
+                帧才会重试到该上限）
             retry_delay: 重试延迟（秒）
         """
         # 首先从项目配置加载
@@ -760,9 +736,9 @@ class CapsWriterClient:
         # 从项目配置获取默认值
         project_config = load_config()
 
-        # 设置服务器信息（命令行参数优先）
-        if server_addr or server_port:
-            Config.update_server(server_addr, server_port)
+        # 设置服务器信息（调用方传入优先）
+        if server_url:
+            Config.server_url = resolve_asr_endpoint("capswriter", server_url)
 
         # 设置其他参数（使用项目配置的默认值）
         # 统一使用 temp_dir 作为临时转录文件目录
@@ -982,7 +958,7 @@ class CapsWriterClient:
                 self.log(
                     f"开始转录文件: {file_path} (尝试 {attempts}/{self.max_retries})"
                 )
-                server_url = f"ws://{Config.server_addr}:{Config.server_port}"
+                server_url = Config.server_url
                 # 全仓唯一计算点：拿不到时长时返回 None，下面据此不传该键。
                 deadline_total = _transcription_deadline(media_duration)
                 observer = _TranscriptionObserver(self.log, media_duration)
@@ -1062,9 +1038,10 @@ def main():
 
     parser = argparse.ArgumentParser(description="CapsWriter语音转文字客户端 - 精简版")
     parser.add_argument("file", help="要转录的音视频文件路径")
-    parser.add_argument("--server", help="服务器地址", default=Config.server_addr)
+    parser.add_argument("--server", help="已弃用：请使用 --server-url")
+    parser.add_argument("--port", help="已弃用：请使用 --server-url")
     parser.add_argument(
-        "--port", type=int, help="服务器端口", default=Config.server_port
+        "--server-url", help="WebSocket 服务地址", default=Config.server_url
     )
     parser.add_argument(
         "--output",
@@ -1081,11 +1058,14 @@ def main():
         "--retries",
         type=int,
         default=project_config.get("capswriter", {}).get("max_retries", 3),
-        help="最大重试次数",
+        help="总尝试次数上限",
     )
     parser.add_argument("--quiet", action="store_true", help="静默模式")
 
     args = parser.parse_args()
+    if args.server is not None or args.port is not None:
+        print("--server and --port have been removed; migrate to --server-url.")
+        return 2
 
     # 设置输出格式
     if args.format == "txt":
@@ -1111,8 +1091,7 @@ def main():
 
     # 创建客户端
     client = CapsWriterClient(
-        server_addr=args.server,
-        server_port=args.port,
+        server_url=args.server_url,
         output_dir=args.output,
         max_retries=args.retries,
     )

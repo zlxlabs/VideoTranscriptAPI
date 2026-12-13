@@ -19,9 +19,13 @@ so no real sleeping or network happens. All console logging is English only.
 
 import json
 import asyncio
+import threading
+import time
 from types import SimpleNamespace
 
 import pytest
+import websockets
+from loguru import logger as loguru_logger
 
 from video_transcript_api.transcriber import funasr_client as fc
 from video_transcript_api.transcriber.funasr_client import (
@@ -540,3 +544,198 @@ def json_cfg(**overrides):
     cfg = {"funasr_spk_server": dict(DEFAULT_CFG["funasr_spk_server"])}
     cfg["funasr_spk_server"].update(overrides)
     return cfg
+
+
+# --------------------------------------------------------------------------- #
+# Upstream auth handshake (#388)
+#
+# funasr_spk_server PR #60 (c0998b76) locked this sequence:
+#   server -> auth_required
+#   client -> {"type": "auth", "data": {"token": "<JWT>"}}
+#   server -> auth_success
+#   server -> connected
+# A server without auth sends ``connected`` first and must behave as before.
+# These peer doubles are real local WebSocket servers, so the client's first
+# frame and the handshake order are captured off the wire.
+# --------------------------------------------------------------------------- #
+AUTH_REQUIRED = {"type": "auth_required", "data": {"message": "token required"}}
+AUTH_SUCCESS = {"type": "auth_success", "data": {"message": "ok"}}
+AUTH_FAILED = {"type": "auth_failed", "data": {"message": "invalid token"}}
+CONNECTED_WITH_TERMS = {
+    "type": "connected",
+    "data": {
+        "message": "ok",
+        "capabilities": {
+            "schema_version": 1,
+            "features": {"terms": True},
+            "capability_id": "cap-local-1",
+        },
+    },
+}
+
+
+class ControlledPeer:
+    """Real local WebSocket peer driven by a scripted action list.
+
+    ``("send", frame)`` pushes a frame, ``("recv", None)`` records the next
+    frame the client sends, ``("stall", seconds)`` keeps the socket open and
+    silent so the client's deadline is what ends the wait.
+    """
+
+    def __init__(self, script):
+        self.script = script
+        self.received = []
+        self.port = None
+        self._ready = threading.Event()
+        self._loop = None
+        self._stop = None
+        self._thread = None
+
+    async def _handle(self, websocket):
+        for action, payload in self.script:
+            if action == "send":
+                await websocket.send(json.dumps(payload))
+            elif action == "recv":
+                self.received.append(json.loads(await websocket.recv()))
+            elif action == "stall":
+                await asyncio.sleep(payload)
+
+    async def _serve(self):
+        async with websockets.serve(self._handle, "127.0.0.1", 0) as server:
+            self.port = server.sockets[0].getsockname()[1]
+            self._stop = asyncio.Event()
+            self._ready.set()
+            await self._stop.wait()
+
+    def __enter__(self):
+        def _run():
+            self._loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(self._loop)
+            try:
+                self._loop.run_until_complete(self._serve())
+            finally:
+                self._loop.close()
+
+        self._thread = threading.Thread(target=_run, daemon=True)
+        self._thread.start()
+        assert self._ready.wait(timeout=5), "local FunASR peer failed to start"
+        return self
+
+    def __exit__(self, *exc_info):
+        self._loop.call_soon_threadsafe(self._stop.set)
+        self._thread.join(timeout=10)
+        return False
+
+
+def _client_for(monkeypatch, port, **section):
+    config = {
+        "funasr_spk_server": {
+            "server_url": f"ws://127.0.0.1:{port}",
+            "max_retries": 1,
+            **section,
+        }
+    }
+    monkeypatch.setattr(fc, "load_config", lambda: config)
+    monkeypatch.setattr(
+        fc, "get_terminology_db", lambda: SimpleNamespace(export_correct_terms=lambda: [])
+    )
+    return FunASRSpeakerClient()
+
+
+async def _connect_then_close(client, deadline):
+    """Connect and close inside one loop: a websocket belongs to its loop."""
+    try:
+        return await client.connect_to_server(deadline)
+    finally:
+        await client.disconnect_from_server(deadline)
+
+
+def test_auth_handshake_sends_managed_token_as_first_frame(monkeypatch):
+    """Token goes out as the first frame, only after ``auth_required``.
+
+    The control case in the same test pins that a server which does not ask
+    for auth receives no auth frame (legacy path unchanged), and that the
+    terms capability probe still reads the ``connected`` frame.
+    """
+    token = "managed-jwt-8f1c"
+    with ControlledPeer(
+        [("send", AUTH_REQUIRED), ("recv", None), ("send", AUTH_SUCCESS), ("send", CONNECTED_WITH_TERMS)]
+    ) as peer:
+        client = _client_for(monkeypatch, peer.port, auth_token=token)
+        probed = []
+
+        async def _supports_terms(self, ws_capabilities, deadline):
+            probed.append(ws_capabilities)
+            return True
+
+        monkeypatch.setattr(FunASRSpeakerClient, "_supports_terms", _supports_terms)
+        client._requested_terms = ["transformer"]
+        deadline = time.monotonic() + 10
+
+        assert asyncio.run(_connect_then_close(client, deadline)) is True
+
+    assert peer.received == [{"type": "auth", "data": {"token": token}}]
+    assert probed == [CONNECTED_WITH_TERMS["data"]["capabilities"]]
+    assert client._connection_terms == ["transformer"]
+
+    with ControlledPeer([("send", CONNECTED_WITH_TERMS)]) as legacy_peer:
+        legacy_client = _client_for(monkeypatch, legacy_peer.port, auth_token=token)
+        deadline = time.monotonic() + 10
+
+        assert asyncio.run(_connect_then_close(legacy_client, deadline)) is True
+
+    assert legacy_peer.received == []
+
+
+def test_auth_required_without_credential_terminates_inside_the_deadline(monkeypatch):
+    """No credential means a fast, attributed refusal; a stalled auth exchange
+    is still bounded by the existing total deadline."""
+    with ControlledPeer([("send", AUTH_REQUIRED), ("stall", 1.0)]) as peer:
+        client = _client_for(monkeypatch, peer.port)
+        deadline = time.monotonic() + 10
+
+        with pytest.raises(FunASRFatal, match="funasr-auth-rejected"):
+            asyncio.run(_connect_then_close(client, deadline))
+
+    assert peer.received == []
+
+    with ControlledPeer(
+        [("send", AUTH_REQUIRED), ("recv", None), ("stall", 1.0)]
+    ) as stalled_peer:
+        stalled_client = _client_for(monkeypatch, stalled_peer.port, auth_token="{{SECRET_zz8cq2lr}}")
+        deadline = time.monotonic() + 0.3
+
+        with pytest.raises(FunASRTimeout):
+            asyncio.run(_connect_then_close(stalled_client, deadline))
+
+
+def test_auth_rejected_terminates_before_any_business_frame(monkeypatch):
+    """A refused token stops the client and never leaks the token into logs.
+
+    Only this project's own log records are inspected: ``websockets`` dumps raw
+    frames on its own DEBUG logger, which is the transport's business and stays
+    below the production INFO level.
+    """
+    token = "managed-jwt-5c2f"
+    log_lines = []
+
+    def _sink(message):
+        if message.record["name"].startswith("video_transcript_api"):
+            log_lines.append(str(message))
+
+    sink_id = loguru_logger.add(_sink, level="DEBUG")
+    try:
+        with ControlledPeer(
+            [("send", AUTH_REQUIRED), ("recv", None), ("send", AUTH_FAILED), ("stall", 1.0)]
+        ) as peer:
+            client = _client_for(monkeypatch, peer.port, auth_token=token)
+            deadline = time.monotonic() + 10
+
+            with pytest.raises(FunASRFatal, match="funasr-auth-rejected"):
+                asyncio.run(_connect_then_close(client, deadline))
+    finally:
+        loguru_logger.remove(sink_id)
+
+    assert peer.received == [{"type": "auth", "data": {"token": token}}]
+    assert any("funasr-auth-rejected" in line for line in log_lines)
+    assert all(token not in line for line in log_lines)

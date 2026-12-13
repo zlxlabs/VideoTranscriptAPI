@@ -31,6 +31,11 @@ from urllib.parse import urlsplit, urlunsplit
 from loguru import logger
 
 from ..errors import EmptyTranscriptError
+from ..utils.asr_monitor import (
+    ASR_ENDPOINT_DISABLED,
+    asr_endpoint_enabled,
+    resolve_asr_endpoint,
+)
 from ..utils.logging import load_config
 from ..terminology.terminology_db import get_terminology_db
 
@@ -88,7 +93,13 @@ class FunASRSpeakerClient:
     def __init__(self):
         self.config = load_config()
         self.server_config = self.config.get("funasr_spk_server", {})
-        self.server_url = self.server_config.get("server_url", "ws://localhost:8767")
+        # 端点只有一个值，与 ASR 监控用的是同一个（issue #430）。
+        self.server_url = resolve_asr_endpoint(
+            "funasr_spk_server", self.server_config.get("server_url")
+        )
+        # 上游认证握手（funasr_spk_server PR #60 / c0998b76）用的 JWT，只从受管
+        # 配置读取；空值表示没配，服务端要求认证时即拒绝而不是无凭据硬连。
+        self.auth_token = self.server_config.get("auth_token") or ""
         self.max_retries = self.server_config.get("max_retries", 3)
         self.retry_delay = self.server_config.get("retry_delay", 5)
         # 异步轮询相关配置（带默认值，向后兼容旧 config）
@@ -105,7 +116,19 @@ class FunASRSpeakerClient:
     # 连接管理
     # ----------------------------------------------------------------- #
     async def connect_to_server(self, deadline, probe_terms=True):
-        """连接到服务器"""
+        """连接到服务器，完成握手后才算连上。
+
+        ``enabled: false`` 的段不会建立任何连接（issue #457）：在进 try 之前就
+        拒绝，不让下面的 "异常则返回 False" 把它变成重试循环。
+        """
+        if not asr_endpoint_enabled(self.server_config):
+            logger.warning(
+                f"{ASR_ENDPOINT_DISABLED} section=funasr_spk_server client=skipped"
+            )
+            raise FunASRFatal(
+                f"{ASR_ENDPOINT_DISABLED}: funasr_spk_server.enabled is false, "
+                "the endpoint must not be used"
+            )
         remaining = self._remaining(deadline, "handshake")
         if probe_terms:
             self._connection_terms = []
@@ -119,20 +142,19 @@ class FunASRSpeakerClient:
                 close_timeout=60,
                 max_size=10 * 1024 * 1024, compression=None,
             )
-            welcome_message = await self.receive_message(deadline, timeout=10, phase="welcome")
-            if welcome_message.get("type") != "connected":
-                logger.warning(f"意外的欢迎消息类型: {welcome_message.get('type')}")
-            else:
-                logger.debug(
-                    f"接收到服务器欢迎消息: {welcome_message.get('data', {}).get('message', '')}"
-                )
+            welcome_message = await self._complete_handshake(
+                await self.receive_message(deadline, timeout=10, phase="welcome"),
+                deadline,
+            )
+            logger.debug(
+                f"接收到服务器欢迎消息: {welcome_message.get('data', {}).get('message', '')}"
+            )
 
             if probe_terms and self._requested_terms:
-                welcome_data = welcome_message.get("data", {})
+                welcome_data = welcome_message.get("data")
                 ws_capabilities = (
                     welcome_data.get("capabilities")
-                    if welcome_message.get("type") == "connected"
-                    and isinstance(welcome_data, dict)
+                    if isinstance(welcome_data, dict)
                     else None
                 )
                 if await self._supports_terms(ws_capabilities, deadline):
@@ -140,7 +162,8 @@ class FunASRSpeakerClient:
 
             logger.info("FunASR 服务器连接成功")
             return True
-        except FunASRTimeout:
+        except (FunASRTimeout, FunASRFatal):
+            # 认证失败/超时不是可重试的连接错误：上抛给调用方终止本任务。
             raise
         except Exception as e:
             if self.websocket is None and remaining <= 10 and isinstance(e, TimeoutError):
@@ -148,6 +171,54 @@ class FunASRSpeakerClient:
             self._remaining(deadline, "connect")
             logger.error(f"连接 FunASR 服务器失败: {e}")
             return False
+
+    async def _complete_handshake(self, message, deadline):
+        """按上游两种握手分流，返回首帧或认证后的 ``connected`` 帧。
+
+        上游 funasr_spk_server PR #60（c0998b76）定下的顺序：
+
+            server -> auth_required
+            client -> {"type": "auth", "data": {"token": "<JWT>"}}
+            server -> auth_success
+            server -> connected
+
+        未开启认证的服务端首帧就是 ``connected``，路径与旧行为一致。只有拿到
+        ``connected`` 才返回，业务帧之后才能发——不把 auth_required/auth_success
+        当成可继续的欢迎消息。凭据只从受管配置读，且不得进日志。
+
+        异常：FunASRFatal（无凭据/被拒/协议不符）、由 receive_message 上抛的
+        截止时间与接收超时。
+        """
+        frame_type = message.get("type")
+        if frame_type == "connected":
+            return message
+        if frame_type != "auth_required":
+            logger.warning(f"funasr-handshake-unexpected type={frame_type}")
+            raise FunASRFatal(
+                f"FUNASR_PROTOCOL_ERROR: unexpected handshake frame {frame_type!r}"
+            )
+
+        if not self.auth_token:
+            logger.warning("funasr-auth-rejected reason=auth_token_missing")
+            raise FunASRFatal("funasr-auth-rejected reason=auth_token_missing")
+        await self.send_message(
+            {"type": "auth", "data": {"token": self.auth_token}}, deadline
+        )
+        auth_result = await self.receive_message(deadline, timeout=10, phase="auth")
+        if auth_result.get("type") != "auth_success":
+            reason = auth_result.get("type")
+            logger.warning(f"funasr-auth-rejected reason={reason}")
+            raise FunASRFatal(f"funasr-auth-rejected reason={reason}")
+
+        connected = await self.receive_message(deadline, timeout=10, phase="connected")
+        if connected.get("type") != "connected":
+            logger.warning(
+                f"funasr-handshake-unexpected type={connected.get('type')} after=auth_success"
+            )
+            raise FunASRFatal(
+                "FUNASR_PROTOCOL_ERROR: auth_success was not followed by connected"
+            )
+        return connected
 
     async def connect_with_retry(self, deadline, probe_terms=True):
         """带重试的连接"""
