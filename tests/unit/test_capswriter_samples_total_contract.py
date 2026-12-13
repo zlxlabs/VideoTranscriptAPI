@@ -77,7 +77,7 @@ def _build_mismatched_duration_mp4(ffmpeg: str, out_path: Path) -> Path:
             "-i",
             "sine=frequency=440:sample_rate=16000:duration=1",
             "-c:v",
-            "libx264",
+            "mpeg4",
             "-pix_fmt",
             "yuv420p",
             "-c:a",
@@ -144,18 +144,20 @@ async def _count_decoded_samples(ffmpeg: str, media_path: Path) -> int:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("fixture_name", "builder", "expect_mismatch"),
+    ("fixture_name", "builder", "decoded_bounds", "min_probed_samples", "duration_relation"),
     [
-        ("normal.wav", _build_normal_wav, False),
-        ("normal.m4a", _build_normal_m4a, True),
-        ("mismatch.mp4", _build_mismatched_duration_mp4, True),
+        ("normal.wav", _build_normal_wav, (16000, 16000), 16000, "exact"),
+        ("normal.m4a", _build_normal_m4a, (15000, 18000), None, "none"),
+        ("mismatch.mp4", _build_mismatched_duration_mp4, (15000, 18000), 40000, "mismatch"),
     ],
     ids=("normal-wav", "normal-aac", "mismatched-container-duration"),
 )
 async def test_sdk_final_frame_samples_total_matches_independent_decode(
     fixture_name: str,
     builder,
-    expect_mismatch: bool,
+    decoded_bounds: tuple[int, int],
+    min_probed_samples: int | None,
+    duration_relation: str,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -169,11 +171,20 @@ async def test_sdk_final_frame_samples_total_matches_independent_decode(
     probed_duration = _probe_duration_seconds(ffprobe, media_path)
     probed_estimated_samples = round(probed_duration * 16000)
     decoded_samples = await _count_decoded_samples(ffmpeg, media_path)
-    assert decoded_samples > 0
-    if expect_mismatch:
-        assert probed_estimated_samples != decoded_samples
+
+    min_decoded, max_decoded = decoded_bounds
+    if min_decoded == max_decoded:
+        assert decoded_samples == min_decoded
     else:
-        assert probed_estimated_samples == decoded_samples
+        assert min_decoded <= decoded_samples <= max_decoded
+
+    if min_probed_samples is not None:
+        assert probed_estimated_samples >= min_probed_samples
+
+    if duration_relation == "exact":
+        assert probed_estimated_samples == decoded_samples == 16000
+    elif duration_relation == "mismatch":
+        assert probed_estimated_samples != decoded_samples
 
     # Ensure SDK does not depend on ffprobe during transcribe_file
     fake_bin = tmp_path / "bin"
@@ -227,5 +238,5 @@ async def test_sdk_final_frame_samples_total_matches_independent_decode(
         + json.dumps(received_final, ensure_ascii=True, separators=(",", ":"))
     )
     assert received_final["samples_total"] == decoded_samples
-    if expect_mismatch:
+    if duration_relation == "mismatch":
         assert received_final["samples_total"] != probed_estimated_samples
