@@ -43,6 +43,7 @@ class BusyLockConfigError(RuntimeError):
 # _lock_resolved=False 表示还没有人解析过——准入一律 fail fast，绝不静默放行。
 _lock_path: str | None = None
 _lock_resolved = False
+_posture_lock = threading.Lock()
 
 
 def _mount_reason(exc: OSError) -> str:
@@ -99,17 +100,30 @@ def resolve_busy_lock_path(raw_value: str | None) -> str | None:
 def configure_busy_lock(raw_value: str | None = None) -> str | None:
     """Resolve and remember the posture — the single startup entry (#425).
 
-    ``raw_value`` defaults to the process environment. Startup code calls this
-    once; a BusyLockConfigError propagates and aborts the lifespan so a
-    misconfigured deployment never serves traffic.
+    ``raw_value`` defaults to the process environment. The posture may only be
+    determined once per process: repeating the exact same value is a no-op,
+    while any conflicting value logs a warning and raises BusyLockConfigError
+    (``busy-lock-config-conflict``), leaving the original posture untouched.
     """
     global _lock_path, _lock_resolved
     if raw_value is None:
         raw_value = os.environ.get(LOCK_PATH_ENV)
-    path = resolve_busy_lock_path(raw_value)
-    _lock_path = path
-    _lock_resolved = True
-    return path
+    with _posture_lock:
+        if _lock_resolved:
+            current_raw = DISABLED_VALUE if _lock_path is None else _lock_path
+            if raw_value == current_raw:
+                return _lock_path
+            message = (
+                "busy-lock-config-conflict: busy lock posture is already "
+                f"configured as {current_raw!r} and cannot be changed to "
+                f"{raw_value!r} within the same process"
+            )
+            logger.warning(message)
+            raise BusyLockConfigError(message)
+        path = resolve_busy_lock_path(raw_value)
+        _lock_path = path
+        _lock_resolved = True
+        return path
 
 
 def configured_busy_lock_path() -> str | None:
@@ -118,12 +132,30 @@ def configured_busy_lock_path() -> str | None:
     Raises BusyLockConfigError when startup never resolved anything: admission
     must not invent a posture.
     """
-    if not _lock_resolved:
-        raise BusyLockConfigError(
-            "busy-lock-config-missing: busy lock posture was never resolved; the "
-            f"process lifespan must call configure_busy_lock() with {LOCK_PATH_ENV}"
-        )
-    return _lock_path
+    with _posture_lock:
+        if not _lock_resolved:
+            raise BusyLockConfigError(
+                "busy-lock-config-missing: busy lock posture was never resolved; the "
+                f"process lifespan must call configure_busy_lock() with {LOCK_PATH_ENV}"
+            )
+        return _lock_path
+
+
+def reset_busy_lock_for_testing() -> None:
+    """Test-only reset for the process-global posture and held task locks.
+
+    Production code must never call this: the posture is resolved once per
+    process by ``configure_busy_lock()`` and cannot be silently overwritten.
+    """
+    global _lock_path, _lock_resolved
+    with _posture_lock:
+        _lock_path = None
+        _lock_resolved = False
+    with _held_locks_guard:
+        held = list(_held_locks.values())
+        _held_locks.clear()
+    for lock in held:
+        lock.release()
 
 
 class BusyLock:

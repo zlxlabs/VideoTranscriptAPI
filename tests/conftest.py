@@ -175,7 +175,7 @@ class _NetworkGuard:
 def _default_busy_lock_posture():
     """#425: the busy lock posture is resolved once at startup, so the suite
     declares its own default: the deploy lock is explicitly disabled unless a
-    test pins a real lock file (see tests/unit/test_busy_lock.py).
+    test resets and pins a real lock file (see tests/unit/test_busy_lock.py).
 
     Uses a private MonkeyPatch instead of the shared ``monkeypatch`` fixture on
     purpose: requesting it here would make it set up before the cwd guard and
@@ -183,12 +183,14 @@ def _default_busy_lock_posture():
     from video_transcript_api.utils import busy_lock
 
     patcher = pytest.MonkeyPatch()
-    patcher.setattr(busy_lock, "_lock_resolved", False)
-    patcher.setattr(busy_lock, "_lock_path", None)
+    busy_lock.reset_busy_lock_for_testing()
     patcher.setenv(busy_lock.LOCK_PATH_ENV, busy_lock.DISABLED_VALUE)
     busy_lock.configure_busy_lock()
-    yield
-    patcher.undo()
+    try:
+        yield
+    finally:
+        busy_lock.reset_busy_lock_for_testing()
+        patcher.undo()
 
 
 @pytest.fixture(autouse=True)

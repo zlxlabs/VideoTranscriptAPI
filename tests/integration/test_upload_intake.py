@@ -338,13 +338,17 @@ def test_upload_entry_holds_and_releases_the_deploy_busy_lock(
     from video_transcript_api.api.services.terminal_status import (
         finalize_terminal_status_and_notify,
     )
-    from video_transcript_api.utils.busy_lock import configure_busy_lock
+    from video_transcript_api.utils.busy_lock import (
+        configure_busy_lock,
+        reset_busy_lock_for_testing,
+    )
     from video_transcript_api.utils.task_status import TaskStatus
 
     client, runtime, _, worker_calls, _ = upload_client
     monkeypatch.setenv("VTA_UPLOADS_ENABLED", "true")
     lock_path = tmp_path / "busy.lock"
     lock_path.touch()
+    reset_busy_lock_for_testing()
     configure_busy_lock(str(lock_path))
 
     holder = os.open(lock_path, os.O_RDONLY)

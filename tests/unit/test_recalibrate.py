@@ -1641,11 +1641,15 @@ class TestRecalibrateRouteTaskStatusRow:
             finalize_terminal_status_and_notify,
         )
         from video_transcript_api.cache.cache_manager import CacheManager
-        from video_transcript_api.utils.busy_lock import configure_busy_lock
+        from video_transcript_api.utils.busy_lock import (
+            configure_busy_lock,
+            reset_busy_lock_for_testing,
+        )
         from video_transcript_api.utils.task_status import TaskStatus
 
         lock_path = tmp_path / "busy.lock"
         lock_path.touch()
+        reset_busy_lock_for_testing()
         configure_busy_lock(str(lock_path))
         cache_manager = CacheManager(str(tmp_path / "cache"))
         try:

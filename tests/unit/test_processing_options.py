@@ -286,10 +286,14 @@ def client(
     # explicitly. Pre-create the lock file (standing in for the deployment
     # side); admission must track the flow under test, not the absent /app
     # mount (see test_busy_lock).
-    from video_transcript_api.utils.busy_lock import configure_busy_lock
+    from video_transcript_api.utils.busy_lock import (
+        configure_busy_lock,
+        reset_busy_lock_for_testing,
+    )
 
     lock_path = tmp_path / "busy.lock"
     lock_path.touch()
+    reset_busy_lock_for_testing()
     configure_busy_lock(str(lock_path))
     app = _build_test_app()
     return TestClient(app)

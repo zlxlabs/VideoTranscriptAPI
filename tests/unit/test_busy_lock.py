@@ -71,9 +71,7 @@ def _provision(path: str) -> None:
 
 def _reset_posture() -> None:
     """Clear the process-global startup posture and every held fd."""
-    busy_lock._lock_resolved = False
-    busy_lock._lock_path = None
-    busy_lock._held_locks.clear()
+    busy_lock.reset_busy_lock_for_testing()
 
 
 @pytest.fixture(autouse=True)
@@ -177,6 +175,81 @@ def test_unresolved_posture_never_admits_silently():
     """No startup resolution means no admission: fail fast, not fail open."""
     with pytest.raises(BusyLockConfigError):
         acquire_for_task("task-never-configured")
+
+
+def test_reconfigure_with_same_value_is_a_noop(tmp_path, monkeypatch):
+    """#425: repeating the exact same posture in-process does nothing."""
+    first_seen: list[str] = []
+    sink_id = loguru_logger.add(lambda m: first_seen.append(m.record["message"]))
+    try:
+        assert configure_busy_lock("disabled") is None
+    finally:
+        loguru_logger.remove(sink_id)
+    assert sum("busy-lock-disabled" in item for item in first_seen) == 1
+
+    repeat_seen: list[str] = []
+    sink_id = loguru_logger.add(lambda m: repeat_seen.append(m.record["message"]))
+    try:
+        assert configure_busy_lock("disabled") is None
+        monkeypatch.setenv(busy_lock.LOCK_PATH_ENV, "disabled")
+        assert configure_busy_lock() is None
+    finally:
+        loguru_logger.remove(sink_id)
+    assert repeat_seen == []
+
+    busy_lock.reset_busy_lock_for_testing()
+    path = str(tmp_path / "busy.lock")
+    _provision(path)
+    assert configure_busy_lock(path) == path
+
+    def fail_if_resolved(_raw):
+        raise AssertionError("same-value reconfigure must be a no-op")
+
+    monkeypatch.setattr(busy_lock, "resolve_busy_lock_path", fail_if_resolved)
+    assert configure_busy_lock(path) == path
+    monkeypatch.setenv(busy_lock.LOCK_PATH_ENV, path)
+    assert configure_busy_lock() == path
+
+
+def test_reconfigure_with_different_value_raises_conflict_and_preserves_posture(
+    tmp_path, monkeypatch,
+):
+    """#425: once resolved, a conflicting posture fails fast and keeps the first."""
+    path_a = str(tmp_path / "a.lock")
+    path_b = str(tmp_path / "b.lock")
+    _provision(path_a)
+    _provision(path_b)
+
+    assert configure_busy_lock(path_a) == path_a
+    for conflicting in (path_b, "disabled"):
+        seen: list[str] = []
+        sink_id = loguru_logger.add(lambda m: seen.append(m.record["message"]))
+        try:
+            with pytest.raises(
+                BusyLockConfigError, match="busy-lock-config-conflict"
+            ):
+                configure_busy_lock(conflicting)
+        finally:
+            loguru_logger.remove(sink_id)
+        assert any("busy-lock-config-conflict" in item for item in seen)
+        assert not any("busy-lock-disabled" in item for item in seen)
+        assert busy_lock.configured_busy_lock_path() == path_a
+
+    busy_lock.reset_busy_lock_for_testing()
+    assert configure_busy_lock("disabled") is None
+    monkeypatch.delenv(busy_lock.LOCK_PATH_ENV, raising=False)
+    for conflicting in (path_a, "", None):
+        seen = []
+        sink_id = loguru_logger.add(lambda m: seen.append(m.record["message"]))
+        try:
+            with pytest.raises(
+                BusyLockConfigError, match="busy-lock-config-conflict"
+            ):
+                configure_busy_lock(conflicting)
+        finally:
+            loguru_logger.remove(sink_id)
+        assert any("busy-lock-config-conflict" in item for item in seen)
+        assert busy_lock.configured_busy_lock_path() is None
 
 
 # ---------------------------------------------------------------------------
