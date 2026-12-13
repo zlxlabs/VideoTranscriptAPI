@@ -364,12 +364,12 @@ test('post 500 followed by get 404, receiving, and failed preserves key and prev
   expect(postCount).toBe(1);
 
   await page.locator('#submit-btn').click();
-  expect(getKeys).toHaveLength(2);
+  await expect.poll(() => getKeys.length).toBe(2);
 
   await page.locator('#submit-btn').click();
   await expect(page.locator('#status-content')).toContainText('上传状态待核实');
   expect(postCount).toBe(1);
-  expect(getKeys).toHaveLength(3);
+  await expect.poll(() => getKeys.length).toBe(3);
 
   getResponseState = 'receiving';
   await page.locator('#submit-btn').click();
