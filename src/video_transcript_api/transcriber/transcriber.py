@@ -1,5 +1,4 @@
 import os
-import re
 import sys
 import json
 import shutil
@@ -10,7 +9,6 @@ from ..utils.asr_monitor import (
     ASR_ENDPOINT_DISABLED,
     asr_endpoint_enabled,
     resolve_asr_endpoint,
-    redact_asr_endpoint,
 )
 from ..utils.logging import setup_logger, load_config, ensure_dir
 from .capswriter_client import CapsWriterClient, Config as ClientConfig
@@ -89,9 +87,9 @@ class Transcriber:
                 retry_delay=self.retry_delay,
             )
 
-            logger.info(f"已配置CapsWriter客户端，服务器: {redact_asr_endpoint(server_url)}")
+            logger.info(f"已配置CapsWriter客户端，服务器: {server_url}")
         except Exception as e:
-            logger.error(f"设置CapsWriter客户端配置失败: {type(e).__name__}")
+            logger.exception(f"设置CapsWriter客户端配置失败: {str(e)}")
             raise
 
     def transcribe(self, audio_path, output_base=None, media_duration=None):
@@ -195,11 +193,10 @@ class Transcriber:
                 error_msg = f"转录文件失败: {audio_path}"
                 detail = self.capswriter_client.last_failure_detail
                 if detail:
-                    detail = re.sub(r"wss?://[^\s\'\"]+", lambda match: redact_asr_endpoint(match.group()), detail)
                     error_msg += f", {detail}"
                 logger.error(error_msg)
                 raise RuntimeError(error_msg)
 
         except Exception as e:
-            logger.error(f"转录音频文件失败: {type(e).__name__}")
+            logger.exception(f"转录音频文件失败: {str(e)}")
             raise

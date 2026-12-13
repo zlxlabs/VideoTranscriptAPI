@@ -636,10 +636,6 @@ class _CleanupMixin:
                 f"清理了 {deleted_count} 条超过 {retention_days} 天的终态任务状态记录；"
                 f"作废 {abandoned_notification_count} 条待投递终态通知记录"
             )
-            with self._get_cursor() as cursor:
-                cursor.execute("DELETE FROM view_token_issued_source WHERE NOT EXISTS "
-                               "(SELECT 1 FROM task_status WHERE task_status.view_token = "
-                               "view_token_issued_source.view_token)")
             return deleted_count
 
         except Exception as e:

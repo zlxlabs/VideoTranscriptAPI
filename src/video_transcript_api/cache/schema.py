@@ -154,7 +154,9 @@ class _SchemaMixin:
             # 这一行——分享页的来源因此不再依赖"事后从 task_status 反推
             # 签发行"，也就不再随兄弟行的增删而漂移。
             #
-            # 来源保留至最后一个引用该令牌的任务行被清理。
+            # 生命周期刻意长于 task_status 行：保留期清理只删除过期终态
+            # 任务行（见 cleanup_task_status），本表不参与清理，仍被其它
+            # 任务行引用的令牌因此不会因为最旧的一行被清掉而失去来源。
             cursor.execute('''
                 CREATE TABLE IF NOT EXISTS view_token_issued_source (
                     view_token TEXT PRIMARY KEY,
@@ -290,21 +292,32 @@ class _SchemaMixin:
                         "ALTER TABLE task_terminal_notifications ADD COLUMN channel_sent TEXT"
                     )
 
-                # Run the legacy source backfill once, in the same transaction as its marker.
-                cursor.execute("CREATE TABLE IF NOT EXISTS schema_migrations (name TEXT PRIMARY KEY)")
-                cursor.execute("SELECT 1 FROM schema_migrations WHERE name = 'issued_source_backfill'")
-                if cursor.fetchone() is None:
-                    cursor.execute(
-                        """INSERT OR IGNORE INTO view_token_issued_source (view_token, issued_url)
-                           SELECT token_row.view_token, COALESCE(token_row.url, '')
-                           FROM task_status AS token_row
-                           JOIN (SELECT view_token, MIN(rowid) AS first_rowid FROM task_status
-                                 WHERE view_token IS NOT NULL AND view_token != ''
-                                 GROUP BY view_token) AS first_row
-                           ON first_row.view_token = token_row.view_token
-                           AND first_row.first_rowid = token_row.rowid"""
-                    )
-                    cursor.execute("INSERT INTO schema_migrations VALUES ('issued_source_backfill')")
+                # 迁移8: 存量令牌的签发来源一次性回填。
+                # 本表引入之前的签发没有落过盘，只能用「当前最早现存行」
+                # （rowid 最小）作为一次性最佳近似——若那一行已被此前的
+                # 保留期清理删除，近似就会落在更新的兄弟行上；这是存量
+                # 数据无法恢复的事实，只在这一次回填里接受。
+                #
+                # 地址为空的令牌也要落一条空记录（COALESCE 成空字符串），
+                # 不能因为“没地址”就跳过：「没有记录」意味着回填没发生过，
+                # 下一次迁移会重新猜，那时最早现存行可能已是后来兄弟提交的
+                # 地址，签发来源因此被误认。INSERT OR IGNORE 保证一个令牌
+                # 只回填一次，此后来源只由签发时的那一次写入决定。
+                cursor.execute(
+                    """INSERT OR IGNORE INTO view_token_issued_source
+                       (view_token, issued_url)
+                       SELECT token_row.view_token,
+                              COALESCE(token_row.url, '')
+                       FROM task_status AS token_row
+                       JOIN (
+                           SELECT view_token, MIN(rowid) AS first_rowid
+                           FROM task_status
+                           WHERE view_token IS NOT NULL AND view_token != ''
+                           GROUP BY view_token
+                       ) AS first_row
+                         ON first_row.view_token = token_row.view_token
+                        AND first_row.first_rowid = token_row.rowid"""
+                )
 
                 if all(c in columns for c in ('calibration_status', 'summary_status', 'error_message')):
                     logger.debug("数据库结构正常，无需迁移")

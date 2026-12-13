@@ -8,11 +8,10 @@
 """
 
 import asyncio
-import socket
 import time
 import threading
 from typing import Dict, Optional
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import urlsplit
 
 import websockets
 
@@ -57,20 +56,6 @@ def asr_endpoint_enabled(section: dict) -> bool:
     return section.get("enabled") is not False
 
 
-def redact_asr_endpoint(url: str) -> str:
-    """Remove credentials and private URL components from displayed endpoints."""
-    try:
-        parsed = urlsplit(url)
-        host = parsed.hostname or ""
-        if ":" in host:
-            host = f"[{host}]"
-        if parsed.port is not None:
-            host += f":{parsed.port}"
-        return urlunsplit((parsed.scheme, host, parsed.path, "", ""))
-    except ValueError:
-        return "<redacted>"
-
-
 def _endpoint_error(section: str, raw: str, reason: str) -> ValueError:
     """构造带 ``asr-endpoint-invalid`` 的拒绝路径：先留 warning 再上抛。"""
     # Unparseable input may contain credentials anywhere; never echo it.
@@ -104,7 +89,7 @@ def resolve_asr_endpoint(section: str, raw_url: Optional[str] = None) -> str:
     """
     default_url, default_port = _ASR_SECTION_DEFAULTS[section]
     raw = raw_url if raw_url else default_url
-    if not isinstance(raw, str) or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in raw):
+    if not isinstance(raw, str) or raw != raw.strip():
         raise _endpoint_error(section, str(raw), "whitespace_or_non_string")
     try:
         parsed = urlsplit(raw)
@@ -220,7 +205,7 @@ class ASRMonitor:
         except Exception as e:
             # asyncio.run 自身极少抛错；这里是兜底，确保监控线程不会因为
             # 单次探测异常而中断。
-            logger.info(f"service check failed for {name}: {type(e).__name__} endpoint={redact_asr_endpoint(url)}")
+            logger.info(f"service check failed for {name}: {e}")
             return False
 
     async def _ws_probe(self, name: str, url: str, timeout: float) -> bool:
@@ -245,7 +230,7 @@ class ASRMonitor:
             # 不一定能拦住的边角情况。
             return await asyncio.wait_for(_go(), timeout=timeout + 2)
         except Exception as e:
-            logger.info(f"service check failed for {name}: {type(e).__name__} endpoint={redact_asr_endpoint(url)}")
+            logger.info(f"service check failed for {name}: {e}")
             return False
 
     def _monitor_loop(self):
@@ -258,7 +243,7 @@ class ASRMonitor:
                     is_healthy = self.check_service(name, url)
                     self._handle_check_result(name, url, is_healthy)
                 except Exception as e:
-                    logger.error(f"error checking service {name}: {type(e).__name__} endpoint={redact_asr_endpoint(url)}")
+                    logger.error(f"error checking service {name}: {e}")
 
             # 等待下一次检查
             for _ in range(self.check_interval):
@@ -323,9 +308,8 @@ class ASRMonitor:
 
         message = (
             f"**ASR 服务宕机告警**\n\n"
-            f"- 发送方: asr_monitor@{socket.gethostname()}\n"
             f"- 服务: {name}\n"
-            f"- 地址: {redact_asr_endpoint(url)}\n"
+            f"- 地址: {url}\n"
             f"- 连续失败: {failure_count} 次\n"
             f"- 时间: {self._get_local_time_str()}\n\n"
             f"请检查服务状态。"
@@ -346,9 +330,8 @@ class ASRMonitor:
         """
         message = (
             f"**ASR 服务恢复通知**\n\n"
-            f"- 发送方: asr_monitor@{socket.gethostname()}\n"
             f"- 服务: {name}\n"
-            f"- 地址: {redact_asr_endpoint(url)}\n"
+            f"- 地址: {url}\n"
             f"- 时间: {self._get_local_time_str()}\n\n"
             f"服务已恢复正常。"
         )

@@ -7,7 +7,6 @@ import uuid
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ..utils.logging import setup_logger
-from ..utils.url_parser import normalize_share_url
 from ..utils.task_status import TaskStatus
 from .variant_isolation import resolve_media_storage_identity
 
@@ -242,7 +241,7 @@ class _TaskStoreMixin:
                     cursor.execute(
                         "INSERT INTO view_token_issued_source "
                         "(view_token, issued_url) VALUES (?, ?)",
-                        (view_token, normalize_share_url(issued_url, platform)),
+                        (view_token, issued_url),
                     )
 
             logger.info(

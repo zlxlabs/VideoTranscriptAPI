@@ -17,7 +17,6 @@ from ...utils.llm_status import (
     SummaryStatus,
 )
 from ...utils.logging import setup_logger
-from ...utils.url_parser import normalize_share_url
 
 if TYPE_CHECKING:
     from ...cache.cache_manager import CacheManager
@@ -664,15 +663,14 @@ class ViewTokenResolver:
         """
         with self._cache_manager._get_cursor() as cursor:
             cursor.execute(
-                "SELECT issued_url, (SELECT platform FROM task_status "
-                "WHERE task_status.view_token = view_token_issued_source.view_token LIMIT 1) AS platform "
-                "FROM view_token_issued_source WHERE view_token = ?",
+                "SELECT issued_url FROM view_token_issued_source "
+                "WHERE view_token = ?",
                 (view_token,),
             )
             row = cursor.fetchone()
         if row is None:
             return ""
-        return normalize_share_url(row["issued_url"] or "", row["platform"] or "generic")
+        return row["issued_url"] or ""
 
     def get_view_data_by_token(self, view_token: str) -> Optional[Dict[str, Any]]:
         """Return the view-page data associated with a view token."""
