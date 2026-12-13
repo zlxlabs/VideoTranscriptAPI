@@ -147,16 +147,16 @@ def mock_base_url():
 
 @pytest.fixture(autouse=True)
 def _pin_busy_lock_path(tmp_path, monkeypatch):
-    """Busy lock is fail-closed and never self-provisions: pin the lock path
-    to tmp and pre-create the file (standing in for the deployment side),
-    otherwise every admission would 503. These tests cover API flows, not
-    lock infrastructure (see test_busy_lock)."""
+    """#425: the busy lock posture is a startup resolution, so tests pin it
+    explicitly. Pre-create the lock file (standing in for the deployment
+    side) so admission tracks the API flow under test rather than the absent
+    /app mount. These tests cover API flows, not lock infrastructure (see
+    test_busy_lock)."""
+    from video_transcript_api.utils.busy_lock import configure_busy_lock
+
     lock_path = tmp_path / "busy.lock"
     lock_path.touch()
-    monkeypatch.setattr(
-        "video_transcript_api.utils.busy_lock.BUSY_LOCK_PATH",
-        str(lock_path),
-    )
+    configure_busy_lock(str(lock_path))
 
 
 @pytest.fixture()

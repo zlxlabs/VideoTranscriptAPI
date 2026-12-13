@@ -28,8 +28,8 @@ def request_client(monkeypatch):
     monkeypatch.setattr(tasks, "get_task_queue", lambda: queue)
     monkeypatch.setattr(tasks, "get_notification_router", lambda: router)
     monkeypatch.setattr(tasks, "get_inflight_registry", lambda: registry)
-    monkeypatch.setattr(tasks, "acquire_for_task", lambda _task_id: True)
-    monkeypatch.setattr(tasks, "release_for_task", lambda _task_id: None)
+    monkeypatch.setattr(tasks, "admit_new_task", lambda *_args: None)
+    monkeypatch.setattr(tasks, "release_task_admission", lambda *_args: None)
     monkeypatch.setattr(
         "video_transcript_api.utils.url_parser.URLParser.parse",
         lambda _self, url: ParsedURL(

@@ -12,6 +12,7 @@ from fastapi.responses import FileResponse, HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from ..utils.notifications import init_all_notifiers, shutdown_all_notifiers
+from ..utils.busy_lock import configure_busy_lock
 from ..utils.observability import init_observability
 from ..utils.task_status import TaskStatus
 from ..utils.ytdlp import YtdlpConfigBuilder
@@ -423,6 +424,13 @@ def create_app(
     async def lifespan(app: FastAPI):
         nonlocal config, logger
         config = config_loader()
+        # #425: deploy busy lock posture is resolved here, once, before any
+        # resource is built. A BusyLockConfigError propagates and aborts the
+        # lifespan, so a deployment whose lock file is missing, blank, or
+        # unusable never serves traffic at all (no silent default path, no
+        # fail-open admission). The explicit "disabled" value is the only way
+        # to run without deploy mutual exclusion, and it logs one warning.
+        configure_busy_lock()
         runtime = context_factory(config)
         token = bind_runtime(runtime)
         app.state.runtime = runtime

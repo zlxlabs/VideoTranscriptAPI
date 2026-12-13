@@ -192,6 +192,21 @@ def _wait_for_worker_release(runtime):
     assert runtime.inflight_registry.size("transcription") == 0
 
 
+def _deploy_lock_blocked(path) -> bool:
+    """Cross-process probe: True when a shared holder exists on ``path``."""
+    import fcntl
+    import os
+
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    finally:
+        os.close(fd)
+    return False
+
+
 def test_real_http_stream_sqlite_dispatch_idempotency_and_owner_stop(upload_client, monkeypatch):
     client, runtime, body_reads, worker_calls, worker_results = upload_client
     monkeypatch.setenv("VTA_UPLOADS_ENABLED", "true")
@@ -309,6 +324,54 @@ def test_real_http_stream_sqlite_dispatch_idempotency_and_owner_stop(upload_clie
         f"/api/uploads/{independent_receipt['upload_id']}/share",
         headers={"Authorization": f"Bearer {OTHER_TOKEN}"},
     ).status_code == 404
+
+
+def test_upload_entry_holds_and_releases_the_deploy_busy_lock(
+    upload_client, tmp_path, monkeypatch,
+):
+    """#428: uploads take the same flock as transcription: a deploy window
+    denies the upload without dispatching work, an accepted upload blocks the
+    deploy exclusive lock, and the terminal write releases it."""
+    import fcntl
+    import os
+
+    from video_transcript_api.api.services.terminal_status import (
+        finalize_terminal_status_and_notify,
+    )
+    from video_transcript_api.utils.busy_lock import configure_busy_lock
+    from video_transcript_api.utils.task_status import TaskStatus
+
+    client, runtime, _, worker_calls, _ = upload_client
+    monkeypatch.setenv("VTA_UPLOADS_ENABLED", "true")
+    lock_path = tmp_path / "busy.lock"
+    lock_path.touch()
+    configure_busy_lock(str(lock_path))
+
+    holder = os.open(lock_path, os.O_RDONLY)
+    try:
+        fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        denied = _post(
+            client, _key(), PRODUCER_METADATA, RAW_PRODUCER_BYTES, "busy-denied"
+        )
+    finally:
+        fcntl.flock(holder, fcntl.LOCK_UN)
+        os.close(holder)
+    assert denied.status_code == 503
+    assert worker_calls == []
+    assert not list(Path(runtime.temp_manager.base_dir).glob("task_*/upload-source.bin"))
+
+    accepted = _post(client, _key(), PRODUCER_METADATA, RAW_PRODUCER_BYTES, "busy-ok")
+    assert accepted.status_code == 202
+    task_id = accepted.json()["task_id"]
+    assert _deploy_lock_blocked(lock_path)
+
+    finalize_terminal_status_and_notify(
+        task_id,
+        TaskStatus.SUCCESS,
+        cache_manager=runtime.cache_manager,
+        suppress_terminal_notification=True,
+    )
+    assert not _deploy_lock_blocked(lock_path)
 
 
 @pytest.mark.parametrize(
