@@ -2,11 +2,15 @@
 
 这些测试不启动真实 BBDown、不会访问网络，也不会调用 ffprobe；进程、时钟和
 临时目录均由可控 fake 提供，以锁定共享预算和空闲检测的边界。
+
+B 站只有 BBDown 一条下载路径：已退役的 ``bbdown.use_bbdown`` 开关不再选择任何
+分支，缺省配置与遗留配置都必须落到同一个监督器。
 """
 
 from __future__ import annotations
 
 import io
+import inspect
 import shutil
 import signal
 import subprocess
@@ -15,6 +19,7 @@ from unittest.mock import Mock, call, patch
 
 import pytest
 
+from video_transcript_api.api.config_validation import validate_config
 from video_transcript_api.downloaders.bilibili import BilibiliDownloader
 
 
@@ -108,15 +113,20 @@ class FakeTempManager:
         return str(path)
 
 
-@pytest.fixture
-def supervisor(tmp_path):
-    cfg = {
-        "bbdown": {
-            "executable_linux": "fake-bbdown",
-            "timeout": 90,
-            "audio_only": True,
-        }
-    }
+_MISSING = object()
+_SUPERVISOR_BBDOWN = {
+    "executable_linux": "fake-bbdown",
+    "timeout": 90,
+    "audio_only": True,
+}
+
+
+def _make_supervisor(tmp_path, bbdown=_MISSING):
+    """Build a downloader whose ``bbdown`` section is ``bbdown`` (absent by
+    default) and whose attempts land under tmp_path."""
+    cfg = {}
+    if bbdown is not _MISSING:
+        cfg["bbdown"] = bbdown
     with patch("video_transcript_api.downloaders.base.load_config", return_value=cfg):
         downloader = BilibiliDownloader()
     downloader.config = cfg
@@ -124,10 +134,44 @@ def supervisor(tmp_path):
     return downloader
 
 
+def _startup_config(tmp_path, bbdown):
+    """A startup-valid config carrying ``bbdown`` as a deployment still would."""
+    config = {
+        "api": {"host": "fixture.invalid", "port": 8000, "auth_token": "token-ok"},
+        "concurrent": {"max_workers": 1, "queue_size": 2, "llm_max_workers": 1},
+        "storage": {
+            "cache_dir": str(tmp_path / "cache"),
+            "workspace_dir": str(tmp_path / "workspace"),
+            "temp_dir": str(tmp_path / "temp"),
+            "audit_db": str(tmp_path / "audit.db"),
+        },
+        "llm": {
+            "api_key": "k",
+            "base_url": "http://fixture.invalid:1/v1",
+            "calibrate_model": "calibrate-model",
+            "summary_model": "summary-model",
+        },
+    }
+    if bbdown is not _MISSING:
+        config["bbdown"] = bbdown
+    return config
+
+
+@pytest.fixture
+def supervisor(tmp_path):
+    """A downloader whose ``bbdown`` section carries no retired switch."""
+    return _make_supervisor(tmp_path, dict(_SUPERVISOR_BBDOWN))
+
+
 def _run_with_fakes(
-    downloader, processes, clock, url=CANONICAL_URL, killpg_side_effect=None
+    downloader,
+    processes,
+    clock,
+    url=CANONICAL_URL,
+    killpg_side_effect=None,
+    entry="_get_video_info_bbdown",
 ):
-    """调用受测入口，同时替换进程、时间和可执行文件检查。"""
+    """调用受测入口（默认监督器本体），同时替换进程、时间和可执行文件检查。"""
     def signal_process_group(pgid, sig):
         if killpg_side_effect is not None:
             return killpg_side_effect(pgid, sig)
@@ -154,7 +198,7 @@ def _run_with_fakes(
         "video_transcript_api.downloaders.bilibili.os.killpg",
         side_effect=signal_process_group,
     ):
-        return downloader._get_video_info_bbdown(url), popen
+        return getattr(downloader, entry)(url), popen
 
 
 def test_canonical_input_uses_canonical_bv_url_and_skip_flags(supervisor):
@@ -493,3 +537,71 @@ def test_finished_bbdown_output_is_rechecked_before_success(supervisor):
     supervisor._build_bbdown_result.assert_not_called()
     assert not supervisor.temp_manager.attempt_dirs[0].exists()
     assert any("download-size-limit-exceeded" in message for message in logged)
+
+
+def _download_stage(tmp_path, bbdown):
+    """Run ``get_download_info`` for page 2 through one successful fake BBDown
+    run on a downloader whose ``bbdown`` section is ``bbdown``. Returns
+    ``(info, bbdown_argv, tikhub)``."""
+    downloader = _make_supervisor(tmp_path, bbdown)
+    tikhub = Mock(side_effect=AssertionError("TikHub must not be called for Bilibili"))
+    downloader.make_api_request = tikhub
+    process = FakeProcess([0], stdout=b"done\n")
+    downloader._validate_media_file = lambda _: True
+
+    def write_media(count):
+        if count == 1:
+            attempt_dir = downloader.temp_manager.attempt_dirs[0]
+            (attempt_dir / "[BV1AoEg6SEW4]title.m4a").write_bytes(b"media")
+
+    process.on_poll = write_media
+    info, popen = _run_with_fakes(
+        downloader,
+        [process],
+        FakeClock(),
+        CANONICAL_URL + "?p=2",
+        entry="get_download_info",
+    )
+    return info, popen.call_args.args[0], tikhub
+
+
+def _assert_bbdown_handover(info, args, tikhub):
+    """The download stage ran the BBDown subprocess for page 2 and handed over
+    its file, without touching TikHub."""
+    assert CANONICAL_URL in args
+    assert args[args.index("-p") + 1] == "2"
+    assert info.downloaded is True
+    assert info.download_url is None
+    assert Path(info.local_file).read_bytes() == b"media"
+    assert info.filename == Path(info.local_file).name
+    assert info.file_ext == "m4a"
+    tikhub.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "bbdown",
+    [
+        pytest.param(_MISSING, id="bbdown_section_missing"),
+        pytest.param(dict(_SUPERVISOR_BBDOWN), id="use_bbdown_omitted"),
+        pytest.param(
+            {**_SUPERVISOR_BBDOWN, "use_bbdown": False}, id="legacy_use_bbdown_false"
+        ),
+    ],
+)
+def test_download_always_runs_bbdown_whatever_the_retired_switch_says(tmp_path, bbdown):
+    """已退役的 ``bbdown.use_bbdown`` 开关不再选择任何分支：缺 ``bbdown`` 段、省略
+    该键或遗留 ``false`` 的配置都必须运行 BBDown 子进程（绝不调用 TikHub），并
+    交接 ``downloaded``/``local_file``。"""
+    _assert_bbdown_handover(*_download_stage(tmp_path, bbdown))
+
+
+def test_legacy_use_bbdown_true_is_ignored_and_no_tikhub_branch_remains(tmp_path):
+    """生产配置仍带着 ``use_bbdown: true``。该值必须被忽略而非被兑现：启动校验
+    原样放行，下载阶段运行 BBDown 并交接本地文件，且下载器上已不存在任何可供
+    该开关选择的 TikHub 分支。"""
+    bbdown = {**_SUPERVISOR_BBDOWN, "use_bbdown": True}
+    assert validate_config(_startup_config(tmp_path, bbdown))["bbdown"] == bbdown
+    assert not hasattr(BilibiliDownloader, "_get_video_info_api")
+    assert "use_bbdown" not in inspect.getsource(BilibiliDownloader)
+
+    _assert_bbdown_handover(*_download_stage(tmp_path, bbdown))

@@ -7,9 +7,14 @@
 
 ## 项目集成约定
 
-VideoTranscriptAPI 使用 Bilibili 官方 API 获取标题、作者等元数据，BBDown 只负责真正下载音频。
-不要在元数据阶段调用普通的 `BBDown <url>`：该命令会执行下载。如果只想查看可用流，BBDown
-提供 `-info` / `--only-show-info` 参数，该参数只解析、不下载。
+VideoTranscriptAPI 的 Bilibili 下载已统一走 BBDown，原 TikHub 旧直连分支与
+`bbdown.use_bbdown` 开关均已移除（遗留配置中若仍保留 `bbdown.use_bbdown` 键，启动校验会
+兼容通过且运行时忽略该键，不会发起 B 站 TikHub 请求；共享 `tikhub` 配置仅用于抖音、小红书、
+YouTube 等平台）。
+
+VideoTranscriptAPI 使用 Bilibili 官方 API 获取标题、作者、简介、时长等元数据，BBDown 只负责
+真正下载音频。不要在元数据阶段调用普通的 `BBDown <url>`：该命令会执行下载。如果只想查看可用
+流，BBDown 提供 `-info` / `--only-show-info` 参数，该参数只解析、不下载。
 
 下载状态通知会先于 BBDown 调用发送，普通转录流程只在实际下载阶段获取一次下载信息。这样 BBDown
 卡住时不会被误认为是“获取元数据”，也不会因为前置探测和实际下载各调用一次而重复等待。
