@@ -1,7 +1,6 @@
 """有说话人文本处理器"""
 
 import contextvars
-from bisect import bisect_right
 from contextlib import nullcontext
 from copy import copy
 from functools import partial
@@ -23,7 +22,6 @@ from ..core.speaker_inferencer import SpeakerInferencer
 from ..core.speaker_inferencer import build_speaker_risk_flags
 from ..core.usage_context import set_context
 from ..validators.unified_quality_validator import UnifiedQualityValidator
-from .chapters_processor import has_usable_chapter_anchors
 from ..segmenters.dialog_segmenter import DialogSegmenter
 from ..prompts import (
     STRUCTURED_CALIBRATE_SYSTEM_PROMPT,
@@ -240,24 +238,6 @@ class SpeakerAwareProcessor:
         normalized_dialogs = self._normalize_and_merge_dialogs(
             base_dialogs, speaker_mapping, has_speaker=has_speaker
         )
-        # Keep per-segment timeline granularity when skip_calibration would otherwise
-        # collapse a diarized multi-segment single-speaker timeline into one dialog.
-        has_named_speaker = any(
-            d.get("speaker") not in (None, "", "unknown") for d in base_dialogs
-        )
-        if (
-            skip_calibration
-            and has_speaker
-            and has_named_speaker
-            and not has_usable_chapter_anchors(normalized_dialogs)
-            and has_usable_chapter_anchors(base_dialogs)
-        ):
-            normalized_dialogs = self._normalize_and_merge_dialogs(
-                base_dialogs,
-                speaker_mapping,
-                has_speaker=has_speaker,
-                merge_same_speaker=False,
-            )
 
         if skip_calibration:
             # 校对已禁用：跳过分段与逐块 LLM 校对调用，直接使用规范化后的对话作为
@@ -315,15 +295,6 @@ class SpeakerAwareProcessor:
             calibrated_dialogs = []
             for chunk in calibrated_chunks:
                 calibrated_dialogs.extend(chunk)
-
-        # 清理内部临时字段，避免随 structured_data 落盘（如 _source_segments / _segment_*）
-        for dialog in calibrated_dialogs:
-            for internal_key in (
-                "_source_segments",
-                "_segment_start_seconds",
-                "_segment_end_seconds",
-            ):
-                dialog.pop(internal_key, None)
 
         # 构建文本用于统计
         # 无说话人模式：确定性段落化（钉死在构造 structured_data 返回之前，
@@ -550,25 +521,18 @@ class SpeakerAwareProcessor:
         return coerced
 
     def _normalize_and_merge_dialogs(
-        self,
-        dialogs: List[Dict],
-        speaker_mapping: Dict[str, str],
-        has_speaker: bool = True,
-        merge_same_speaker: bool = True,
+        self, dialogs: List[Dict], speaker_mapping: Dict[str, str], has_speaker: bool = True
     ) -> List[Dict]:
-        """应用说话人映射、规范化时间字段并合并连续同说话人对话（has_speaker=False 或禁合并时逐条规范化）"""
+        """应用说话人映射、规范化时间字段并合并连续同说话人对话（has_speaker=False 时仅逐条规范化，不合并）"""
         normalized = []
-        if not has_speaker or not merge_same_speaker:
+        if not has_speaker:
             for dialog in dialogs:
                 normalized_dialog, _, _ = self._normalize_dialog(
-                    dialog, speaker_mapping, has_speaker=has_speaker
+                    dialog, speaker_mapping, has_speaker=False
                 )
                 if normalized_dialog:
-                    if not has_speaker:
-                        normalized_dialog.pop("_segment_start_seconds", None)
-                        normalized_dialog.pop("_segment_end_seconds", None)
                     normalized.append(normalized_dialog)
-            return self._assign_dialog_segment_ids(normalized) if has_speaker else normalized
+            return normalized
 
         current = None
         current_start_seconds = None
@@ -582,7 +546,6 @@ class SpeakerAwareProcessor:
                 continue
 
             if current and current.get("speaker_id") == normalized_dialog.get("speaker_id"):
-                current.setdefault("_source_segments", []).append(dict(normalized_dialog))
                 current["text"] = f"{current.get('text', '')} {normalized_dialog.get('text', '')}".strip()
                 if normalized_dialog.get("end_time"):
                     current["end_time"] = normalized_dialog["end_time"]
@@ -596,16 +559,10 @@ class SpeakerAwareProcessor:
                         float(current.get("duration") or 0)
                         + float(normalized_dialog.get("duration") or 0)
                     )
-                sources = current["_source_segments"]
-                if sources[0].get("time_estimated") or sources[-1].get("time_estimated"):
-                    current["time_estimated"] = True
-                else:
-                    current.pop("time_estimated", None)
             else:
                 if current:
                     normalized.append(current)
                 current = normalized_dialog
-                current["_source_segments"] = [dict(normalized_dialog)]
                 current_start_seconds = start_seconds
                 current_end_seconds = end_seconds
 
@@ -662,10 +619,7 @@ class SpeakerAwareProcessor:
             "assignment_source": dialog.get("assignment_source", "global_mapping"),
             "text": text,
             "_segment_start_seconds": start_seconds,
-            "_segment_end_seconds": end_seconds,
         }
-        if dialog.get("time_estimated"):
-            normalized_dialog["time_estimated"] = True
         if dialog.get("segment_id"):
             normalized_dialog["segment_id"] = dialog["segment_id"]
 
@@ -692,7 +646,6 @@ class SpeakerAwareProcessor:
                 "assignment_source", "global_mapping"
             )
             dialog.pop("_segment_start_seconds", None)
-            dialog.pop("_segment_end_seconds", None)
         return dialogs
 
     @staticmethod
@@ -1309,29 +1262,28 @@ class SpeakerAwareProcessor:
             else:
                 text = original.get("text", "")
                 counts["kept_original"] += 1
-            dialog_out = {
-                "start_time": original.get("start_time", "00:00:00" if has_speaker else None),
-                "end_time": original.get("end_time", "00:00:00" if has_speaker else None),
-                "duration": original.get("duration", 0),
-                "speaker": original.get("speaker", "unknown" if has_speaker else None),
-                # speaker_id 是原始说话人标签（由 _normalize_dialog 构建），
-                # 之前这里重建 dialog dict 时漏掉了它——本地
-                # codex review 第 5 轮 F4：llm_ops.py::
-                # _refresh_speaker_names_in_existing_structured_artifact 的
-                # 姓名补层刷新依赖这个字段来精确
-                # 定位每条 dialog 对应的原始标签，丢掉后
-                # 会误判为旧 schema（无 speaker_id）不做刷新。
-                "speaker_id": original.get("speaker_id"),
-                "segment_id": original.get("segment_id"),
-                "assignment_source": original.get(
-                    "assignment_source", "global_mapping"
-                ),
-                "text": text,
-                "original_text": original_text,
-            }
-            if original.get("time_estimated"):
-                dialog_out["time_estimated"] = True
-            merged_dialogs.append(dialog_out)
+            merged_dialogs.append(
+                {
+                    "start_time": original.get("start_time", "00:00:00" if has_speaker else None),
+                    "end_time": original.get("end_time", "00:00:00" if has_speaker else None),
+                    "duration": original.get("duration", 0),
+                    "speaker": original.get("speaker", "unknown" if has_speaker else None),
+                    # speaker_id 是原始说话人标签（由 _normalize_dialog 构建），
+                    # 之前这里重建 dialog dict 时漏掉了它——本地
+                    # codex review 第 5 轮 F4：llm_ops.py::
+                    # _refresh_speaker_names_in_existing_structured_artifact 的
+                    # 姓名补层刷新依赖这个字段来精确
+                    # 定位每条 dialog 对应的原始标签，丢掉后
+                    # 会误判为旧 schema（无 speaker_id）不做刷新。
+                    "speaker_id": original.get("speaker_id"),
+                    "segment_id": original.get("segment_id"),
+                    "assignment_source": original.get(
+                        "assignment_source", "global_mapping"
+                    ),
+                    "text": text,
+                    "original_text": original_text,
+                }
+            )
 
         return merged_dialogs, counts
 
@@ -1390,14 +1342,6 @@ class SpeakerAwareProcessor:
             pause_threshold_seconds=self.config.paragraphization_pause_threshold_seconds,
         )
 
-        source_starts = {s["start_time"] for s in segments if s["start_time"] is not None}
-        source_ends = {s["end_time"] for s in segments if s["end_time"] is not None}
-        has_estimated = any(d.get("time_estimated") for d in calibrated_dialogs)
-        if has_estimated:
-            source_compact, end_offsets, src_indices = self._build_compact_offset_index(
-                calibrated_dialogs
-            )
-            compact_cursor = 0
         final_dialogs = []
         for paragraph in paragraphs:
             dialog = {
@@ -1418,65 +1362,5 @@ class SpeakerAwareProcessor:
                 dialog["duration"] = paragraph["duration"]
             if "original_text" in paragraph:
                 dialog["original_text"] = paragraph["original_text"]
-            if (
-                paragraph.get("time_estimated")
-                or (paragraph["start_time"] is not None and paragraph["start_time"] not in source_starts)
-                or (paragraph["end_time"] is not None and paragraph["end_time"] not in source_ends)
-            ):
-                dialog["time_estimated"] = True
-            if has_estimated:
-                matched_estimated, compact_cursor = self._paragraph_boundaries_estimated(
-                    calibrated_dialogs,
-                    source_compact,
-                    end_offsets,
-                    src_indices,
-                    compact_cursor,
-                    paragraph["text"],
-                )
-                if matched_estimated:
-                    dialog["time_estimated"] = True
             final_dialogs.append(dialog)
         return final_dialogs
-
-    @staticmethod
-    def _build_compact_offset_index(
-        dialogs: List[Dict],
-    ) -> tuple[str, List[int], List[int]]:
-        """Build whitespace-stripped concatenation with cumulative end offsets per dialog."""
-        parts: List[str] = []
-        end_offsets: List[int] = []
-        src_indices: List[int] = []
-        total = 0
-        for idx, dlg in enumerate(dialogs):
-            compact = re.sub(r"\s+", "", dlg.get("text") or "")
-            if compact:
-                parts.append(compact)
-                total += len(compact)
-                end_offsets.append(total)
-                src_indices.append(idx)
-        return "".join(parts), end_offsets, src_indices
-
-    @staticmethod
-    def _paragraph_boundaries_estimated(
-        dialogs: List[Dict],
-        source_compact: str,
-        end_offsets: List[int],
-        src_indices: List[int],
-        compact_cursor: int,
-        target_text: str,
-    ) -> tuple[bool, int]:
-        """Iteratively map paragraph start/end boundaries to source dialog intervals."""
-        p_compact = re.sub(r"\s+", "", target_text or "")
-        if not p_compact or not end_offsets:
-            return False, compact_cursor
-        pos = source_compact.find(p_compact, compact_cursor)
-        if pos == -1:
-            return False, compact_cursor
-        end_pos = pos + len(p_compact)
-        first_idx = src_indices[bisect_right(end_offsets, pos)]
-        last_idx = src_indices[bisect_right(end_offsets, end_pos - 1)]
-        estimated = bool(
-            dialogs[first_idx].get("time_estimated")
-            or dialogs[last_idx].get("time_estimated")
-        )
-        return estimated, end_pos

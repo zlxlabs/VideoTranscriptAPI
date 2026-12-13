@@ -24,11 +24,7 @@ from .processors.summary_processor import (
     SummaryResult,
     effective_min_summary_threshold,
 )
-from .processors.chapters_processor import (
-    ChaptersProcessor,
-    ChaptersResult,
-    has_usable_chapter_anchors,
-)
+from .processors.chapters_processor import ChaptersProcessor, ChaptersResult
 from .processors.share_card_processor import ShareCardProcessor, ShareCardResult
 
 logger = setup_logger(__name__)
@@ -345,9 +341,8 @@ class LLMCoordinator:
             if isinstance(structured_for_chapters, dict):
                 dialogs = structured_for_chapters.get("dialogs")
                 if isinstance(dialogs, list) and dialogs:
-                    if has_usable_chapter_anchors(dialogs) or not branch_chapters_input:
-                        branch_chapters_input = dialogs
-                        branch_chapters_source_kind = "dialogs"
+                    branch_chapters_input = dialogs
+                    branch_chapters_source_kind = "dialogs"
 
         def _summary_branch(transcription_data, source_fingerprint) -> None:
             """Branch A: summary, then share card when GENERATED (mirrors the

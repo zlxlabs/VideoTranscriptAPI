@@ -3,7 +3,6 @@ import re
 import json
 import os
 from typing import List, Dict, Optional, Any
-from ...transcriber.segments import parse_time_to_seconds
 from ..logging import setup_logger
 from ...i18n import t
 from . import speaker_roster
@@ -445,48 +444,22 @@ class DialogRenderer:
                 dialogs, segment_overrides, speaker_meta, self.SPEAKER_COLORS[0]
             )
 
-            # 内嵌章节头：只收 jump_ok 章节；idx 落入 dialogs 直接定位，
-            # 若源为未合并 segments 导致 start_seg 越界，则按 start_time 对齐并保留多章同段顺序。
-            chapter_anchors: Dict[int, List[Dict]] = {}
-            if chapters and dialogs:
-                dialog_bounds = None
+            # 内嵌章节头：只收 jump_ok 且 start_seg 合法的章节，按 start_seg 索引。
+            chapter_anchors: Dict[int, Dict] = {}
+            if chapters:
                 for ch in chapters:
                     if not isinstance(ch, dict) or not ch.get("jump_ok"):
                         continue
-                    raw_seg = ch.get("start_seg")
-                    if raw_seg is None:
-                        raw_seg = ch.get("start_segment_idx")
                     try:
                         seg = (
-                            int(raw_seg)
-                            if raw_seg is not None and not isinstance(raw_seg, bool)
+                            int(ch["start_seg"])
+                            if ch.get("start_seg") is not None
                             else None
                         )
                     except (TypeError, ValueError):
                         seg = None
-                    if dialog_bounds is None:
-                        dialog_bounds = [
-                            (
-                                parse_time_to_seconds(d.get("start_time", d.get("start"))),
-                                parse_time_to_seconds(d.get("end_time", d.get("end"))),
-                            )
-                            for d in dialogs
-                        ]
-                    ch_start = parse_time_to_seconds(ch.get("start_time"))
-                    target_idx = None
-                    if seg is not None and 0 <= seg < len(dialogs):
-                        d_start, d_end = dialog_bounds[seg]
-                        if (
-                            ch_start is None or d_start is None or d_end is None
-                            or d_start <= ch_start < d_end
-                            or d_start == d_end == ch_start
-                            or (seg == len(dialogs) - 1 and d_start <= ch_start <= d_end)
-                        ):
-                            target_idx = seg
-                    if target_idx is None:
-                        target_idx = _map_chapter_to_dialog_index(ch, seg, dialog_bounds)
-                    if target_idx is not None:
-                        chapter_anchors.setdefault(target_idx, []).append(ch)
+                    if seg is not None:
+                        chapter_anchors[seg] = ch
 
             html_parts = [
                 part for part in (roster_html, '<div class="dialog-container">') if part
@@ -517,28 +490,21 @@ class DialogRenderer:
                     content if isinstance(content, str) else str(content or "")
                 )
 
-                time_estimated = bool(dialog.get("time_estimated"))
                 # 获取开始时间（展示用转义；属性同样转义）
                 raw_start = dialog.get("start_time", "")
                 if raw_start is None:
                     raw_start = ""
                 start_time_attr = (
-                    html.escape(str(raw_start), quote=True)
-                    if raw_start != "" and not time_estimated
-                    else ""
+                    html.escape(str(raw_start), quote=True) if raw_start != "" else ""
                 )
                 start_time_display = (
                     html.escape(str(raw_start)) if raw_start != "" else ""
                 )
-                if start_time_display and time_estimated:
-                    time_display = (
-                        f'<span class="time-tag time-tag-estimated" '
-                        f'data-time-estimated="true">~{start_time_display}</span>'
-                    )
-                elif start_time_display:
-                    time_display = f'<span class="time-tag">{start_time_display}</span>'
-                else:
-                    time_display = ""
+                time_display = (
+                    f'<span class="time-tag">{start_time_display}</span>'
+                    if start_time_display
+                    else ""
+                )
 
                 # 智能分段处理（在转义后的文本上操作）
                 smart_content = self.smart_paragraph_split(safe_content)
@@ -560,14 +526,11 @@ class DialogRenderer:
                     item_attrs += f' data-segment-id="{safe_segment_id}"'
                 if start_time_attr:
                     item_attrs += f' data-start-time="{start_time_attr}"'
-                elif time_estimated:
-                    item_attrs += ' data-time-estimated="true"'
 
-                # Insert all jumpable chapter headers mapped to this dialog before its markup.
-                for ch in chapter_anchors.get(dlg_index, ()):
-                    anchor_html = _render_chapter_anchor(ch)
-                    if anchor_html:
-                        html_parts.append(anchor_html)
+                # Insert each jumpable chapter header before its start_seg dialog.
+                anchor_html = _render_chapter_anchor(chapter_anchors.get(dlg_index))
+                if anchor_html:
+                    html_parts.append(anchor_html)
 
                 if display_speaker:
                     speaker_tag = render_speaker_tag(
@@ -801,35 +764,6 @@ def _format_chapter_seconds(seconds: Optional[float]) -> str:
     if hours > 0:
         return f"{hours}:{minutes:02d}:{secs:02d}"
     return f"{minutes:02d}:{secs:02d}"
-
-
-def _map_chapter_to_dialog_index(
-    chapter: Dict[str, Any],
-    raw_seg: Optional[int],
-    dialog_bounds: List[tuple[Optional[float], Optional[float]]],
-) -> Optional[int]:
-    """Map an out-of-range chapter anchor (e.g. raw segment index on merged dialogs)
-    to the corresponding rendered dialog index by timestamp or clamping."""
-    if not dialog_bounds:
-        return None
-    ch_start = parse_time_to_seconds(chapter.get("start_time"))
-    if ch_start is not None:
-        for idx, (d_start, _) in enumerate(dialog_bounds):
-            if d_start == ch_start:
-                return idx
-        for idx, (d_start, d_end) in enumerate(dialog_bounds):
-            if d_start is not None and d_end is not None and d_start <= ch_start < d_end:
-                return idx
-        for idx, (d_start, d_end) in enumerate(dialog_bounds):
-            if d_start is not None and d_end is not None and d_start <= ch_start <= d_end:
-                return idx
-        for idx, (d_start, _) in enumerate(dialog_bounds):
-            if d_start is not None and d_start >= ch_start:
-                return idx
-        return len(dialog_bounds) - 1
-    if raw_seg is not None:
-        return min(max(raw_seg, 0), len(dialog_bounds) - 1)
-    return None
 
 
 def _render_chapter_anchor(chapter: Optional[Dict]) -> str:
