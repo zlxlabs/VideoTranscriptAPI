@@ -1,22 +1,23 @@
-"""
-JSON Schema 定义模块
+"""Schema 定义模块
 
-包含 LLM 结构化输出所需的所有 Schema 定义。
+每份 schema 只有一处定义：
+- KEY_INFO_SCHEMA / SPEAKER_MAPPING_SCHEMA / SHARE_CARD_SCHEMA 等「喂给模型的
+  结构化输出契约」定义在 ``llm/prompts/schemas`` 下（与提示词同目录）。
+- 统一质量验证定义在 ``llm/schemas/unified_validation.py``；
+  校对结果定义在 ``llm/schemas/calibration.py``。
 
-说话人映射 Schema（SPEAKER_MAPPING_SCHEMA）唯一定义在
-``llm.prompts.schemas.speaker_mapping``（实际被 SpeakerInferencer 消费的版本）。
-包级导出的 SPEAKER_MAPPING_SCHEMA 只是对它的 re-export（保留旧导入路径，
-不重复定义，避免两份 schema 漂移不同步）；新代码建议直接从
-``video_transcript_api.llm.prompts.schemas`` 导入。
+``llm/prompts/schemas`` 下的同名模块只是对上述定义的 re-export（兼容旧导入
+路径），不是第二份定义。
 """
+
 from .calibration import CALIBRATION_RESULT_SCHEMA
-from .validation import VALIDATION_RESULT_SCHEMA
 from .unified_validation import UNIFIED_VALIDATION_SCHEMA
+from .validation import VALIDATION_RESULT_SCHEMA
 from .speaker_mapping import SPEAKER_MAPPING_SCHEMA
 
 __all__ = [
     "CALIBRATION_RESULT_SCHEMA",
-    "VALIDATION_RESULT_SCHEMA",
     "UNIFIED_VALIDATION_SCHEMA",
+    "VALIDATION_RESULT_SCHEMA",
     "SPEAKER_MAPPING_SCHEMA",
 ]

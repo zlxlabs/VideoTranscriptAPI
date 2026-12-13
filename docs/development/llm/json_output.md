@@ -84,9 +84,11 @@
 #   {"deepseek*": "json_object", "qwen*": "json_object", "*": "json_schema"}
 #   - deepseek-v4-flash -> json_object
 #   - qwen-turbo -> json_object
+#   - glm-4 -> json_object
 #   - gpt-4o -> json_schema
 #   - claude-3-5-sonnet -> json_schema
-JSON_MODE_BY_MODEL={"deepseek*":"json_object","*":"json_schema"}
+# 不配置时的默认值见 3.1（DEFAULT_JSON_MODE_BY_MODEL）
+JSON_MODE_BY_MODEL={"deepseek*":"json_object","qwen*":"json_object","glm*":"json_object","*":"json_schema"}
 
 # json_object 模式下解析失败时的最大重试次数
 # 重试时会使用 Self-Correction 提示，将错误信息反馈给模型
@@ -101,9 +103,26 @@ ENABLE_JSON_MODE_FALLBACK=true
 
 | 配置项 | 类型 | 默认值 | 说明 |
 |--------|------|--------|------|
-| `JSON_MODE_BY_MODEL` | JSON字符串 | `{"*": "json_schema"}` | 模型名到输出模式的映射，支持通配符匹配 |
+| `JSON_MODE_BY_MODEL` | JSON字符串 | `{"deepseek*": "json_object", "qwen*": "json_object", "glm*": "json_object", "*": "json_schema"}` | 模型名到输出模式的映射，支持通配符匹配 |
 | `JSON_OBJECT_MAX_RETRIES` | 整数 | 1 | json_object 模式下 Self-Correction 最大重试次数 |
 | `ENABLE_JSON_MODE_FALLBACK` | 布尔 | true | 总开关，false 时强制使用 json_schema |
+
+默认映射的唯一定义处是 `llm/llm.py` 的 `DEFAULT_JSON_MODE_BY_MODEL`（示例配置
+没有 `llm.json_output` 段，即默认走这份映射）：DeepSeek / Qwen / GLM 不支持
+`json_schema`，默认发 `json_object`；其余模型发 `json_schema`。调用方只要写了
+`llm.json_output.mode_by_model`，就整份替换掉默认映射（不做逐条合并）。
+
+### 3.3 严格模式（strict）契约
+
+`json_schema` 模式发出的 `response_format` 带 `strict: true`，schema 必须同时满足：
+
+- 每个 object 节点关闭：`additionalProperties: false`；
+- 每个 object 节点的 `required` 列全 `properties` 的所有键（strict 没有「可选字段」）。
+
+动态 map（键名事先不可知，如说话人标签 -> 姓名的 `SPEAKER_MAPPING_SCHEMA`）
+无法满足这两条，因此说话人推断那次调用在消费者一侧显式 `force_json_mode="json_object"`，
+走「schema 注入 prompt + 客户端校验 + Self-Correction」的兼容模式，
+**不做**「先发 strict、失败后再降级」的静默回退。
 
 ### 3.2 匹配规则示例
 

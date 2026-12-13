@@ -158,6 +158,52 @@ class TestValidationResultSchema:
         for key in expected:
             assert scores["properties"][key]["type"] == "number"
 
+# ============================================================
+# 3b. Schema single definition source
+# ============================================================
+
+class TestSchemaSingleDefinitionSource:
+    """One definition per schema (#434).
+
+    ``llm/schemas/validation.py`` and ``llm/schemas/unified_validation.py`` are
+    the only definitions; the ``llm/prompts/schemas`` modules with the same
+    names are thin re-exports kept for the old import paths. Every historical
+    import path must therefore resolve to the exact same dict object -- a second
+    definition would drift out of sync with the strict contract.
+    """
+
+    def test_every_import_path_shares_one_object(self):
+        from src.video_transcript_api.llm import (
+            VALIDATION_RESULT_SCHEMA as PKG_VR,
+            UNIFIED_VALIDATION_SCHEMA as PKG_UV,
+        )
+        from src.video_transcript_api.llm.prompts.schemas import (
+            VALIDATION_RESULT_SCHEMA as PS_VR,
+            UNIFIED_VALIDATION_SCHEMA as PS_UV,
+        )
+        from src.video_transcript_api.llm.prompts.schemas.unified_validation import (
+            UNIFIED_VALIDATION_SCHEMA as MODULE_UV,
+        )
+        from src.video_transcript_api.llm.prompts.schemas.validation import (
+            VALIDATION_RESULT_SCHEMA as MODULE_VR,
+        )
+        from src.video_transcript_api.llm.schemas import (
+            UNIFIED_VALIDATION_SCHEMA as LS_UV,
+            VALIDATION_RESULT_SCHEMA as LS_VR,
+        )
+
+        assert PS_VR is LS_VR is PKG_VR is MODULE_VR is VALIDATION_RESULT_SCHEMA
+        assert PS_UV is LS_UV is PKG_UV is MODULE_UV is UNIFIED_VALIDATION_SCHEMA
+
+    def test_unified_validation_schema_comes_from_the_consumed_module(self):
+        """The validator and the test must resolve the same object."""
+        from src.video_transcript_api.llm.validators import unified_quality_validator
+
+        assert (
+            unified_quality_validator.UNIFIED_VALIDATION_SCHEMA
+            is UNIFIED_VALIDATION_SCHEMA
+        )
+
 
 # ============================================================
 # 4. UNIFIED_VALIDATION_SCHEMA
@@ -167,7 +213,11 @@ class TestUnifiedValidationSchema:
     """Tests for the unified validation JSON Schema."""
 
     def test_top_level_structure(self):
-        _assert_json_schema_object(UNIFIED_VALIDATION_SCHEMA, ["scores"])
+        # strict 契约：required 必须列全所有属性。
+        _assert_json_schema_object(
+            UNIFIED_VALIDATION_SCHEMA,
+            ["scores", "issues", "deleted_content_analysis", "recommendation"],
+        )
         assert UNIFIED_VALIDATION_SCHEMA["additionalProperties"] is False
 
     def test_scores_dimensions(self):
@@ -180,8 +230,10 @@ class TestUnifiedValidationSchema:
             assert prop["minimum"] == 0
             assert prop["maximum"] == 10
 
-    def test_optional_fields_exist(self):
+    def test_all_fields_are_required(self):
+        """Strict mode has no optional properties: every one is required."""
         props = UNIFIED_VALIDATION_SCHEMA["properties"]
+        assert set(UNIFIED_VALIDATION_SCHEMA["required"]) == set(props)
         assert "issues" in props
         assert props["issues"]["type"] == "array"
         assert "deleted_content_analysis" in props
@@ -517,18 +569,20 @@ class TestSystemPromptConstants:
 # ============================================================
 
 class TestPromptsSchemaReExports:
-    """Verify that llm.prompts.schemas.__init__ re-exports all schemas correctly."""
+    """Verify that llm.prompts.schemas.__init__ re-exports its schemas."""
 
     def test_all_schemas_importable_from_package(self):
-        """All 4 schemas should be importable from llm.prompts.schemas."""
+        """All schemas stay importable from llm.prompts.schemas."""
         from src.video_transcript_api.llm.prompts.schemas import (
             KEY_INFO_SCHEMA,
+            SHARE_CARD_SCHEMA,
             SPEAKER_MAPPING_SCHEMA,
             VALIDATION_RESULT_SCHEMA,
             UNIFIED_VALIDATION_SCHEMA,
         )
         assert isinstance(KEY_INFO_SCHEMA, dict)
         assert isinstance(SPEAKER_MAPPING_SCHEMA, dict)
+        assert isinstance(SHARE_CARD_SCHEMA, dict)
         assert isinstance(VALIDATION_RESULT_SCHEMA, dict)
         assert isinstance(UNIFIED_VALIDATION_SCHEMA, dict)
 
@@ -558,37 +612,30 @@ class TestPromptsSchemaReExports:
         )
 
     def test_prompts_validation_schema_structure(self):
-        """prompts.schemas.validation should have correct top-level structure."""
-        from src.video_transcript_api.llm.prompts.schemas.validation import VALIDATION_RESULT_SCHEMA
+        """prompts.schemas.validation re-exports the canonical schema."""
+        from src.video_transcript_api.llm.prompts.schemas.validation import (
+            VALIDATION_RESULT_SCHEMA as PROMPTS_VR,
+        )
+
         expected_required = [
             "overall_score", "scores", "pass", "issues", "recommendation"
         ]
-        _assert_json_schema_object(VALIDATION_RESULT_SCHEMA, expected_required)
-        assert VALIDATION_RESULT_SCHEMA["additionalProperties"] is False
+        _assert_json_schema_object(PROMPTS_VR, expected_required)
+        assert PROMPTS_VR["additionalProperties"] is False
+        assert PROMPTS_VR is VALIDATION_RESULT_SCHEMA
 
     def test_prompts_unified_validation_schema_structure(self):
-        """prompts.schemas.unified_validation should have correct top-level structure."""
-        from src.video_transcript_api.llm.prompts.schemas.unified_validation import UNIFIED_VALIDATION_SCHEMA
-        _assert_json_schema_object(UNIFIED_VALIDATION_SCHEMA, ["scores"])
-        assert UNIFIED_VALIDATION_SCHEMA["additionalProperties"] is False
-
-    def test_prompts_schemas_match_llm_schemas(self):
-        """prompts.schemas and llm.schemas should export identical objects.
-
-        SPEAKER_MAPPING_SCHEMA is no longer duplicated: it is defined once in
-        prompts.schemas and re-exported (not redefined) by llm package __init__,
-        so there is nothing left to cross-check here for it.
-        """
-        from src.video_transcript_api.llm.prompts.schemas import (
-            VALIDATION_RESULT_SCHEMA as PS_VR,
-            UNIFIED_VALIDATION_SCHEMA as PS_UV,
+        """prompts.schemas.unified_validation re-exports the canonical schema."""
+        from src.video_transcript_api.llm.prompts.schemas.unified_validation import (
+            UNIFIED_VALIDATION_SCHEMA as PROMPTS_UV,
         )
-        from src.video_transcript_api.llm.schemas.validation import VALIDATION_RESULT_SCHEMA as LS_VR
-        from src.video_transcript_api.llm.schemas.unified_validation import UNIFIED_VALIDATION_SCHEMA as LS_UV
 
-        # These should be the exact same dict objects (both modules define them identically)
-        assert PS_VR == LS_VR
-        assert PS_UV == LS_UV
+        _assert_json_schema_object(
+            PROMPTS_UV,
+            ["scores", "issues", "deleted_content_analysis", "recommendation"],
+        )
+        assert PROMPTS_UV["additionalProperties"] is False
+        assert PROMPTS_UV is UNIFIED_VALIDATION_SCHEMA
 
     def test_speaker_mapping_schema_reexported_not_duplicated(self):
         """llm.SPEAKER_MAPPING_SCHEMA must be the same object as prompts.schemas' (single source of truth)."""

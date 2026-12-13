@@ -839,3 +839,160 @@ def test_infer_speaker_names_alone_still_calls_llm_for_name_inference(tmp_path):
     assert result["structured_data"]["speaker_mapping"] == {
         "Speaker1": "Alice", "Speaker2": "Bob",
     }
+
+
+# ============================================================
+# #444: non-string / empty names from the model are dropped at the boundary
+# ============================================================
+
+_INVALID_BOUNDARY_DIALOGS = [
+    {"speaker": "Speaker1", "text": "Hello, I'm Alice", "start_time": 0.0},
+    {"speaker": "Speaker2", "text": "World, Bob here", "start_time": 1.0},
+    {"speaker": "Speaker3", "text": "Third voice says something", "start_time": 2.0},
+    {"speaker": "Speaker4", "text": "Fourth voice says something", "start_time": 3.0},
+]
+
+
+def test_non_string_or_empty_model_names_never_block_the_artifact_write(tmp_path):
+    """#444 regression: the model boundary only keeps usable speaker names.
+
+    A model that answers with json null / a number / an object / an empty
+    string used to have those values copied straight into meta[name]; the
+    whole result then failed the artifact writer's shape check and the round
+    silently degraded to the identity fallback (no artifact at all). Invalid
+    values must now be dropped at the model boundary -- the affected speakers
+    fall back to "unrecognised" while evidence-backed names still persist --
+    and genuine write failures (stale generation) must keep raising.
+    """
+    from loguru import logger as loguru_logger
+
+    cache = CacheManager(str(tmp_path / "cache"))
+    record = cache.save_cache(
+        platform="youtube",
+        url="https://example.com/watch?v=444",
+        title="Title",
+        author="Author",
+        description="",
+        media_id="media-444",
+        transcript_data={"segments": _INVALID_BOUNDARY_DIALOGS},
+        transcript_type="funasr",
+        use_speaker_recognition=True,
+    )
+    generation = record["files_loc"]
+    speakers = ["Speaker1", "Speaker2", "Speaker3", "Speaker4"]
+    fingerprint = SpeakerInferencer.input_fingerprint(
+        speakers, _INVALID_BOUNDARY_DIALOGS, title="Title"
+    )
+
+    llm = MagicMock()
+    llm.call.side_effect = speaker_llm_side_effect(
+        SimpleNamespace(
+            structured_output={
+                # json null / number / object / empty string: none are names.
+                "speaker_mapping": {
+                    "Speaker1": None,
+                    "Speaker2": 42,
+                    "Speaker3": {"name": "Bob"},
+                    "Speaker4": "",
+                },
+                "confidence": {speaker: 0.9 for speaker in speakers},
+                "candidates": {
+                    # Evidence-backed names stay: the quote is verbatim from
+                    # the sampled dialog and contains the candidate itself.
+                    "Speaker1": [
+                        {
+                            "name": "Alice",
+                            "evidence_type": "dialog_address",
+                            "evidence_quote": "I'm Alice",
+                        }
+                    ],
+                    "Speaker2": [
+                        {
+                            "name": "Bob",
+                            "evidence_type": "dialog_address",
+                            "evidence_quote": "Bob here",
+                        }
+                    ],
+                    "Speaker3": [],
+                    "Speaker4": [],
+                },
+                "roles": {},
+                "reasoning": "mock",
+            }
+        )
+    )
+
+    captured_logs = []
+    sink_id = loguru_logger.add(
+        lambda message: captured_logs.append(message.record["message"]),
+        level="WARNING",
+        format="{message}",
+    )
+    try:
+        snapshot = dict(
+            expected_files_loc=generation, use_speaker_recognition=True
+        )
+        inferencer = SpeakerInferencer(
+            llm,
+            cache_manager=SimpleNamespace(
+                get_speaker_mapping=partial(cache.get_speaker_mapping, **snapshot),
+                save_speaker_mapping=partial(cache.save_speaker_mapping, **snapshot),
+            ),
+        )
+
+        result = inferencer.infer(
+            speakers,
+            _INVALID_BOUNDARY_DIALOGS,
+            "Title",
+            platform="youtube",
+            media_id="media-444",
+            allow_llm=True,
+        )
+
+        # Evidence-backed names survive; the invalid ones become the
+        # localised "unrecognised" placeholder instead of a bad value.
+        assert result["mapping"]["Speaker1"] == "Alice"
+        assert result["mapping"]["Speaker2"] == "Bob"
+        assert result["mapping"]["Speaker3"].startswith("说话人")
+        assert result["mapping"]["Speaker4"].startswith("说话人")
+
+        # Every persisted name is a non-empty string (that is exactly what
+        # the artifact writer validates), so nothing is left to reject.
+        for speaker in speakers:
+            written_name = result["meta"][speaker]["name"]
+            assert isinstance(written_name, str) and written_name
+
+        dropped = [
+            line for line in captured_logs if "speaker-name-invalid-dropped" in line
+        ]
+        for speaker in speakers:
+            assert any(speaker in line for line in dropped), speaker
+
+        # The artifact really landed and reads back through the same shape
+        # check that used to reject the round.
+        assert cache.get_speaker_mapping(
+            "youtube",
+            "media-444",
+            input_fingerprint=fingerprint,
+            speakers=speakers,
+            expected_files_loc=generation,
+            use_speaker_recognition=True,
+        ) == result
+    finally:
+        loguru_logger.remove(sink_id)
+
+    # A genuine write failure (superseded generation) still raises instead of
+    # being papered over by the boundary filter.
+    from video_transcript_api.cache.variant_isolation import CacheGenerationMismatch
+
+    with pytest.raises(CacheGenerationMismatch):
+        cache.save_speaker_mapping(
+            "youtube",
+            "media-444",
+            result,
+            input_fingerprint=fingerprint,
+            speakers=speakers,
+            source="llm",
+            expected_files_loc="missing-generation",
+            use_speaker_recognition=True,
+        )
