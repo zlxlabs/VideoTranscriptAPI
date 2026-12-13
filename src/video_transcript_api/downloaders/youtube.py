@@ -920,6 +920,8 @@ class YoutubeDownloader(BaseDownloader):
             # （两者都会走 except 分支，最终落到 None，不影响文本提取）。
             raw_items = []
             for text_element in root.findall(".//text"):
+                # XML has already decoded its own entities; decode the remaining
+                # HTML layer once, preserving any further literal entity text.
                 raw_items.append({
                     "start_raw": text_element.get("start"),
                     "dur_raw": text_element.get("dur"),

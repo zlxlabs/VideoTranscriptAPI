@@ -262,3 +262,19 @@ def test_idna_equivalent_image_hosts_are_same_origin(monkeypatch):
         assert "<img" in render_markdown_to_html(f"![alt]({image})")
     monkeypatch.setattr(renderer, "get_base_url", lambda: "https://other.example")
     assert "<img" not in render_markdown_to_html("![alt](https://例子.测试/a.png)")
+
+
+def test_idna_confusable_and_invalid_image_hosts_are_external(monkeypatch):
+    import video_transcript_api.utils.rendering.markdown_renderer as renderer
+
+    for origin, image in (
+        ("https://fass.de", "https://faß.de/a.png"),
+        ("https://example.com", "https://ｅxample.com/a.png"),
+        ("https://faß.de", "https://fass.de/a.png"),
+        ("https://ｅxample.com", "https://example.com/a.png"),
+        ("https://foo_bar.example", "https://foo_bar.example/a.png"),
+    ):
+        monkeypatch.setattr(renderer, "get_base_url", lambda: origin)
+        assert "<img" not in render_markdown_to_html(f"![alt]({image})")
+    monkeypatch.setattr(renderer, "get_base_url", lambda: "https://[::1]")
+    assert "<img" in render_markdown_to_html("![alt](https://[::1]/a.png)")

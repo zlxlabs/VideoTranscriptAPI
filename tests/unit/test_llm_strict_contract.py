@@ -294,3 +294,37 @@ def test_prefixed_json_object_rejects_invalid_payload_then_accepts_correction():
     assert result.data == {"items": [2]}
     assert recorder.response_formats() == [{"type": "json_object"}] * 2
     assert "Format error:" in recorder.calls[1]["messages"][-1]["content"]
+
+
+def test_model_mode_mapping_preserves_qualified_patterns_and_order():
+    from video_transcript_api.llm.llm import _get_json_mode_for_model
+
+    config = {"llm": {"json_output": {"mode_by_model": {
+        "vendor/deepseek*": "json_schema", "deepseek*": "json_object",
+        "*/specific": "json_object", "gateway*": "json_object",
+    }}}}
+    assert _get_json_mode_for_model("vendor/deepseek-chat", config) == "json_schema"
+    assert _get_json_mode_for_model("other/deepseek-chat", config) == "json_object"
+    assert _get_json_mode_for_model("gateway/other", config) == "json_object"
+    assert _get_json_mode_for_model("a/vendor/deepseek-chat", config) == "json_object"
+    assert _get_json_mode_for_model("other/specific", config) == "json_object"
+
+
+def test_schema_enum_numeric_equality_excludes_boolean_even_when_nested():
+    from video_transcript_api.llm.llm import _validate_required_fields
+
+    def valid(value, enum, field_type=None):
+        field = {"enum": enum}
+        if field_type is not None:
+            field["type"] = field_type
+        return _validate_required_fields({"value": value}, {"properties": {"value": field}})[0]
+
+    assert valid(1.0, [1], "integer")
+    assert valid(1, [1.0], "number")
+    assert valid({"a": [1.0]}, [{"a": [1]}])
+    assert not valid(True, [1])
+    assert not valid(False, [0])
+    assert not valid(1, [True])
+    assert not valid(True, [1], "integer")
+    assert not valid(False, [0], "number")
+    assert not valid({"a": [True]}, [{"a": [1]}])

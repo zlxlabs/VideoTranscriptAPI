@@ -367,10 +367,14 @@ def _get_json_mode_for_model(model_name: str, config: Dict[str, Any]) -> str:
         return "json_schema"
 
     mode_mapping = json_output_config.get('mode_by_model', DEFAULT_JSON_MODE_BY_MODEL)
-    model_name_lower = model_name.lower().rsplit("/", 1)[-1]
+    model_name_lower = model_name.lower()
+    model_suffix = model_name_lower.rsplit("/", 1)[-1]
 
     for pattern, mode in mode_mapping.items():
-        if fnmatch.fnmatch(model_name_lower, pattern.lower()):
+        pattern = pattern.lower()
+        if fnmatch.fnmatch(model_name_lower, pattern) or (
+            "/" not in pattern and fnmatch.fnmatch(model_suffix, pattern)
+        ):
             return mode
 
     return "json_schema"
@@ -413,6 +417,17 @@ def _validate_required_fields(
     schema: Dict[str, Any]
 ) -> tuple[bool, str]:
     """Validate the JSON Schema subset used by structured responses."""
+    def json_equal(left, right):
+        if isinstance(left, bool) or isinstance(right, bool):
+            return type(left) is type(right) and left == right
+        if isinstance(left, (int, float)) and isinstance(right, (int, float)):
+            return left == right
+        if isinstance(left, list) and isinstance(right, list):
+            return len(left) == len(right) and all(json_equal(a, b) for a, b in zip(left, right))
+        if isinstance(left, dict) and isinstance(right, dict):
+            return left.keys() == right.keys() and all(json_equal(left[k], right[k]) for k in left)
+        return type(left) is type(right) and left == right
+
     def validate(value, rules, path):
         if value is None and rules.get("nullable") is True:
             return ""
@@ -427,7 +442,7 @@ def _validate_required_fields(
             "object": lambda v: isinstance(v, dict),
             "array": lambda v: isinstance(v, list),
             "string": lambda v: isinstance(v, str),
-            "integer": lambda v: isinstance(v, int) and not isinstance(v, bool),
+            "integer": lambda v: isinstance(v, (int, float)) and not isinstance(v, bool) and v % 1 == 0,
             "number": lambda v: isinstance(v, (int, float)) and not isinstance(v, bool),
             "boolean": lambda v: isinstance(v, bool),
             "null": lambda v: v is None,
@@ -435,13 +450,13 @@ def _validate_required_fields(
         if types and not any(matches[t](value) for t in types):
             return f"{path}: expected {' or '.join(types)}"
         if "enum" in rules and not any(
-            type(value) is type(option) and value == option for option in rules["enum"]
+            json_equal(value, option) for option in rules["enum"]
         ):
             return f"{path}: value is not in enum"
         if isinstance(value, dict):
             missing = [key for key in rules.get("required", []) if key not in value]
             if missing:
-                return f"{path}: missing required fields: {', '.join(missing)}"
+                return f"{path}: Missing required fields: {', '.join(missing)}"
             properties = rules.get("properties", {})
             additional = rules.get("additionalProperties", True)
             for key, child in value.items():
