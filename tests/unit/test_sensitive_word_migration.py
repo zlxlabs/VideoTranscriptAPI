@@ -156,3 +156,16 @@ class TestDetectRiskRemoved:
         """llm_ops should not have _detect_risk function."""
         from video_transcript_api.api.services import llm_ops
         assert not hasattr(llm_ops, "_detect_risk")
+
+
+def test_cache_permissions_without_changing_process_umask(tmp_path, monkeypatch):
+    import os
+    from video_transcript_api.risk_control.sensitive_words_manager import SensitiveWordsManager
+    target = tmp_path / "words.txt"
+    manager = SensitiveWordsManager({"cache_file": str(target)})
+    monkeypatch.setattr(os, "umask", lambda *args: (_ for _ in ()).throw(AssertionError("umask called")))
+    assert manager._save_to_cache({"word"})
+    assert target.stat().st_mode & 0o777 == 0o600
+    target.chmod(0o640)
+    assert manager._save_to_cache({"other"})
+    assert target.stat().st_mode & 0o777 == 0o640

@@ -288,19 +288,32 @@ def managed_request(method: str, url: str, **kwargs) -> requests.Response:
     trusted_origin = kwargs.pop("trusted_origin", None)
     headers = requests.structures.CaseInsensitiveDict(kwargs.pop("headers", {}) or {})
     cookies = kwargs.pop("cookies", None)
+    proxies = kwargs.pop("proxies", {}) or {}
     current = url
     request_args = {key: kwargs.pop(key) for key in ("json", "data", "params", "files", "auth") if key in kwargs}
     with requests.Session() as session:
         if cookies:
             session.cookies.update(cookies)
         for hop in range(MAX_OUTBOUND_REDIRECTS + 1):
+            prepared = session.prepare_request(requests.Request(method.upper(), current, headers=headers, **request_args))
+            current = prepared.url
             scheme, hostname = _scheme_and_host(current)
             if official_webhook and (scheme != "https" or hostname.lower() not in OFFICIAL_WEBHOOK_HOSTS):
                 _reject(current, "webhook destination is not an official https host")
             ips = (_verified_ips(current, trusted_origin=trusted_origin)
                    if trusted_origin is not None else _verified_ips(current))
-            prepared = session.prepare_request(requests.Request(method.upper(), current, headers=headers, **request_args))
-            settings = session.merge_environment_settings(prepared.url, {}, kwargs.get("stream"), kwargs.get("verify"), kwargs.get("cert"))
+            settings = session.merge_environment_settings(prepared.url, proxies.copy(), kwargs.get("stream"), kwargs.get("verify"), kwargs.get("cert"))
+            proxy = requests.utils.select_proxy(prepared.url, settings.get("proxies", {}))
+            if proxy and urlparse(proxy).scheme.lower() not in ("http", "https"):
+                _reject(current, "unsupported proxy scheme")
+            if proxy:
+                proxy_url = urlparse(proxy)
+                proxy_host = proxy_url.hostname or ""
+                if ":" in proxy_host:
+                    proxy_host = f"[{proxy_host}]"
+                if proxy_url.port is not None:
+                    proxy_host += f":{proxy_url.port}"
+                logger.debug(f"outbound proxy={proxy_url.scheme}://{proxy_host}")
             send_kwargs = dict(kwargs)
             send_kwargs.update(settings)
             original_url = prepared.url
@@ -338,6 +351,13 @@ def managed_request(method: str, url: str, **kwargs) -> requests.Response:
             new = urlparse(target)
             if (old.scheme, old.hostname, old.port) != (new.scheme, new.hostname, new.port):
                 request_args.pop("auth", None)
+                target_host = (new.hostname or "").lower().encode("idna").decode("ascii")
+                for cookie in list(session.cookies):
+                    domain = cookie.domain.lstrip(".").lower()
+                    matches = bool(domain) and (target_host == domain or
+                        (cookie.domain_specified and target_host.endswith("." + domain)))
+                    if not matches:
+                        session.cookies.clear(cookie.domain, cookie.path, cookie.name)
                 for name in ("Authorization", "Cookie", "Proxy-Authorization"):
                     headers.pop(name, None)
             if response.status_code in (301, 302, 303) and method.upper() not in ("GET", "HEAD"):

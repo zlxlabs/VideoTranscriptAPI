@@ -131,7 +131,7 @@ class DummyCacheManager:
 
 BASE_CACHE_DATA = {
     "platform": "youtube",
-    "media_id": "abc123",
+    "media_id": "abc123ABCDE",
     "title": "cached title",
     "author": "cached author",
     "description": "cached desc",
@@ -159,7 +159,7 @@ def _run(monkeypatch, patch_runtime, cache_data, processing_options, task_id="t"
 
     result = transcription.process_transcription(
         task_id=task_id,
-        url="https://www.youtube.com/watch?v=abc123",
+        url="https://www.youtube.com/watch?v=abc123ABCDE",
         use_speaker_recognition=bool(
             cache_data and cache_data.get("use_speaker_recognition")
         ),
@@ -181,8 +181,8 @@ def real_cache(monkeypatch, tmp_path):
 
 @pytest.mark.parametrize("status", [SummaryStatus.FAILED, SummaryStatus.DISABLED, None])
 def test_residual_summary_with_unsatisfied_status_is_requeued(real_cache, patch_runtime, status):
-    url = "https://www.youtube.com/watch?v=abc123"
-    variant = dict(platform="youtube", media_id="abc123", use_speaker_recognition=False)
+    url = "https://www.youtube.com/watch?v=abc123ABCDE"
+    variant = dict(platform="youtube", media_id="abc123ABCDE", use_speaker_recognition=False)
     published = real_cache.save_cache(
         url=url, transcript_data="raw transcript", transcript_type="capswriter", **variant
     )
@@ -213,8 +213,8 @@ def test_residual_summary_with_unsatisfied_status_is_requeued(real_cache, patch_
 
 
 def test_plain_transcription_reads_exact_variant(real_cache, patch_runtime):
-    url = "https://www.youtube.com/watch?v=abc123"
-    media = dict(platform="youtube", media_id="abc123", url=url)
+    url = "https://www.youtube.com/watch?v=abc123ABCDE"
+    media = dict(platform="youtube", media_id="abc123ABCDE", url=url)
     for speaker, body in [(False, "plain transcript"), (True, "speaker transcript")]:
         assert real_cache.save_cache(
             **media, use_speaker_recognition=speaker,
@@ -1151,8 +1151,8 @@ class TestFullHitMirrorsCacheStatusOnTaskRow:
             # accidentally pass this assertion.
             published = real_cm.save_cache(
                 platform="youtube",
-                url="https://www.youtube.com/watch?v=abc123",
-                media_id="abc123",
+                url="https://www.youtube.com/watch?v=abc123ABCDE",
+                media_id="abc123ABCDE",
                 use_speaker_recognition=False,
                 transcript_data="RAW uncalibrated transcript",
                 transcript_type="capswriter",
@@ -1161,15 +1161,15 @@ class TestFullHitMirrorsCacheStatusOnTaskRow:
                 description="cached desc",
             )
             real_cm.save_llm_result(
-                platform="youtube", media_id="abc123", use_speaker_recognition=False,
+                platform="youtube", media_id="abc123ABCDE", use_speaker_recognition=False,
                 expected_files_loc=published["files_loc"], llm_type="calibrated", content="real calibrated text",
             )
             real_cm.save_llm_result(
-                platform="youtube", media_id="abc123", use_speaker_recognition=False,
+                platform="youtube", media_id="abc123ABCDE", use_speaker_recognition=False,
                 expected_files_loc=published["files_loc"], llm_type="summary", content="real summary",
             )
             real_cm.save_llm_status(
-                platform="youtube", media_id="abc123", use_speaker_recognition=False,
+                platform="youtube", media_id="abc123ABCDE", use_speaker_recognition=False,
                 expected_files_loc=published["files_loc"], calibration_status=CalibrationStatus.PARTIAL,
                 summary_status=summary_status,
                 chapters_status=ChaptersStatus.SKIPPED_NO_TIMELINE,
@@ -1178,17 +1178,17 @@ class TestFullHitMirrorsCacheStatusOnTaskRow:
             # ---- Second request for the SAME URL: the endpoint handler
             # would create_task() before enqueueing; replicate that here.
             task_id = real_cm.create_task(
-                url="https://www.youtube.com/watch?v=abc123",
+                url="https://www.youtube.com/watch?v=abc123ABCDE",
                 use_speaker_recognition=False,
                 platform="youtube",
-                media_id="abc123",
+                media_id="abc123ABCDE",
             )["task_id"]
 
             monkeypatch.setattr(transcription, "cache_manager", real_cm)
 
             result = transcription.process_transcription(
                 task_id=task_id,
-                url="https://www.youtube.com/watch?v=abc123",
+                url="https://www.youtube.com/watch?v=abc123ABCDE",
                 use_speaker_recognition=False,
                 wechat_webhook=None,
                 download_url=None,
@@ -1204,7 +1204,7 @@ class TestFullHitMirrorsCacheStatusOnTaskRow:
             assert row["status"] == "success"
 
             cache_data = real_cm.get_cache(
-                "youtube", "abc123", use_speaker_recognition=False
+                "youtube", "abc123ABCDE", use_speaker_recognition=False
             )
             llm_status = cache_data["llm_status"]
 
@@ -1232,8 +1232,8 @@ class TestFullHitMirrorsCacheStatusOnTaskRow:
         try:
             published = real_cm.save_cache(
                 platform="youtube",
-                url="https://www.youtube.com/watch?v=abc123",
-                media_id="abc123",
+                url="https://www.youtube.com/watch?v=abc123ABCDE",
+                media_id="abc123ABCDE",
                 use_speaker_recognition=False,
                 transcript_data="RAW uncalibrated transcript",
                 transcript_type="capswriter",
@@ -1242,23 +1242,23 @@ class TestFullHitMirrorsCacheStatusOnTaskRow:
                 description="cached desc",
             )
             real_cm.save_llm_result(
-                platform="youtube", media_id="abc123", use_speaker_recognition=False,
+                platform="youtube", media_id="abc123ABCDE", use_speaker_recognition=False,
                 expected_files_loc=published["files_loc"], llm_type="calibrated", content="real calibrated text",
             )
             # 故意不调用 save_llm_status：模拟半提交（中途失败）或旧缓存。
 
             task_id = real_cm.create_task(
-                url="https://www.youtube.com/watch?v=abc123",
+                url="https://www.youtube.com/watch?v=abc123ABCDE",
                 use_speaker_recognition=False,
                 platform="youtube",
-                media_id="abc123",
+                media_id="abc123ABCDE",
             )["task_id"]
 
             monkeypatch.setattr(transcription, "cache_manager", real_cm)
 
             result = transcription.process_transcription(
                 task_id=task_id,
-                url="https://www.youtube.com/watch?v=abc123",
+                url="https://www.youtube.com/watch?v=abc123ABCDE",
                 use_speaker_recognition=False,
                 wechat_webhook=None,
                 download_url=None,
@@ -1313,8 +1313,8 @@ class TestSpeakerCacheSummaryOnlyBackfillEndToEnd:
             # calibration + structured data, summary missing.
             published = real_cm.save_cache(
                 platform="youtube",
-                url="https://www.youtube.com/watch?v=abc123",
-                media_id="abc123",
+                url="https://www.youtube.com/watch?v=abc123ABCDE",
+                media_id="abc123ABCDE",
                 use_speaker_recognition=True,
                 transcript_data={
                     "segments": [
@@ -1327,7 +1327,7 @@ class TestSpeakerCacheSummaryOnlyBackfillEndToEnd:
                 description="cached desc",
             )
             real_cm.save_llm_result(
-                platform="youtube", media_id="abc123", use_speaker_recognition=True,
+                platform="youtube", media_id="abc123ABCDE", use_speaker_recognition=True,
                 expected_files_loc=published["files_loc"], llm_type="calibrated",
                 content="REAL calibrated text from a genuine speaker-aware pass",
             )
@@ -1339,11 +1339,11 @@ class TestSpeakerCacheSummaryOnlyBackfillEndToEnd:
                 "speaker_mapping": {"S0": "Alice", "S1": "Bob"},
             }
             real_cm.save_llm_result(
-                platform="youtube", media_id="abc123", use_speaker_recognition=True,
+                platform="youtube", media_id="abc123ABCDE", use_speaker_recognition=True,
                 expected_files_loc=published["files_loc"], llm_type="structured", content=existing_structured,
             )
             real_cm.save_llm_status(
-                platform="youtube", media_id="abc123", use_speaker_recognition=True,
+                platform="youtube", media_id="abc123ABCDE", use_speaker_recognition=True,
                 expected_files_loc=published["files_loc"], calibration_status=CalibrationStatus.FULL,
                 calibration_stats={
                     "total_chunks": 1, "success_count": 1,
@@ -1353,10 +1353,10 @@ class TestSpeakerCacheSummaryOnlyBackfillEndToEnd:
             )
 
             task_id = real_cm.create_task(
-                url="https://www.youtube.com/watch?v=abc123",
+                url="https://www.youtube.com/watch?v=abc123ABCDE",
                 use_speaker_recognition=True,
                 platform="youtube",
-                media_id="abc123",
+                media_id="abc123ABCDE",
             )["task_id"]
             real_cm.update_task_status(task_id, TaskStatus.CALIBRATING)
 
@@ -1368,10 +1368,10 @@ class TestSpeakerCacheSummaryOnlyBackfillEndToEnd:
             # stays True.
             llm_task = {
                 "task_id": task_id, "expected_files_loc": published["files_loc"],
-                "url": "https://www.youtube.com/watch?v=abc123",
-                "display_url": "https://www.youtube.com/watch?v=abc123",
+                "url": "https://www.youtube.com/watch?v=abc123ABCDE",
+                "display_url": "https://www.youtube.com/watch?v=abc123ABCDE",
                 "platform": "youtube",
-                "media_id": "abc123",
+                "media_id": "abc123ABCDE",
                 "video_title": "cached title",
                 "author": "cached author",
                 "description": "cached desc",
@@ -1441,7 +1441,7 @@ class TestSpeakerCacheSummaryOnlyBackfillEndToEnd:
             assert coordinator.process.call_args.kwargs["speaker_count_hint"] == 2
 
             cache_data = real_cm.get_cache(
-                "youtube", "abc123", use_speaker_recognition=True
+                "youtube", "abc123ABCDE", use_speaker_recognition=True
             )
             assert cache_data["llm_summary"] == "a real fresh summary"
 
@@ -1532,8 +1532,8 @@ class TestTranscriptOnlyCacheBothSwitchesOffIsNotFullHit:
             # media at all (no llm_calibrated/llm_summary/llm_status).
             published = real_cm.save_cache(
                 platform="youtube",
-                url="https://www.youtube.com/watch?v=abc123",
-                media_id="abc123",
+                url="https://www.youtube.com/watch?v=abc123ABCDE",
+                media_id="abc123ABCDE",
                 use_speaker_recognition=False,
                 transcript_data="RAW uncalibrated transcript",
                 transcript_type="capswriter",
@@ -1543,10 +1543,10 @@ class TestTranscriptOnlyCacheBothSwitchesOffIsNotFullHit:
             )
 
             task_id = real_cm.create_task(
-                url="https://www.youtube.com/watch?v=abc123",
+                url="https://www.youtube.com/watch?v=abc123ABCDE",
                 use_speaker_recognition=False,
                 platform="youtube",
-                media_id="abc123",
+                media_id="abc123ABCDE",
             )["task_id"]
             real_cm.update_task_status(task_id, TaskStatus.CALIBRATING)
 
@@ -1556,10 +1556,10 @@ class TestTranscriptOnlyCacheBothSwitchesOffIsNotFullHit:
             # missing -> queued for real (disabled) processing.
             llm_task = {
                 "task_id": task_id, "expected_files_loc": published["files_loc"],
-                "url": "https://www.youtube.com/watch?v=abc123",
-                "display_url": "https://www.youtube.com/watch?v=abc123",
+                "url": "https://www.youtube.com/watch?v=abc123ABCDE",
+                "display_url": "https://www.youtube.com/watch?v=abc123ABCDE",
                 "platform": "youtube",
-                "media_id": "abc123",
+                "media_id": "abc123ABCDE",
                 "video_title": "cached title",
                 "author": "cached author",
                 "description": "cached desc",
@@ -1625,7 +1625,7 @@ class TestTranscriptOnlyCacheBothSwitchesOffIsNotFullHit:
             # ---- llm_status.json on disk mirrors the same disabled states,
             # and llm_calibrated.txt is real -- the view page can render it.
             cache_data = real_cm.get_cache(
-                "youtube", "abc123", use_speaker_recognition=False
+                "youtube", "abc123ABCDE", use_speaker_recognition=False
             )
             assert cache_data["llm_status"]["calibration_status"] == CalibrationStatus.DISABLED
             assert cache_data["llm_status"]["summary_status"] == SummaryStatus.DISABLED
@@ -1677,8 +1677,8 @@ class TestCalibrateOnlyBackfillPreservesExistingSummaryNotification:
             # disabled placeholder.
             published = real_cm.save_cache(
                 platform="youtube",
-                url="https://www.youtube.com/watch?v=abc123",
-                media_id="abc123",
+                url="https://www.youtube.com/watch?v=abc123ABCDE",
+                media_id="abc123ABCDE",
                 use_speaker_recognition=False,
                 transcript_data="RAW uncalibrated transcript",
                 transcript_type="capswriter",
@@ -1687,26 +1687,26 @@ class TestCalibrateOnlyBackfillPreservesExistingSummaryNotification:
                 description="cached desc",
             )
             real_cm.save_llm_result(
-                platform="youtube", media_id="abc123", use_speaker_recognition=False,
+                platform="youtube", media_id="abc123ABCDE", use_speaker_recognition=False,
                 expected_files_loc=published["files_loc"], llm_type="calibrated",
                 content="RAW uncalibrated transcript (locally formatted)",
             )
             real_cm.save_llm_result(
-                platform="youtube", media_id="abc123", use_speaker_recognition=False,
+                platform="youtube", media_id="abc123ABCDE", use_speaker_recognition=False,
                 expected_files_loc=published["files_loc"], llm_type="summary",
                 content="EXISTING real summary text from a prior generation",
             )
             real_cm.save_llm_status(
-                platform="youtube", media_id="abc123", use_speaker_recognition=False,
+                platform="youtube", media_id="abc123ABCDE", use_speaker_recognition=False,
                 expected_files_loc=published["files_loc"], calibration_status=CalibrationStatus.DISABLED,
                 summary_status=SummaryStatus.GENERATED,
             )
 
             task_id = real_cm.create_task(
-                url="https://www.youtube.com/watch?v=abc123",
+                url="https://www.youtube.com/watch?v=abc123ABCDE",
                 use_speaker_recognition=False,
                 platform="youtube",
-                media_id="abc123",
+                media_id="abc123ABCDE",
             )["task_id"]
             real_cm.update_task_status(task_id, TaskStatus.CALIBRATING)
 
@@ -1715,10 +1715,10 @@ class TestCalibrateOnlyBackfillPreservesExistingSummaryNotification:
             # summarize=False (llm_summary.txt already exists).
             llm_task = {
                 "task_id": task_id, "expected_files_loc": published["files_loc"],
-                "url": "https://www.youtube.com/watch?v=abc123",
-                "display_url": "https://www.youtube.com/watch?v=abc123",
+                "url": "https://www.youtube.com/watch?v=abc123ABCDE",
+                "display_url": "https://www.youtube.com/watch?v=abc123ABCDE",
                 "platform": "youtube",
-                "media_id": "abc123",
+                "media_id": "abc123ABCDE",
                 "video_title": "cached title",
                 "author": "cached author",
                 "description": "cached desc",
@@ -1784,7 +1784,7 @@ class TestCalibrateOnlyBackfillPreservesExistingSummaryNotification:
             # survives untouched on disk, calibration is upgraded from the
             # disabled placeholder to the real text.
             cache_data = real_cm.get_cache(
-                "youtube", "abc123", use_speaker_recognition=False
+                "youtube", "abc123ABCDE", use_speaker_recognition=False
             )
             assert cache_data["llm_calibrated"] == "REAL calibrated text from this round"
             assert cache_data["llm_summary"] == "EXISTING real summary text from a prior generation"
@@ -1832,8 +1832,8 @@ class TestCalibrateOnlyBackfillDoesNotMisreportSkippedShortAsSummary:
             # summary. summary_status is SKIPPED_SHORT, not GENERATED.
             published = real_cm.save_cache(
                 platform="youtube",
-                url="https://www.youtube.com/watch?v=short1",
-                media_id="short1",
+                url="https://www.youtube.com/watch?v=short000001",
+                media_id="short000001",
                 use_speaker_recognition=False,
                 transcript_data="RAW short transcript",
                 transcript_type="capswriter",
@@ -1842,26 +1842,26 @@ class TestCalibrateOnlyBackfillDoesNotMisreportSkippedShortAsSummary:
                 description="cached desc",
             )
             real_cm.save_llm_result(
-                platform="youtube", media_id="short1", use_speaker_recognition=False,
+                platform="youtube", media_id="short000001", use_speaker_recognition=False,
                 expected_files_loc=published["files_loc"], llm_type="calibrated",
                 content="RAW short transcript (locally formatted)",
             )
             real_cm.save_llm_result(
-                platform="youtube", media_id="short1", use_speaker_recognition=False,
+                platform="youtube", media_id="short000001", use_speaker_recognition=False,
                 expected_files_loc=published["files_loc"], llm_type="summary",
                 content="STALE calibrated-as-summary fallback text (should not leak as real summary)",
             )
             real_cm.save_llm_status(
-                platform="youtube", media_id="short1", use_speaker_recognition=False,
+                platform="youtube", media_id="short000001", use_speaker_recognition=False,
                 expected_files_loc=published["files_loc"], calibration_status=CalibrationStatus.DISABLED,
                 summary_status=SummaryStatus.SKIPPED_SHORT,
             )
 
             task_id = real_cm.create_task(
-                url="https://www.youtube.com/watch?v=short1",
+                url="https://www.youtube.com/watch?v=short000001",
                 use_speaker_recognition=False,
                 platform="youtube",
-                media_id="short1",
+                media_id="short000001",
             )["task_id"]
             real_cm.update_task_status(task_id, TaskStatus.CALIBRATING)
 
@@ -1870,10 +1870,10 @@ class TestCalibrateOnlyBackfillDoesNotMisreportSkippedShortAsSummary:
             # even if it's only the SKIPPED_SHORT fallback).
             llm_task = {
                 "task_id": task_id, "expected_files_loc": published["files_loc"],
-                "url": "https://www.youtube.com/watch?v=short1",
-                "display_url": "https://www.youtube.com/watch?v=short1",
+                "url": "https://www.youtube.com/watch?v=short000001",
+                "display_url": "https://www.youtube.com/watch?v=short000001",
                 "platform": "youtube",
-                "media_id": "short1",
+                "media_id": "short000001",
                 "video_title": "cached title",
                 "author": "cached author",
                 "description": "cached desc",
@@ -1931,7 +1931,7 @@ class TestCalibrateOnlyBackfillDoesNotMisreportSkippedShortAsSummary:
             assert row["summary_status"] == SummaryStatus.SKIPPED_SHORT
 
             cache_data = real_cm.get_cache(
-                "youtube", "short1", use_speaker_recognition=False
+                "youtube", "short000001", use_speaker_recognition=False
             )
             assert cache_data["llm_calibrated"] == "REAL calibrated text from this round"
             assert cache_data["llm_status"]["calibration_status"] == CalibrationStatus.FULL
@@ -1994,7 +1994,7 @@ class TestFullHitCasLossSuppressesNotification:
 
         result = transcription.process_transcription(
             task_id="task-cas-loss",
-            url="https://www.youtube.com/watch?v=abc123",
+            url="https://www.youtube.com/watch?v=abc123ABCDE",
             use_speaker_recognition=False,
             wechat_webhook=None,
             download_url=None,
@@ -2040,7 +2040,7 @@ class TestFullHitCasLossSuppressesNotification:
 
         result = transcription.process_transcription(
             task_id="task-cas-win",
-            url="https://www.youtube.com/watch?v=abc123",
+            url="https://www.youtube.com/watch?v=abc123ABCDE",
             use_speaker_recognition=False,
             wechat_webhook=None,
             download_url=None,
@@ -2088,7 +2088,7 @@ class TestFullHitNotificationExceptionDoesNotFailTask:
 
         result = transcription.process_transcription(
             task_id="task-notify-boom",
-            url="https://www.youtube.com/watch?v=abc123",
+            url="https://www.youtube.com/watch?v=abc123ABCDE",
             use_speaker_recognition=False,
             wechat_webhook=None,
             download_url=None,
@@ -2145,7 +2145,7 @@ class TestFullHitNotificationExceptionDoesNotFailTask:
 
         result = transcription.process_transcription(
             task_id="task-notify-boom-2",
-            url="https://www.youtube.com/watch?v=abc123",
+            url="https://www.youtube.com/watch?v=abc123ABCDE",
             use_speaker_recognition=False,
             wechat_webhook=None,
             download_url=None,

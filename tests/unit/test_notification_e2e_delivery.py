@@ -310,25 +310,25 @@ def test_process_transcription_notify_via_reaches_both_real_channels(
     from video_transcript_api.utils import rendering as runtime_rendering
 
     monkeypatch.setattr(runtime_rendering, "get_base_url", lambda: BASE_URL)
-    original_url = "https://www.youtube.com/watch?v=budget"
+    original_url = "https://www.youtube.com/watch?v=budget12345"
     task_id = cm.create_task(
         url=original_url,
         notify_targets={"wechat": TENANT_WECHAT, "feishu": TENANT_FEISHU},
     )["task_id"]
     cm.update_task_status(task_id, TaskStatus.PROCESSING)
     published = cm.save_cache(
-        platform="youtube", url=original_url, media_id="budget",
+        platform="youtube", url=original_url, media_id="budget12345",
         use_speaker_recognition=False, transcript_data="cached transcript",
         transcript_type="capswriter", title=TITLE, author="E2E author", description="",
     )
     for layer, text in (("calibrated", "calibrated fixture"), ("summary", PERSISTED_SUMMARY)):
         cm.save_llm_result(
-            platform="youtube", media_id="budget", use_speaker_recognition=False,
+            platform="youtube", media_id="budget12345", use_speaker_recognition=False,
             expected_files_loc=published["files_loc"],
             llm_type=layer, content=text,
         )
     cm.save_llm_status(
-        platform="youtube", media_id="budget", use_speaker_recognition=False,
+        platform="youtube", media_id="budget12345", use_speaker_recognition=False,
         expected_files_loc=published["files_loc"],
         calibration_status=CalibrationStatus.FULL, summary_status="generated",
         chapters_status=ChaptersStatus.SKIPPED_SHORT,
@@ -339,7 +339,7 @@ def test_process_transcription_notify_via_reaches_both_real_channels(
 
         def get_metadata(self, _url):
             return type("Metadata", (), {
-                "id": "budget", "platform": "youtube", "title": TITLE,
+                "id": "budget12345", "platform": "youtube", "title": TITLE,
                 "author": "E2E author", "description": "",
             })()
 

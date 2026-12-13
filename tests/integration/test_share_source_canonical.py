@@ -252,8 +252,8 @@ def test_share_source_stays_canonical_after_sibling_request(share_client):
     _assert_issued_source(client, view_token, ACCOUNT_A_URL, ACCOUNT_B_URL)
 
 
-def test_xiaohongshu_access_parameter_stays_on_issued_share(share_client):
-    """A note access parameter stays on the share that was issued with it."""
+def test_xiaohongshu_access_parameter_is_removed_from_issued_share(share_client):
+    """The share preserves public identity but never exposes the access token."""
     owner_url = (
         "https://www.xiaohongshu.com/explore/xhsshare01"
         "?xsec_token=access-token-value"
@@ -262,7 +262,10 @@ def test_xiaohongshu_access_parameter_stays_on_issued_share(share_client):
     client, view_token = _share_then_newer_sibling(
         share_client, owner_url, sibling_url
     )
-    _assert_issued_source(client, view_token, owner_url, sibling_url)
+    public_url = "https://www.xiaohongshu.com/explore/xhsshare01"
+    _assert_issued_source(client, view_token, public_url, sibling_url)
+    for suffix in ("", "?page=summary", "?raw=summary"):
+        assert "access-token-value" not in client.get(f"/view/{view_token}{suffix}").text
 
 
 def test_bilibili_first_page_query_stays_on_issued_share(share_client):

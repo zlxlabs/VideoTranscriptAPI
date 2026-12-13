@@ -1735,3 +1735,47 @@ class TestDownloadSourceViewTokenIsolation:
         assert not any(
             "legacy-generic-download-url-view-fallback" in msg for msg in info_messages
         )
+
+
+@pytest.mark.parametrize("platform,first,second,public", [
+    ("youtube", "https://www.youtube.com/watch?v=dQw4w9WgXcQ&si=SECRET#private", "https://youtu.be/dQw4w9WgXcQ?si=OTHER", "https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
+    ("bilibili", "https://www.bilibili.com/video/BV1xx411c7mD?p=2&vd_source=SECRET", "https://www.bilibili.com/video/BV1xx411c7mD?p=2&share_source=OTHER", "https://www.bilibili.com/video/BV1xx411c7mD?p=2"),
+    ("xiaohongshu", "https://www.xiaohongshu.com/explore/abc?xsec_token=SECRET", "https://www.xiaohongshu.com/explore/abc?xsec_token=OTHER", "https://www.xiaohongshu.com/explore/abc"),
+])
+def test_cross_account_issued_source_is_public_on_write_and_legacy_read(cm, resolver, platform, first, second, public):
+    a = cm.create_task(url=first, platform=platform, media_id="same", submitted_by="user-a")
+    b = cm.create_task(url=second, platform=platform, media_id="same", submitted_by="user-b")
+    assert a["view_token"] == b["view_token"]
+    with cm._get_cursor() as cursor:
+        cursor.execute("SELECT issued_url FROM view_token_issued_source WHERE view_token=?", (a["view_token"],))
+        assert cursor.fetchone()[0] == public
+        cursor.execute("UPDATE view_token_issued_source SET issued_url=? WHERE view_token=?", (first, a["view_token"]))
+    assert resolver.get_view_data_by_token(b["view_token"])["url"] == public
+
+
+def test_orphan_cleanup_and_backfill_marker(cm, resolver):
+    task = cm.create_task(url="https://example.com/a?private=1", platform="generic", media_id="g")
+    token = task["view_token"]
+    assert resolver.get_view_data_by_token(token)["url"] == "https://example.com/a?private=1"
+    with cm._get_cursor() as cursor:
+        cursor.execute("DELETE FROM task_status WHERE view_token=?", (token,))
+    cm.cleanup_task_status(30)
+    with cm._get_cursor() as cursor:
+        assert cursor.execute("SELECT 1 FROM view_token_issued_source WHERE view_token=?", (token,)).fetchone() is None
+        cursor.execute("INSERT INTO task_status (task_id, view_token, url, status) VALUES (?, ?, ?, ?)", ("later", token, "https://example.com/new", "queued"))
+    cm._migrate_database()
+    assert resolver._issued_request_url(token) == ""
+
+
+def test_generic_and_download_source_redact_share_credentials(cm, resolver):
+    generic_url = "https://alice:password@page.example/item?identity=keep#fragment"
+    generic = cm.create_task(url=generic_url, platform="generic", media_id="generic-private")
+    assert resolver.get_view_data_by_token(generic["view_token"])["url"] == "https://page.example/item?identity=keep"
+    download_url = "https://cdn.example/media.mp4"
+    source = cm.create_task(url=generic_url, platform="generic", media_id="generic-dl", download_url=download_url)
+    assert resolver.get_view_data_by_token(source["view_token"])["url"] == "https://page.example/item"
+    with cm._get_cursor() as cursor:
+        cursor.execute("SELECT issued_url FROM view_token_issued_source WHERE view_token=?", (source["view_token"],))
+        assert cursor.fetchone()[0] == "https://page.example/item"
+        cursor.execute("UPDATE view_token_issued_source SET issued_url=? WHERE view_token=?", (generic_url, source["view_token"]))
+    assert resolver.get_view_data_by_token(source["view_token"])["url"] == "https://page.example/item"

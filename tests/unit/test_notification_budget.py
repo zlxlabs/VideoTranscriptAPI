@@ -102,7 +102,7 @@ def harness(tmp_path, monkeypatch):
 
 def _new_task(cm):
     task_id = cm.create_task(
-        url="https://www.youtube.com/watch?v=budget",
+        url="https://www.youtube.com/watch?v=budget12345",
     )["task_id"]
     cm.update_task_status(task_id, TaskStatus.PROCESSING)
     return task_id
@@ -110,20 +110,20 @@ def _new_task(cm):
 
 def _seed_cache(cm, full):
     published = cm.save_cache(
-        platform="youtube", url="https://www.youtube.com/watch?v=budget",
-        media_id="budget", use_speaker_recognition=False,
+        platform="youtube", url="https://www.youtube.com/watch?v=budget12345",
+        media_id="budget12345", use_speaker_recognition=False,
         transcript_data="cached transcript fixture", transcript_type="capswriter",
         title="Budget title", author="Budget author", description="",
     )
     if full:
         for layer, text in (("calibrated", CALIBRATED), ("summary", SUMMARY)):
             cm.save_llm_result(
-                platform="youtube", media_id="budget", use_speaker_recognition=False,
+                platform="youtube", media_id="budget12345", use_speaker_recognition=False,
                 expected_files_loc=published["files_loc"],
                 llm_type=layer, content=text,
             )
         cm.save_llm_status(
-            platform="youtube", media_id="budget", use_speaker_recognition=False,
+            platform="youtube", media_id="budget12345", use_speaker_recognition=False,
             expected_files_loc=published["files_loc"],
             calibration_status=CalibrationStatus.FULL, summary_status="generated",
             chapters_status=ChaptersStatus.SKIPPED_SHORT,
@@ -146,7 +146,7 @@ def _transcribe(harness, task_id, monkeypatch, path):
         downloader = _platform_downloader(media, download=False)
         monkeypatch.setattr(transcription, "create_downloader", lambda _url: downloader)
     return transcription.process_transcription(
-        task_id=task_id, url="https://www.youtube.com/watch?v=budget",
+        task_id=task_id, url="https://www.youtube.com/watch?v=budget12345",
         use_speaker_recognition=False, wechat_webhook=None, download_url=None,
         metadata_override=None,
         processing_options={"calibrate": True, "summarize": True, "chapters": False},

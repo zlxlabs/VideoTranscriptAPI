@@ -232,6 +232,7 @@ class TestTranscriber(unittest.TestCase):
         """Failed transcription should raise RuntimeError."""
         mock_client = MagicMock()
         mock_client.transcribe_file.return_value = (False, [])
+        mock_client.last_failure_detail = ""
         mock_client_cls.return_value = mock_client
 
         transcriber = Transcriber(config=self.test_config)

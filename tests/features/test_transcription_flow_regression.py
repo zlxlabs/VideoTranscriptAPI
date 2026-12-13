@@ -133,7 +133,7 @@ class YoutubeDownloader:
 
     def get_metadata(self, url):
         return VideoMetadata(
-            video_id="abc123",
+            video_id="abc123ABCDE",
             platform="youtube",
             title="test title",
             author="test author",
@@ -227,7 +227,7 @@ def patch_runtime(monkeypatch):
 def test_flow_cache_hit(monkeypatch, patch_runtime):
     cache_data = {
         "platform": "youtube",
-        "media_id": "abc123",
+        "media_id": "abc123ABCDE",
         "title": "cached title",
         "author": "cached author",
         "description": "cached desc",
@@ -259,7 +259,7 @@ def test_flow_cache_hit(monkeypatch, patch_runtime):
 
     result = transcription.process_transcription(
         task_id="task_cache_hit",
-        url="https://www.youtube.com/watch?v=abc123",
+        url="https://www.youtube.com/watch?v=abc123ABCDE",
         use_speaker_recognition=False,
         wechat_webhook=None,
         download_url=None,
@@ -291,7 +291,7 @@ def test_download_info_is_resolved_without_progress_notification(
 
     result = transcription.process_transcription(
         task_id="task_download_info_order",
-        url="https://www.youtube.com/watch?v=abc123",
+        url="https://www.youtube.com/watch?v=abc123ABCDE",
         use_speaker_recognition=False,
         wechat_webhook=None,
         download_url=None,
@@ -312,7 +312,7 @@ def test_flow_cache_hit_with_disabled_calibration_notifies_disclaimer(monkeypatc
     unedited ASR output with zero indication of that fact."""
     cache_data = {
         "platform": "youtube",
-        "media_id": "abc123",
+        "media_id": "abc123ABCDE",
         "title": "cached title",
         "author": "cached author",
         "description": "cached desc",
@@ -343,7 +343,7 @@ def test_flow_cache_hit_with_disabled_calibration_notifies_disclaimer(monkeypatc
 
     result = transcription.process_transcription(
         task_id="task_cache_hit_disabled_calibration",
-        url="https://www.youtube.com/watch?v=abc123",
+        url="https://www.youtube.com/watch?v=abc123ABCDE",
         use_speaker_recognition=False,
         wechat_webhook=None,
         download_url=None,
@@ -373,7 +373,7 @@ def test_flow_cache_hit_with_summary_disabled_shows_not_enabled_label(monkeypatc
     reason a summary might be missing."""
     cache_data = {
         "platform": "youtube",
-        "media_id": "abc123",
+        "media_id": "abc123ABCDE",
         "title": "cached title",
         "author": "cached author",
         "description": "cached desc",
@@ -403,7 +403,7 @@ def test_flow_cache_hit_with_summary_disabled_shows_not_enabled_label(monkeypatc
 
     result = transcription.process_transcription(
         task_id="task_cache_hit_summary_disabled",
-        url="https://www.youtube.com/watch?v=abc123",
+        url="https://www.youtube.com/watch?v=abc123ABCDE",
         use_speaker_recognition=False,
         wechat_webhook=None,
         download_url=None,
@@ -425,7 +425,7 @@ def test_flow_cache_hit_with_full_calibration_has_no_disclaimer(monkeypatch, pat
     'calibration disabled' disclaimer."""
     cache_data = {
         "platform": "youtube",
-        "media_id": "abc123",
+        "media_id": "abc123ABCDE",
         "title": "cached title",
         "author": "cached author",
         "description": "cached desc",
@@ -455,7 +455,7 @@ def test_flow_cache_hit_with_full_calibration_has_no_disclaimer(monkeypatch, pat
 
     result = transcription.process_transcription(
         task_id="task_cache_hit_full_calibration",
-        url="https://www.youtube.com/watch?v=abc123",
+        url="https://www.youtube.com/watch?v=abc123ABCDE",
         use_speaker_recognition=False,
         wechat_webhook=None,
         download_url=None,
@@ -501,7 +501,7 @@ def test_flow_subtitle_preferred(monkeypatch, patch_runtime):
 
     result = transcription.process_transcription(
         task_id="task_subtitle",
-        url="https://www.youtube.com/watch?v=abc123",
+        url="https://www.youtube.com/watch?v=abc123ABCDE",
         use_speaker_recognition=False,
         wechat_webhook=None,
         download_url=None,
@@ -549,7 +549,7 @@ def test_audio_admission_runs_once_before_asr(monkeypatch, patch_runtime):
 
     result = transcription.process_transcription(
         task_id="task_admission_order",
-        url="https://www.youtube.com/watch?v=abc123",
+        url="https://www.youtube.com/watch?v=abc123ABCDE",
         use_speaker_recognition=False,
     )
 
@@ -567,7 +567,7 @@ def test_flow_download_capswriter(monkeypatch, patch_runtime):
 
     result = transcription.process_transcription(
         task_id="task_download_caps",
-        url="https://www.youtube.com/watch?v=abc123",
+        url="https://www.youtube.com/watch?v=abc123ABCDE",
         use_speaker_recognition=False,
         wechat_webhook=None,
         download_url=None,
@@ -591,7 +591,7 @@ def test_flow_download_funasr(monkeypatch, patch_runtime):
 
     result = transcription.process_transcription(
         task_id="task_download_funasr",
-        url="https://www.youtube.com/watch?v=abc123",
+        url="https://www.youtube.com/watch?v=abc123ABCDE",
         use_speaker_recognition=True,
         wechat_webhook=None,
         download_url=None,
@@ -741,7 +741,7 @@ def test_flow_separate_download_url(monkeypatch, patch_runtime):
 
     result = transcription.process_transcription(
         task_id="task_separate_url",
-        url="https://www.youtube.com/watch?v=abc123",
+        url="https://www.youtube.com/watch?v=abc123ABCDE",
         use_speaker_recognition=False,
         wechat_webhook=None,
         download_url="http://example.com/file.mp3",
@@ -768,7 +768,7 @@ def test_flow_download_url_skips_youtube_api(monkeypatch, patch_runtime):
 
     result = transcription.process_transcription(
         task_id="task_download_url_skip_api",
-        url="https://www.youtube.com/watch?v=abc123",
+        url="https://www.youtube.com/watch?v=abc123ABCDE",
         use_speaker_recognition=False,
         wechat_webhook=None,
         download_url="http://example.com/file.mp3",
@@ -854,7 +854,7 @@ def test_flow_final_exception_persists_failed_before_notifying(monkeypatch, patc
 
     result = transcription.process_transcription(
         task_id="task_final_exc_order",
-        url="https://www.youtube.com/watch?v=abc123",
+        url="https://www.youtube.com/watch?v=abc123ABCDE",
         use_speaker_recognition=False,
         wechat_webhook=None,
         download_url=None,
@@ -898,7 +898,7 @@ def test_flow_subtitle_save_cache_failure_persists_failed_and_skips_llm_handoff(
 
     result = transcription.process_transcription(
         task_id="task_subtitle_save_fail",
-        url="https://www.youtube.com/watch?v=abc123",
+        url="https://www.youtube.com/watch?v=abc123ABCDE",
         use_speaker_recognition=False,
         wechat_webhook=None,
         download_url=None,
@@ -935,7 +935,7 @@ def test_flow_download_capswriter_save_cache_failure_persists_failed_and_skips_l
 
     result = transcription.process_transcription(
         task_id="task_download_caps_save_fail",
-        url="https://www.youtube.com/watch?v=abc123",
+        url="https://www.youtube.com/watch?v=abc123ABCDE",
         use_speaker_recognition=False,
         wechat_webhook=None,
         download_url=None,
@@ -968,7 +968,7 @@ def test_flow_download_funasr_save_cache_failure_persists_failed_and_skips_llm_h
 
     result = transcription.process_transcription(
         task_id="task_download_funasr_save_fail",
-        url="https://www.youtube.com/watch?v=abc123",
+        url="https://www.youtube.com/watch?v=abc123ABCDE",
         use_speaker_recognition=True,
         wechat_webhook=None,
         download_url=None,
@@ -1070,7 +1070,7 @@ class TestLlmHandoffRegistersBeforePut:
         branch's llm_task_queue.put() (transcription.py's first site)."""
         cache_data = {
             "platform": "youtube",
-            "media_id": "abc123",
+            "media_id": "abc123ABCDE",
             "title": "cached title",
             "author": "cached author",
             "description": "cached desc",
@@ -1089,7 +1089,7 @@ class TestLlmHandoffRegistersBeforePut:
 
         result = transcription.process_transcription(
             task_id="task_cache_hit_handoff",
-            url="https://www.youtube.com/watch?v=abc123",
+            url="https://www.youtube.com/watch?v=abc123ABCDE",
             use_speaker_recognition=False,
             wechat_webhook=None,
             download_url=None,
@@ -1113,7 +1113,7 @@ class TestLlmHandoffRegistersBeforePut:
 
         result = transcription.process_transcription(
             task_id="task_subtitle_handoff",
-            url="https://www.youtube.com/watch?v=abc123",
+            url="https://www.youtube.com/watch?v=abc123ABCDE",
             use_speaker_recognition=False,
             wechat_webhook=None,
             download_url=None,
@@ -1140,7 +1140,7 @@ class TestLlmHandoffRegistersBeforePut:
 
         result = transcription.process_transcription(
             task_id="task_download_handoff",
-            url="https://www.youtube.com/watch?v=abc123",
+            url="https://www.youtube.com/watch?v=abc123ABCDE",
             use_speaker_recognition=False,
             wechat_webhook=None,
             download_url=None,
@@ -1165,7 +1165,7 @@ class TestLlmHandoffRegistersBeforePut:
 
         result = transcription.process_transcription(
             task_id="task_unbound_handoff",
-            url="https://www.youtube.com/watch?v=abc123",
+            url="https://www.youtube.com/watch?v=abc123ABCDE",
             use_speaker_recognition=False,
             wechat_webhook=None,
             download_url=None,
@@ -1212,7 +1212,7 @@ class TestHandoffToLlmStageFailureModes:
             llm_payload={"task_id": task_id},
             calibrating_status_kwargs={
                 "platform": "youtube",
-                "media_id": "abc123",
+                "media_id": "abc123ABCDE",
                 "title": "t",
                 "author": "a",
                 "download_url": None,
@@ -1640,7 +1640,7 @@ class TestHandoffToLlmStageFailureModes:
 
         cache_data = {
             "platform": "youtube",
-            "media_id": "abc123",
+            "media_id": "abc123ABCDE",
             "title": "cached title",
             "author": "cached author",
             "description": "cached desc",
@@ -1659,7 +1659,7 @@ class TestHandoffToLlmStageFailureModes:
 
         result = transcription.process_transcription(
             task_id="task_cache_hit_calibrating_exc",
-            url="https://www.youtube.com/watch?v=abc123",
+            url="https://www.youtube.com/watch?v=abc123ABCDE",
             use_speaker_recognition=False,
             wechat_webhook=None,
             download_url=None,
@@ -1733,7 +1733,7 @@ class TestFailTaskAndNotifyCasConsistency:
 
         return transcription.process_transcription(
             task_id="task_dl_fail",
-            url="https://www.youtube.com/watch?v=abc123",
+            url="https://www.youtube.com/watch?v=abc123ABCDE",
             use_speaker_recognition=False,
             wechat_webhook=None,
             download_url=None,
@@ -1900,7 +1900,7 @@ class TestOuterExceptHandlerCasConsistency:
 
         return transcription.process_transcription(
             task_id="task_outer_exc",
-            url="https://www.youtube.com/watch?v=abc123",
+            url="https://www.youtube.com/watch?v=abc123ABCDE",
             use_speaker_recognition=False,
             wechat_webhook=None,
             download_url=None,

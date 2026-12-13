@@ -749,3 +749,31 @@ def test_written_byte_check_passes_at_the_limit_and_rejects_one_byte_over():
         policy.check_written_bytes("boundary", limit + 1, limit)
     # 0 表示不限：任何写入量都放行
     policy.check_written_bytes("boundary", limit * 1024, 0)
+
+
+def test_caller_cookies_do_not_cross_origin(monkeypatch):
+    dns = _DnsMap({"a.example": ["1.2.3.4"], "b.example": ["1.2.3.5"]})
+    monkeypatch.setattr(socket, "getaddrinfo", dns.getaddrinfo)
+    seen = []
+    def send(adapter, request, **kwargs):
+        seen.append(dict(request.headers))
+        return _redirect("https://b.example/next") if len(seen) == 1 else _ok()
+    monkeypatch.setattr(_policy().PinnedIPHTTPAdapter, "send", send)
+    managed_request("GET", "https://a.example/start", cookies={"secret": "value"})
+    assert seen[0]["Cookie"] == "secret=value"
+    assert "Cookie" not in seen[1]
+
+
+def test_proxy_scheme_rejected_and_idna_hostname_pinned(monkeypatch):
+    dns = _DnsMap({"xn--bcher-kva.example": ["1.2.3.4"]})
+    monkeypatch.setattr(socket, "getaddrinfo", dns.getaddrinfo)
+    seen = []
+    def send(adapter, request, **kwargs):
+        seen.append((adapter._hostname, request.url))
+        return _ok()
+    monkeypatch.setattr(_policy().PinnedIPHTTPAdapter, "send", send)
+    with pytest.raises(_rejected(), match="proxy scheme"):
+        managed_request("GET", "https://bücher.example/a", proxies={"https": "socks5h://proxy.example:1080"})
+    assert not seen
+    managed_request("GET", "https://bücher.example/a", proxies={"https": "http://proxy.example:8080"})
+    assert seen == [("xn--bcher-kva.example", "https://xn--bcher-kva.example/a")]

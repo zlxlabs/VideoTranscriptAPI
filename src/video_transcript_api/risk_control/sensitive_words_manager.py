@@ -40,16 +40,6 @@ def _cache_identity(config: dict) -> str:
     return os.path.abspath(config.get("cache_file", _DEFAULT_CACHE_FILE))
 
 
-def _default_file_mode() -> int:
-    """按当前 umask 得到一个新建文件应有的权限（0o666 & ~umask）。
-
-    读 umask 只能通过 os.umask 置换，所以进程 umask 会被短暂置 0 再还原；
-    这只发生在新快照首次落盘、旧快照不存在时。
-    """
-    current_umask = os.umask(0)
-    os.umask(current_umask)
-    return 0o666 & ~current_umask
-
 
 class _WordlistOwnerMeta(type):
     """按缓存路径保证进程内只有一个词库管理器实例。
@@ -249,11 +239,11 @@ class SensitiveWordsManager(metaclass=_WordlistOwnerMeta):
         return True
 
     def _target_file_mode(self) -> int:
-        """临时文件最终的权限：沿用旧快照权限，没有旧快照时按 umask 默认值。"""
+        """临时文件最终的权限：沿用旧快照权限，没有旧快照时使用安全权限。"""
         try:
             return stat.S_IMODE(os.stat(self.cache_file).st_mode)
         except FileNotFoundError:
-            return _default_file_mode()
+            return 0o600
 
     def _retain_previous_snapshot(self, refresh_failed: bool) -> None:
         """刷新未发布时保留已经生效的完整快照。"""
