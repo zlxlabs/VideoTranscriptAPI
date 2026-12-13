@@ -13,9 +13,11 @@
 from ...utils.llm_status import (
     ARTIFACT_VALIDITY_NOT_SATISFIED,
     CALIBRATION_PENDING_TASK_ID_KEY,
+    TRANSCRIPT_SOURCE_FINGERPRINT_KEY,
     ChaptersStatus,
     LayerValidity,
     artifact_layer_validity,
+    compute_transcript_source_fingerprint,
 )
 from ...utils.task_status import TaskStatus
 from .audio_admission import _extract_speaker_labels
@@ -83,6 +85,12 @@ def _try_handle_cache_hit(
         transcript = cache_data["transcript_data"]
         _facade.logger.info("使用 CapsWriter 缓存文本")
 
+    current_transcript_fingerprint = compute_transcript_source_fingerprint(
+        use_speaker_recognition=has_speaker_recognition,
+        transcription_data=transcription_data,
+        transcript=transcript,
+    )
+
     has_llm_calibrated = "llm_calibrated" in cache_data
     from ...cache.cache_manager import language_mismatched_generation_layers
 
@@ -107,6 +115,7 @@ def _try_handle_cache_hit(
         cache_data,
         layer="calibration",
         inflight_task_ids=inflight_task_ids,
+        current_transcript_fingerprint=current_transcript_fingerprint,
     )
     calibrated_layer_satisfied = calibration_validity is LayerValidity.SATISFIED
     calibration_inflight = calibration_validity is LayerValidity.INFLIGHT
@@ -132,6 +141,7 @@ def _try_handle_cache_hit(
         cache_data,
         layer="summary",
         language_mismatch="summary" in mismatched_generation_layers,
+        current_transcript_fingerprint=current_transcript_fingerprint,
     )
     summary_layer_satisfied = summary_validity is LayerValidity.SATISFIED
     need_summary = (
@@ -529,6 +539,8 @@ def _try_handle_cache_hit(
         handoff_payload["timeline_segments"] = timeline_segments_seed
         if timeline_segments_kind:
             handoff_payload["timeline_segments_kind"] = timeline_segments_kind
+    if current_transcript_fingerprint is not None:
+        handoff_payload[TRANSCRIPT_SOURCE_FINGERPRINT_KEY] = current_transcript_fingerprint
 
     handoff_failure = _facade._handoff_to_llm_stage(
         task_id,

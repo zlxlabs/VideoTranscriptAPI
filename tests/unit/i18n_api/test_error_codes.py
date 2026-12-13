@@ -60,6 +60,7 @@ _STATIC_BASE_DETAILS = [
     ("无权对该任务生成详细笔记", "notes_ownership_denied"),
     ("缓存中没有转录数据，无法生成详细笔记", "notes_transcript_missing"),
     ("详细笔记依赖已生成的章节层，请先生成章节后再重试", "notes_chapters_required"),
+    ("后台校对补全进行中，完成后再生成详细笔记（notes-blocked-by-pending-backfill）", "notes_pending_backfill"),
     ("详细笔记任务状态查询失败，请稍后重试", "notes_status_unavailable"),
     ("无编辑分享页元数据权限", "metadata_permission_denied"),
     ("无权编辑该分享页的标题或作者", "metadata_ownership_denied"),
