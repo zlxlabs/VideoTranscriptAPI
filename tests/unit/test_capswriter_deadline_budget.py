@@ -213,6 +213,9 @@ def test_transcription_reads_duration_from_actual_downloader(monkeypatch):
 
     captured = []
     class _FakeTranscriber:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
         def transcribe(self, p, b=None, **k):
             captured.append(k.get("media_duration"))
             return {"transcript": "ok", "success": True}

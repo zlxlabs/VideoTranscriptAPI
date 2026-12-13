@@ -251,7 +251,15 @@ def _run_youtube_api_fast_path(
                         _facade.logger.info(
                             "[youtube-api] Using CapsWriter for transcription"
                         )
-                        transcriber = _facade.Transcriber()
+                        task_dir = _facade.get_temp_manager().get_task_dir(task_id)
+                        if task_dir is None:
+                            _facade.logger.warning(
+                                f"capswriter-task-dir-missing route=youtube-api task_id={task_id}"
+                            )
+                            raise RuntimeError(
+                                f"capswriter-task-dir-missing: task temp directory missing: {task_id}"
+                            )
+                        transcriber = _facade.Transcriber(output_dir=str(task_dir))
                         temp_output_base = (
                             f"{time.strftime('%y%m%d-%H%M%S')}-{task_id or uuid.uuid4().hex[:8]}"
                         )

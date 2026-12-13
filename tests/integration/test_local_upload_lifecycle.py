@@ -971,7 +971,14 @@ def test_dispatcher_uses_real_transcriber_then_cleans_owned_media_before_llm(
         return True, generated
 
     real_transcriber.capswriter_client.transcribe_file = capswriter_fixture
-    monkeypatch.setattr(transcription, "Transcriber", lambda: real_transcriber)
+
+    def _build_local_upload_transcriber(output_dir=None):
+        if output_dir is not None:
+            real_transcriber.output_dir = str(output_dir)
+            real_transcriber.capswriter_client.output_dir = str(output_dir)
+        return real_transcriber
+
+    monkeypatch.setattr(transcription, "Transcriber", _build_local_upload_transcriber)
     executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
     monkeypatch.setattr(transcription, "cache_manager", cache)
     monkeypatch.setattr(transcription, "task_queue", task_queue)

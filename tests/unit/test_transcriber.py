@@ -99,6 +99,48 @@ def test_disabled_capswriter_endpoint_is_never_used(tmp_path, monkeypatch):
     assert sdk_calls == []
 
 
+def test_transcriber_accepts_explicit_output_dir_and_preserves_workspace_default(
+    tmp_path, monkeypatch
+):
+    """#423: explicit output_dir routes CapsWriter products there; default stays workspace."""
+    workspace = tmp_path / "workspace"
+    task_dir = tmp_path / "task_dir"
+    monkeypatch.setattr(transcriber_module, "get_workspace_dir", lambda: str(workspace))
+    monkeypatch.setattr(cc, "load_config", lambda: {"storage": {}, "capswriter": {}})
+    monkeypatch.setattr(cc.Config, "generate_funasr_compat", True)
+
+    from capswriter_asr import Transcript
+
+    def _fake_sdk(file_path, *_args, **_kwargs):
+        return Transcript(
+            text="hello",
+            tokens=["hello"],
+            timestamps=[0.0],
+            duration=1.0,
+            raw={"text_accu": "hello", "task_id": "t-explicit-dir"},
+        )
+
+    monkeypatch.setattr(cc, "transcribe_file_sync", _fake_sdk)
+
+    audio = tmp_path / "audio.wav"
+    audio.write_bytes(b"audio")
+    cfg = {"capswriter": {"server_url": "ws://localhost:6006"}, "storage": {}}
+
+    explicit = Transcriber(config=cfg, output_dir=task_dir)
+    assert explicit.output_dir == str(task_dir)
+    assert explicit.capswriter_client.output_dir == str(task_dir)
+    explicit.transcribe(str(audio), output_base="task-explicit")
+    assert (task_dir / "task-explicit.txt").is_file()
+    assert (task_dir / "task-explicit_funasr.json").is_file()
+    assert not workspace.exists() or list(workspace.iterdir()) == []
+
+    default_transcriber = Transcriber(config=cfg)
+    assert default_transcriber.output_dir == str(workspace)
+    assert default_transcriber.capswriter_client.output_dir == str(workspace)
+    default_transcriber.transcribe(str(audio), output_base="task-default")
+    assert (workspace / "task-default.txt").is_file()
+
+
 class TestTranscriber(unittest.TestCase):
     """Test transcriber core flow."""
 

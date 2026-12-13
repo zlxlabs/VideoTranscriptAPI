@@ -541,7 +541,7 @@ def test_audio_admission_runs_once_before_asr(monkeypatch, patch_runtime):
     )
     monkeypatch.setattr(
         transcription, "Transcriber",
-        lambda: type("T", (), {
+        lambda *_a, **_k: type("T", (), {
             "__init__": lambda self, *a, **k: None,
             "transcribe": lambda self, path, base=None, **k: order.append(("asr", path)) or {"transcript": "t"},
         })(),

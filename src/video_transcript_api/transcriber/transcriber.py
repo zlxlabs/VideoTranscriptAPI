@@ -32,13 +32,18 @@ class Transcriber:
     音视频转录器，基于CapsWriter-Offline客户端
     """
 
-    def __init__(self, config=None):
-        """Initialize transcriber with workspace directory."""
+    def __init__(self, config=None, output_dir=None):
+        """Initialize transcriber with caller-supplied or default workspace directory."""
         if config is None:
             config = load_config()
 
+        if output_dir is not None and not str(output_dir).strip():
+            raise ValueError("output_dir must not be empty")
+
         self.config = config
-        self.output_dir = get_workspace_dir()
+        self.output_dir = (
+            str(output_dir) if output_dir is not None else get_workspace_dir()
+        )
         self.max_retries = config.get("capswriter", {}).get("max_retries", 3)
         self.retry_delay = config.get("capswriter", {}).get("retry_delay", 5)
 

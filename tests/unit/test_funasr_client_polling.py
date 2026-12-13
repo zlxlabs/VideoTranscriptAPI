@@ -601,7 +601,9 @@ class ControlledPeer:
                 await asyncio.sleep(payload)
 
     async def _serve(self):
-        async with websockets.serve(self._handle, "127.0.0.1", 0) as server:
+        async with websockets.serve(
+            self._handle, "127.0.0.1", 0, max_size=10 * 1024 * 1024
+        ) as server:
             self.port = server.sockets[0].getsockname()[1]
             self._stop = asyncio.Event()
             self._ready.set()
@@ -739,3 +741,128 @@ def test_auth_rejected_terminates_before_any_business_frame(monkeypatch):
     assert peer.received == [{"type": "auth", "data": {"token": token}}]
     assert any("funasr-auth-rejected" in line for line in log_lines)
     assert all(token not in line for line in log_lines)
+
+
+def test_upload_extension_contract_allows_whitelist_verbatim_and_rejects_unsupported(
+    monkeypatch, tmp_path
+):
+    """#452: single & chunked upload allow server whitelist verbatim, fail-fast otherwise."""
+    allowed_single = [
+        ".wav", ".mp3", ".mp4", ".m4a", ".flac", ".aac", ".ogg", ".opus", ".webm",
+        ".WAV", ".Mp3", ".OpUs",
+    ]
+    for ext in allowed_single:
+        media = tmp_path / f"single{ext}"
+        media.write_bytes(b"s" * 512)
+        with ControlledPeer(
+            [
+                ("send", WELCOME),
+                ("recv", None),
+                ("send", {"type": "task_complete", "data": {"result": result_payload()}}),
+            ]
+        ) as peer:
+            client = _client_for(monkeypatch, peer.port)
+            out = asyncio.run(client.transcribe_with_speaker_recognition(str(media)))
+        assert out == result_payload()
+        assert len(peer.received) == 1
+        assert peer.received[0]["type"] == "upload_request"
+        assert peer.received[0]["data"]["file_name"] == media.name
+
+    chunk_bytes = b"c" * (5 * 1024 * 1024 + 1024)
+    for ext in (".wav", ".MP3", ".webm"):
+        media = tmp_path / f"chunked{ext}"
+        media.write_bytes(chunk_bytes)
+        with ControlledPeer(
+            [
+                ("send", WELCOME),
+                ("recv", None),
+                ("send", {"type": "task_complete", "data": {"result": result_payload()}}),
+            ]
+        ) as peer:
+            client = _client_for(monkeypatch, peer.port)
+            out = asyncio.run(client.transcribe_with_speaker_recognition(str(media)))
+        assert out == result_payload()
+        assert len(peer.received) == 1
+        assert peer.received[0]["type"] == "upload_request"
+        assert peer.received[0]["data"]["upload_mode"] == "chunked"
+        assert peer.received[0]["data"]["file_name"] == media.name
+
+    # Also verify full chunked upload flow succeeds for an allowed extension via real WS peer
+    full_chunked = tmp_path / "full_chunk.M4A"
+    full_chunked.write_bytes(chunk_bytes)
+    with ControlledPeer(
+        [
+            ("send", WELCOME),
+            ("recv", None),
+            ("send", {"type": "upload_ready", "data": {"task_id": "tc-452"}}),
+            *[
+                step
+                for i in range(6)
+                for step in (
+                    ("recv", None),
+                    ("send", {"type": "chunk_received", "data": {"progress": (i + 1) * 16.0}}),
+                )
+            ],
+            ("send", {"type": "upload_complete", "data": {}}),
+            ("recv", None),
+            ("send", batch([{"task_id": "tc-452", "status": "completed", "result": result_payload("chunked-ok")}])),
+        ]
+    ) as peer:
+        client = _client_for(monkeypatch, peer.port)
+        out = asyncio.run(client.transcribe_with_speaker_recognition(str(full_chunked)))
+    assert out == result_payload("chunked-ok")
+    assert peer.received[0]["data"]["file_name"] == "full_chunk.M4A"
+
+    # Disallowed extensions and no-suffix files in both single and chunked sizes
+    for name, payload in (
+        ("segment.m4s", b"x" * 512),
+        ("video.mkv", b"x" * 512),
+        ("no_extension_file", b"x" * 512),
+        (".wav", b"x" * 512),
+        ("large_segment.M4S", chunk_bytes),
+        ("large_video.MKV", chunk_bytes),
+        ("large_no_ext", chunk_bytes),
+    ):
+        bad_dir = tmp_path / f"bad_{len(name)}_{len(payload)}"
+        bad_dir.mkdir(exist_ok=True)
+        bad_media = bad_dir / name
+        bad_media.write_bytes(payload)
+
+        log_records = []
+        sink_id = loguru_logger.add(
+            lambda m: log_records.append((m.record["level"].name, str(m)))
+            if m.record["name"].startswith("video_transcript_api")
+            else None,
+            level="WARNING",
+        )
+        try:
+            with ControlledPeer(
+                [
+                    ("send", WELCOME),
+                    ("recv", None),
+                    ("send", {"type": "task_complete", "data": {"result": result_payload()}}),
+                ]
+            ) as peer:
+                client = _client_for(monkeypatch, peer.port)
+                with pytest.raises(FunASRFatal, match="funasr-unsupported-media-format"):
+                    asyncio.run(client.transcribe_with_speaker_recognition(str(bad_media)))
+                assert peer.received == []
+
+                with pytest.raises(FunASRFatal, match="funasr-unsupported-media-format"):
+                    asyncio.run(
+                        client._submit(
+                            bad_media,
+                            bad_media.stat().st_size,
+                            "deadbeef",
+                            "json",
+                            False,
+                            time.monotonic() + 10,
+                        )
+                    )
+        finally:
+            loguru_logger.remove(sink_id)
+
+        assert any(
+            lvl == "WARNING" and "funasr-unsupported-media-format" in line
+            for lvl, line in log_records
+        ), log_records
