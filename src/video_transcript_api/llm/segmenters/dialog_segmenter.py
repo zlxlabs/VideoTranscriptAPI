@@ -115,6 +115,182 @@ class DialogSegmenter:
         )
         return chunks
 
+    _INTERNAL_KEYS = ("_source_segments", "_segment_start_seconds", "_segment_end_seconds")
+
+    @classmethod
+    def _dialog_copy_without_internal(cls, dialog: Dict[str, Any]) -> Dict[str, Any]:
+        copied = dialog.copy()
+        for key in cls._INTERNAL_KEYS:
+            copied.pop(key, None)
+        return copied
+
+    @staticmethod
+    def _join_segment_texts(segments: List[Dict[str, Any]]) -> str:
+        text = ""
+        for seg in segments:
+            seg_text = seg.get("text", "")
+            text = f"{text} {seg_text}".strip() if text else seg_text
+        return text
+
+    @staticmethod
+    def _group_duration(group: List[Dict[str, Any]]) -> Any:
+        start_sec = group[0].get("_segment_start_seconds")
+        if start_sec is None:
+            start_sec = parse_time_to_seconds(group[0].get("start_time"))
+        end_sec = group[-1].get("_segment_end_seconds")
+        if end_sec is None:
+            end_sec = parse_time_to_seconds(group[-1].get("end_time"))
+        if start_sec is not None and end_sec is not None:
+            return end_sec - start_sec
+        return sum(float(item.get("duration") or 0) for item in group)
+
+    @staticmethod
+    def _segment_id_for_source(source: Dict[str, Any]) -> str:
+        raw_speaker = source.get("speaker_id")
+        if raw_speaker is None:
+            raw_speaker = source.get("speaker") or "unknown"
+        start_sec = source.get("_segment_start_seconds")
+        if start_sec is None:
+            start_sec = parse_time_to_seconds(source.get("start_time"))
+        start_ms = int(round((start_sec or 0.0) * 1000))
+        return f"seg_{start_ms:08d}_{str(raw_speaker).lower()}"
+
+    @staticmethod
+    def _decompose_joined_segments(
+        source_segments: List[Dict[str, Any]],
+    ) -> List[tuple[str, str]]:
+        """Decompose ``_join_segment_texts(source_segments)`` into exact (sep, core) slices."""
+        pieces: List[tuple[str, str]] = []
+        has_acc = False
+        untrimmed_index = None
+        for seg in source_segments:
+            raw = seg.get("text", "")
+            if not has_acc:
+                pieces.append(("", raw))
+                has_acc = bool(raw)
+                untrimmed_index = len(pieces) - 1 if has_acc else None
+                continue
+            if untrimmed_index is not None:
+                prefix = (pieces[untrimmed_index][1].lstrip() if raw.strip()
+                          else pieces[untrimmed_index][1].strip())
+                pieces[untrimmed_index] = ("", prefix)
+                has_acc = bool(prefix)
+                untrimmed_index = None
+            core = raw.rstrip() if has_acc else raw.strip()
+            pieces.append((" " if has_acc and core else "", core))
+            has_acc = has_acc or bool(core)
+        return pieces
+
+    def _build_group_dialog(
+        self,
+        template: Dict[str, Any],
+        group: List[Dict[str, Any]],
+        text: str,
+        *,
+        is_first_group: bool,
+        used_ids: set[str],
+    ) -> Dict[str, Any]:
+        fragment = self._dialog_copy_without_internal(template)
+        fragment["text"] = text
+        fragment["start_time"] = group[0].get("start_time")
+        fragment["end_time"] = group[-1].get("end_time")
+        fragment["duration"] = self._group_duration(group)
+        if group[0].get("time_estimated") or group[-1].get("time_estimated"):
+            fragment["time_estimated"] = True
+        else:
+            fragment.pop("time_estimated", None)
+        if "segment_id" in fragment:
+            if is_first_group:
+                used_ids.add(str(fragment["segment_id"]))
+            else:
+                base_id = str(
+                    group[0].get("segment_id") or self._segment_id_for_source(group[0])
+                )
+                candidate_id = base_id
+                suffix = 2
+                while candidate_id in used_ids:
+                    candidate_id = f"{base_id}-{suffix}"
+                    suffix += 1
+                fragment["segment_id"] = candidate_id
+                used_ids.add(candidate_id)
+        return fragment
+
+    def _split_by_source_segments(
+        self, dialog: Dict[str, Any], source_segments: List[Dict[str, Any]]
+    ) -> List[Dict[str, Any]]:
+        """Split an oversized merged dialog along original segment boundaries first."""
+        sub_dialogs: List[Dict[str, Any]] = []
+        used_ids: set[str] = set()
+        current_group: List[Dict[str, Any]] = []
+        current_text = ""
+        pending_sep = ""
+
+        for src, (sep, core) in zip(
+            source_segments, self._decompose_joined_segments(source_segments)
+        ):
+            if current_group:
+                candidate_text = f"{current_text}{sep}{core}"
+                if len(candidate_text) <= self.max_chunk_length:
+                    current_group.append(src)
+                    current_text = candidate_text
+                    continue
+
+                if sep and len(current_text) + len(sep) <= self.max_chunk_length:
+                    flushed_text = current_text + sep
+                    next_sep = ""
+                else:
+                    flushed_text = current_text
+                    next_sep = sep
+                sub_dialogs.append(
+                    self._build_group_dialog(
+                        dialog,
+                        current_group,
+                        flushed_text,
+                        is_first_group=not sub_dialogs,
+                        used_ids=used_ids,
+                    )
+                )
+                current_group = []
+                current_text = ""
+                pending_sep = next_sep
+            else:
+                pending_sep = sep
+                if (
+                    pending_sep
+                    and sub_dialogs
+                    and len(sub_dialogs[-1]["text"]) + len(pending_sep)
+                    <= self.max_chunk_length
+                ):
+                    sub_dialogs[-1]["text"] += pending_sep
+                    pending_sep = ""
+
+            unit_text = f"{pending_sep}{core}"
+            pending_sep = ""
+            if len(unit_text) > self.max_chunk_length:
+                single_base = self._build_group_dialog(
+                    dialog,
+                    [src],
+                    unit_text,
+                    is_first_group=not sub_dialogs,
+                    used_ids=used_ids,
+                )
+                sub_dialogs.extend(self._split_single_dialog(single_base))
+            else:
+                current_group = [src]
+                current_text = unit_text
+
+        if current_group:
+            sub_dialogs.append(
+                self._build_group_dialog(
+                    dialog,
+                    current_group,
+                    current_text,
+                    is_first_group=not sub_dialogs,
+                    used_ids=used_ids,
+                )
+            )
+        return sub_dialogs
+
     def _split_long_dialog(self, dialog: Dict[str, Any]) -> List[Dict[str, Any]]:
         """拆分过长的单个对话
 
@@ -128,6 +304,23 @@ class DialogSegmenter:
         if len(text) <= self.max_chunk_length:
             return [dialog]
 
+        source_segments = dialog.get("_source_segments")
+        if (
+            isinstance(source_segments, list)
+            and len(source_segments) >= 2
+            and all(isinstance(item, dict) for item in source_segments)
+            and self._join_segment_texts(source_segments) == text
+        ):
+            return self._split_by_source_segments(dialog, source_segments)
+
+        return self._split_single_dialog(dialog)
+
+    def _split_single_dialog(self, dialog: Dict[str, Any]) -> List[Dict[str, Any]]:
+        """Split a single unmerged dialog (or single oversized source segment)."""
+        text = dialog.get("text", "")
+        if len(text) <= self.max_chunk_length:
+            return [self._dialog_copy_without_internal(dialog)]
+
         # 按句子分割
         sentences = self._split_by_sentences(text)
         sub_dialogs = []
@@ -136,7 +329,7 @@ class DialogSegmenter:
         for sentence in sentences:
             if len(current_text + sentence) > self.max_chunk_length and current_text:
                 # 创建子对话
-                sub_dialog = dialog.copy()
+                sub_dialog = self._dialog_copy_without_internal(dialog)
                 sub_dialog["text"] = current_text
                 sub_dialogs.append(sub_dialog)
                 current_text = sentence
@@ -145,7 +338,7 @@ class DialogSegmenter:
 
         # 保留所有字符，使子对话直接拼接等于原文。
         if current_text:
-            sub_dialog = dialog.copy()
+            sub_dialog = self._dialog_copy_without_internal(dialog)
             sub_dialog["text"] = current_text
             sub_dialogs.append(sub_dialog)
 
@@ -174,7 +367,7 @@ class DialogSegmenter:
             whitespace_cuts += item_whitespace_cuts
             hard_cuts += item_hard_cuts
             for piece in pieces:
-                fragment = dialog.copy()
+                fragment = self._dialog_copy_without_internal(dialog)
                 fragment["text"] = piece
                 capped_dialogs.append(fragment)
         sub_dialogs = capped_dialogs

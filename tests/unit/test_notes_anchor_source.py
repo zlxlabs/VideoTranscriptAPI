@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Dict, List
 from unittest.mock import MagicMock
 
@@ -410,3 +411,127 @@ class TestDeclaredKindFailsSafe:
 
         assert result.status is NotesStatus.FAILED
         assert client.calls == []
+
+
+class TestSingleSpeakerNoCalibrationNotesConsistency:
+    """#456: single-speaker no-calibration chapters and notes must consume the
+    same raw segments anchor source and matching source.kind/fingerprint."""
+
+    def test_resolve_chapters_timeline_prefers_segments_over_single_merged_dialog(
+        self, tmp_path, monkeypatch
+    ):
+        single_dialog = [
+            {
+                "speaker": "Speaker1",
+                "start_time": "00:00:00",
+                "end_time": "00:03:00",
+                "text": "Merged single speaker turn",
+            }
+        ]
+        raw_segments = [
+            {"speaker": "Speaker1", "start_time": 0.0, "end_time": 60.0, "text": "Part one"},
+            {"speaker": "Speaker1", "start_time": 60.0, "end_time": 120.0, "text": "Part two"},
+            {"speaker": "Speaker1", "start_time": 120.0, "end_time": 180.0, "text": "Part three"},
+        ]
+
+        mock_cm = MagicMock()
+        mock_cm.get_cache.return_value = {
+            "llm_processed": {"dialogs": single_dialog},
+            "segments": raw_segments,
+            "file_path": str(tmp_path),
+        }
+        monkeypatch.setattr(llm_ops, "cache_manager", mock_cm)
+
+        segs, kind = llm_ops._resolve_chapters_timeline_segments(
+            llm_task={},
+            platform="youtube",
+            media_id="single-1",
+            use_speaker_recognition=True,
+        )
+
+        assert kind == "segments"
+        assert len(segs) == 3
+
+    def test_single_speaker_no_calibration_chapters_and_notes_share_segments_anchor(
+        self, tmp_path, monkeypatch
+    ):
+        raw_segments = [
+            {
+                "speaker": "Speaker1",
+                "start_time": 0.0,
+                "end_time": 60.0,
+                "text": "Opening section with enough content for chapters and notes. " * 3,
+            },
+            {
+                "speaker": "Speaker1",
+                "start_time": 60.0,
+                "end_time": 120.0,
+                "text": "Middle section explaining the main argument thoroughly. " * 3,
+            },
+            {
+                "speaker": "Speaker1",
+                "start_time": 120.0,
+                "end_time": 180.0,
+                "text": "Closing section summarizing the key takeaways clearly. " * 3,
+            },
+        ]
+        (tmp_path / "transcript_funasr.json").write_text(
+            json.dumps({"segments": raw_segments}, ensure_ascii=False), encoding="utf-8"
+        )
+
+        coordinator = LLMCoordinator(
+            _coordinator_config(), str(tmp_path), media_cache_manager=SimpleNamespace(
+                get_speaker_mapping=lambda *a, **k: None,
+                save_speaker_mapping=lambda *a, **k: None,
+            ),
+        )
+        coordinator.config.contradiction_scan_enabled = False
+        coordinator.speaker_aware_processor.config.contradiction_scan_enabled = False
+        coordinator.chapters_processor = ChaptersProcessor(
+            llm_client=FakeChaptersClient(
+                [
+                    {"title": "开场", "gist": "引入", "start_seg": 0},
+                    {"title": "展开", "gist": "核心", "start_seg": 1},
+                ]
+            ),
+            config=LLMConfig.from_dict(_coordinator_config()),
+        )
+
+        result = coordinator.process(
+            content=raw_segments,
+            title="Single Speaker Video",
+            platform="youtube",
+            media_id="single-notes-1",
+            skip_summary=True,
+            skip_calibration=True,
+            infer_speaker_names=False,
+            contradiction_scan=False,
+            timeline_segments=load_segments(tmp_path),
+            timeline_segments_kind="segments",
+            expected_files_loc=None,
+            use_speaker_recognition=True,
+        )
+
+        assert result["stats"]["chapters_source_kind"] == "dialogs"
+        assert len(result["structured_data"]["dialogs"]) == 3
+        (tmp_path / "llm_processed.json").write_text(
+            json.dumps(result["structured_data"], ensure_ascii=False), encoding="utf-8"
+        )
+        payload = _write_chapters_product(tmp_path, result)
+        assert payload["source"]["kind"] == "dialogs"
+        assert payload["source"]["segment_count"] == 3
+
+        monkeypatch.setattr(
+            "video_transcript_api.llm.processors.notes_processor.get_language",
+            lambda: "zh-CN",
+        )
+        monkeypatch.setattr(
+            "video_transcript_api.llm.prompts.localized.get_language",
+            lambda: "zh-CN",
+        )
+        notes_client = FakeNotesClient(["中文笔记一", "中文笔记二"])
+        notes_result = NotesProcessor(notes_client, _notes_config()).process(
+            cache_dir=tmp_path
+        )
+        assert notes_result.status is NotesStatus.GENERATED, notes_result.error
+        assert notes_result.fingerprint == payload["source"]["fingerprint"]
