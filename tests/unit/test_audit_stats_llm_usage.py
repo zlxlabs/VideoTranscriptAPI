@@ -252,3 +252,89 @@ class TestLLMUsageCrossTenantIsolation:
         llm_usage = resp.json()["data"]["llm_usage"]
         assert llm_usage is not None
         assert llm_usage["total"]["total_tokens"] == 150
+
+
+class TestRuntimeContextDualDBIsolation:
+    """#427: RuntimeContext LLM usage write path and /api/audit/stats read path
+    must point to the exact configured audit_db, leaving default audit.db empty."""
+
+    def test_runtime_writes_configured_db_and_stats_reads_same_db(self, tmp_path, monkeypatch):
+        from llm_compat import ChatResult, TokenUsage
+        from video_transcript_api.api.context import RuntimeContext, bind_runtime, unbind_runtime
+        from video_transcript_api.api.routes import audit
+        from video_transcript_api.api.services.transcription import verify_token
+        from video_transcript_api.llm.core import usage_context
+        from video_transcript_api.utils.logging import usage_recorder as ur_module
+
+        default_audit = AuditLogger(db_path=str(tmp_path / "default_audit.db"))
+        default_recorder = UsageRecorder(audit_logger=default_audit)
+        monkeypatch.setattr(ur_module, "_usage_recorder", default_recorder)
+
+        custom_db_path = tmp_path / "custom_audit.db"
+        config = {
+            "api": {"host": "127.0.0.1", "port": 8000, "auth_token": "token-ok"},
+            "concurrent": {"max_workers": 1, "queue_size": 2, "llm_max_workers": 1},
+            "storage": {
+                "cache_dir": str(tmp_path / "cache"),
+                "workspace_dir": str(tmp_path / "workspace"),
+                "temp_dir": str(tmp_path / "temp"),
+                "audit_db": str(custom_db_path),
+            },
+            "web": {"base_url": "http://localhost:8000"},
+            "llm": {
+                "api_key": "test-llm-key",
+                "base_url": "https://api.test.invalid/v1",
+                "calibrate_model": "test-calibrate-model",
+                "summary_model": "test-summary-model",
+            },
+            "log": {"file": str(tmp_path / "app.log")},
+        }
+
+        runtime = RuntimeContext(config)
+        runtime.start()
+        token = bind_runtime(runtime)
+        try:
+            fake_sync = type("FakeSync", (), {})()
+            fake_sync.chat = lambda *args, **kwargs: ChatResult(
+                content="calibrated",
+                usage=TokenUsage(prompt_tokens=100, completion_tokens=50, total_tokens=150),
+                model="test-calibrate-model",
+            )
+            with patch(
+                "video_transcript_api.llm.llm.get_sync_client",
+                return_value=fake_sync,
+            ), usage_context.set_context(task_id="rt-task-1", stage="calibration"):
+                runtime.llm_coordinator.llm_client.call(
+                    model="test-calibrate-model",
+                    system_prompt="s",
+                    user_prompt="u",
+                )
+
+            with default_audit._get_cursor() as cursor:
+                cursor.execute("SELECT COUNT(*) FROM llm_usage")
+                assert cursor.fetchone()[0] == 0
+
+            with runtime.audit_logger._get_cursor() as cursor:
+                cursor.execute("SELECT task_id, total_tokens FROM llm_usage")
+                assert cursor.fetchall() == [("rt-task-1", 150)]
+
+            async def _fake_verify_token():
+                return {
+                    "user_id": "legacy_user",
+                    "api_key": "token-ok",
+                    "wechat_webhook": None,
+                    "is_legacy": True,
+                }
+
+            app = FastAPI()
+            app.include_router(audit.router)
+            app.dependency_overrides[verify_token] = _fake_verify_token
+            client = TestClient(app)
+            resp = client.get("/api/audit/stats")
+            assert resp.status_code == 200
+            llm_usage = resp.json()["data"]["llm_usage"]
+            assert llm_usage["total"]["call_count"] == 1
+            assert llm_usage["total"]["total_tokens"] == 150
+        finally:
+            unbind_runtime(token)
+            runtime.close()

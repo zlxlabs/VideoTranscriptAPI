@@ -9,7 +9,7 @@ from typing import Dict, Optional, Tuple
 from dataclasses import dataclass
 
 from ...utils.logging import setup_logger
-from ...utils.logging.usage_recorder import get_usage_recorder
+from ...utils.logging.usage_recorder import UsageRecorder
 from ..llm import call_llm_api, LLMCallError, StructuredResult
 from .errors import (
     map_llm_compat_error,
@@ -76,8 +76,10 @@ class LLMClient:
         max_retries: int = 3,
         retry_delay: int = 5,
         config: Optional[Dict] = None,
+        usage_recorder: Optional[UsageRecorder] = None,
     ):
         self.config = config or {}
+        self.usage_recorder = usage_recorder
 
     def call(
         self,
@@ -184,12 +186,14 @@ class LLMClient:
         """
         try:
             snapshots = pop_chat_result_usage()
+            if self.usage_recorder is None:
+                return
             context = get_context()
 
             if not snapshots:
                 # call_llm_api() 从未走到任何真实 API 往返（如参数构建阶段就失败），
                 # 仍记一行，flag usage_missing，避免静默丢弃这次调用尝试。
-                get_usage_recorder().record(
+                self.usage_recorder.record(
                     task_id=context.get("task_id"),
                     stage=context.get("stage"),
                     model=model,
@@ -222,7 +226,7 @@ class LLMClient:
                 prompt_tokens = completion_tokens = total_tokens = None
                 usage_missing = True
 
-            get_usage_recorder().record(
+            self.usage_recorder.record(
                 task_id=context.get("task_id"),
                 stage=context.get("stage"),
                 model=final_model,

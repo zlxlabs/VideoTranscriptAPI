@@ -306,8 +306,6 @@ class ASRMonitor:
             logger.debug(f"alert debounced for {name} (last alert {now - last_alert:.0f}s ago)")
             return
 
-        self._last_alert_time[name] = now
-
         message = (
             f"**ASR 服务宕机告警**\n\n"
             f"- 服务: {name}\n"
@@ -317,8 +315,11 @@ class ASRMonitor:
             f"请检查服务状态。"
         )
 
-        self._send_notification(message)
-        logger.error(f"ASR alert sent for {name}: {failure_count} consecutive failures")
+        if self._send_notification(message):
+            self._last_alert_time[name] = now
+            logger.error(f"ASR alert sent for {name}: {failure_count} consecutive failures")
+        else:
+            logger.error(f"ASR alert delivery failed for {name}: {failure_count} consecutive failures")
 
     def _send_recovery_alert(self, name: str, url: str):
         """发送恢复通知
@@ -335,10 +336,12 @@ class ASRMonitor:
             f"服务已恢复正常。"
         )
 
-        self._send_notification(message)
-        logger.info(f"ASR recovery alert sent for {name}")
+        if self._send_notification(message):
+            logger.info(f"ASR recovery alert sent for {name}")
+        else:
+            logger.error(f"ASR recovery alert delivery failed for {name}")
 
-    def _send_notification(self, message: str):
+    def _send_notification(self, message: str) -> bool:
         """Send alert notification via the explicit ops-alert path (global
         group webhooks; ASR monitor is the ops-alert consumer, C1)."""
         try:
@@ -347,11 +350,17 @@ class ASRMonitor:
                 self.notifier = get_notification_router()
 
             if hasattr(self.notifier, 'send_ops_alert') and callable(self.notifier.send_ops_alert):
-                self.notifier.send_ops_alert(message)
+                results = self.notifier.send_ops_alert(message)
+                if isinstance(results, dict) and any(v is True for v in results.values()):
+                    return True
+                logger.error(f"ASR ops alert delivery returned no successful channel: {results!r}")
+                return False
             else:
                 logger.warning("notifier does not support send_ops_alert")
+                return False
         except Exception as e:
             logger.error(f"failed to send ASR alert notification: {e}")
+            return False
 
 
 def start_asr_monitor(config: dict) -> Optional[ASRMonitor]:

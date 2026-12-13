@@ -167,6 +167,7 @@ class RuntimeContext(_RuntimeShutdownMixin):
             config_dict=self.config,
             cache_dir=storage["cache_dir"],
             media_cache_manager=self.cache_manager,
+            usage_recorder=self.usage_recorder,
         )
         self.task_queue = asyncio.Queue(concurrency_config["queue_size"])
         self.executor = concurrent.futures.ThreadPoolExecutor(

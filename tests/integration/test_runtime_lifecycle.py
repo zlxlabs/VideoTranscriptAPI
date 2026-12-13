@@ -189,3 +189,68 @@ def test_runtime_start_stop_drains_priority_order_then_shutdown_sentinel(tmp_pat
     finally:
         if not runtime.closed:
             runtime.close()
+
+
+def test_health_reports_degraded_when_terminal_notify_thread_crashes_and_livez_stays_ok(
+    tmp_path, monkeypatch
+):
+    """#447: real lifespan starts terminal-notify-dispatcher; if list query raises and
+    the thread exits without stop_event, /health turns degraded with diagnostic field,
+    /livez stays 200, and orderly shutdown does not report an abnormal exit."""
+    from fastapi.testclient import TestClient
+    from video_transcript_api.api.app import create_app
+    from video_transcript_api.api.context import bind_runtime, unbind_runtime
+    from video_transcript_api.api.routes import health as health_routes
+    from video_transcript_api.cache import CacheManager
+
+    monkeypatch.setenv("VTA_BUSY_LOCK_PATH", "disabled")
+    config = _minimal_config(tmp_path)
+
+    async def _ws_ok(url: str, name: str):
+        return {"healthy": True}
+
+    monkeypatch.setattr(health_routes, "_check_websocket_service", _ws_ok)
+    monkeypatch.setattr(
+        health_routes, "_check_disk_space", lambda: {"healthy": True, "free_gb": 100.0}
+    )
+    monkeypatch.setattr(
+        "video_transcript_api.utils.asr_monitor.start_asr_monitor",
+        lambda _cfg: None,
+    )
+    monkeypatch.setattr(
+        CacheManager,
+        "list_unattempted_terminal_notifications",
+        lambda self, **kwargs: (_ for _ in ()).throw(RuntimeError("simulated list query error")),
+    )
+
+    app = create_app(config_loader=lambda: config, start_background=True)
+    with TestClient(app) as client:
+        runtime = app.state.runtime
+        assert runtime.terminal_notify_thread is not None
+        runtime.terminal_notify_thread.join(timeout=5)
+        assert not runtime.terminal_notify_thread.is_alive()
+        assert not runtime.terminal_notify_stop_event.is_set()
+
+        livez_resp = client.get("/livez")
+        assert livez_resp.status_code == 200
+        assert livez_resp.json() == {"status": "ok"}
+
+        health_resp = client.get("/health")
+        assert health_resp.status_code == 200
+        payload = health_resp.json()
+        assert payload["status"] == "degraded"
+        assert payload["checks"]["sqlite"]["healthy"] is True
+        consumer_check = payload["checks"]["terminal_notify"]
+        assert consumer_check["healthy"] is False
+        assert consumer_check["state"] == "exited"
+        assert consumer_check["error"] == "terminal_status_consumer_exited"
+
+    # After orderly shutdown, stop_event is set so consumer check must not false-alarm
+    token = bind_runtime(runtime)
+    try:
+        assert runtime.terminal_notify_stop_event.is_set()
+        after_shutdown = health_routes._check_terminal_notify_consumer()
+        assert after_shutdown["healthy"] is True
+        assert after_shutdown["state"] == "stopped"
+    finally:
+        unbind_runtime(token)

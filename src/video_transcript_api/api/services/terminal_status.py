@@ -553,6 +553,9 @@ def run_terminal_notification_dispatcher() -> None:
             if stop_event is None:
                 break
             stop_event.wait(DISPATCH_POLL_SECONDS)
+    except Exception as exc:
+        logger.critical(f"terminal notification dispatcher exited unexpectedly: {exc!r}")
+        raise
     finally:
         cache_manager.close()
         logger.info("terminal notification dispatcher stopped")

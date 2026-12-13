@@ -23,8 +23,10 @@ from video_transcript_api.utils.asr_monitor import ASRMonitor
 
 @pytest.fixture
 def mock_notifier():
-    """Create a mock notifier."""
-    return MagicMock()
+    """Create a mock notifier with explicit delivery success map."""
+    notifier = MagicMock()
+    notifier.send_ops_alert.return_value = {"wechat": True}
+    return notifier
 
 
 @pytest.fixture
@@ -157,3 +159,76 @@ class TestServiceCheck:
         assert not monitor_thread.is_alive(), (
             "ASR monitor thread failed to exit during teardown"
         )
+
+
+class TestAlertDeliveryResult:
+    """#459: ASRMonitor must consume send_ops_alert result map before logging sent or updating debounce."""
+
+    @pytest.mark.parametrize(
+        "delivery_result",
+        [{}, {"wechat": False}, {"wechat": False, "feishu": False}],
+    )
+    def test_failed_or_empty_delivery_does_not_log_sent_or_update_debounce(
+        self, monitor, mock_notifier, delivery_result
+    ):
+        mock_notifier.send_ops_alert.return_value = delivery_result
+        mock_logger = MagicMock()
+
+        with patch("video_transcript_api.utils.asr_monitor.logger", mock_logger):
+            for _ in range(3):
+                monitor._handle_check_result("TestASR", "ws://localhost:9999", False)
+
+            assert mock_notifier.send_ops_alert.call_count == 1
+            assert "TestASR" not in monitor._last_alert_time
+            error_messages = [call.args[0] for call in mock_logger.error.call_args_list]
+            assert not any("ASR alert sent" in msg for msg in error_messages)
+            assert any("failed" in msg.lower() or "no successful" in msg.lower() for msg in error_messages)
+
+            # Next probe failure must still attempt alert because debounce was not updated
+            monitor._handle_check_result("TestASR", "ws://localhost:9999", False)
+            assert mock_notifier.send_ops_alert.call_count == 2
+
+            # Once at least one channel succeeds, sent is logged and subsequent failures debounce
+            mock_notifier.send_ops_alert.return_value = {"wechat": True, "feishu": False}
+            monitor._handle_check_result("TestASR", "ws://localhost:9999", False)
+            assert mock_notifier.send_ops_alert.call_count == 3
+            assert "TestASR" in monitor._last_alert_time
+            error_messages = [call.args[0] for call in mock_logger.error.call_args_list]
+            assert any("ASR alert sent" in msg for msg in error_messages)
+
+            monitor._handle_check_result("TestASR", "ws://localhost:9999", False)
+            assert mock_notifier.send_ops_alert.call_count == 3
+
+    @pytest.mark.parametrize("delivery_result", [{}, {"wechat": False}])
+    def test_recovery_alert_delivery_map_gates_sent_log(
+        self, monitor, mock_notifier, delivery_result
+    ):
+        for _ in range(3):
+            monitor._handle_check_result("TestASR", "ws://localhost:9999", False)
+        original_ts = monitor._last_alert_time["TestASR"]
+
+        mock_notifier.send_ops_alert.return_value = delivery_result
+        mock_logger = MagicMock()
+
+        with patch("video_transcript_api.utils.asr_monitor.logger", mock_logger):
+            monitor._handle_check_result("TestASR", "ws://localhost:9999", True)
+
+        info_messages = [call.args[0] for call in mock_logger.info.call_args_list]
+        error_messages = [call.args[0] for call in mock_logger.error.call_args_list]
+        assert not any("ASR recovery alert sent" in msg for msg in info_messages)
+        assert any("failed" in msg.lower() or "no successful" in msg.lower() for msg in error_messages)
+        assert monitor._last_alert_time["TestASR"] == original_ts
+
+        # Contrast: when a subsequent outage recovers and at least one channel returns True, sent is logged
+        mock_notifier.send_ops_alert.return_value = {"wechat": True}
+        monitor._last_alert_time.pop("TestASR", None)
+        for _ in range(3):
+            monitor._handle_check_result("TestASR", "ws://localhost:9999", False)
+
+        mock_notifier.send_ops_alert.return_value = {"wechat": False, "feishu": True}
+        mock_logger.reset_mock()
+        with patch("video_transcript_api.utils.asr_monitor.logger", mock_logger):
+            monitor._handle_check_result("TestASR", "ws://localhost:9999", True)
+
+        info_messages = [call.args[0] for call in mock_logger.info.call_args_list]
+        assert any("ASR recovery alert sent" in msg for msg in info_messages)
