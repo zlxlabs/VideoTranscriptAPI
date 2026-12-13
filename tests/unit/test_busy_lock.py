@@ -19,10 +19,12 @@ from video_transcript_api.api.services import terminal_status as ts
 from video_transcript_api.api.services.terminal_status import (
     finalize_terminal_status_and_notify,
 )
+from video_transcript_api.utils import busy_lock
 from video_transcript_api.utils.busy_lock import (
-    BUSY_LOCK_PATH,
     BusyLock,
+    BusyLockConfigError,
     acquire_for_task,
+    configure_busy_lock,
     release_for_task,
 )
 from video_transcript_api.utils.task_status import TaskStatus
@@ -65,6 +67,189 @@ def _provision(path: str) -> None:
         os.makedirs(parent, exist_ok=True)
     if not os.path.exists(path):
         os.close(os.open(path, os.O_CREAT | os.O_RDWR, 0o666))
+
+
+def _reset_posture() -> None:
+    """Clear the process-global startup posture and every held fd."""
+    busy_lock.reset_busy_lock_for_testing()
+
+
+@pytest.fixture(autouse=True)
+def _isolated_busy_lock_posture():
+    """Each test states its own posture; startup resolution is process-global."""
+    _reset_posture()
+    yield
+    _reset_posture()
+
+
+# ---------------------------------------------------------------------------
+# Startup tri-state: existing path / explicit disabled / unusable => no start
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("raw_value", [None, ""])
+def test_startup_posture_missing_or_empty_fails_with_grepable_code(monkeypatch, raw_value):
+    """#425: a missing or empty value must abort startup, never pick a default."""
+    if raw_value is None:
+        # None means "read the process environment": make it genuinely absent.
+        monkeypatch.delenv(busy_lock.LOCK_PATH_ENV, raising=False)
+    with pytest.raises(BusyLockConfigError, match="busy-lock-config-missing") as exc_info:
+        configure_busy_lock(raw_value)
+    message = str(exc_info.value)
+    # The failure must name both legal choices, not just complain.
+    assert "existing deploy lock file" in message
+    assert "disabled" in message
+    assert busy_lock._lock_resolved is False
+    with pytest.raises(BusyLockConfigError, match="busy-lock-config-missing"):
+        acquire_for_task("task-unresolved")
+
+
+@pytest.mark.parametrize(
+    "raw_value",
+    [" disabled", "disabled ", "Disabled", "DISABLED", "disabled\n", "\tdisabled", "   "],
+)
+def test_startup_posture_rejects_near_miss_disabled_spellings(raw_value):
+    """Only the exact literal opts out; near misses are unusable, not disabled.
+
+    A trimmed or case-folded comparison would silently ship an unprotected
+    admission path for a typo like "Disabled", so every other spelling must
+    abort startup with the grep-able invalid code.
+    """
+    with pytest.raises(BusyLockConfigError, match="busy-lock-config-invalid") as exc_info:
+        configure_busy_lock(raw_value)
+    assert busy_lock._lock_resolved is False
+    message = str(exc_info.value)
+    assert "only the exact literal 'disabled' disables the lock" in message
+
+
+def test_startup_posture_existing_path_admits_under_shared_flock(tmp_path):
+    path = str(tmp_path / ".deploy-state" / "busy.lock")
+    _provision(path)
+    assert configure_busy_lock(path) == path
+    assert acquire_for_task("task-existing-path") is True
+    assert _host_ex_blocked(path)
+    release_for_task("task-existing-path")
+    assert not _host_ex_blocked(path)
+
+
+def test_startup_posture_disabled_admits_without_any_fd(tmp_path):
+    """Explicit `disabled` is the only way to run without deploy mutual exclusion."""
+    seen: list[str] = []
+    sink_id = loguru_logger.add(lambda message: seen.append(message.record["message"]))
+    try:
+        assert configure_busy_lock("disabled") is None
+    finally:
+        loguru_logger.remove(sink_id)
+    assert any("busy-lock-disabled" in item for item in seen)
+    # No lock file exists, yet admission is allowed: the instance opted out.
+    assert acquire_for_task("task-disabled") is True
+    release_for_task("task-disabled")
+    assert not (tmp_path / "busy.lock").exists()
+
+
+@pytest.mark.parametrize("kind", ["missing", "directory", "parent-is-a-file"])
+def test_startup_posture_unusable_path_fails_with_grepable_code(tmp_path, kind):
+    """Unusable paths fail startup without relying on permission bits.
+
+    The third case used to chmod a provisioned file to 0o000, which a privileged
+    CI user can still read; a path whose parent is a regular file is unusable for
+    every uid.
+    """
+    if kind == "missing":
+        path = str(tmp_path / "no-such-dir" / "busy.lock")
+    elif kind == "directory":
+        path = str(tmp_path / "lock-dir")
+        os.makedirs(path)
+    else:
+        blocker = tmp_path / "not-a-dir"
+        blocker.write_text("x", encoding="utf-8")
+        path = str(blocker / "busy.lock")
+    with pytest.raises(BusyLockConfigError, match="busy-lock-config-invalid") as exc_info:
+        configure_busy_lock(path)
+    message = str(exc_info.value)
+    assert "existing deploy lock file" in message
+    assert "disabled" in message
+
+
+def test_unresolved_posture_never_admits_silently():
+    """No startup resolution means no admission: fail fast, not fail open."""
+    with pytest.raises(BusyLockConfigError):
+        acquire_for_task("task-never-configured")
+
+
+def test_reconfigure_with_same_value_is_a_noop(tmp_path, monkeypatch):
+    """#425: repeating the exact same posture in-process does nothing."""
+    first_seen: list[str] = []
+    sink_id = loguru_logger.add(lambda m: first_seen.append(m.record["message"]))
+    try:
+        assert configure_busy_lock("disabled") is None
+    finally:
+        loguru_logger.remove(sink_id)
+    assert sum("busy-lock-disabled" in item for item in first_seen) == 1
+
+    repeat_seen: list[str] = []
+    sink_id = loguru_logger.add(lambda m: repeat_seen.append(m.record["message"]))
+    try:
+        assert configure_busy_lock("disabled") is None
+        monkeypatch.setenv(busy_lock.LOCK_PATH_ENV, "disabled")
+        assert configure_busy_lock() is None
+    finally:
+        loguru_logger.remove(sink_id)
+    assert repeat_seen == []
+
+    busy_lock.reset_busy_lock_for_testing()
+    path = str(tmp_path / "busy.lock")
+    _provision(path)
+    assert configure_busy_lock(path) == path
+
+    def fail_if_resolved(_raw):
+        raise AssertionError("same-value reconfigure must be a no-op")
+
+    monkeypatch.setattr(busy_lock, "resolve_busy_lock_path", fail_if_resolved)
+    assert configure_busy_lock(path) == path
+    monkeypatch.setenv(busy_lock.LOCK_PATH_ENV, path)
+    assert configure_busy_lock() == path
+
+
+def test_reconfigure_with_different_value_raises_conflict_and_preserves_posture(
+    tmp_path, monkeypatch,
+):
+    """#425: once resolved, a conflicting posture fails fast and keeps the first."""
+    path_a = str(tmp_path / "a.lock")
+    path_b = str(tmp_path / "b.lock")
+    _provision(path_a)
+    _provision(path_b)
+
+    assert configure_busy_lock(path_a) == path_a
+    for conflicting in (path_b, "disabled"):
+        seen: list[str] = []
+        sink_id = loguru_logger.add(lambda m: seen.append(m.record["message"]))
+        try:
+            with pytest.raises(
+                BusyLockConfigError, match="busy-lock-config-conflict"
+            ):
+                configure_busy_lock(conflicting)
+        finally:
+            loguru_logger.remove(sink_id)
+        assert any("busy-lock-config-conflict" in item for item in seen)
+        assert not any("busy-lock-disabled" in item for item in seen)
+        assert busy_lock.configured_busy_lock_path() == path_a
+
+    busy_lock.reset_busy_lock_for_testing()
+    assert configure_busy_lock("disabled") is None
+    monkeypatch.delenv(busy_lock.LOCK_PATH_ENV, raising=False)
+    for conflicting in (path_a, "", None):
+        seen = []
+        sink_id = loguru_logger.add(lambda m: seen.append(m.record["message"]))
+        try:
+            with pytest.raises(
+                BusyLockConfigError, match="busy-lock-config-conflict"
+            ):
+                configure_busy_lock(conflicting)
+        finally:
+            loguru_logger.remove(sink_id)
+        assert any("busy-lock-config-conflict" in item for item in seen)
+        assert busy_lock.configured_busy_lock_path() is None
 
 
 # ---------------------------------------------------------------------------
@@ -327,10 +512,9 @@ async def _fake_verify_token():
 
 
 def _transcribe_client(monkeypatch, tmp_path, mock_cache_manager, queue=None):
-    monkeypatch.setattr(
-        "video_transcript_api.utils.busy_lock.BUSY_LOCK_PATH",
-        str(tmp_path / "busy.lock"),
-    )
+    lock_path = str(tmp_path / "busy.lock")
+    _provision(lock_path)
+    configure_busy_lock(lock_path)
     from video_transcript_api.api.routes import tasks as tasks_route
     from video_transcript_api.api.services.transcription import verify_token
 
@@ -404,6 +588,111 @@ def test_http_ex_holder_returns_503_then_release_restores_202(
     assert not _host_ex_blocked(path)
 
 
+def test_admit_new_task_takes_slot_and_lock_then_release_drops_both(tmp_path):
+    """#428: the single admission entry owns the slot and the flock together."""
+    from video_transcript_api.api.inflight_registry import (
+        _InflightTaskRegistry,
+        admit_new_task,
+        release_task_admission,
+    )
+
+    path = str(tmp_path / "busy.lock")
+    _provision(path)
+    configure_busy_lock(path)
+    registry = _InflightTaskRegistry({"transcription": 1})
+    assert admit_new_task(registry, "transcription", "task-1") is None
+    assert registry.size("transcription") == 1
+    assert _host_ex_blocked(path)
+    # Capacity denial for a second task takes no lock fd and no slot.
+    assert admit_new_task(registry, "transcription", "task-2") == "task_capacity_reached"
+    assert registry.size("transcription") == 1
+    release_task_admission(registry, "transcription", "task-1")
+    assert registry.size("transcription") == 0
+    assert not _host_ex_blocked(path)
+
+
+def test_admit_new_task_denied_by_exclusive_holder_keeps_no_slot(tmp_path):
+    """#428: an exclusive deploy lock denies admission without enqueuing anything."""
+    from video_transcript_api.api.inflight_registry import (
+        _InflightTaskRegistry,
+        admit_new_task,
+    )
+
+    path = str(tmp_path / "busy.lock")
+    _provision(path)
+    configure_busy_lock(path)
+    registry = _InflightTaskRegistry({"llm": 2})
+    holder = _hold_host_ex(path)
+    try:
+        assert admit_new_task(registry, "llm", "task-busy") == "service_busy"
+    finally:
+        _release_host_ex(holder)
+    assert registry.size("llm") == 0
+    assert not _host_ex_blocked(path)
+
+
+def test_admit_new_task_returns_the_slot_when_lock_acquisition_raises(
+    tmp_path, monkeypatch,
+):
+    """#428: an exception mid-admission must not keep the in-flight slot or fd."""
+    from video_transcript_api.api.inflight_registry import (
+        _InflightTaskRegistry,
+        admit_new_task,
+    )
+
+    path = str(tmp_path / "busy.lock")
+    _provision(path)
+    configure_busy_lock(path)
+    registry = _InflightTaskRegistry({"llm": 2})
+    baseline = len(os.listdir("/proc/self/fd"))
+
+    def explode(_task_id):
+        raise RuntimeError("flock infrastructure exploded")
+
+    monkeypatch.setattr(
+        "video_transcript_api.api.inflight_registry.acquire_for_task", explode
+    )
+    with pytest.raises(RuntimeError, match="flock infrastructure exploded"):
+        admit_new_task(registry, "llm", "task-exploded")
+    assert registry.size("llm") == 0, "a raised admission must not keep the slot"
+    assert len(os.listdir("/proc/self/fd")) == baseline
+    assert not _host_ex_blocked(path)
+
+
+def test_admit_new_task_returns_the_slot_when_posture_is_unresolved():
+    """The real exception path (startup never resolved) also frees the slot."""
+    from video_transcript_api.api.inflight_registry import (
+        _InflightTaskRegistry,
+        admit_new_task,
+    )
+
+    _reset_posture()
+    registry = _InflightTaskRegistry({"transcription": 1})
+    with pytest.raises(BusyLockConfigError, match="busy-lock-config-missing"):
+        admit_new_task(registry, "transcription", "task-unresolved")
+    assert registry.size("transcription") == 0
+    # The slot is reusable: the very same registry still admits one task.
+    assert registry.try_register("transcription", "task-after-raise") is True
+
+
+def test_denied_and_rolled_back_admission_leaks_no_fd(tmp_path):
+    """#428: capacity denial, lock denial, and rollback all close their fds."""
+    path = str(tmp_path / "busy.lock")
+    _provision(path)
+    configure_busy_lock(path)
+    baseline = len(os.listdir("/proc/self/fd"))
+    holder = _hold_host_ex(path)
+    try:
+        assert acquire_for_task("task-denied") is False
+    finally:
+        _release_host_ex(holder)
+    assert len(os.listdir("/proc/self/fd")) == baseline
+    assert acquire_for_task("task-rolled-back") is True
+    assert len(os.listdir("/proc/self/fd")) == baseline + 1
+    release_for_task("task-rolled-back")
+    assert len(os.listdir("/proc/self/fd")) == baseline
+
+
 def test_reentrant_acquire_raises_and_keeps_original_fd(tmp_path):
     """Reentrant acquire() must raise RuntimeError instead of silently opening
     a second flock and overwriting self._fd. The original fd must survive the
@@ -423,16 +712,24 @@ def test_reentrant_acquire_raises_and_keeps_original_fd(tmp_path):
     assert not _host_ex_blocked(path)
 
 
-def test_default_path_constant_matches_compose_mount():
-    assert BUSY_LOCK_PATH == "/app/.deploy-state/busy.lock"
-
-
-def test_compose_seed_mounts_deploy_state():
-    compose = os.path.join(
-        os.path.dirname(__file__), "..", "..", "docker", "docker-compose.deploy.yml"
-    )
+def _compose_lines(name: str) -> list[str]:
+    compose = os.path.join(os.path.dirname(__file__), "..", "..", "docker", name)
     with open(os.path.normpath(compose), encoding="utf-8") as handle:
-        lines = handle.read().splitlines()
-    matching = [line for line in lines if "deploy-state" in line]
-    assert len(matching) == 1
-    assert "./.deploy-state:/app/.deploy-state" in matching[0]
+        return handle.read().splitlines()
+
+
+def test_public_compose_selects_disabled_explicitly():
+    """#425: the public compose has no .deploy-state mount, so it must say so."""
+    lines = _compose_lines("docker-compose.yml")
+    selected = [line.strip() for line in lines if "VTA_BUSY_LOCK_PATH" in line]
+    assert selected == ["- VTA_BUSY_LOCK_PATH=disabled"]
+    assert not [line for line in lines if ".deploy-state:" in line]
+
+
+def test_compose_seed_selects_production_lock_path_and_mount():
+    lines = _compose_lines("docker-compose.deploy.yml")
+    selected = [line.strip() for line in lines if "VTA_BUSY_LOCK_PATH" in line]
+    assert selected == ["- VTA_BUSY_LOCK_PATH=/app/.deploy-state/busy.lock"]
+    mounts = [line for line in lines if "deploy-state:" in line]
+    assert len(mounts) == 1
+    assert "./.deploy-state:/app/.deploy-state" in mounts[0]

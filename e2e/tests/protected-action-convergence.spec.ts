@@ -47,6 +47,7 @@ from video_transcript_api.api.routes import tasks as tasks_route
 from video_transcript_api.api.services.transcription import verify_token
 from video_transcript_api.cache.cache_manager import CacheManager
 from video_transcript_api.i18n import ui_language_scope
+from video_transcript_api.utils.busy_lock import configure_busy_lock
 from video_transcript_api.utils.llm_status import ChaptersStatus, NotesStatus
 from video_transcript_api.utils.rendering.i18n_jinja import install_i18n
 
@@ -97,6 +98,7 @@ with ui_language_scope("zh-CN"):
     )
 
 def run_backend_scenarios():
+    configure_busy_lock()
     with tempfile.TemporaryDirectory(prefix="vta-e2e-convergence-") as tmp:
         cache = CacheManager(str(Path(tmp) / "cache"))
         llm_queue = queue.Queue(maxsize=10)
@@ -176,6 +178,8 @@ def run_backend_scenarios():
 
             inflight_token = seed("media-inflight", notes_status=None)
             first_inflight = client.post("/api/generate_notes", json={"view_token": inflight_token})
+            assert first_inflight.status_code == 200, first_inflight.text
+            assert first_inflight.json().get("code") == 202, first_inflight.text
             inflight_task_id = first_inflight.json().get("data", {}).get("task_id", "")
             coalesced_resp = client.post("/api/generate_notes", json={"view_token": inflight_token})
 
@@ -227,7 +231,7 @@ test.beforeAll(() => {
   try {
     execFileSync(python, ['-c', FIXTURE_GENERATOR_PY, REPO_ROOT, VIEW_TOKEN, outPath], {
       cwd: REPO_ROOT,
-      env: { ...process.env, VTAPI_CONFIG: configPath },
+      env: { ...process.env, VTAPI_CONFIG: configPath, VTA_BUSY_LOCK_PATH: 'disabled' },
       encoding: 'utf-8',
       maxBuffer: 10 * 1024 * 1024,
     });

@@ -179,6 +179,7 @@ def main() -> None:
     os.environ["VTAPI_USERS_JSON"] = str(run_dir / "users.json")
     os.environ["VTA_UPLOADS_ENABLED"] = "true"
     os.environ["SENTRY_DSN"] = ""
+    os.environ.setdefault("VTA_BUSY_LOCK_PATH", "disabled")
     user_config = {
         "users": {
             "browser-fixture-token": {

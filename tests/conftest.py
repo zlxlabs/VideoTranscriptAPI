@@ -172,6 +172,28 @@ class _NetworkGuard:
 
 
 @pytest.fixture(autouse=True)
+def _default_busy_lock_posture():
+    """#425: the busy lock posture is resolved once at startup, so the suite
+    declares its own default: the deploy lock is explicitly disabled unless a
+    test resets and pins a real lock file (see tests/unit/test_busy_lock.py).
+
+    Uses a private MonkeyPatch instead of the shared ``monkeypatch`` fixture on
+    purpose: requesting it here would make it set up before the cwd guard and
+    change teardown ordering."""
+    from video_transcript_api.utils import busy_lock
+
+    patcher = pytest.MonkeyPatch()
+    busy_lock.reset_busy_lock_for_testing()
+    patcher.setenv(busy_lock.LOCK_PATH_ENV, busy_lock.DISABLED_VALUE)
+    busy_lock.configure_busy_lock()
+    try:
+        yield
+    finally:
+        busy_lock.reset_busy_lock_for_testing()
+        patcher.undo()
+
+
+@pytest.fixture(autouse=True)
 def no_outbound_network(request, monkeypatch):
     """Block non-loopback AF_INET/AF_INET6 ``connect`` and ``connect_ex``.
 
