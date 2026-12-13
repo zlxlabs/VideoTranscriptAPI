@@ -24,7 +24,11 @@ from .processors.summary_processor import (
     SummaryResult,
     effective_min_summary_threshold,
 )
-from .processors.chapters_processor import ChaptersProcessor, ChaptersResult
+from .processors.chapters_processor import (
+    ChaptersProcessor,
+    ChaptersResult,
+    has_usable_chapter_anchors,
+)
 from .processors.share_card_processor import ShareCardProcessor, ShareCardResult
 
 logger = setup_logger(__name__)
@@ -337,12 +341,20 @@ class LLMCoordinator:
             branch_chapters_source_kind = (
                 (timeline_segments_kind or "segments") if timeline_segments else "none"
             )
+            if (
+                not has_usable_chapter_anchors(branch_chapters_input)
+                and isinstance(calibration_processor_content, list)
+                and has_usable_chapter_anchors(calibration_processor_content)
+            ):
+                branch_chapters_input = calibration_processor_content
+                branch_chapters_source_kind = "segments"
             structured_for_chapters = calibration_result.get("structured_data")
             if isinstance(structured_for_chapters, dict):
                 dialogs = structured_for_chapters.get("dialogs")
                 if isinstance(dialogs, list) and dialogs:
-                    branch_chapters_input = dialogs
-                    branch_chapters_source_kind = "dialogs"
+                    if has_usable_chapter_anchors(dialogs) or not branch_chapters_input:
+                        branch_chapters_input = dialogs
+                        branch_chapters_source_kind = "dialogs"
 
         def _summary_branch(transcription_data, source_fingerprint) -> None:
             """Branch A: summary, then share card when GENERATED (mirrors the

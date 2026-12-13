@@ -803,3 +803,194 @@ class TestResolveChaptersTimeline:
         )
         assert kind == "cached_dialogs"
         assert segs[0]["text"] == "d0"
+
+
+class TestSingleSpeakerNoCalibrationTimeline:
+    """#456 & #446: single-speaker skip_calibration keeps raw segments for
+    chapters when dialogs collapse to 1 merged turn; estimated segments never
+    masquerade as exact chapter anchors."""
+
+    def _make_real_coordinator(self, tmp_path, cm):
+        from video_transcript_api.llm.coordinator import LLMCoordinator
+
+        coordinator = LLMCoordinator(
+            config_dict={
+                "llm": {
+                    "api_key": "test-key",
+                    "base_url": "https://example.invalid",
+                    "calibrate_model": "test-model",
+                    "summary_model": "test-model",
+                    "min_summary_threshold": 10000,
+                    "min_chapters_threshold": 20,
+                    "contradiction_scan_enabled": False,
+                }
+            },
+            cache_dir=str(tmp_path / "llm_cache"),
+            media_cache_manager=cm,
+        )
+
+        def _fake_call(**kwargs):
+            task_type = kwargs.get("task_type")
+            resp = MagicMock()
+            if task_type == "chapters":
+                resp.structured_output = {
+                    "chapters": [
+                        {"title": "Part One", "gist": "First part", "start_seg": 0},
+                        {"title": "Part Two", "gist": "Second part", "start_seg": 1},
+                    ]
+                }
+                resp.text = ""
+                return resp
+            if task_type == "key_info":
+                resp.structured_output = {
+                    "names": [], "places": [], "technical_terms": [],
+                    "brands": [], "abbreviations": {}, "foreign_terms": [],
+                    "other_entities": [],
+                }
+                resp.text = ""
+                return resp
+            if task_type == "speaker_inference":
+                resp.structured_output = {
+                    "speaker_mapping": {"Speaker1": "Alice"},
+                    "confidence": {"Speaker1": 0.95},
+                    "candidates": {
+                        "Speaker1": [
+                            {
+                                "name": "Alice",
+                                "evidence_type": "dialog_address",
+                                "evidence_quote": "Welcome to part one",
+                            }
+                        ]
+                    },
+                }
+                resp.text = ""
+                return resp
+            resp.structured_output = {}
+            resp.text = ""
+            return resp
+
+        coordinator.llm_client.call = MagicMock(side_effect=_fake_call)
+        return coordinator
+
+    def _run_single_speaker_no_calibration(
+        self, tmp_path, monkeypatch, media_id: str, raw_segments: list[dict]
+    ):
+        from video_transcript_api.cache.cache_manager import CacheManager
+
+        cm = CacheManager(cache_dir=str(tmp_path / "cache"))
+        published = cm.save_cache(
+            platform="youtube", url=f"https://example.com/{media_id}", media_id=media_id,
+            use_speaker_recognition=True, transcript_data={"segments": raw_segments},
+            transcript_type="funasr", title="Single Speaker Talk", author="Alice", description="",
+        )
+        monkeypatch.setattr(llm_ops, "cache_manager", cm)
+        seed, seed_kind = llm_ops._resolve_chapters_timeline_segments(
+            llm_task={}, platform="youtube", media_id=media_id, use_speaker_recognition=True,
+        )
+        coordinator = self._make_real_coordinator(tmp_path, cm)
+        coord_result = coordinator.process(
+            content=raw_segments, title="Single Speaker Talk", author="Alice",
+            platform="youtube", media_id=media_id, skip_summary=True, skip_calibration=True,
+            infer_speaker_names=False, contradiction_scan=False,
+            timeline_segments=seed, timeline_segments_kind=seed_kind,
+            expected_files_loc=published["files_loc"], use_speaker_recognition=True,
+        )
+        return cm, published, coordinator, seed_kind, coord_result
+
+    def test_single_speaker_no_calibration_multi_segment_generates_chapters(
+        self, tmp_path, monkeypatch
+    ):
+        import json
+        from video_transcript_api.llm.processors.notes_processor import (
+            compute_notes_anchor_fingerprint,
+        )
+        from video_transcript_api.transcriber.segments import load_segments
+
+        raw_segments = [
+            {"speaker": "Speaker1", "start_time": 0.0, "end_time": 60.0, "text": "Welcome to part one of this single speaker lecture."},
+            {"speaker": "Speaker1", "start_time": 60.0, "end_time": 120.0, "text": "Now let us move into part two with concrete details."},
+            {"speaker": "Speaker1", "start_time": 120.0, "end_time": 180.0, "text": "Finally part three wraps up all remaining points."},
+        ]
+        cm, published, _, seed_kind, coord_result = self._run_single_speaker_no_calibration(
+            tmp_path, monkeypatch, "single-spk-1", raw_segments
+        )
+        assert seed_kind == "segments"
+        assert coord_result["stats"]["chapters_status"] == ChaptersStatus.GENERATED
+        assert coord_result["stats"]["chapters_source_kind"] == "segments"
+        assert coord_result["stats"]["chapters_segment_count"] == 3
+        assert len(coord_result["stats"]["chapters"]) == 2
+        assert len(coord_result["structured_data"]["dialogs"]) == 1
+
+        llm_ops._save_llm_results(
+            task_id="t-single-spk", platform="youtube", media_id="single-spk-1",
+            use_speaker_recognition=True, calibrate_only=False,
+            result_dict={**llm_ops._build_result_dict(coord_result), "expected_files_loc": published["files_loc"]},
+            processing_options=normalize_processing_options({"calibrate": False, "summarize": False, "chapters": True}),
+        )
+        cache_dir = Path(cm.get_cache("youtube", "single-spk-1", use_speaker_recognition=True)["file_path"])
+        chapters_on_disk = json.loads((cache_dir / "llm_chapters.json").read_text(encoding="utf-8"))
+        assert chapters_on_disk["source"]["kind"] == "segments"
+        assert chapters_on_disk["source"]["fingerprint"] == compute_notes_anchor_fingerprint(load_segments(cache_dir))
+        cm.close()
+
+    def test_single_speaker_no_calibration_single_raw_segment_still_skips(
+        self, tmp_path, monkeypatch
+    ):
+        raw_segments = [
+            {
+                "speaker": "Speaker1",
+                "start_time": 0.0,
+                "end_time": 180.0,
+                "text": "Single monolithic segment long enough to pass threshold alone.",
+            }
+        ]
+        cm, _, coordinator, _, coord_result = self._run_single_speaker_no_calibration(
+            tmp_path, monkeypatch, "single-seg-1", raw_segments
+        )
+        assert coord_result["stats"]["chapters_status"] == ChaptersStatus.SKIPPED_NO_TIMELINE
+        coordinator.llm_client.call.assert_not_called()
+        cm.close()
+
+    def test_estimated_segments_are_not_exact_chapter_anchors(self):
+        from video_transcript_api.llm.core.config import LLMConfig
+        from video_transcript_api.llm.processors.chapters_processor import ChaptersProcessor
+
+        cfg = LLMConfig(
+            api_key="k",
+            base_url="https://example.invalid",
+            calibrate_model="m",
+            summary_model="m",
+            min_chapters_threshold=10,
+        )
+        llm_client = MagicMock()
+        proc = ChaptersProcessor(llm_client=llm_client, config=cfg)
+
+        all_estimated = [
+            {"text": "Estimated part one text.", "start_time": "00:00:00", "end_time": "00:00:40", "time_estimated": True},
+            {"text": "Estimated part two text.", "start_time": "00:00:40", "end_time": "00:01:20", "time_estimated": True},
+        ]
+        res_all_est = proc.process(all_estimated, title="All Estimated")
+        assert res_all_est.status == ChaptersStatus.SKIPPED_NO_TIMELINE
+        llm_client.call.assert_not_called()
+
+        resp = MagicMock()
+        resp.structured_output = {
+            "chapters": [
+                {"title": "Exact start", "gist": "First", "start_seg": 0},
+                {"title": "Estimated start", "gist": "Second", "start_seg": 1},
+            ]
+        }
+        llm_client.call.return_value = resp
+        mixed = [
+            {"text": "Exact anchor segment.", "start_time": "00:00:00", "end_time": "00:00:10"},
+            {"text": "Estimated middle segment.", "start_time": "00:00:40", "end_time": "00:01:20", "time_estimated": True},
+            {"text": "Exact closing segment.", "start_time": "00:01:20", "end_time": "00:02:00"},
+        ]
+        res_mixed = proc.process(mixed, title="Mixed")
+        assert res_mixed.status == ChaptersStatus.GENERATED
+        sent_prompt = llm_client.call.call_args.kwargs["user_prompt"]
+        assert "[1] 00:40" not in sent_prompt
+        assert res_mixed.chapters[0].start_time == 0.0
+        assert res_mixed.chapters[0].end_time == 10.0
+        assert res_mixed.chapters[1].start_time is None
+        assert res_mixed.chapters[1].end_time == 120.0

@@ -458,3 +458,104 @@ def test_short_dialog_is_not_reshaped(max_chunk_length: int):
     chunks = _chunks_for(segmenter, "短对话")
     assert len(chunks) == 1
     assert chunks[0][0]["text"] == "短对话"
+
+
+def _make_speaker_processor(max_chunk_length: int = 150):
+    from video_transcript_api.llm.core.key_info_extractor import KeyInfo
+    from video_transcript_api.llm.processors.speaker_aware_processor import (
+        SpeakerAwareProcessor,
+    )
+
+    config = LLMConfig(
+        api_key="k",
+        base_url="http://localhost",
+        calibrate_model="test-model",
+        summary_model="test-model",
+        min_chunk_length=20,
+        preferred_chunk_length=80,
+        max_chunk_length=max_chunk_length,
+    )
+    key_info = Mock()
+    key_info.extract.return_value = KeyInfo([], [], [], [], [], [], [])
+    speaker_inferencer = Mock()
+    speaker_inferencer.confidence_threshold = 0.6
+    speaker_inferencer.infer.return_value = {
+        "mapping": {"S1": "Alice"},
+        "meta": {"S1": {"name": "Alice", "confidence": 0.9, "applied": True}},
+        "source": "llm",
+    }
+    return SpeakerAwareProcessor(
+        config=config,
+        llm_client=Mock(),
+        key_info_extractor=key_info,
+        speaker_inferencer=speaker_inferencer,
+        quality_validator=Mock(),
+    )
+
+
+class TestMergedSourceBoundariesPreserved:
+    """#446: merging same-speaker segments must keep original segment boundaries
+    as the primary time source when an oversized merged turn is split."""
+
+    def test_merged_non_uniform_pause_segments_keep_original_boundaries_on_split(self):
+        processor = _make_speaker_processor(max_chunk_length=150)
+        raw_dialogs = [
+            {
+                "speaker": "S1",
+                "text": "First segment sentence " + "a" * 70 + ".",
+                "start_time": 0.0,
+                "end_time": 1.0,
+            },
+            {
+                "speaker": "S1",
+                "text": "Second segment after long pause " + "b" * 70 + ".",
+                "start_time": 80.0,
+                "end_time": 81.0,
+            },
+        ]
+
+        normalized = processor._normalize_and_merge_dialogs(raw_dialogs, {"S1": "Alice"})
+        assert len(normalized) == 1
+
+        chunks = processor.segmenter.segment(normalized)
+        fragments = [dialog for chunk in chunks for dialog in chunk]
+
+        assert len(fragments) == 2
+        assert fragments[0]["start_time"] == "00:00:00"
+        assert fragments[0]["end_time"] == "00:00:01"
+        assert not fragments[0].get("time_estimated")
+        assert fragments[1]["start_time"] == "00:01:20"
+        assert fragments[1]["end_time"] == "00:01:21"
+        assert not fragments[1].get("time_estimated")
+
+    def test_merged_segments_oversized_single_member_interpolates_only_that_member(self):
+        processor = _make_speaker_processor(max_chunk_length=150)
+        raw_dialogs = [
+            {
+                "speaker": "S1",
+                "text": "Short opening remark.",
+                "start_time": 0.0,
+                "end_time": 1.0,
+            },
+            {
+                "speaker": "S1",
+                "text": "word " * 60,
+                "start_time": 80.0,
+                "end_time": 100.0,
+            },
+        ]
+
+        normalized = processor._normalize_and_merge_dialogs(raw_dialogs, {"S1": "Alice"})
+        chunks = processor.segmenter.segment(normalized)
+        fragments = [dialog for chunk in chunks for dialog in chunk]
+
+        assert len(fragments) >= 3
+        assert fragments[0]["start_time"] == "00:00:00"
+        assert fragments[0]["end_time"] == "00:00:01"
+        assert not fragments[0].get("time_estimated")
+        for frag in fragments[1:]:
+            assert frag["time_estimated"] is True
+            start_sec = parse_time_to_seconds(frag["start_time"])
+            end_sec = parse_time_to_seconds(frag["end_time"])
+            assert start_sec is not None and end_sec is not None
+            assert 80.0 <= start_sec <= end_sec <= 100.0

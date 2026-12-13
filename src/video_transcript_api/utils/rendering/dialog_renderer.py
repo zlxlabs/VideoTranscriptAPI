@@ -490,21 +490,28 @@ class DialogRenderer:
                     content if isinstance(content, str) else str(content or "")
                 )
 
+                time_estimated = bool(dialog.get("time_estimated"))
                 # 获取开始时间（展示用转义；属性同样转义）
                 raw_start = dialog.get("start_time", "")
                 if raw_start is None:
                     raw_start = ""
                 start_time_attr = (
-                    html.escape(str(raw_start), quote=True) if raw_start != "" else ""
+                    html.escape(str(raw_start), quote=True)
+                    if raw_start != "" and not time_estimated
+                    else ""
                 )
                 start_time_display = (
                     html.escape(str(raw_start)) if raw_start != "" else ""
                 )
-                time_display = (
-                    f'<span class="time-tag">{start_time_display}</span>'
-                    if start_time_display
-                    else ""
-                )
+                if start_time_display and time_estimated:
+                    time_display = (
+                        f'<span class="time-tag time-tag-estimated" '
+                        f'data-time-estimated="true">~{start_time_display}</span>'
+                    )
+                elif start_time_display:
+                    time_display = f'<span class="time-tag">{start_time_display}</span>'
+                else:
+                    time_display = ""
 
                 # 智能分段处理（在转义后的文本上操作）
                 smart_content = self.smart_paragraph_split(safe_content)
@@ -526,6 +533,8 @@ class DialogRenderer:
                     item_attrs += f' data-segment-id="{safe_segment_id}"'
                 if start_time_attr:
                     item_attrs += f' data-start-time="{start_time_attr}"'
+                elif time_estimated:
+                    item_attrs += ' data-time-estimated="true"'
 
                 # Insert each jumpable chapter header before its start_seg dialog.
                 anchor_html = _render_chapter_anchor(chapter_anchors.get(dlg_index))
