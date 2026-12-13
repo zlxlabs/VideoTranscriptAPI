@@ -55,6 +55,7 @@ function startRealServer(): Promise<RealServer> {
       LANG: 'C.UTF-8',
       PYTHONUTF8: '1',
       PYTHONUNBUFFERED: '1',
+      VTA_BUSY_LOCK_PATH: 'disabled',
     };
     let lineBuffer = '';
     let settled = false;
