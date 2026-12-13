@@ -586,15 +586,15 @@ class TestURLParserConvenienceFunctions:
 
     def test_parse_url_function(self):
         """Test parse_url convenience function"""
-        result = parse_url("https://www.youtube.com/watch?v=test123")
+        result = parse_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
 
         assert isinstance(result, ParsedURL)
         assert result.platform == "youtube"
-        assert result.video_id == "test123"
+        assert result.video_id == "dQw4w9WgXcQ"
 
     def test_extract_platform_function(self):
         """Test extract_platform convenience function"""
-        platform = extract_platform("https://www.youtube.com/watch?v=test123")
+        platform = extract_platform("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
         assert platform == "youtube"
 
         platform = extract_platform("https://www.bilibili.com/video/BV1test")
@@ -613,31 +613,31 @@ class TestURLParserEdgeCases:
     def test_url_with_query_parameters(self):
         """Test URL with multiple query parameters"""
         parser = URLParser()
-        result = parser.parse("https://www.youtube.com/watch?v=test123&t=30s&list=PLtest")
+        result = parser.parse("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=30s&list=PLtest")
 
         assert result.platform == "youtube"
-        assert result.video_id == "test123"
+        assert result.video_id == "dQw4w9WgXcQ"
 
     def test_url_with_fragment(self):
         """Test URL with fragment"""
         parser = URLParser()
-        result = parser.parse("https://www.youtube.com/watch?v=test123#comment")
+        result = parser.parse("https://www.youtube.com/watch?v=dQw4w9WgXcQ#comment")
 
         assert result.platform == "youtube"
-        assert result.video_id == "test123"
+        assert result.video_id == "dQw4w9WgXcQ"
 
     def test_url_case_sensitivity(self):
         """Test URL parsing is case-insensitive for domains"""
         parser = URLParser()
-        result = parser.parse("https://WWW.YOUTUBE.COM/watch?v=test123")
+        result = parser.parse("https://WWW.YOUTUBE.COM/watch?v=dQw4w9WgXcQ")
 
         assert result.platform == "youtube"
-        assert result.video_id == "test123"
+        assert result.video_id == "dQw4w9WgXcQ"
 
     def test_duplicate_parsing(self):
         """Test parsing the same URL twice returns consistent results"""
         parser = URLParser()
-        url = "https://www.youtube.com/watch?v=test123"
+        url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
 
         result1 = parser.parse(url)
         result2 = parser.parse(url)

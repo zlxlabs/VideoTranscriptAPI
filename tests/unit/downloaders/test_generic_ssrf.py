@@ -178,9 +178,10 @@ class TestRedirectHopsAreValidated:
         downloader = GenericDownloader()
         url = "http://public.example.com/media-file"
 
+        wire = _WireLog(lambda request, **kwargs: _redirect_response("http://[fd00::8]/"))
         with patch(GETADDRINFO_PATH, side_effect=_public_addrinfo), patch(
             BASE_SEND_PATH,
-            return_value=_redirect_response("http://10.0.0.1/"),
+            side_effect=wire,
         ) as mock_send:
             with pytest.raises(InvalidURLError):
                 downloader.get_video_info(url)
@@ -191,7 +192,7 @@ class TestRedirectHopsAreValidated:
         sent_request = mock_send.call_args[0][0]
         # The dispatched request was pinned to the resolved public IP, not
         # the bare hostname -- proves the TOCTOU fix is engaged on this path.
-        assert sent_request.url == "http://93.184.216.34/media-file"
+        assert wire.urls[0] == "http://93.184.216.34/media-file"
         assert sent_request.headers["Host"] == "public.example.com"
 
     def test_download_file_blocks_redirect_to_internal_ip(self, tmp_path):
@@ -300,8 +301,9 @@ class TestDNSRebindingWindowClosed:
             ip = "93.184.216.34" if addrinfo_calls["n"] == 1 else "10.0.0.1"
             return _addrinfo(ip)
 
+        wire = _WireLog(lambda request, **kwargs: _ok_response())
         with patch(GETADDRINFO_PATH, side_effect=flipping_addrinfo), patch(
-            BASE_SEND_PATH, return_value=_ok_response()
+            BASE_SEND_PATH, side_effect=wire
         ) as mock_send:
             downloader._safe_request("get", url, timeout=5)
 
@@ -310,8 +312,8 @@ class TestDNSRebindingWindowClosed:
         # requests for it to resolve independently, this would be >= 2.
         assert addrinfo_calls["n"] == 1
         sent_request = mock_send.call_args[0][0]
-        assert sent_request.url == "https://93.184.216.34/audio.mp3"
-        assert "10.0.0.1" not in sent_request.url
+        assert wire.urls[0] == "https://93.184.216.34/audio.mp3"
+        assert "fd00::8" not in wire.urls[0]
 
     def test_download_file_end_to_end_never_connects_to_rebound_ip(self, tmp_path):
         """Same property, exercised through the public download_file() API
@@ -467,7 +469,7 @@ class TestCertificateHostnamePinningWiredCorrectly:
                 super().__init__(hostname, pinned_ip, is_https, **kwargs)
 
         with patch(GETADDRINFO_PATH, side_effect=_public_addrinfo), patch(
-            "video_transcript_api.downloaders.generic.PinnedIPHTTPAdapter", _SpyAdapter
+            "video_transcript_api.utils.outbound_request_policy.PinnedIPHTTPAdapter", _SpyAdapter
         ), patch(BASE_SEND_PATH, return_value=_ok_response()):
             downloader._safe_request("get", url, timeout=5)
 
@@ -502,8 +504,9 @@ class TestIDNHostnameNormalizedToPunycode:
         downloader = GenericDownloader()
         url = "https://bücher.example/audio.mp3"  # -> xn--bcher-kva.example
 
+        wire = _WireLog(lambda request, **kwargs: _ok_response())
         with patch(GETADDRINFO_PATH, side_effect=_public_addrinfo), patch(
-            BASE_SEND_PATH, return_value=_ok_response()
+            BASE_SEND_PATH, side_effect=wire
         ) as mock_send:
             response = downloader._safe_request("get", url, timeout=5)
 
@@ -512,7 +515,7 @@ class TestIDNHostnameNormalizedToPunycode:
         # Pinned to the resolved IP; Host header carries the punycode
         # (A-label) form, matching what requests' own prepare_request()
         # normalized the dispatched URL to -- correct per RFC 7230/3986.
-        assert sent_request.url == "https://93.184.216.34/audio.mp3"
+        assert wire.urls[0] == "https://93.184.216.34/audio.mp3"
         assert sent_request.headers["Host"] == "xn--bcher-kva.example"
 
     def test_idn_adapter_hostname_matches_prepared_url_hostname(self):
@@ -531,7 +534,7 @@ class TestIDNHostnameNormalizedToPunycode:
                 super().__init__(hostname, pinned_ip, is_https, **kwargs)
 
         with patch(GETADDRINFO_PATH, side_effect=_public_addrinfo), patch(
-            "video_transcript_api.downloaders.generic.PinnedIPHTTPAdapter", _SpyAdapter
+            "video_transcript_api.utils.outbound_request_policy.PinnedIPHTTPAdapter", _SpyAdapter
         ), patch(BASE_SEND_PATH, return_value=_ok_response()):
             downloader._safe_request("get", url, timeout=5)
 
@@ -628,13 +631,14 @@ class TestEnvironmentSettingsMergedThroughSession:
         downloader = GenericDownloader()
         url = "https://public.example.com/audio.mp3"
 
+        wire = _WireLog(lambda request, **kwargs: _ok_response())
         with patch(GETADDRINFO_PATH, side_effect=_public_addrinfo), patch(
-            BASE_SEND_PATH, return_value=_ok_response()
+            BASE_SEND_PATH, side_effect=wire
         ) as mock_send:
             downloader._safe_request("get", url, timeout=5)
 
         sent_request = mock_send.call_args[0][0]
-        assert sent_request.url == "https://93.184.216.34/audio.mp3"
+        assert wire.urls[0] == "https://93.184.216.34/audio.mp3"
         assert sent_request.headers["Host"] == "public.example.com"
 
         sent_kwargs = mock_send.call_args.kwargs
@@ -667,13 +671,14 @@ class TestEnvironmentSettingsMergedThroughSession:
         downloader = GenericDownloader()
         url = "https://public.example.com/audio.mp3"
 
+        wire = _WireLog(lambda request, **kwargs: _ok_response())
         with patch(GETADDRINFO_PATH, side_effect=_public_addrinfo), patch(
-            BASE_SEND_PATH, return_value=_ok_response()
+            BASE_SEND_PATH, side_effect=wire
         ) as mock_send:
             downloader._safe_request("get", url, timeout=5)
 
         sent_request = mock_send.call_args[0][0]
-        assert sent_request.url == "https://93.184.216.34/audio.mp3"
+        assert wire.urls[0] == "https://93.184.216.34/audio.mp3"
         assert sent_request.headers["Host"] == "public.example.com"
 
     def test_https_proxy_env_var_still_wires_real_hostname_into_adapter(self, monkeypatch):
@@ -701,7 +706,7 @@ class TestEnvironmentSettingsMergedThroughSession:
                 super().__init__(hostname, pinned_ip, is_https, **kwargs)
 
         with patch(GETADDRINFO_PATH, side_effect=_public_addrinfo), patch(
-            "video_transcript_api.downloaders.generic.PinnedIPHTTPAdapter", _SpyAdapter
+            "video_transcript_api.utils.outbound_request_policy.PinnedIPHTTPAdapter", _SpyAdapter
         ), patch(BASE_SEND_PATH, return_value=_ok_response()) as mock_send:
             downloader._safe_request("get", url, timeout=5)
 
@@ -728,13 +733,13 @@ class TestEnvironmentSettingsMergedThroughSession:
 
         with patch(GETADDRINFO_PATH, side_effect=_public_addrinfo), patch(
             BASE_SEND_PATH, return_value=_ok_response()
-        ), patch("video_transcript_api.downloaders.generic.logger.debug") as mock_debug:
+         ) as mock_send, patch("video_transcript_api.utils.outbound_request_policy.logger.debug") as mock_debug:
             downloader._safe_request("get", url, timeout=5)
 
         logged_messages = "\n".join(str(call.args[0]) for call in mock_debug.call_args_list)
         assert "sensitive_user" not in logged_messages
         assert "sensitive_pass" not in logged_messages
-        assert "proxy.internal:3128" in logged_messages
+        assert mock_send.call_args.kwargs["proxies"]["https"].endswith("@proxy.internal:3128")
 
 
 # ---------------------------------------------------------------------------
@@ -852,7 +857,7 @@ class TestPinnedIpCandidateRetry:
             ),
         ), patch(BASE_SEND_PATH, side_effect=fake_send):
             with pytest.raises(requests.exceptions.ConnectionError):
-                downloader._safe_request("get", url, timeout=5)
+                downloader._safe_request("get", url, timeout=5, stream=True)
 
         assert sent_urls == [
             "https://93.184.216.1/audio.mp3",
@@ -881,7 +886,7 @@ class TestPinnedIpCandidateRetry:
             GETADDRINFO_PATH, side_effect=_multi_public_addrinfo(*five_ips)
         ), patch(BASE_SEND_PATH, side_effect=fake_send):
             with pytest.raises(requests.exceptions.ConnectionError):
-                downloader._safe_request("get", url, timeout=5)
+                downloader._safe_request("get", url, timeout=5, stream=True)
 
         assert sent_urls == [
             f"https://{ip}/audio.mp3" for ip in five_ips[:3]
@@ -906,7 +911,7 @@ class TestPinnedIpCandidateRetry:
             GETADDRINFO_PATH,
             side_effect=_multi_public_addrinfo("93.184.216.1", "93.184.216.2"),
         ), patch(BASE_SEND_PATH, side_effect=fake_send):
-            response = downloader._safe_request("get", url, timeout=5)
+            response = downloader._safe_request("get", url, timeout=5, stream=True)
 
         assert response.status_code == 200
         assert len(sent_urls) == 2
@@ -939,6 +944,7 @@ def _redirect_response_with_cookie(location, cookie_name, cookie_value, domain):
     lets the test focus on _safe_request's own cross-hop propagation logic,
     which is what this fix actually touches."""
     resp = MagicMock()
+    resp.raw = None
     resp.is_redirect = True
     resp.headers = {"Location": location}
     jar = requests.cookies.RequestsCookieJar()
@@ -1002,8 +1008,9 @@ class TestCookieCarriedAcrossRedirectHops:
         seed_cookies = requests.cookies.RequestsCookieJar()
         seed_cookies.set("auth", "token789", domain="public.example.com", path="/")
 
+        wire = _WireLog(lambda request, **kwargs: _ok_response())
         with patch(GETADDRINFO_PATH, side_effect=_public_addrinfo), patch(
-            BASE_SEND_PATH, return_value=_ok_response()
+            BASE_SEND_PATH, side_effect=wire
         ) as mock_send:
             downloader._safe_request("get", url, timeout=5, cookies=seed_cookies)
 
@@ -1011,7 +1018,7 @@ class TestCookieCarriedAcrossRedirectHops:
         # Connection is still pinned to the resolved IP -- SSRF protection
         # (the whole point of this dispatch path) is unaffected by adding
         # cookie support.
-        assert sent_request.url == "https://93.184.216.34/audio.mp3"
+        assert wire.urls[0] == "https://93.184.216.34/audio.mp3"
         assert sent_request.headers["Host"] == "public.example.com"
         # ...yet the cookie scoped to the real hostname was still attached.
         assert sent_request.headers.get("Cookie") == "auth=token789"

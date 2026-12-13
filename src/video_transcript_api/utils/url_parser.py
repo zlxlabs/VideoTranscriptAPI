@@ -189,10 +189,10 @@ class URLParser:
     # 注意：使用 re.IGNORECASE 标志使匹配不区分大小写
     PATTERNS = {
         'youtube': [
-            r'(?:youtube\.com/watch\?.*?v=|youtu\.be/)([a-zA-Z0-9_-]{11})(?![a-zA-Z0-9_-])',  # 标准和短链接，支持查询参数
-            r'youtube\.com/shorts/([a-zA-Z0-9_-]{11})(?![a-zA-Z0-9_-])',  # Shorts
-            r'youtube\.com/live/([a-zA-Z0-9_-]{11})(?![a-zA-Z0-9_-])',  # Live
-            r'youtube\.com/embed/([a-zA-Z0-9_-]{11})(?![a-zA-Z0-9_-])',  # Embed
+            r'(?:youtube\.com/watch\?.*?v=|youtu\.be/)([a-zA-Z0-9_-]{11})(?=[/?#]|$)',  # 标准和短链接，支持查询参数
+            r'youtube\.com/shorts/([a-zA-Z0-9_-]{11})(?=[/?#]|$)',  # Shorts
+            r'youtube\.com/live/([a-zA-Z0-9_-]{11})(?=[/?#]|$)',  # Live
+            r'youtube\.com/embed/([a-zA-Z0-9_-]{11})(?=[/?#]|$)',  # Embed
         ],
         # 注意：短链域名（b23.tv / v.douyin.com / xhslink.*）不在这里出正则。
         # 把短码当 ID 正是 issue #463 的根因：短码与真实视频 ID 同名同形，
