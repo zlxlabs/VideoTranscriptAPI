@@ -69,9 +69,8 @@ jobs:
           fi
           [[ "$DEPLOY_HOST" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "::error::invalid host"; exit 1; }
           [[ "$SSH_USER" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || { echo "::error::invalid ssh_user"; exit 1; }
-          SSH_OPTS="-i $HOME/.ssh/id_deploy -o IdentitiesOnly=yes -o BatchMode=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o ConnectTimeout=20 -v"
-          # TEMP DIAGNOSTIC (run 38834509231 Host key verification failed): ssh -v + known_hosts dump before failing; remove after root cause confirmed
-          if ! ssh $SSH_OPTS "${SSH_USER}@${DEPLOY_HOST}" "DEPLOY_DIR='$DEPLOY_DIR' CONTAINER_NAME='$CONTAINER_NAME' bash -s" <<'REMOTE'
+          SSH_OPTS="-i $HOME/.ssh/id_deploy -o IdentitiesOnly=yes -o BatchMode=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o ConnectTimeout=20"
+          ssh $SSH_OPTS "${SSH_USER}@${DEPLOY_HOST}" "DEPLOY_DIR='$DEPLOY_DIR' CONTAINER_NAME='$CONTAINER_NAME' bash -s" <<'REMOTE'
           set -euo pipefail
           host_lock="${DEPLOY_DIR}/.deploy-state/busy.lock"
           container_lock="/app/.deploy-state/busy.lock"
@@ -107,13 +106,6 @@ jobs:
           fi
           echo "pre-flight busy.lock inode ok ${host_inode}"
           REMOTE
-          then
-            echo "known_hosts entries: $(wc -l < ~/.ssh/known_hosts)"
-            ssh-keygen -lf ~/.ssh/known_hosts || true
-            ssh-keyscan -T 10 100.68.21.80 2>/dev/null | ssh-keygen -lf - || true
-            ls -la ~/.ssh/
-            exit 1
-          fi
 
   ship:
     needs: pre-flight
@@ -146,15 +138,26 @@ jobs:
       FEISHU_CI_WEBHOOK: ${{ secrets.FEISHU_CI_WEBHOOK }}   # 未配置时通知层打 warning 跳过,不影响部署结论
 
   # reusable ship job 无法插入步骤；本 job 在健康探针已通过之后、workflow 宣告成功之前
-  # 对账 inode。同一 host / key / deploy_dir（新 SSH 会话）。通过 → 原子写 last_verified_good
-  # （唯一回滚事实源）；失败 → job failure，且自动 retag last_verified_good 记录的镜像并
-  # compose up -d 回滚；回滚本身失败则双重失败（workflow 红 + rollback failed 错误行），
+  # 同一步骤内对账精确全限定 SHA 镜像身份与 busy.lock inode，通过才复用同一镜像 ID 原子写
+  # last_verified_good（唯一回滚事实源）；身份校验失败拒写锚点且不误回滚无关容器；
+  # 仅在身份已确认而 inode 对账失败时按总时限推导预算执行回滚；回滚自身失败则双重失败，
   # 不吞错、不自动重试部署。
   verify-busy-lock-inode:
     needs: ship
     environment: production
     runs-on: [self-hosted, linux, x64, codex]
-    timeout-minutes: 5
+    timeout-minutes: 20
+    # 单一总时限（JOB_TIMEOUT_MINUTES * 60 = 1200s）推导全部子预算并留足余量：
+    # 120s(verify, 与 timeout-minutes: 2 对齐) + 150s(rollback SSH/Docker) + 120s(30*(2s curl + 2s sleep)) + 210s(余量) => 600s(flock)。
+    env:
+      JOB_TIMEOUT_MINUTES: "20"
+      VERIFY_STEP_BUDGET_SECONDS: "120"
+      ROLLBACK_SSH_DOCKER_BUDGET_SECONDS: "150"
+      ROLLBACK_DOCKER_TIMEOUT_SECONDS: "60"
+      ROLLBACK_PROBE_ATTEMPTS: "30"
+      ROLLBACK_PROBE_CURL_TIMEOUT_SECONDS: "2"
+      ROLLBACK_PROBE_INTERVAL_SECONDS: "2"
+      ROLLBACK_HEADROOM_SECONDS: "210"
     steps:
       - name: Set up SSH
         env:
@@ -168,11 +171,16 @@ jobs:
           printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
           chmod 644 ~/.ssh/known_hosts
 
-      - name: Verify container image identity
+      - name: Verify container image identity, busy.lock inode, and record anchor
+        id: verify
+        timeout-minutes: 2
         env:
           DEPLOY_HOST: 100.68.21.80
+          DEPLOY_DIR: /opt/media/VideoTranscriptAPI
           CONTAINER_NAME: video-transcript-api
           IMAGE_NAME: video-transcript-api
+          ACR_REGISTRY: crpi-0vsre5argteykh9m.cn-guangzhou.personal.cr.aliyuncs.com
+          ACR_NAMESPACE: zlx-personal
           GIT_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
@@ -182,57 +190,69 @@ jobs:
           fi
           [[ "$DEPLOY_HOST" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "::error::invalid host"; exit 1; }
           [[ "$SSH_USER" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || { echo "::error::invalid ssh_user"; exit 1; }
-          SSH_OPTS="-i $HOME/.ssh/id_deploy -o IdentitiesOnly=yes -o BatchMode=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o ConnectTimeout=20 -v" # diag: run 38834509231 host key verification
-          ssh $SSH_OPTS "${SSH_USER}@${DEPLOY_HOST}" "CONTAINER_NAME='$CONTAINER_NAME' IMAGE_NAME='$IMAGE_NAME' GIT_SHA='$GIT_SHA' bash -s" <<'REMOTE'
-          set -euo pipefail
-          running_image="$(docker inspect --format='{{.Image}}' "$CONTAINER_NAME" 2>/dev/null || true)"
-          candidate_image="$(docker inspect --format='{{.Id}}' "${IMAGE_NAME}:latest" 2>/dev/null || true)"
-          identity_ok=1
-          if [ -z "$running_image" ] || [ -z "$candidate_image" ] || [ "$running_image" != "$candidate_image" ]; then
-            identity_ok=0
-          fi
-          if [ -n "${GIT_SHA:-}" ]; then
-            short_sha="${GIT_SHA:0:12}"
-            sha_image="$(docker images --filter "reference=*${short_sha}*" --format '{{.ID}}' 2>/dev/null | head -n 1 || true)"
-            if [ -n "$sha_image" ]; then
-              case "$candidate_image" in
-                *"$sha_image"*) ;;
-                *) identity_ok=0 ;;
-              esac
-            fi
-          fi
-          if [ "$identity_ok" -ne 1 ]; then
-            echo "::error::deploy_identity_mismatch: running=${running_image:-none} candidate=${candidate_image:-none}"
+          [[ "$ACR_REGISTRY" =~ ^[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?(:[0-9]+)?$ ]] || { echo "::error::invalid acr_registry"; exit 1; }
+          [[ "$ACR_NAMESPACE" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "::error::invalid acr_namespace"; exit 1; }
+          [[ "$IMAGE_NAME" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "::error::invalid image_name"; exit 1; }
+          [[ "$CONTAINER_NAME" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "::error::invalid container_name"; exit 1; }
+          [[ "$DEPLOY_DIR" =~ ^/[A-Za-z0-9._/-]+$ ]] || { echo "::error::invalid deploy_dir"; exit 1; }
+          if [[ ! "${GIT_SHA:-}" =~ ^[0-9a-f]{12,40}$ ]]; then
+            echo "::error::deploy_anchor_sha_mismatch: invalid or empty GIT_SHA=${GIT_SHA:-none}"
+            echo "rollback_eligible=false" >> "$GITHUB_OUTPUT"
+            echo "expected_sha_image=" >> "$GITHUB_OUTPUT"
             exit 1
           fi
-          echo "container image identity ok: ${running_image}"
-          REMOTE
+          SSH_OPTS="-i $HOME/.ssh/id_deploy -o IdentitiesOnly=yes -o BatchMode=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o ConnectTimeout=20"
+          log_file="$(mktemp)"
+          trap 'rm -f "$log_file"' EXIT
+          rc=0
+          ssh $SSH_OPTS "${SSH_USER}@${DEPLOY_HOST}" \
+            "DEPLOY_DIR='$DEPLOY_DIR' CONTAINER_NAME='$CONTAINER_NAME' IMAGE_NAME='$IMAGE_NAME' ACR_REGISTRY='$ACR_REGISTRY' ACR_NAMESPACE='$ACR_NAMESPACE' GIT_SHA='$GIT_SHA' bash -s" <<'REMOTE' | tee "$log_file" || rc=$?
+          set -euo pipefail
+          if [[ ! "${GIT_SHA:-}" =~ ^[0-9a-f]{12,40}$ ]]; then
+            echo "::error::deploy_anchor_sha_mismatch: invalid or empty GIT_SHA=${GIT_SHA:-none}"
+            exit 1
+          fi
+          short_sha="${GIT_SHA:0:12}"
+          expected_sha_ref="${ACR_REGISTRY}/${ACR_NAMESPACE}/${IMAGE_NAME}:${short_sha}"
 
-      - name: Verify busy.lock host/container inode
-        id: verify
-        env:
-          DEPLOY_HOST: 100.68.21.80
-          DEPLOY_DIR: /opt/media/VideoTranscriptAPI
-          CONTAINER_NAME: video-transcript-api
-        run: |
-          set -euo pipefail
-          if [ -z "${SSH_USER:-}" ]; then
-            echo "::error::SSH_USER is empty: set the repo variable that feeds the workflow-level env block in .github/workflows/deploy.yml (Settings > Secrets and variables > Actions > Variables); value = deploy host login user"
+          expected_sha_image="$(docker image inspect --format='{{.Id}}' "$expected_sha_ref" 2>/dev/null || true)"
+          case "$expected_sha_image" in
+            sha256:*) ;;
+            *)
+              echo "::error::deploy_anchor_sha_mismatch: exact SHA image ref missing or invalid: ${expected_sha_ref} (id=${expected_sha_image:-none})"
+              exit 1
+              ;;
+          esac
+
+          candidate_image="$(docker image inspect --format='{{.Id}}' "${IMAGE_NAME}:latest" 2>/dev/null || true)"
+          running_image="$(docker inspect --format='{{.Image}}' "$CONTAINER_NAME" 2>/dev/null || true)"
+          if [ -z "$candidate_image" ] || [ -z "$running_image" ] || [ "$candidate_image" != "$expected_sha_image" ] || [ "$running_image" != "$expected_sha_image" ]; then
+            echo "::error::deploy_anchor_sha_mismatch: expected_ref=${expected_sha_ref} expected=${expected_sha_image} candidate=${candidate_image:-none} running=${running_image:-none}"
             exit 1
           fi
-          [[ "$DEPLOY_HOST" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "::error::invalid host"; exit 1; }
-          [[ "$SSH_USER" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || { echo "::error::invalid ssh_user"; exit 1; }
-          SSH_OPTS="-i $HOME/.ssh/id_deploy -o IdentitiesOnly=yes -o BatchMode=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o ConnectTimeout=20 -v" # diag: run 38834509231 host key verification
-          ssh $SSH_OPTS "${SSH_USER}@${DEPLOY_HOST}" "DEPLOY_DIR='$DEPLOY_DIR' CONTAINER_NAME='$CONTAINER_NAME' bash -s" <<'REMOTE'
-          set -euo pipefail
+          echo "container image identity ok: ref=${expected_sha_ref} id=${expected_sha_image}"
+
+          # 身份确认后立即发布回滚资格与目标镜像 ID，确保后续 busy.lock stat/docker exec
+          # 在 set -e 下异常退出时不会跳过输出而漏掉回滚。
+          echo "verify_rollback_eligible=true"
+          echo "verify_expected_sha_image=${expected_sha_image}"
+
           host_lock="${DEPLOY_DIR}/.deploy-state/busy.lock"
           container_lock="/app/.deploy-state/busy.lock"
           if [ ! -e "$host_lock" ]; then
             echo "::error::host busy.lock missing: ${host_lock}"
             exit 1
           fi
+          if [ ! -f "$host_lock" ]; then
+            echo "::error::host busy.lock not regular file: ${host_lock}"
+            exit 1
+          fi
           if ! docker exec "$CONTAINER_NAME" test -e "$container_lock"; then
             echo "::error::container busy.lock missing: ${container_lock}"
+            exit 1
+          fi
+          if ! docker exec "$CONTAINER_NAME" test -f "$container_lock"; then
+            echo "::error::container busy.lock not regular file: ${container_lock}"
             exit 1
           fi
           host_inode="$(stat -c %i "$host_lock")"
@@ -246,28 +266,51 @@ jobs:
             exit 1
           fi
           echo "busy.lock inode ok ${host_inode}"
-          # 对账通过 → 记录「last verified good」（唯一回滚事实源）。tmp+rename 原子写，
-          # 读侧不会看到半截文件；并发时序由 ship 的 host 部署锁串行化替换 + 各自 verify
-          # 在自己 ship 后写锚点保证：B 替换后 verify 失败，回滚到 A 写下的上一验证好版本。
-          verified_image="$(docker inspect --format='{{.Image}}' "$CONTAINER_NAME")"
-          case "$verified_image" in
-            sha256:*) ;;
-            *) echo "::error::rollback_failed: refusing to record malformed image ref: ${verified_image}"; exit 1 ;;
-          esac
-          printf '%s\n' "$verified_image" > "${DEPLOY_DIR}/.deploy-state/last_verified_good.tmp.$$"
-          mv -f "${DEPLOY_DIR}/.deploy-state/last_verified_good.tmp.$$" "${DEPLOY_DIR}/.deploy-state/last_verified_good"
-          echo "last verified good recorded: ${verified_image}"
-          REMOTE
 
-      # 对账失败 → 回滚到 last_verified_good 记录的最近验证好镜像（同一 host / key，
-      # 新 SSH 会话）。always() 保证本 step 不随前序 step 失败被跳过；是否真回滚由运行时按
-      # 对账 step 的 outcome 显式分支：failure → 回滚；success/skipped/cancelled → 空转成功
-      # （对账失败本身已让 job 变红，回滚成功也不改变结论——回滚后人工判断，不自动重试部署）。
+          # 在独立宿主排他锁（deploy-anchor.lock）内复核运行容器与 latest 标签并原子写
+          # last_verified_good，消除较旧部署静默覆盖较新锚点的竞态窗口。
+          anchor_lock="${DEPLOY_DIR}/.deploy-state/deploy-anchor.lock"
+          exec 9>>"$anchor_lock"
+          _arc=0; flock -w "${DEPLOY_ANCHOR_LOCK_TIMEOUT_SECONDS:-10}" -x 9 || _arc=$?
+          if [ "$_arc" -ne 0 ]; then
+            echo "verify_rollback_eligible=false"
+            echo "::error::deploy_anchor_lock_failed: could not acquire ${anchor_lock} within ${DEPLOY_ANCHOR_LOCK_TIMEOUT_SECONDS:-10}s (rc=${_arc})"
+            exit 1
+          fi
+          recheck_candidate="$(docker image inspect --format='{{.Id}}' "${IMAGE_NAME}:latest" 2>/dev/null || true)"
+          recheck_running="$(docker inspect --format='{{.Image}}' "$CONTAINER_NAME" 2>/dev/null || true)"
+          if [ "$recheck_candidate" != "$expected_sha_image" ] || [ "$recheck_running" != "$expected_sha_image" ]; then
+            flock -u 9 || true
+            echo "verify_rollback_eligible=false"
+            echo "::error::deploy_anchor_sha_mismatch: target changed before anchor write expected=${expected_sha_image} candidate=${recheck_candidate:-none} running=${recheck_running:-none}"
+            exit 1
+          fi
+
+          # 对账通过 → 复用同一已验 SHA 镜像 ID 原子写 last_verified_good（tmp+rename 原子写）。
+          anchor_tmp="${DEPLOY_DIR}/.deploy-state/last_verified_good.tmp.$$"
+          printf '%s\n' "$expected_sha_image" > "$anchor_tmp"
+          mv -f "$anchor_tmp" "${DEPLOY_DIR}/.deploy-state/last_verified_good"
+          flock -u 9
+          echo "last verified good recorded: ${expected_sha_image}"
+          REMOTE
+          eligible_line="$(grep -E '^verify_rollback_eligible=' "$log_file" | tail -n 1 || true)"
+          sha_line="$(grep -E '^verify_expected_sha_image=' "$log_file" | tail -n 1 || true)"
+          if [ "$eligible_line" = "verify_rollback_eligible=true" ] && [ -n "$sha_line" ]; then
+            echo "rollback_eligible=true" >> "$GITHUB_OUTPUT"
+            echo "expected_sha_image=${sha_line#verify_expected_sha_image=}" >> "$GITHUB_OUTPUT"
+          else
+            echo "rollback_eligible=false" >> "$GITHUB_OUTPUT"
+            echo "expected_sha_image=" >> "$GITHUB_OUTPUT"
+          fi
+          exit "$rc"
+
+      # 仅在身份已确认而后续对账失败时回滚到 last_verified_good 记录的最近验证好镜像
+      # （同一 host / key，新 SSH 会话）。always() 保证本 step 不随前序 step 失败被跳过；
+      # 身份校验未通过（rollback_eligible != true）时拒绝把不相干容器当作回滚目标，且拿到
+      # busy.lock 后再次核对当前容器 .Image 仍等于 verify 输出的 expected_sha_image。
       # 锚点缺失/格式坏/回滚自身任何一步失败都报 rollback failed，job 双重失败，不吞错。
-      # 回滚也是容器替换（gate 第 9 轮）：替换前必须先对忙锁申请排他锁（与 ship 内
-      # ci-templates 部署脚本同一文件同一模式），拿到才替换、替换完成释放；在飞任务
-      # 持共享锁时回滚等待，600s 预算耗尽报 rollback_deferred_busy，job 失败、人工介入
-      # ——fail-loud，不静默放弃回滚、不打断任务。
+      # 回滚也是容器替换（gate 第 9 轮）：替换前必须先对忙锁申请排他锁，锁等待预算由
+      # JOB_TIMEOUT_MINUTES 扣除其余子预算与余量推导；超时报 rollback_deferred_busy，job 失败。
       - name: Rollback to last verified good image (post-verify failed)
         if: always()
         env:
@@ -275,18 +318,60 @@ jobs:
           DEPLOY_DIR: /opt/media/VideoTranscriptAPI
           CONTAINER_NAME: video-transcript-api
           IMAGE_NAME: video-transcript-api
+          EXPECTED_SHA_IMAGE: ${{ steps.verify.outputs.expected_sha_image }}
+          ROLLBACK_HEALTHCHECK_URL: http://localhost:8200/livez
         run: |
           set -euo pipefail
           verify_outcome="${{ steps.verify.outcome }}"
+          rollback_eligible="${{ steps.verify.outputs.rollback_eligible }}"
           if [ "$verify_outcome" != "failure" ]; then
             echo "post-verify outcome=${verify_outcome}; rollback not applicable"
             exit 0
           fi
+          if [ "$rollback_eligible" != "true" ]; then
+            echo "post-verify failed without verified SHA identity (rollback_eligible=${rollback_eligible:-false}); refusing to roll back unrelated container"
+            exit 0
+          fi
+          if [[ ! "${EXPECTED_SHA_IMAGE:-}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::rollback_failed: missing or invalid expected_sha_image=${EXPECTED_SHA_IMAGE:-none}"
+            exit 1
+          fi
+          if [ -z "${SSH_USER:-}" ]; then
+            echo "::error::SSH_USER is empty: set the repo variable that feeds the workflow-level env block in .github/workflows/deploy.yml (Settings > Secrets and variables > Actions > Variables); value = deploy host login user"
+            exit 1
+          fi
           [[ "$DEPLOY_HOST" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "::error::invalid host"; exit 1; }
           [[ "$SSH_USER" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || { echo "::error::invalid ssh_user"; exit 1; }
-          SSH_OPTS="-i $HOME/.ssh/id_deploy -o IdentitiesOnly=yes -o BatchMode=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o ConnectTimeout=20 -v" # diag: run 38834509231 host key verification
-          ssh $SSH_OPTS "${SSH_USER}@${DEPLOY_HOST}" "DEPLOY_DIR='$DEPLOY_DIR' CONTAINER_NAME='$CONTAINER_NAME' IMAGE_NAME='$IMAGE_NAME' bash -s" <<'REMOTE'
+          [[ "$IMAGE_NAME" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "::error::invalid image_name"; exit 1; }
+          [[ "$CONTAINER_NAME" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "::error::invalid container_name"; exit 1; }
+          [[ "$DEPLOY_DIR" =~ ^/[A-Za-z0-9._/-]+$ ]] || { echo "::error::invalid deploy_dir"; exit 1; }
+          [[ "$ROLLBACK_HEALTHCHECK_URL" =~ ^https?://[A-Za-z0-9.:/_-]+$ ]] || { echo "::error::invalid rollback_healthcheck_url"; exit 1; }
+          for budget_var in \
+            JOB_TIMEOUT_MINUTES \
+            VERIFY_STEP_BUDGET_SECONDS \
+            ROLLBACK_SSH_DOCKER_BUDGET_SECONDS \
+            ROLLBACK_DOCKER_TIMEOUT_SECONDS \
+            ROLLBACK_PROBE_ATTEMPTS \
+            ROLLBACK_PROBE_CURL_TIMEOUT_SECONDS \
+            ROLLBACK_PROBE_INTERVAL_SECONDS \
+            ROLLBACK_HEADROOM_SECONDS; do
+            [[ "${!budget_var:-}" =~ ^[1-9][0-9]*$ ]] || { echo "::error::rollback_failed: invalid budget ${budget_var}=${!budget_var:-empty}"; exit 1; }
+          done
+          SSH_OPTS="-i $HOME/.ssh/id_deploy -o IdentitiesOnly=yes -o BatchMode=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o ConnectTimeout=20"
+          ssh $SSH_OPTS "${SSH_USER}@${DEPLOY_HOST}" \
+            "DEPLOY_DIR='$DEPLOY_DIR' CONTAINER_NAME='$CONTAINER_NAME' IMAGE_NAME='$IMAGE_NAME' EXPECTED_SHA_IMAGE='$EXPECTED_SHA_IMAGE' ROLLBACK_HEALTHCHECK_URL='$ROLLBACK_HEALTHCHECK_URL' JOB_TIMEOUT_MINUTES='$JOB_TIMEOUT_MINUTES' VERIFY_STEP_BUDGET_SECONDS='$VERIFY_STEP_BUDGET_SECONDS' ROLLBACK_SSH_DOCKER_BUDGET_SECONDS='$ROLLBACK_SSH_DOCKER_BUDGET_SECONDS' ROLLBACK_DOCKER_TIMEOUT_SECONDS='$ROLLBACK_DOCKER_TIMEOUT_SECONDS' ROLLBACK_PROBE_ATTEMPTS='$ROLLBACK_PROBE_ATTEMPTS' ROLLBACK_PROBE_CURL_TIMEOUT_SECONDS='$ROLLBACK_PROBE_CURL_TIMEOUT_SECONDS' ROLLBACK_PROBE_INTERVAL_SECONDS='$ROLLBACK_PROBE_INTERVAL_SECONDS' ROLLBACK_HEADROOM_SECONDS='$ROLLBACK_HEADROOM_SECONDS' bash -s" <<'REMOTE'
           set -euo pipefail
+          if [[ ! "${EXPECTED_SHA_IMAGE:-}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::rollback_failed: missing or invalid expected_sha_image=${EXPECTED_SHA_IMAGE:-none}"
+            exit 1
+          fi
+          total_budget_s=$((JOB_TIMEOUT_MINUTES * 60))
+          probe_budget_s=$((ROLLBACK_PROBE_ATTEMPTS * (ROLLBACK_PROBE_CURL_TIMEOUT_SECONDS + ROLLBACK_PROBE_INTERVAL_SECONDS)))
+          flock_wait_s=$((total_budget_s - VERIFY_STEP_BUDGET_SECONDS - ROLLBACK_SSH_DOCKER_BUDGET_SECONDS - probe_budget_s - ROLLBACK_HEADROOM_SECONDS))
+          if [ "$flock_wait_s" -le 0 ] || [ $((VERIFY_STEP_BUDGET_SECONDS + ROLLBACK_SSH_DOCKER_BUDGET_SECONDS + flock_wait_s + probe_budget_s)) -ge "$total_budget_s" ]; then
+            echo "::error::rollback_failed: invalid timeout budget total=${total_budget_s}s flock_wait=${flock_wait_s}s probe=${probe_budget_s}s"
+            exit 1
+          fi
           # 回滚前置对账（gate 第 10 轮）：inode 分裂场景宿主锁与容器锁不互斥，不能安全
           # 回滚时必须显式停机而非带伤回滚（不回滚不打断，人工介入）。
           host_lock="${DEPLOY_DIR}/.deploy-state/busy.lock"
@@ -328,36 +413,47 @@ jobs:
             exit 0
           fi
           # 回滚先拿忙锁排他锁（gate 第 9 轮）：回滚也是容器替换，不绕过忙锁。
-          # 用法与上游 pull_and_deploy.sh 一致：只读 fd 打开（宿主部署用户对锁文件常只
-          # 有读权限，锁互斥作用在 inode 上，只读 fd 即可申请排他锁）；rc=1 是等待超时
-          # （任务仍持共享锁），其余非零是锁命令本身故障（配置/主机问题）。
           exec 8<"$host_lock"
-          _frc=0; flock -w 600 -x 8 || _frc=$?
+          _frc=0; flock -w "$flock_wait_s" -x 8 || _frc=$?
           if [ "$_frc" -eq 1 ]; then
-            echo "::error::rollback_deferred_busy: busy lock still held by in-flight task(s) after 600s wait; rollback deferred, manual intervention required (container stays on failed candidate image)"
+            echo "::error::rollback_deferred_busy: busy lock still held by in-flight task(s) after ${flock_wait_s}s wait; rollback deferred, manual intervention required (container stays on failed candidate image)"
             exit 1
           elif [ "$_frc" -ne 0 ]; then
             echo "::error::rollback_failed: flock on busy lock failed with rc=${_frc} (not a lock timeout — config or host problem)"
             exit 1
           fi
-          docker tag "$last_good" "${IMAGE_NAME}:latest"
-          cd "$DEPLOY_DIR"
-          docker compose up -d
-          now="$(docker inspect --format='{{.Image}}' "$CONTAINER_NAME")"
+          # 持锁后再次核对运行容器镜像仍等于 verify 阶段验证的目标镜像，防止并发部署替换后误回滚其他版本。
+          locked_current="$(docker inspect --format='{{.Image}}' "$CONTAINER_NAME" 2>/dev/null || true)"
+          if [ "$locked_current" != "$EXPECTED_SHA_IMAGE" ]; then
+            flock -u 8 || true
+            echo "::error::rollback_aborted_target_changed: container image changed after verification (expected=${EXPECTED_SHA_IMAGE}, actual=${locked_current:-none}); refusing to roll back another deployment"
+            exit 1
+          fi
+          if ! timeout --kill-after=5s "$ROLLBACK_DOCKER_TIMEOUT_SECONDS" docker tag "$last_good" "${IMAGE_NAME}:latest"; then
+            flock -u 8 || true
+            echo "::error::rollback_failed: docker tag failed for ${last_good}"
+            exit 1
+          fi
+          if ! (cd "$DEPLOY_DIR" && timeout --kill-after=5s "$ROLLBACK_DOCKER_TIMEOUT_SECONDS" docker compose up -d); then
+            flock -u 8 || true
+            echo "::error::rollback_failed: docker compose up -d failed during rollback to ${last_good}"
+            exit 1
+          fi
+          now="$(docker inspect --format='{{.Image}}' "$CONTAINER_NAME" 2>/dev/null || true)"
           if [ "$now" != "$last_good" ]; then
             flock -u 8 || true
-            echo "::error::rollback_failed: container image ${now} != last good ${last_good} after compose up"
+            echo "::error::rollback_failed: container image ${now:-none} != last good ${last_good} after compose up"
             exit 1
           fi
           flock -u 8
-          # 回滚后健康探针（gate 第 10 轮）：循环 30 次 × 间隔 2s
+          # 回滚后健康探针（gate 第 10 轮）：循环次数、单次 curl 超时与间隔由单一总预算定界
           health_ok=0
-          for i in $(seq 1 30); do
-            if curl -fs http://localhost:8200/livez >/dev/null 2>&1; then
+          for i in $(seq 1 "$ROLLBACK_PROBE_ATTEMPTS"); do
+            if curl -fs --max-time "$ROLLBACK_PROBE_CURL_TIMEOUT_SECONDS" "$ROLLBACK_HEALTHCHECK_URL" >/dev/null 2>&1; then
               health_ok=1
               break
             fi
-            sleep 2
+            [ "$i" -lt "$ROLLBACK_PROBE_ATTEMPTS" ] && sleep "$ROLLBACK_PROBE_INTERVAL_SECONDS"
           done
           if [ "$health_ok" -ne 1 ]; then
             echo "::error::rollback_failed: health probe timed out after rollback (service unavailable, manual intervention required)"

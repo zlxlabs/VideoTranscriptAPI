@@ -74,4 +74,5 @@ EXPOSE 8000
 HEALTHCHECK --interval=10s --timeout=3s --start-period=20s --retries=6 \
   CMD curl --fail --silent http://127.0.0.1:8000/livez >/dev/null || exit 1
 
-ENTRYPOINT ["uv", "run", "python", "main.py", "--start"]
+# 直接使用构建期虚拟环境解释器，禁止运行期 uv sync（无 dev 依赖、支持离线启动并由 PID 1 直收信号）
+ENTRYPOINT ["/app/.venv/bin/python", "main.py", "--start"]
