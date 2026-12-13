@@ -11,8 +11,10 @@ from typing import Any, Collection, Dict, Optional, Union
 
 from ..utils.logging import setup_logger
 from .variant_isolation import (
+    DOWNLOAD_SOURCE_NAMESPACE,
     CacheGenerationMismatch,
     require_cache_generation,
+    resolve_media_storage_identity,
     resolve_variant_artifact_dir,
 )
 
@@ -53,7 +55,8 @@ class _ArtifactStoreMixin:
                    title: str = "",
                    author: str = "",
                    description: str = "",
-                   extra_json_data: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
+                   extra_json_data: Optional[Dict[str, Any]] = None,
+                   download_url: Optional[str] = None) -> Optional[Dict[str, Any]]:
         """
         保存缓存
 
@@ -68,10 +71,14 @@ class _ArtifactStoreMixin:
             author: 作者
             description: 描述
             extra_json_data: 额外的JSON数据（用于CapsWriter的FunASR兼容格式）
+            download_url: 独立下载地址（可选；提供时隔离到 download_source 命名空间）
 
         Returns:
             Dict: 包含缓存信息的字典
         """
+        platform, media_id = resolve_media_storage_identity(
+            platform, media_id, download_url=download_url
+        )
         try:
             with self.media_lock(platform, media_id):
                 base_path = self._get_file_path(platform, media_id)
@@ -252,7 +259,8 @@ class _ArtifactStoreMixin:
                   media_id: str = None,
                   url: str = None,
                   use_speaker_recognition: Optional[bool] = None,
-                  exact_variant: bool = False) -> Optional[Dict[str, Any]]:
+                  exact_variant: bool = False,
+                  download_url: Optional[str] = None) -> Optional[Dict[str, Any]]:
         """
         获取缓存
         
@@ -261,19 +269,26 @@ class _ArtifactStoreMixin:
             media_id: 媒体ID
             url: 视频URL
             use_speaker_recognition: 是否需要说话人识别的缓存
+            exact_variant: 是否严格匹配说话人识别变体
+            download_url: 独立下载地址（可选；提供时定位到 download_source 命名空间）
             
         Returns:
             Dict: 缓存数据，包含数据库记录和文件内容
         """
         try:
+            platform, media_id = resolve_media_storage_identity(
+                platform, media_id, download_url=download_url
+            )
             conditions = []
             params = []
             if platform and media_id:
                 conditions.append("platform = ? AND media_id = ?")
                 params.extend([platform, media_id])
             elif url:
-                conditions.append("url = ?")
-                params.append(url)
+                conditions.append(
+                    "url = ? AND COALESCE(platform, '') NOT IN (?, ?)"
+                )
+                params.extend([url, "local_upload", DOWNLOAD_SOURCE_NAMESPACE])
             else:
                 logger.warning("必须提供 platform+media_id 或 url")
                 return None

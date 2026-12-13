@@ -2,6 +2,10 @@
 
 from typing import TYPE_CHECKING, Any, Dict, Optional
 
+from ...cache.variant_isolation import (
+    DOWNLOAD_SOURCE_NAMESPACE,
+    resolve_media_storage_identity,
+)
 from ...utils.logging import setup_logger
 
 if TYPE_CHECKING:
@@ -17,6 +21,11 @@ _LINK_NAMESPACE_SQL = (
     "COALESCE(platform, '') != 'local_upload' "
     "AND view_token IS NOT NULL AND view_token != ''"
 )
+_NATIVE_LINK_NAMESPACE_SQL = (
+    f"{_LINK_NAMESPACE_SQL} "
+    f"AND COALESCE(platform, '') != '{DOWNLOAD_SOURCE_NAMESPACE}' "
+    "AND COALESCE(TRIM(download_url), '') = ''"
+)
 
 
 class TaskDedup:
@@ -27,9 +36,27 @@ class TaskDedup:
         self._cache_manager = cache_manager
 
     def get_existing_task_by_url(
-        self, url: str, use_speaker_recognition: bool = False
+        self,
+        url: str,
+        use_speaker_recognition: bool = False,
+        download_url: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
-        """Find an existing task with the same URL and speaker setting."""
+        """Find an existing task with the same URL, speaker setting, and namespace."""
+        storage_platform, storage_media_id = resolve_media_storage_identity(
+            None, None, download_url=download_url
+        )
+        if storage_platform == DOWNLOAD_SOURCE_NAMESPACE:
+            namespace_sql = f"platform = ? AND media_id = ? AND {_LINK_NAMESPACE_SQL}"
+            params: tuple[Any, ...] = (
+                url,
+                use_speaker_recognition,
+                storage_platform,
+                storage_media_id,
+            )
+        else:
+            namespace_sql = _NATIVE_LINK_NAMESPACE_SQL
+            params = (url, use_speaker_recognition)
+
         try:
             with self._cache_manager._get_cursor() as cursor:
                 cursor.execute(
@@ -38,12 +65,12 @@ class TaskDedup:
                            title, author, platform, media_id, cache_id, created_at
                     FROM task_status
                     WHERE url = ? AND use_speaker_recognition = ?
-                      AND {_LINK_NAMESPACE_SQL}
+                      AND {namespace_sql}
                     ORDER BY
                         {self._cache_manager._TASK_STATUS_PRIORITY_ORDER_BY}
                     LIMIT 1
                     """,
-                    (url, use_speaker_recognition),
+                    params,
                 )
 
                 row = cursor.fetchone()
@@ -82,10 +109,20 @@ class TaskDedup:
         platform: str,
         media_id: str,
         use_speaker_recognition: bool = False,
+        download_url: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
-        """Find an existing task with the same platform, media ID and setting."""
-        if not platform or not media_id:
+        """Find an existing task with the same storage identity and speaker setting."""
+        storage_platform, storage_media_id = resolve_media_storage_identity(
+            platform, media_id, download_url=download_url
+        )
+        if not storage_platform or not storage_media_id:
             return None
+
+        namespace_sql = (
+            _LINK_NAMESPACE_SQL
+            if storage_platform == DOWNLOAD_SOURCE_NAMESPACE
+            else _NATIVE_LINK_NAMESPACE_SQL
+        )
 
         try:
             with self._cache_manager._get_cursor() as cursor:
@@ -95,12 +132,12 @@ class TaskDedup:
                            title, author, platform, media_id, cache_id, created_at
                     FROM task_status
                     WHERE platform = ? AND media_id = ? AND use_speaker_recognition = ?
-                      AND {_LINK_NAMESPACE_SQL}
+                      AND {namespace_sql}
                     ORDER BY
                         {self._cache_manager._TASK_STATUS_PRIORITY_ORDER_BY}
                     LIMIT 1
                     """,
-                    (platform, media_id, use_speaker_recognition),
+                    (storage_platform, storage_media_id, use_speaker_recognition),
                 )
 
                 row = cursor.fetchone()
@@ -121,13 +158,14 @@ class TaskDedup:
                     }
                     logger.debug(
                         f"通过平台+媒体ID找到现有任务: {task_info['task_id']}, "
-                        f"状态: {task_info['status']}, platform={platform}, media_id={media_id}"
+                        f"状态: {task_info['status']}, "
+                        f"platform={storage_platform}, media_id={storage_media_id}"
                     )
                     return task_info
 
                 logger.debug(
                     "未通过平台+媒体ID找到现有任务: "
-                    f"platform={platform}, media_id={media_id}"
+                    f"platform={storage_platform}, media_id={storage_media_id}"
                 )
                 return None
         except Exception as exc:
