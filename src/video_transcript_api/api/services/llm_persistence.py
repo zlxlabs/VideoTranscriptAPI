@@ -20,16 +20,11 @@ from typing import Optional
 
 from ...i18n import get_language
 from ...utils.llm_status import (
-    CALIBRATION_GENERATION_KEY,
     CALIBRATION_PENDING_TASK_ID_KEY,
-    CALIBRATION_TRANSCRIPT_FINGERPRINT_KEY,
-    SUMMARY_TRANSCRIPT_FINGERPRINT_KEY,
-    TRANSCRIPT_SOURCE_FINGERPRINT_KEY,
     CalibrationStatus,
     ChaptersStatus,
     SummaryStatus,
     calibration_content_matches_published,
-    mint_calibration_generation,
 )
 
 
@@ -121,12 +116,6 @@ def _save_llm_results(
     if not isinstance(artifact_sources, dict):
         artifact_sources = {}
     round_content_fingerprint = result_dict.get("calibration_content_fingerprint")
-    raw_transcript_fp = result_dict.get(TRANSCRIPT_SOURCE_FINGERPRINT_KEY)
-    transcript_source_fp = (
-        raw_transcript_fp.strip()
-        if isinstance(raw_transcript_fp, str) and raw_transcript_fp.strip()
-        else None
-    )
     calibrate_success = result_dict.get("calibrate_success", True)
     summary_success = result_dict.get("summary_success", True)
 
@@ -382,9 +371,6 @@ def _save_llm_results(
         final_artifact_layers = dict(old_artifact_layers)
 
         calibrated_saved = not suppress_calibration
-        calibration_generation = (
-            mint_calibration_generation(task_id) if calibrated_saved else None
-        )
         if calibrated_saved:
             if not cache_manager.save_llm_result(
                 platform=platform,
@@ -546,26 +532,21 @@ def _save_llm_results(
                 # ("speaker") 已经等于恢复后的真名，不会再触发任何变化，
                 # 纯粹浪费一次判断，还容易让人误以为这里还有独立的保护
                 # 逻辑）。
-                structured_to_save = dict(structured_data)
                 cal_stats_for_save = stats.get("calibration_stats")
                 if cal_stats_for_save:
-                    structured_to_save["calibration_stats"] = cal_stats_for_save
+                    structured_data["calibration_stats"] = cal_stats_for_save
                 if plain_structured_active and not use_speaker_recognition:
                     # T8 S4 provenance：plain 源结构化产物在落盘内容顶层打标，
                     # 供开关回退时渲染策略识别（dialog_renderer
                     # ._is_plain_structured_artifact 认 data["mode"]）。
                     # FunASR/说话人识别产物绝不携带此键。
-                    structured_to_save["mode"] = "plain_structured"
-                if calibration_generation:
-                    structured_to_save[CALIBRATION_GENERATION_KEY] = calibration_generation
-                if transcript_source_fp:
-                    structured_to_save[TRANSCRIPT_SOURCE_FINGERPRINT_KEY] = transcript_source_fp
+                    structured_data["mode"] = "plain_structured"
                 save_ok = cache_manager.save_llm_result(
                     platform=platform,
                     media_id=media_id,
                     use_speaker_recognition=use_speaker_recognition, expected_files_loc=expected_files_loc,
                     llm_type="structured",
-                    content=structured_to_save,
+                    content=structured_data,
                 )
                 if save_ok:
                     logger.info(f"结构化数据已保存到缓存: {platform}/{media_id}/llm_processed.json")
@@ -750,48 +731,6 @@ def _save_llm_results(
         )
         status_base = dict(old_llm_status)
         clear_fields = ["notes_status"] if chapters_saved else []
-        if chapters_saved:
-            notes_removed = False
-            prev_notes_status = old_llm_status.get("notes_status")
-            artifact_cache_for_notes = cache_manager.get_cache(
-                platform,
-                media_id,
-                use_speaker_recognition=use_speaker_recognition,
-                exact_variant=True,
-            )
-            if artifact_cache_for_notes and artifact_cache_for_notes.get("file_path"):
-                resolved_files_loc = artifact_cache_for_notes.get("files_loc")
-                if expected_files_loc and resolved_files_loc != expected_files_loc:
-                    logger.warning(
-                        f"notes-invalidation-generation-mismatch task_id={task_id} "
-                        f"expected_files_loc={expected_files_loc} "
-                        f"resolved_files_loc={resolved_files_loc}"
-                    )
-                else:
-                    notes_path = (
-                        Path(artifact_cache_for_notes["file_path"]) / "llm_notes.txt"
-                    )
-                    if notes_path.exists():
-                        notes_path.unlink(missing_ok=True)
-                        notes_removed = True
-            if notes_removed or prev_notes_status is not None:
-                logger.warning(
-                    f"notes-invalidated-by-chapters-recompute task_id={task_id} "
-                    f"prev_notes_status={prev_notes_status} file_removed={notes_removed}"
-                )
-        if calibrated_saved:
-            status_base[CALIBRATION_GENERATION_KEY] = calibration_generation
-        for layer_saved, layer_fp_key in (
-            (calibrated_saved, CALIBRATION_TRANSCRIPT_FINGERPRINT_KEY),
-            (summary_saved, SUMMARY_TRANSCRIPT_FINGERPRINT_KEY),
-        ):
-            if not layer_saved:
-                continue
-            if transcript_source_fp is not None:
-                status_base[layer_fp_key] = transcript_source_fp
-            elif layer_fp_key in status_base:
-                status_base.pop(layer_fp_key, None)
-                clear_fields.append(layer_fp_key)
         if calibrated_saved:
             if effective_calibration_status == CalibrationStatus.PENDING:
                 pending_task_id = (

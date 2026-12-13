@@ -16,13 +16,10 @@
     utils/task_status.py 的先例)。
 """
 
-from collections.abc import Collection, Mapping
+from collections.abc import Collection
 import hashlib
-import json
 import re
-import uuid
 from enum import StrEnum
-from typing import Any
 
 
 class CalibrationStatus(StrEnum):
@@ -223,80 +220,6 @@ def calibration_content_matches_published(
 ARTIFACT_VALIDITY_NOT_SATISFIED = "artifact-validity-not-satisfied"
 CALIBRATION_BACKFILL_INFLIGHT_PREFIX = "calibration-backfill:"
 CALIBRATION_PENDING_TASK_ID_KEY = "calibration_pending_task_id"
-CALIBRATION_GENERATION_KEY = "calibration_generation"
-TRANSCRIPT_SOURCE_FINGERPRINT_KEY = "transcript_source_fingerprint"
-CALIBRATION_TRANSCRIPT_FINGERPRINT_KEY = "calibration_transcript_fingerprint"
-SUMMARY_TRANSCRIPT_FINGERPRINT_KEY = "summary_transcript_fingerprint"
-LAYER_TRANSCRIPT_FINGERPRINT_KEYS = {
-    "calibration": CALIBRATION_TRANSCRIPT_FINGERPRINT_KEY,
-    "summary": SUMMARY_TRANSCRIPT_FINGERPRINT_KEY,
-}
-
-
-def mint_calibration_generation(task_id: str | None = None) -> str:
-    """Create a unique per-write calibration generation identifier."""
-    suffix = uuid.uuid4().hex[:12]
-    if isinstance(task_id, str) and task_id.strip():
-        return f"{task_id.strip()}:{suffix}"
-    return f"calgen:{suffix}"
-
-
-def _normalize_segment_for_fingerprint(segment: Any) -> Any:
-    if isinstance(segment, Mapping):
-        return {
-            key: _normalize_segment_for_fingerprint(value)
-            for key, value in sorted(segment.items(), key=lambda item: str(item[0]))
-        }
-    if isinstance(segment, list):
-        return [_normalize_segment_for_fingerprint(item) for item in segment]
-    return segment
-
-
-def transcript_source_fingerprint(source: Any) -> str | None:
-    """Compute a SHA-256 fingerprint for consumed transcript input (plain or FunASR segments)."""
-    if source is None:
-        return None
-    if isinstance(source, str):
-        if not source.strip():
-            return None
-        payload = {"kind": "text", "text": source}
-        encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True)
-        return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
-    segments: Any = None
-    if isinstance(source, Mapping):
-        segments = source.get("segments")
-    elif isinstance(source, (list, tuple)):
-        segments = list(source)
-    if not isinstance(segments, list) or not segments:
-        return None
-    normalized = [_normalize_segment_for_fingerprint(seg) for seg in segments]
-    payload = {"kind": "segments", "segments": normalized}
-    encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str)
-    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
-
-
-def compute_transcript_source_fingerprint(
-    *,
-    use_speaker_recognition: bool,
-    transcription_data: Any,
-    transcript: Any,
-) -> str | None:
-    """Compute transcript source fingerprint via one canonical selection rule."""
-    if use_speaker_recognition and transcription_data is not None:
-        return transcript_source_fingerprint(transcription_data)
-    return transcript_source_fingerprint(transcript)
-
-
-def resolve_task_transcript_fingerprint(llm_task: Mapping[str, Any]) -> str | None:
-    """Resolve transcript source fingerprint from the task's actual consumed transcript input."""
-    explicit = llm_task.get(TRANSCRIPT_SOURCE_FINGERPRINT_KEY)
-    if isinstance(explicit, str) and explicit.strip():
-        return explicit.strip()
-    return compute_transcript_source_fingerprint(
-        use_speaker_recognition=bool(llm_task.get("use_speaker_recognition", False)),
-        transcription_data=llm_task.get("transcription_data"),
-        transcript=llm_task.get("transcript"),
-    )
 
 
 class LayerValidity(StrEnum):
@@ -360,14 +283,12 @@ def artifact_layer_validity(
     layer: str,
     inflight_task_ids: Collection[str] | None = None,
     language_mismatch: bool = False,
-    current_transcript_fingerprint: str | None = None,
 ) -> LayerValidity:
     """Single judge deciding whether cached calibration/summary layers need redo.
 
     Reads only the current media/variant's honest status (never infers
     completion from file presence alone) plus same-round inflight registration
-    for PENDING calibration (#417 #442) and optional transcript source
-    fingerprint (#504).
+    for PENDING calibration (#417 #442).
     """
     if layer not in _TRUSTED_TERMINAL_LAYER_STATUSES:
         raise ValueError(f"artifact_layer_validity: unknown layer {layer!r}")
@@ -377,23 +298,6 @@ def artifact_layer_validity(
 
     if status in _DISABLED_LAYER_STATUSES[layer]:
         return LayerValidity.DISABLED
-
-    layer_fp_key = LAYER_TRANSCRIPT_FINGERPRINT_KEYS.get(layer)
-    stored_fp = (
-        status_obj.get(layer_fp_key)
-        if isinstance(status_obj, dict) and layer_fp_key is not None
-        else None
-    )
-    if stored_fp is None and isinstance(status_obj, dict):
-        stored_fp = status_obj.get(TRANSCRIPT_SOURCE_FINGERPRINT_KEY)
-    if (
-        isinstance(stored_fp, str)
-        and stored_fp != ""
-        and isinstance(current_transcript_fingerprint, str)
-        and current_transcript_fingerprint != ""
-        and stored_fp != current_transcript_fingerprint
-    ):
-        return LayerValidity.REDO
 
     if layer == "calibration" and status == CalibrationStatus.PENDING:
         pending_task_id = (

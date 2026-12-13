@@ -35,7 +35,6 @@ HTTP 状态来自生产代码中的 `ApiError(status, error_code)` 调用。`dyn
 | `notes_chapters_required` | 409 | 详细笔记依赖已生成的章节层，请先生成章节后再重试 | Generate chapters before requesting detailed notes |
 | `notes_creation_failed` | 500 | 创建详细笔记任务失败: {error} | Failed to create the detailed notes task: {error} |
 | `notes_ownership_denied` | 403 | 无权对该任务生成详细笔记 | You are not authorized to generate detailed notes for this task |
-| `notes_pending_backfill` | 409 | 后台校对补全进行中，完成后再生成详细笔记（notes-blocked-by-pending-backfill） | Calibration backfill is in progress; retry detailed notes after it completes (notes-blocked-by-pending-backfill) |
 | `notes_permission_denied` | 403 | 无生成详细笔记权限 | You do not have permission to generate detailed notes |
 | `notes_queue_failed` | 500 | 详细笔记任务加入队列失败: {error}{note} | Failed to queue the detailed notes task: {error}{note} |
 | `notes_status_unavailable` | 503 | 详细笔记任务状态查询失败，请稍后重试 | The detailed notes task status is temporarily unavailable |
