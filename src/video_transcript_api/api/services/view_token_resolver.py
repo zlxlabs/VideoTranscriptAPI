@@ -10,12 +10,7 @@ from ..context import get_config
 from ...cache.variant_isolation import resolve_media_storage_identity
 from ...i18n import t
 from ...transcriber.segments import normalize_segments
-from ...utils.llm_status import (
-    CALIBRATION_GENERATION_KEY,
-    CalibrationStatus,
-    NotesStatus,
-    SummaryStatus,
-)
+from ...utils.llm_status import CalibrationStatus, NotesStatus, SummaryStatus
 from ...utils.logging import setup_logger
 
 if TYPE_CHECKING:
@@ -402,21 +397,6 @@ class ViewTokenResolver:
         if isinstance(expected_sha, str) and expected_sha:
             if hashlib.sha256(calibrated.encode("utf-8")).hexdigest() != expected_sha:
                 return False
-
-        raw_status_gen = llm_status.get(CALIBRATION_GENERATION_KEY)
-        raw_processed_gen = processed.get(CALIBRATION_GENERATION_KEY)
-        status_gen = (
-            raw_status_gen.strip()
-            if isinstance(raw_status_gen, str) and raw_status_gen.strip()
-            else None
-        )
-        processed_gen = (
-            raw_processed_gen.strip()
-            if isinstance(raw_processed_gen, str) and raw_processed_gen.strip()
-            else None
-        )
-        if status_gen is not None or processed_gen is not None:
-            return status_gen is not None and status_gen == processed_gen
 
         status_stats = llm_status.get("calibration_stats")
         processed_stats = processed.get("calibration_stats")

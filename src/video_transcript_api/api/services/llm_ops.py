@@ -47,9 +47,8 @@ from .fast_track import (
     handle_calibration_backfill, is_fast_track_eligible, mark_pending_calibration_status,
 )
 from ...utils.llm_status import (
-    ARTIFACT_VALIDITY_NOT_SATISFIED, TRANSCRIPT_SOURCE_FINGERPRINT_KEY,
-    ChaptersStatus, LayerValidity, NotesStatus, artifact_layer_validity,
-    calibration_content_fingerprint, resolve_task_transcript_fingerprint,
+    ARTIFACT_VALIDITY_NOT_SATISFIED, ChaptersStatus, LayerValidity, NotesStatus,
+    artifact_layer_validity, calibration_content_fingerprint,
 )
 from ...i18n import t
 from ...cache.cache_manager import language_mismatched_generation_layers
@@ -384,14 +383,6 @@ def _handle_llm_task(llm_task: dict):
                 # 准备内容参数
                 content = _prepare_llm_content(llm_task, transcript, use_speaker_recognition)
                 round_content_fingerprint = calibration_content_fingerprint(transcript)
-                transcript_source_fp = (
-                    llm_task.get(TRANSCRIPT_SOURCE_FINGERPRINT_KEY)
-                    or (
-                        resolve_task_transcript_fingerprint(llm_task)
-                        if calibrate_requested
-                        else None
-                    )
-                )
 
                 # T8 S4：本轮是否命中 plain 结构化路由（与 _prepare_llm_content
                 # 的 list 路由同一谓词——非说话人识别时既有代码从不返回 list，
@@ -572,8 +563,6 @@ def _handle_llm_task(llm_task: dict):
                     "expected_files_loc": expected_files_loc,
                     "calibration_content_fingerprint": round_content_fingerprint,
                 }
-                if transcript_source_fp:
-                    result_dict[TRANSCRIPT_SOURCE_FINGERPRINT_KEY] = transcript_source_fp
                 # 快轨轮校对实际延后到后台补校对，落盘诚实状态必须是 PENDING
                 # （协调器 skip_calibration 时给 DISABLED，语义不符，原地改标）。
                 if fast_track:
@@ -726,14 +715,11 @@ def _handle_llm_task(llm_task: dict):
                     # 完成通知已投出后再挂低优后台补校对；队列满只记
                     # FAST_TRACK_BACKFILL_ENQUEUE_FULL，SUCCESS 终态与通知不受影响。
                     if fast_track:
-                        recompute_chapters = (
-                            final_stats.get("chapters_status") == ChaptersStatus.GENERATED
-                        )
                         enqueue_calibration_backfill(
                             llm_task_queue,
                             build_backfill_llm_task(
                                 llm_task,
-                                recompute_chapters=recompute_chapters,
+                                plain_structured_active=plain_structured_active,
                             ),
                             inflight_registry=get_inflight_registry(),
                         )
