@@ -30,8 +30,6 @@ from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 from loguru import logger
 
-from typing import Optional
-
 from ..errors import EmptyTranscriptError
 from ..utils.asr_monitor import (
     ASR_ENDPOINT_DISABLED,
@@ -39,7 +37,7 @@ from ..utils.asr_monitor import (
     resolve_asr_endpoint,
 )
 from ..utils.logging import load_config
-from ..terminology.terminology_db import TerminologyDB, get_terminology_db
+from ..terminology.terminology_db import get_terminology_db
 
 
 # --------------------------------------------------------------------------- #
@@ -106,9 +104,8 @@ def _clamp(value, lo, hi):
 class FunASRSpeakerClient:
     """FunASR 说话人识别服务器客户端"""
 
-    def __init__(self, terminology_db: Optional[TerminologyDB] = None):
+    def __init__(self):
         self.config = load_config()
-        self.terminology_db = terminology_db
         self.server_config = self.config.get("funasr_spk_server", {})
         # 端点只有一个值，与 ASR 监控用的是同一个（issue #430）。
         self.server_url = resolve_asr_endpoint(
@@ -723,15 +720,11 @@ class FunASRSpeakerClient:
         file_size = audio_path.stat().st_size
         file_hash = self.calculate_file_hash(audio_path)
 
-        if self.server_config.get("send_terms", False):
-            term_db = (
-                self.terminology_db
-                if self.terminology_db is not None
-                else get_terminology_db()
-            )
-            self._requested_terms = self._prepare_terms(term_db.export_correct_terms())
-        else:
-            self._requested_terms = []
+        self._requested_terms = (
+            self._prepare_terms(get_terminology_db().export_correct_terms())
+            if self.server_config.get("send_terms", False)
+            else []
+        )
         self._terms_count_sent = 0
 
         task_id = None          # 已入队任务；断线重连时保留以避免重传

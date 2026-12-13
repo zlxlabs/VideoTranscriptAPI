@@ -54,16 +54,8 @@ def _get_global_notifier():
     return _global_wecom_notifier
 
 def _get_risk_control():
-    """获取风控实例（优先读取已绑定的 RuntimeContext，未绑定时回退模块级状态）"""
+    """获取风控模块（每次都重新导入以确保获取最新状态）"""
     try:
-        from video_transcript_api.api.context import get_active_runtime
-
-        runtime = get_active_runtime()
-        if runtime is not None:
-            runtime_rc = getattr(runtime, "risk_control", None)
-            if runtime_rc is not None:
-                return runtime_rc
-
         # 直接从 video_transcript_api.risk_control 导入，确保是同一个模块实例
         from video_transcript_api.risk_control import is_enabled, sanitize_text
 

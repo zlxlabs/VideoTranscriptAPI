@@ -473,9 +473,26 @@ class UserManager:
             return 1 if fallback_token else 0
 
 
-def get_user_manager(*_args, **_kwargs):
-    """Legacy module-global UserManager singleton has been removed."""
-    raise RuntimeError(
-        "legacy_user_manager_singleton_removed: instantiate UserManager(...) "
-        "explicitly or read runtime.user_manager via RuntimeContext"
-    )
+# 全局用户管理器实例
+_user_manager = None
+_user_manager_lock = threading.Lock()
+
+
+def get_user_manager(fallback_config: Dict[str, Any] = None) -> UserManager:
+    """
+    获取全局用户管理器实例（单例模式）
+    
+    Args:
+        fallback_config: 回退配置（仅在首次初始化时使用）
+        
+    Returns:
+        UserManager: 用户管理器实例
+    """
+    global _user_manager
+    
+    if _user_manager is None:
+        with _user_manager_lock:
+            if _user_manager is None:
+                _user_manager = UserManager(fallback_config=fallback_config)
+    
+    return _user_manager

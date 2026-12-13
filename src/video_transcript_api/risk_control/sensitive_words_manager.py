@@ -7,18 +7,17 @@
 3. 仅在全部来源成功后原子发布快照（内存与磁盘同时换）
 4. 部分来源失败或写盘失败时保留上一份完整快照
 
-发布者唯一：同一缓存路径在进程内只有一个词库管理器实例与发布锁，
-由 RuntimeContext（或独立 CLI）构造并由风控与检测器共享。若同一缓存路径
-以新的来源配置重新初始化，则在持该路径发布锁下更新来源配置并重新发布，
-保证内存快照与磁盘缓存原子同步。跨进程只有一个刷新者（API 服务进程）
-是缓存文件不被并发替换的前提，其他进程只读缓存。
+发布者唯一：本类按缓存路径在进程内只有一个实例
+（risk_control.init_risk_control 与 llm._build_sensitive_detector 拿到
+的是同一个对象），所以实例上的发布锁覆盖全部发布路径，内存快照也只有
+一份。跨进程只有一个刷新者（API 服务进程）是缓存文件不被并发替换的前提，
+其他进程只读缓存。
 """
 
 import os
 import stat
 import tempfile
 import threading
-from contextlib import nullcontext
 
 import requests
 from typing import Dict, Optional, Set, Tuple
@@ -55,9 +54,9 @@ def _default_file_mode() -> int:
 class _WordlistOwnerMeta(type):
     """按缓存路径保证进程内只有一个词库管理器实例。
 
-    同一 cache_file 路径只保留一个发布者实例与一把发布锁。若同一路径以
-    不同的来源配置重新初始化，则在持该实例发布锁下更新来源与缓存路径并
-    清空待刷新词集，确保后续 load_words() 同步更新内存与磁盘快照。
+    两个构造点（风控模块初始化、LLM 敏感词检测器）用同一份配置构造，
+    第二个构造点拿到的就是第一个实例；配置里的来源清单不同则留一条
+    warning，首次构造的配置继续生效。
     """
 
     _registry: Dict[str, Tuple["SensitiveWordsManager", list]] = {}
@@ -66,7 +65,6 @@ class _WordlistOwnerMeta(type):
     def __call__(cls, config: dict):
         identity = _cache_identity(config)
         urls = _configured_urls(config)
-        cache_file = config.get("cache_file", _DEFAULT_CACHE_FILE)
         with cls._registry_lock:
             owner = cls._registry.get(identity)
             if owner is not None:
@@ -77,17 +75,9 @@ class _WordlistOwnerMeta(type):
                         f"path={identity} configured_sources={len(urls)} "
                         f"active_sources={len(owner_urls)}"
                     )
-                    with getattr(instance, "_publish_lock", nullcontext()):
-                        instance.urls = list(urls)
-                        instance.cache_file = cache_file
-                        instance.sensitive_words = set()
-                        os.makedirs(
-                            os.path.dirname(instance.cache_file), exist_ok=True
-                        )
-                    cls._registry[identity] = (instance, list(urls))
                 return instance
             instance = super().__call__(config)
-            cls._registry[identity] = (instance, list(urls))
+            cls._registry[identity] = (instance, urls)
             return instance
 
 

@@ -140,16 +140,8 @@ def _get_status_emoji(status: str, error: str = None) -> str:
 
 
 def _get_risk_control():
-    """Get risk control instance (bound runtime first, module fallback otherwise)."""
+    """Get risk control module (shared across channels)."""
     try:
-        from video_transcript_api.api.context import get_active_runtime
-
-        runtime = get_active_runtime()
-        if runtime is not None:
-            runtime_rc = getattr(runtime, "risk_control", None)
-            if runtime_rc is not None:
-                return runtime_rc
-
         from video_transcript_api.risk_control import is_enabled, sanitize_text
 
         class RiskControlWrapper:

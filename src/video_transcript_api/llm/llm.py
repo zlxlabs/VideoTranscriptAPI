@@ -9,9 +9,8 @@ LLM 调用模块
 import json
 import fnmatch
 import re
-import threading
 import time
-from typing import Any, Dict, List, Optional, Set, Union, overload
+from typing import Any, Dict, List, Optional, Union, overload
 from dataclasses import dataclass
 from loguru import logger
 
@@ -55,8 +54,6 @@ def _record_chat_usage(model: str, result: Any) -> None:
 # ============================================================
 
 _default_config: Optional[Dict[str, Any]] = None
-_default_config_owner: Any = None
-_default_config_lock = threading.Lock()
 _sync_client: Optional[SyncLLMClient] = None
 
 # 默认 API 请求超时（秒）
@@ -111,113 +108,28 @@ def _install_length_truncation_guard(client: SyncLLMClient) -> None:
     client._single_chat = _guarded_single_chat  # type: ignore[method-assign]
 
 
-class _LiveSensitiveDetector:
-    """Dynamic proxy over RiskControl / SensitiveWordsManager word snapshots."""
-
-    def __init__(
-        self,
-        word_source: Any,
-        detector_cls: Any,
-        fallback_words: Optional[Set[str]] = None,
-    ) -> None:
-        self._word_source = word_source
-        self._detector_cls = detector_cls
-        self._fallback_words = set(fallback_words) if fallback_words else None
-        self._cached_words_ref: Optional[Set[str]] = None
-        self._detector: Any = None
-        self._lock = threading.Lock()
-
-    def _read_words(self) -> Optional[Set[str]]:
-        try:
-            words = self._word_source.get_words()
-        except AttributeError:
-            return self._fallback_words
-        if (
-            not words
-            and self._fallback_words
-            and not hasattr(self._word_source, "sensitive_words")
-        ):
-            return self._fallback_words
-        return words
-
-    def _current_detector(self):
-        words = self._read_words()
-        if not words:
-            with self._lock:
-                self._cached_words_ref = words
-                self._detector = None
-            return None
-        with self._lock:
-            if self._detector is None or words is not self._cached_words_ref:
-                self._detector = self._detector_cls(words=list(words))
-                self._cached_words_ref = words
-            return self._detector
-
-    @property
-    def is_available(self) -> bool:
-        return self._current_detector() is not None
-
-    @property
-    def _words(self) -> List[str]:
-        detector = self._current_detector()
-        return detector._words if detector is not None else []
-
-    @property
-    def words(self) -> List[str]:
-        detector = self._current_detector()
-        return detector.words if detector is not None else []
-
-    def contains(self, text: str) -> bool:
-        detector = self._current_detector()
-        return detector.contains(text) if detector is not None else False
-
-    def contains_any(self, texts: List[str]) -> bool:
-        detector = self._current_detector()
-        return detector.contains_any(texts) if detector is not None else False
-
-    def detect(self, text: str) -> List[str]:
-        detector = self._current_detector()
-        return detector.detect(text) if detector is not None else []
-
-
-def _build_sensitive_detector(config: Dict[str, Any], risk_control=None):
-    """从已装配的风控实例或配置构建实时 SensitiveDetector（如果启用）"""
+def _build_sensitive_detector(config: Dict[str, Any]):
+    """从 risk_control 配置构建 SensitiveDetector（如果启用）"""
     risk_cfg = config.get("risk_control", {})
     if not risk_cfg.get("enabled", False):
         return None
 
+    urls = risk_cfg.get("sensitive_word_urls", [])
+    if not urls:
+        return None
+
     try:
-        from llm_compat.sensitive import SensitiveDetector
-
-        if risk_control is None:
-            from ..api.context import get_active_runtime
-
-            runtime = get_active_runtime()
-            if runtime is not None:
-                risk_control = getattr(runtime, "risk_control", None)
-
-        if risk_control is not None:
-            detector = _LiveSensitiveDetector(risk_control, SensitiveDetector)
-            logger.info(
-                f"[LLM] SensitiveDetector bound to live RiskControl ({len(detector._words)} words)"
-            )
-            return detector
-
-        urls = risk_cfg.get("sensitive_word_urls", [])
-        if not urls:
-            return None
         from ..risk_control.sensitive_words_manager import SensitiveWordsManager
+        from llm_compat.sensitive import SensitiveDetector
 
         mgr = SensitiveWordsManager(risk_cfg)
         words = mgr.load_words()
-        detector = _LiveSensitiveDetector(
-            mgr, SensitiveDetector, fallback_words=words if words else None
-        )
-        if not detector.is_available:
+        if not words:
             logger.warning("[LLM] No sensitive words loaded, skipping SensitiveDetector")
             return None
 
-        logger.info(f"[LLM] SensitiveDetector created with {len(detector._words)} words")
+        detector = SensitiveDetector(words=list(words))
+        logger.info(f"[LLM] SensitiveDetector created with {len(words)} words")
         return detector
     except Exception as e:
         logger.error(f"[LLM] Failed to build SensitiveDetector: {e}")
@@ -253,60 +165,51 @@ def _normalize_provider_patterns(llm_cfg: Dict[str, Any]) -> Optional[Dict[str, 
     return {k: v for k, v in provider_patterns.items()}
 
 
-def set_default_config(
-    config: Optional[Dict[str, Any]], *, risk_control=None, owner: Any = None
-) -> None:
+def set_default_config(config: Optional[Dict[str, Any]]) -> None:
     """设置模块级默认配置并初始化 SyncLLMClient"""
-    global _default_config, _default_config_owner, _sync_client
-    with _default_config_lock:
-        if config is None:
-            if owner is not None and _default_config_owner is not owner:
-                return
-            _default_config = None
-            _default_config_owner = None
-            _sync_client = None
-            logger.debug("[LLM] Default config cleared")
-            return
+    global _default_config, _sync_client
+    _default_config = config
+    logger.debug("[LLM] Default config set")
 
-        _default_config = config
-        _default_config_owner = owner
-        logger.debug("[LLM] Default config set")
+    if config is None:
+        _sync_client = None
+        return
 
-        llm_cfg = config.get("llm", {})
-        api_key = llm_cfg.get("api_key", "")
-        base_url = llm_cfg.get("base_url", "")
+    llm_cfg = config.get("llm", {})
+    api_key = llm_cfg.get("api_key", "")
+    base_url = llm_cfg.get("base_url", "")
 
-        if not api_key or not base_url:
-            logger.warning("[LLM] api_key or base_url missing, SyncLLMClient not initialized")
-            return
+    if not api_key or not base_url:
+        logger.warning("[LLM] api_key or base_url missing, SyncLLMClient not initialized")
+        return
 
-        # 注入自定义 provider patterns
-        provider_patterns = _normalize_provider_patterns(llm_cfg)
-        if provider_patterns:
-            set_custom_patterns(provider_patterns)
-            logger.info(f"[LLM] Custom provider patterns set: {list(provider_patterns.keys())}")
+    # 注入自定义 provider patterns
+    provider_patterns = _normalize_provider_patterns(llm_cfg)
+    if provider_patterns:
+        set_custom_patterns(provider_patterns)
+        logger.info(f"[LLM] Custom provider patterns set: {list(provider_patterns.keys())}")
 
-        # 从已装配的风控快照（或独立配置）获取敏感词库，传给 llm-compat SensitiveDetector 做 pre-scan
-        sensitive_detector = _build_sensitive_detector(config, risk_control=risk_control)
+    # 从 risk_control 配置加载敏感词库，传给 llm-compat SensitiveDetector 做 pre-scan
+    sensitive_detector = _build_sensitive_detector(config)
 
-        _sync_client = SyncLLMClient(
-            base_url=base_url,
-            api_key=api_key,
-            max_retries=llm_cfg.get("max_retries", 3),
-            total_timeout=float(llm_cfg.get("total_timeout", llm_cfg.get("timeout", DEFAULT_LLM_TIMEOUT))),
-            content_fallbacks=llm_cfg.get("content_fallbacks"),
-            collector_url=llm_cfg.get("collector_url"),
-            collector_project=llm_cfg.get("collector_project", ""),
-            collector_api_key=llm_cfg.get("collector_api_key", ""),
-            refusal_keywords_url=llm_cfg.get("refusal_keywords_url"),
-            sensitive_detector=sensitive_detector,
-            on_all_refused="raise",
-        )
-        if sensitive_detector:
-            logger.info(f"[LLM] SyncLLMClient initialized with SensitiveDetector ({len(sensitive_detector._words)} words)")
-        else:
-            logger.info("[LLM] SyncLLMClient initialized (no sensitive detector)")
-        _install_length_truncation_guard(_sync_client)
+    _sync_client = SyncLLMClient(
+        base_url=base_url,
+        api_key=api_key,
+        max_retries=llm_cfg.get("max_retries", 3),
+        total_timeout=float(llm_cfg.get("total_timeout", llm_cfg.get("timeout", DEFAULT_LLM_TIMEOUT))),
+        content_fallbacks=llm_cfg.get("content_fallbacks"),
+        collector_url=llm_cfg.get("collector_url"),
+        collector_project=llm_cfg.get("collector_project", ""),
+        collector_api_key=llm_cfg.get("collector_api_key", ""),
+        refusal_keywords_url=llm_cfg.get("refusal_keywords_url"),
+        sensitive_detector=sensitive_detector,
+        on_all_refused="raise",
+    )
+    if sensitive_detector:
+        logger.info(f"[LLM] SyncLLMClient initialized with SensitiveDetector ({len(sensitive_detector._words)} words)")
+    else:
+        logger.info("[LLM] SyncLLMClient initialized (no sensitive detector)")
+    _install_length_truncation_guard(_sync_client)
 
 
 def get_default_config() -> Optional[Dict[str, Any]]:

@@ -179,42 +179,12 @@ TASK_WALLCLOCK_EXCEEDED = "TASK-WALLCLOCK-EXCEEDED"
 _runtime_var: contextvars.ContextVar[RuntimeContext | None] = contextvars.ContextVar(
     "video_transcript_runtime", default=None
 )
-_active_runtimes: list[RuntimeContext] = []
-_active_runtimes_lock = threading.Lock()
-
-
-def register_active_runtime(runtime: RuntimeContext) -> None:
-    """Register a started RuntimeContext for unbound background thread lookups."""
-    with _active_runtimes_lock:
-        if runtime in _active_runtimes:
-            _active_runtimes.remove(runtime)
-        _active_runtimes.append(runtime)
-
-
-def unregister_active_runtime(runtime: RuntimeContext) -> None:
-    """Unregister a closing RuntimeContext without disturbing other active runtimes."""
-    with _active_runtimes_lock:
-        if runtime in _active_runtimes:
-            _active_runtimes.remove(runtime)
-
-
 def bind_runtime(runtime: RuntimeContext):
     return _runtime_var.set(runtime)
 
 
 def unbind_runtime(token) -> None:
     _runtime_var.reset(token)
-
-
-def get_active_runtime() -> RuntimeContext | None:
-    runtime = _runtime_var.get()
-    if runtime is not None:
-        return runtime
-    with _active_runtimes_lock:
-        for candidate in reversed(_active_runtimes):
-            if not getattr(candidate, "closed", False):
-                return candidate
-    return None
 
 
 def get_runtime() -> RuntimeContext:
@@ -304,12 +274,11 @@ def get_config():
 
 def get_user_manager():
     runtime = _runtime_var.get()
-    if runtime is None or getattr(runtime, "user_manager", None) is None:
-        raise RuntimeError(
-            "runtime_user_manager_unbound: RuntimeContext is not active; "
-            "user_manager requires a started RuntimeContext"
-        )
-    return runtime.user_manager
+    if runtime:
+        return runtime.user_manager
+    from ..utils.accounts import get_user_manager as legacy_get
+
+    return legacy_get(fallback_config=get_config())
 
 
 def get_audit_logger():
@@ -356,15 +325,6 @@ def get_workspace_dir() -> str:
     return runtime.workspace_dir if runtime else get_config()["storage"]["workspace_dir"]
 
 
-def get_terminology_db():
-    runtime = _runtime_var.get()
-    if runtime is not None and getattr(runtime, "terminology_db", None) is not None:
-        return runtime.terminology_db
-    from ..terminology import TerminologyDB
-
-    return TerminologyDB()
-
-
 def get_llm_coordinator():
     runtime = _runtime_var.get()
     if runtime:
@@ -379,7 +339,6 @@ def get_llm_coordinator():
             cache_dir=config["storage"]["cache_dir"],
             media_cache_manager=get_cache_manager(),
             usage_recorder=get_usage_recorder(),
-            terminology_db=get_terminology_db(),
         )
     return _legacy_llm_coordinator
 
