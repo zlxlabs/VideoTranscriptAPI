@@ -5,6 +5,7 @@ view page or export page use this helper instead of writing href directly.
 """
 
 import html
+import unicodedata
 from urllib.parse import urlsplit
 
 _ALLOWED_SOURCE_SCHEMES = frozenset({"http", "https"})
@@ -14,7 +15,7 @@ def is_http_source_url(source_url: object) -> bool:
     """Return True when source_url is an absolute http or https URL."""
     if not isinstance(source_url, str) or not source_url:
         return False
-    if any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in source_url):
+    if any(char.isspace() or unicodedata.category(char) == "Cc" for char in source_url):
         return False
     try:
         parsed = urlsplit(source_url)

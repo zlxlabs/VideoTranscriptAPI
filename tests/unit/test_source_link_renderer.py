@@ -196,6 +196,7 @@ def test_page_export_omits_href_for_non_http_source(view_client, source_url):
 @pytest.mark.parametrize("source_url", [
     "http://:80/path", "http://example.com:abc", "http://example.com:99999",
     "http://exam ple.com/", "http://example.com/line\nbreak", "http://example.com/\x7f",
+    "http://example.com/\x85", "http://example.com/\x80",
 ])
 def test_malformed_http_source_is_not_clickable(source_url):
     assert "<a " not in render_source_link_html(source_url, "source")
