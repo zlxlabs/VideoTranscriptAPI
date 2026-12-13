@@ -136,8 +136,6 @@ class RuntimeContext(_RuntimeShutdownMixin):
         )
         self._upload_budget_guard = threading.Lock()
         self._upload_reserved_bytes: dict[str, int] = {}
-        self.user_manager = None
-        self.risk_control = None
 
     def start(self) -> None:
         if self.started:
@@ -147,8 +145,6 @@ class RuntimeContext(_RuntimeShutdownMixin):
         # executors, or LLM clients.
         from ..cache import CacheManager
         from ..llm import LLMCoordinator
-        from ..risk_control import RiskControl
-        from ..terminology import TerminologyDB
         from ..utils.accounts.user_manager import UserManager
         from ..utils.logging.audit_logger import AuditLogger
         from ..utils.logging.usage_recorder import UsageRecorder
@@ -157,17 +153,6 @@ class RuntimeContext(_RuntimeShutdownMixin):
         storage = self.config["storage"]
         concurrency_config = self.config["concurrent"]
         self.user_manager = UserManager(fallback_config=self.config)
-        self.risk_control = RiskControl()
-        risk_config = self.config.get("risk_control", {})
-        if risk_config.get("enabled", False):
-            self.logger.info("正在初始化风控模块...")
-            try:
-                self.risk_control.init(self.config)
-                self.logger.info("风控模块初始化完成")
-            except Exception as exc:
-                self.logger.exception("风控模块初始化失败: {}", exc)
-                self.logger.warning("风控模块将被禁用")
-                self.risk_control = RiskControl()
         self.cache_manager = CacheManager(storage["cache_dir"])
         self.startup_recovery_task_ids = (
             self.cache_manager.get_non_terminal_task_ids()
@@ -178,13 +163,11 @@ class RuntimeContext(_RuntimeShutdownMixin):
         self.usage_recorder = UsageRecorder(self.audit_logger)
         self.temp_manager = get_shared_temp_manager()
         self.workspace_dir = storage["workspace_dir"]
-        self.terminology_db = TerminologyDB()
         self.llm_coordinator = LLMCoordinator(
             config_dict=self.config,
             cache_dir=storage["cache_dir"],
             media_cache_manager=self.cache_manager,
             usage_recorder=self.usage_recorder,
-            terminology_db=self.terminology_db,
         )
         self.task_queue = asyncio.Queue(concurrency_config["queue_size"])
         self.executor = concurrent.futures.ThreadPoolExecutor(

@@ -7,7 +7,6 @@ from concurrent.futures import ThreadPoolExecutor
 import concurrent.futures
 import re
 
-from ...terminology import TerminologyDB
 from ...utils.logging import setup_logger
 from ...utils.llm_status import CalibrationStatus, derive_calibration_status
 from ..core.config import LLMConfig
@@ -35,7 +34,6 @@ class PlainTextProcessor:
         llm_client: LLMClient,
         key_info_extractor: KeyInfoExtractor,
         quality_validator: UnifiedQualityValidator,
-        terminology_db: Optional[TerminologyDB] = None,
     ):
         """初始化无说话人文本处理器
 
@@ -44,16 +42,12 @@ class PlainTextProcessor:
             llm_client: LLM 客户端
             key_info_extractor: 关键信息提取器
             quality_validator: 质量验证器
-            terminology_db: 专有名词库实例（由调用方注入）
         """
         self.config = config
         self.llm_client = llm_client
         self.key_info_extractor = key_info_extractor
         self.quality_validator = quality_validator
         self.segmenter = TextSegmenter(config)
-        self.terminology_db = (
-            terminology_db if terminology_db is not None else TerminologyDB()
-        )
 
     def process(
         self,
@@ -223,7 +217,8 @@ class PlainTextProcessor:
 
         # 注入专有名词库匹配结果
         try:
-            term_db = self.terminology_db
+            from ...terminology import get_terminology_db
+            term_db = get_terminology_db()
             # 从标题、描述和前1000字转录文本中匹配专有名词
             sample_text = f"{title} {description} {' '.join(s[:200] for s in segments[:5])}"
             term_prompt = term_db.format_matched_for_prompt(sample_text)

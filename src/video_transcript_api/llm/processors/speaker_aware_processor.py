@@ -11,7 +11,6 @@ from typing import Dict, List, Optional, Any
 from concurrent.futures import ThreadPoolExecutor
 import concurrent.futures
 
-from ...terminology import TerminologyDB
 from ...utils.logging import setup_logger
 from ...utils.llm_status import CalibrationStatus, derive_calibration_status
 from ..core.config import LLMConfig
@@ -54,7 +53,6 @@ class SpeakerAwareProcessor:
         speaker_inferencer: SpeakerInferencer,
         quality_validator: UnifiedQualityValidator,
         contradiction_scanner: Optional[ContradictionScanner] = None,
-        terminology_db: Optional[TerminologyDB] = None,
     ):
         """初始化有说话人文本处理器
 
@@ -64,7 +62,6 @@ class SpeakerAwareProcessor:
             key_info_extractor: 关键信息提取器
             speaker_inferencer: 说话人推断器
             quality_validator: 质量验证器
-            terminology_db: 专有名词库实例（由调用方注入）
         """
         self.config = config
         self.llm_client = llm_client
@@ -72,9 +69,6 @@ class SpeakerAwareProcessor:
         self.speaker_inferencer = speaker_inferencer
         self.quality_validator = quality_validator
         self.segmenter = DialogSegmenter(config)
-        self.terminology_db = (
-            terminology_db if terminology_db is not None else TerminologyDB()
-        )
         self.contradiction_scanner = contradiction_scanner or ContradictionScanner(
             llm_client=llm_client,
             model=getattr(config, "speaker_model", None)
@@ -800,7 +794,8 @@ class SpeakerAwareProcessor:
 
         # 注入专有名词库匹配结果
         try:
-            term_db = self.terminology_db
+            from ...terminology import get_terminology_db
+            term_db = get_terminology_db()
             # 从标题、描述和前几段对话中匹配专有名词
             sample_texts = [title, description]
             for chunk in chunks[:3]:

@@ -5,6 +5,7 @@
 """
 
 import json
+import threading
 from pathlib import Path
 from typing import List, Dict, Optional
 from ..utils.logging import setup_logger
@@ -167,16 +168,25 @@ class TerminologyDB:
         return self.format_for_prompt(matched)
 
 
-def get_terminology_db(custom_path: Optional[str] = None) -> TerminologyDB:
-    """构造专有名词库实例。
+# 全局单例
+_terminology_db: Optional[TerminologyDB] = None
+_terminology_lock = threading.Lock()
 
-    不再维护“首次缺路径后忽略后续 custom_path”的进程全局单例；
-    运行时应由 RuntimeContext 构造并显式注入各消费者。
+
+def get_terminology_db(custom_path: Optional[str] = None) -> TerminologyDB:
+    """获取全局专有名词库实例（单例模式）
 
     Args:
         custom_path: 用户自定义词库路径
 
     Returns:
-        TerminologyDB: 独立的专有名词库实例
+        TerminologyDB: 专有名词库实例
     """
-    return TerminologyDB(custom_path=custom_path)
+    global _terminology_db
+
+    if _terminology_db is None:
+        with _terminology_lock:
+            if _terminology_db is None:
+                _terminology_db = TerminologyDB(custom_path=custom_path)
+
+    return _terminology_db
