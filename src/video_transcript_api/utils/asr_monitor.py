@@ -66,7 +66,7 @@ def redact_asr_endpoint(url: str) -> str:
             host = f"[{host}]"
         if parsed.port is not None:
             host += f":{parsed.port}"
-        return urlunsplit((parsed.scheme, host, parsed.path, "", ""))
+        return urlunsplit((parsed.scheme, host, "", "", ""))
     except ValueError:
         return "<redacted>"
 

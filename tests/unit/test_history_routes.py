@@ -2174,3 +2174,14 @@ def test_storage_scope_is_consistent_across_authenticated_responses(history_clie
         response = client.get(path)
         assert response.status_code == 200
         assert response.json()["data"]["storage_scope"] == expected
+
+
+@pytest.mark.parametrize("user_id", [None, "", 123, ["invalid"]])
+def test_missing_or_non_string_user_has_no_storage_scope(history_client, user_id):
+    from video_transcript_api.api.services.transcription import verify_token
+    client, _ = history_client
+    client.app.dependency_overrides[verify_token] = lambda: {"user_id": user_id, "api_key": _API_KEY}
+    for path in ("/api/audit/history", "/api/audit/history?source=upload", "/api/audit/filter-options"):
+        response = client.get(path)
+        assert response.status_code == 200
+        assert response.json()["data"]["storage_scope"] is None

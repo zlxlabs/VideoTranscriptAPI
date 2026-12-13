@@ -189,7 +189,8 @@ class URLParser:
     # 注意：使用 re.IGNORECASE 标志使匹配不区分大小写
     PATTERNS = {
         'youtube': [
-            r'(?:youtube\.com/watch\?.*?v=|youtu\.be/)([a-zA-Z0-9_-]{11})(?=[/?#]|$)',  # 标准和短链接，支持查询参数
+            r'youtube\.com/watch\?.*?v=([a-zA-Z0-9_-]{11})(?=[&#]|$)',  # 标准链接
+            r'youtu\.be/([a-zA-Z0-9_-]{11})(?=[/?#]|$)',  # 短链接
             r'youtube\.com/shorts/([a-zA-Z0-9_-]{11})(?=[/?#]|$)',  # Shorts
             r'youtube\.com/live/([a-zA-Z0-9_-]{11})(?=[/?#]|$)',  # Live
             r'youtube\.com/embed/([a-zA-Z0-9_-]{11})(?=[/?#]|$)',  # Embed
@@ -278,7 +279,13 @@ class URLParser:
         # 步骤2: 正则匹配提取 platform 和 video_id
         platform, video_id = self._extract_platform_and_id(normalized_url)
 
-        if platform == 'generic' and _host_owned_by_platform(_hostname(normalized_url), 'youtube'):
+        parsed_identity = urlparse(normalized_url)
+        youtube_candidate = (
+            (_hostname(normalized_url) == 'youtu.be' and parsed_identity.path not in ('', '/'))
+            or (parsed_identity.path == '/watch' and 'v' in parse_qs(parsed_identity.query, keep_blank_values=True))
+            or parsed_identity.path.startswith(('/shorts/', '/live/', '/embed/'))
+        )
+        if platform == 'generic' and _host_owned_by_platform(_hostname(normalized_url), 'youtube') and youtube_candidate:
             raise ValueError('Invalid YouTube video ID')
 
         # 步骤3: 如果是 generic 平台，生成哈希 ID
@@ -556,14 +563,14 @@ def extract_platform(url: str) -> str:
 
 
 def normalize_share_url(url: str, platform: str) -> str:
-    """Remove private URL components from known-platform share sources."""
-    if not url or platform == "generic" or platform is None:
+    """Remove credentials and private components from share sources."""
+    if not url:
         return url
     parsed = urlparse(url)
+    if platform in ("generic", None):
+        return urlunparse(parsed._replace(netloc=parsed.netloc.rsplit("@", 1)[-1], fragment=""))
     if platform == "download_source":
-        platform = _platform_for_host(parsed.hostname or "") or "generic"
-        if platform == "generic":
-            return url
+        platform = _platform_for_host(parsed.hostname or "") or "download_source"
     query = parse_qs(parsed.query)
     allowed = {"youtube": "v", "apple_podcast": "i", "bilibili": "p"}.get(platform)
     value = query.get(allowed, [""])[0] if allowed else ""

@@ -756,3 +756,12 @@ if __name__ == "__main__":
 def test_youtube_requires_exact_eleven_character_id(video_id):
     with pytest.raises(ValueError):
         URLParser().parse(f"https://www.youtube.com/watch?v={video_id}")
+
+
+def test_youtube_watch_pattern_accepts_following_query_parameters():
+    import re
+    url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=30s&list=PLtest"
+    assert re.search(URLParser.PATTERNS["youtube"][0], url).group(1) == "dQw4w9WgXcQ"
+    assert URLParser().parse(url).video_id == "dQw4w9WgXcQ"
+    with pytest.raises(ValueError):
+        URLParser().parse("https://youtu.be/dQw4w9WgXcQextra?si=private")

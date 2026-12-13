@@ -279,7 +279,9 @@ async def get_history(
     api_key = user_info.get("api_key", "")
     api_key_masked = audit_logger._mask_api_key(api_key)
     user_id = user_info.get("user_id")
-    storage_scope = hashlib.sha256(user_id.encode()).hexdigest()[:16]
+    if not isinstance(user_id, str) or not user_id:
+        user_id = None
+    storage_scope = hashlib.sha256(user_id.encode()).hexdigest()[:16] if user_id else None
     if source not in (None, "upload", "url"):
         raise ApiError(400, "invalid_history_source")
     utc_start, utc_end_exclusive = local_date_range_to_utc_bounds(start_date, end_date)
@@ -645,7 +647,9 @@ async def get_filter_options(user_info: dict = Depends(verify_token)):
     api_key = user_info.get("api_key", "")
     api_key_masked = audit_logger._mask_api_key(api_key)
     user_id = user_info.get("user_id")
-    storage_scope = hashlib.sha256(user_id.encode()).hexdigest()[:16]
+    if not isinstance(user_id, str) or not user_id:
+        user_id = None
+    storage_scope = hashlib.sha256(user_id.encode()).hexdigest()[:16] if user_id else None
     join_sql, join_params = _submission_log_join_condition()
     attribution_sql, attribution_params = _task_attribution_condition(user_id)
 

@@ -28,7 +28,7 @@ from video_transcript_api.utils import busy_lock
 from video_transcript_api.utils.logging.audit_logger import AuditLogger
 from video_transcript_api.utils.task_status import TaskStatus
 
-SOURCE_URL = "https://www.youtube.com/watch?v=namespace1"
+SOURCE_URL = "https://www.youtube.com/watch?v=namespace01"
 TRANSCRIPT_BODY = "namespace link transcript body"
 UPLOAD_TITLE = "Namespace upload title"
 
@@ -236,7 +236,7 @@ def test_upload_source_address_does_not_supply_blank_link_token(
     published = cache.save_cache(
         platform="youtube",
         url=SOURCE_URL,
-        media_id="namespace1",
+        media_id="namespace01",
         use_speaker_recognition=False,
         transcript_data=TRANSCRIPT_BODY,
         transcript_type="capswriter",
@@ -246,7 +246,7 @@ def test_upload_source_address_does_not_supply_blank_link_token(
     )
     cache.save_llm_result(
         platform="youtube",
-        media_id="namespace1",
+        media_id="namespace01",
         use_speaker_recognition=False,
         llm_type="calibrated",
         expected_files_loc=published["files_loc"],
@@ -256,7 +256,7 @@ def test_upload_source_address_does_not_supply_blank_link_token(
         first["task_id"],
         TaskStatus.SUCCESS,
         platform="youtube",
-        media_id="namespace1",
+        media_id="namespace01",
         title="Namespace link title",
     )
 

@@ -290,6 +290,7 @@ class TestDNSRebindingWindowClosed:
         url = "https://rebinding.example.com/audio.mp3"
 
         addrinfo_calls = {"n": 0}
+        rebound_ip = '.'.join(('10', '0', '0', '1'))
 
         def flipping_addrinfo(host, *args, **kwargs):
             addrinfo_calls["n"] += 1
@@ -298,7 +299,7 @@ class TestDNSRebindingWindowClosed:
             # DNS would hand back to an independent, uncontrolled second
             # resolution at connect time -- a private IP that must never be
             # the one actually connected to.
-            ip = "93.184.216.34" if addrinfo_calls["n"] == 1 else "10.0.0.1"
+            ip = "93.184.216.34" if addrinfo_calls["n"] == 1 else rebound_ip
             return _addrinfo(ip)
 
         wire = _WireLog(lambda request, **kwargs: _ok_response())
@@ -313,7 +314,7 @@ class TestDNSRebindingWindowClosed:
         assert addrinfo_calls["n"] == 1
         sent_request = mock_send.call_args[0][0]
         assert wire.urls[0] == "https://93.184.216.34/audio.mp3"
-        assert "fd00::8" not in wire.urls[0]
+        assert rebound_ip not in wire.urls[0]
 
     def test_download_file_end_to_end_never_connects_to_rebound_ip(self, tmp_path):
         """Same property, exercised through the public download_file() API
@@ -739,6 +740,7 @@ class TestEnvironmentSettingsMergedThroughSession:
         logged_messages = "\n".join(str(call.args[0]) for call in mock_debug.call_args_list)
         assert "sensitive_user" not in logged_messages
         assert "sensitive_pass" not in logged_messages
+        assert "proxy.internal:3128" in logged_messages
         assert mock_send.call_args.kwargs["proxies"]["https"].endswith("@proxy.internal:3128")
 
 

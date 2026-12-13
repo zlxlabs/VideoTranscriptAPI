@@ -268,8 +268,8 @@ class TestDebounce:
 
 def test_asr_alert_and_errors_redact_endpoint(monkeypatch):
     from video_transcript_api.utils.asr_monitor import redact_asr_endpoint, resolve_asr_endpoint
-    url = "wss://user:password@asr.example:443/path?token=SECRET#fragment"
-    assert redact_asr_endpoint(url) == "wss://asr.example:443/path"
+    url = "wss://user:password@asr.example:443/path/PATHSECRET?token=SECRET#fragment"
+    assert redact_asr_endpoint(url) == "wss://asr.example:443"
     for bad in ("ws://asr.example/a b", "ws://asr.example/a\nsecret", "ws://asr.example/a\x00"):
         with pytest.raises(ValueError):
             resolve_asr_endpoint("capswriter", bad)
@@ -279,7 +279,7 @@ def test_asr_alert_and_errors_redact_endpoint(monkeypatch):
     monitor._maybe_send_alert("CapsWriter", url, 3)
     monitor._send_recovery_alert("CapsWriter", url)
     assert len(messages) == 2
-    assert all("wss://asr.example:443/path" in message and "SECRET" not in message and "password" not in message for message in messages)
+    assert all("wss://asr.example:443" in message and "SECRET" not in message and "password" not in message and "PATHSECRET" not in message for message in messages)
 
 
 def test_capswriter_client_rejects_disabled_configuration(monkeypatch):
@@ -291,7 +291,7 @@ def test_capswriter_client_rejects_disabled_configuration(monkeypatch):
 
 def test_capswriter_failure_detail_redacts_endpoint(monkeypatch, tmp_path):
     from video_transcript_api.transcriber import capswriter_client
-    url = "wss://asr.example:443/path?token=SECRET"
+    url = "wss://asr.example:443/path/PATHSECRET?token=SECRET"
     monkeypatch.setattr(capswriter_client, "load_config", lambda: {"capswriter": {"server_url": url}})
     def fail(*args, **kwargs):
         raise ValueError(f"connection failed: {url}")
@@ -301,6 +301,7 @@ def test_capswriter_failure_detail_redacts_endpoint(monkeypatch, tmp_path):
     monkeypatch.setattr(client, "log", lambda message, *args: messages.append(message))
     success, _ = client.transcribe_file(str(tmp_path / "audio.wav"), output_base="audio")
     assert not success
-    assert "wss://asr.example:443/path" in client.last_failure_detail
+    assert "wss://asr.example:443" in client.last_failure_detail
     assert "SECRET" not in client.last_failure_detail
+    assert "PATHSECRET" not in client.last_failure_detail
     assert all("SECRET" not in message for message in messages)

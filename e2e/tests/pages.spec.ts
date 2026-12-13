@@ -814,6 +814,28 @@ test.describe('real FastAPI + Chromium cross-boundary regression (#422, #438, #4
     expect(aliasKeys[0]).toMatch(/^vta_webhook_alias_[0-9a-f]{16}$/);
   });
 
+  test('history migrates legacy webhook aliases to the authenticated scope', async ({ page }) => {
+    const hook = REAL_E2E_WEBHOOK_A;
+    await page.route('**/api/audit/{history*,filter-options}', async (route) => {
+      const response = await route.fetch();
+      const body = await response.json();
+      body.data.api_key_masked = 'same-mask';
+      await route.fulfill({ response, json: body });
+    });
+    await page.goto(`${realApiURL}/static/history.html`);
+    await page.evaluate(([url]) => localStorage.setItem('vta_webhook_alias_same-mask', JSON.stringify({ [url]: 'Legacy alias' })), [hook]);
+    await page.locator('#apiKeyInput').fill(REAL_E2E_TOKEN_A);
+    await page.locator('#historyQueryBtn').click();
+    await expect(page.locator(`#filterWebhook option[value="${hook}"]`)).toHaveText('Legacy alias');
+    const keys = await page.evaluate(() => Object.keys(localStorage).filter(k => k.startsWith('vta_webhook_alias_')));
+    expect(keys).toHaveLength(1);
+    expect(keys[0]).toMatch(/^vta_webhook_alias_[0-9a-f]{16}$/);
+    await page.locator('#apiKeyInput').fill(REAL_E2E_TOKEN_B);
+    await page.locator('#historyQueryBtn').click();
+    await expect(page.locator('.task-row[data-vt="vt-t-user-b"]')).toBeVisible();
+    await expect(page.locator(`#filterWebhook option[value="${hook}"]`)).not.toHaveText('Legacy alias');
+  });
+
   test('history removes processing option, normalizes legacy ?status=processing, and classifies 403/400/network errors (#441)', async ({ page }) => {
     const historyStatuses: Array<string | null> = [];
     page.on('request', (req) => {

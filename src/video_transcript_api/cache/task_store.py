@@ -242,7 +242,7 @@ class _TaskStoreMixin:
                     cursor.execute(
                         "INSERT INTO view_token_issued_source "
                         "(view_token, issued_url) VALUES (?, ?)",
-                        (view_token, normalize_share_url(issued_url, platform)),
+                        (view_token, normalize_share_url(issued_url, storage_platform)),
                     )
 
             logger.info(

@@ -178,7 +178,7 @@ def test_resubmit_queues_summary_and_logs_language_mismatch(language_config, mon
 
     cache_data = {
         "platform": "youtube",
-        "media_id": "abc123",
+        "media_id": "abc123ABCDE",
         "title": "cached title",
         "author": "cached author",
         "description": "cached desc",
@@ -216,7 +216,7 @@ def test_resubmit_queues_summary_and_logs_language_mismatch(language_config, mon
 
     result = transcription.process_transcription(
         task_id="t",
-        url="https://www.youtube.com/watch?v=abc123",
+        url="https://www.youtube.com/watch?v=abc123ABCDE",
         use_speaker_recognition=False,
         wechat_webhook=None,
         download_url=None,

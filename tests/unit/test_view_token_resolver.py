@@ -1765,3 +1765,17 @@ def test_orphan_cleanup_and_backfill_marker(cm, resolver):
         cursor.execute("INSERT INTO task_status (task_id, view_token, url, status) VALUES (?, ?, ?, ?)", ("later", token, "https://example.com/new", "queued"))
     cm._migrate_database()
     assert resolver._issued_request_url(token) == ""
+
+
+def test_generic_and_download_source_redact_share_credentials(cm, resolver):
+    generic_url = "https://alice:password@page.example/item?identity=keep#fragment"
+    generic = cm.create_task(url=generic_url, platform="generic", media_id="generic-private")
+    assert resolver.get_view_data_by_token(generic["view_token"])["url"] == "https://page.example/item?identity=keep"
+    download_url = "https://cdn.example/media.mp4"
+    source = cm.create_task(url=generic_url, platform="generic", media_id="generic-dl", download_url=download_url)
+    assert resolver.get_view_data_by_token(source["view_token"])["url"] == "https://page.example/item"
+    with cm._get_cursor() as cursor:
+        cursor.execute("SELECT issued_url FROM view_token_issued_source WHERE view_token=?", (source["view_token"],))
+        assert cursor.fetchone()[0] == "https://page.example/item"
+        cursor.execute("UPDATE view_token_issued_source SET issued_url=? WHERE view_token=?", (generic_url, source["view_token"]))
+    assert resolver.get_view_data_by_token(source["view_token"])["url"] == "https://page.example/item"

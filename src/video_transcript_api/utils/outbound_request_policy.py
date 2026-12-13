@@ -306,6 +306,14 @@ def managed_request(method: str, url: str, **kwargs) -> requests.Response:
             proxy = requests.utils.select_proxy(prepared.url, settings.get("proxies", {}))
             if proxy and urlparse(proxy).scheme.lower() not in ("http", "https"):
                 _reject(current, "unsupported proxy scheme")
+            if proxy:
+                proxy_url = urlparse(proxy)
+                proxy_host = proxy_url.hostname or ""
+                if ":" in proxy_host:
+                    proxy_host = f"[{proxy_host}]"
+                if proxy_url.port is not None:
+                    proxy_host += f":{proxy_url.port}"
+                logger.debug(f"outbound proxy={proxy_url.scheme}://{proxy_host}")
             send_kwargs = dict(kwargs)
             send_kwargs.update(settings)
             original_url = prepared.url

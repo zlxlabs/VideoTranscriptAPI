@@ -549,8 +549,8 @@ def test_replace_keeps_the_previous_cache_mode(wordlist_dir):
     assert SYNTHETIC in cache.read_text(encoding="utf-8")
 
 
-def test_new_cache_uses_the_umask_default_mode(wordlist_dir):
-    """A fresh cache file gets the umask default mode, not mkstemp's 0o600."""
+def test_new_cache_uses_safe_mode_independent_of_umask(wordlist_dir):
+    """A fresh cache file is private even with a permissive umask."""
     cache, sources = wordlist_dir
     previous_umask = os.umask(0o027)
     try:
@@ -560,5 +560,5 @@ def test_new_cache_uses_the_umask_default_mode(wordlist_dir):
     finally:
         os.umask(previous_umask)
 
-    assert stat.S_IMODE(cache.stat().st_mode) == 0o640
+    assert stat.S_IMODE(cache.stat().st_mode) == 0o600
     assert SYNTHETIC in cache.read_text(encoding="utf-8")

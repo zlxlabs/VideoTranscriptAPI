@@ -219,3 +219,13 @@ def test_failed_legacy_generic_unusable_primary_falls_back_to_interrupted(cm):
     assert view_data["status"] == "interrupted"
     assert view_data["transcript"] == "recoverable legacy interrupted body"
     assert view_data["interrupted_reason"] == "failed after empty primary"
+
+
+def test_legacy_generic_query_identity_resolves_with_redacted_display(cm):
+    raw = "https://alice:password@page.example/item?identity=keep#fragment"
+    media_id = "ff11bb22cc33dd44"
+    cm.save_cache(platform="generic", url=raw, media_id=media_id, use_speaker_recognition=False, transcript_data="legacy secret source", transcript_type="capswriter", title="Legacy")
+    _insert_legacy_task(cm, task_id="legacy-private", view_token="view-private", url=raw, download_url="https://cdn.example/media.mp4", status="success", media_id=media_id)
+    data = ViewTokenResolver(cm).get_view_data_by_token("view-private")
+    assert data["transcript"] == "legacy secret source"
+    assert data["url"] == "https://page.example/item?identity=keep"
