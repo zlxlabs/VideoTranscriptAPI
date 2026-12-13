@@ -353,7 +353,7 @@ class APIManager {
     /**
      * 提交转录任务
      */
-    static async submitTranscription(url, useSpeakerRecognition, wechatWebhook = null) {
+    static async submitTranscription(url, useSpeakerRecognition, wechatWebhook = null, processingOptions = null) {
         const authStorage = requireAuthStorage();
         const token = authStorage && authStorage.readAuthToken();
 
@@ -365,6 +365,14 @@ class APIManager {
             url: url,
             use_speaker_recognition: useSpeakerRecognition
         };
+
+        if (processingOptions && typeof processingOptions === 'object') {
+            requestBody.processing_options = {
+                calibrate: Boolean(processingOptions.calibrate),
+                summarize: Boolean(processingOptions.summarize),
+                chapters: Boolean(processingOptions.chapters)
+            };
+        }
 
         // 只有当 webhook 不为空时才添加到请求体中
         if (wechatWebhook && wechatWebhook.trim() !== '') {
@@ -1084,6 +1092,7 @@ async function submitTranscription(event) {
     
     const selectedURL = getSelectedURL();
     const useSpeakerRecognition = document.getElementById('speaker-recognition').checked;
+    const processingOptions = readFormProcessingOptions();
     const wechatWebhook = document.getElementById('wechat-webhook').value.trim();
     const originalText = document.getElementById('share-content').value.trim();
     const sharedUrl = sharePrefillActive && window.PWAShare && window.PWAShare.getSharedUrl(initialShareSearch);
@@ -1117,7 +1126,12 @@ async function submitTranscription(event) {
         // 保存设置到本地存储
         StorageManager.set(APP_CONFIG.STORAGE_KEYS.SPEAKER_RECOGNITION, useSpeakerRecognition);
 
-        const response = await APIManager.submitTranscription(selectedURL, useSpeakerRecognition, wechatWebhook);
+        const response = await APIManager.submitTranscription(
+            selectedURL,
+            useSpeakerRecognition,
+            wechatWebhook,
+            processingOptions
+        );
         
         if (response.code === 202 && response.data && response.data.task_id) {
             trackA7sEvent('task_submitted', {
@@ -1218,6 +1232,23 @@ function formatBytes(bytes) {
 }
 
 /**
+ * 读取表单共享的 LLM 处理深度开关（链接转录与本地上传共用）
+ */
+function readFormProcessingOptions() {
+    const calibrate = typeof document !== 'undefined'
+        ? (document.getElementById('calibrate-option')?.checked ?? true)
+        : true;
+    const summarize = typeof document !== 'undefined'
+        ? (document.getElementById('summarize-option')?.checked ?? true)
+        : true;
+    return {
+        calibrate: Boolean(calibrate),
+        summarize: Boolean(summarize),
+        chapters: Boolean(summarize),
+    };
+}
+
+/**
  * 构建上传元数据（恰六个字段）
  */
 function buildUploadMetadata(file, options = {}) {
@@ -1225,11 +1256,12 @@ function buildUploadMetadata(file, options = {}) {
     const sourceUrlVal = options.sourceUrl !== undefined ? options.sourceUrl : (typeof document !== 'undefined' ? document.getElementById('upload-source-url')?.value : '');
     const retentionVal = options.retention || getUploadRetention();
 
+    const formOptions = readFormProcessingOptions();
     const processingOptions = options.processingOptions || {
-        calibrate: typeof document !== 'undefined' ? (document.getElementById('calibrate-option')?.checked ?? true) : true,
-        summarize: typeof document !== 'undefined' ? (document.getElementById('summarize-option')?.checked ?? true) : true,
+        calibrate: formOptions.calibrate,
+        summarize: formOptions.summarize,
         infer_speaker_names: false,
-        chapters: typeof document !== 'undefined' ? (document.getElementById('summarize-option')?.checked ?? true) : true,
+        chapters: formOptions.chapters,
     };
 
     const cleanTitle = (typeof titleVal === 'string' && titleVal.trim()) ? titleVal.trim().slice(0, 200) : null;

@@ -1,24 +1,77 @@
+import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { expect, test, type Page } from '@playwright/test';
 import { resetBackend } from '../reset-backend';
 
+const REPO_ROOT = resolve(process.cwd(), '..');
 const baseURL = process.env.VTA_BROWSER_PORT
   ? `http://127.0.0.1:${process.env.VTA_BROWSER_PORT}`
   : '';
 const browserErrors = new WeakMap<Page, string[]>();
+const expectedHttpErrors = new WeakMap<Page, { method: string; path: string; status: number; observed: boolean; consoleSeen: boolean }[]>();
+const expectedRequestFails = new WeakMap<Page, { method: string; path: string; observed: boolean; consoleSeen: boolean }[]>();
+
+function expectHttpError(page: Page, method: string, path: string, status: number): void {
+  expectedHttpErrors.get(page)?.push({ method, path, status, observed: false, consoleSeen: false });
+}
+
+function expectRequestFail(page: Page, method: string, path: string): void {
+  expectedRequestFails.get(page)?.push({ method, path, observed: false, consoleSeen: false });
+}
 
 function observeBrowser(page: Page): void {
   const errors: string[] = [];
   browserErrors.set(page, errors);
+  expectedHttpErrors.set(page, []);
+  expectedRequestFails.set(page, []);
   page.on('console', (message) => {
-    if (message.type() === 'error') errors.push(`console: ${message.text()}`);
+    if (message.type() === 'error') {
+      const status = Number(message.text().match(/status of (\d+)/)?.[1]);
+      const location = message.location().url;
+      const path = location ? new URL(location).pathname : '';
+      const httpMatch = (expectedHttpErrors.get(page) ?? []).find(
+        (item) => !item.consoleSeen && item.path === path && item.status === status,
+      );
+      if (httpMatch) {
+        httpMatch.consoleSeen = true;
+        return;
+      }
+      const failMatch = message.text().includes('ERR_FAILED')
+        ? (expectedRequestFails.get(page) ?? []).find((item) => !item.consoleSeen)
+        : undefined;
+      if (failMatch) {
+        failMatch.consoleSeen = true;
+        return;
+      }
+      errors.push(`console: ${message.text()}`);
+    }
   });
   page.on('pageerror', (error) => errors.push(`pageerror: ${error.message}`));
   page.on('requestfailed', (request) => {
-    errors.push(`request failed: ${request.method()} ${request.url()} (${request.failure()?.errorText})`);
+    const path = new URL(request.url()).pathname;
+    const match = (expectedRequestFails.get(page) ?? []).find(
+      (item) => !item.observed && item.method === request.method() && item.path === path,
+    );
+    if (match) {
+      match.observed = true;
+    } else {
+      errors.push(`request failed: ${request.method()} ${request.url()} (${request.failure()?.errorText})`);
+    }
   });
   page.on('response', (response) => {
     if (response.status() >= 400) {
-      errors.push(`HTTP ${response.status()}: ${response.request().method()} ${response.url()}`);
+      const request = response.request();
+      const path = new URL(response.url()).pathname;
+      const match = (expectedHttpErrors.get(page) ?? []).find(
+        (item) => !item.observed && item.method === request.method() && item.path === path && item.status === response.status(),
+      );
+      if (match) {
+        match.observed = true;
+      } else {
+        errors.push(`HTTP ${response.status()}: ${request.method()} ${response.url()}`);
+      }
     }
   });
 }
@@ -32,6 +85,8 @@ test.beforeEach(async ({ page, request }) => {
 
 test.afterEach(async ({ page }) => {
   for (const observedPage of page.context().pages()) {
+    expect(expectedHttpErrors.get(observedPage)?.every((item) => item.observed)).toBe(true);
+    expect(expectedRequestFails.get(observedPage)?.every((item) => item.observed)).toBe(true);
     expect(browserErrors.get(observedPage) ?? []).toEqual([]);
   }
 });
@@ -65,6 +120,11 @@ test('submission page sends selected URL and shows the accepted task', async ({ 
   expect(request.postDataJSON()).toEqual({
     url: 'https://www.youtube.com/watch?v=browser-fixture',
     use_speaker_recognition: false,
+    processing_options: {
+      calibrate: true,
+      summarize: true,
+      chapters: true,
+    },
   });
   await expect(page.locator('#status-content')).toContainText('任务提交成功！');
   await expectA7s(page, 'task_submitted', { source: 'url', speaker_recognition: false });
@@ -406,4 +466,400 @@ test('A7s is disabled by default and can be enabled for all HTML entry pages', a
     );
     expect(a7sType, `${entryPath} window.a7s`).toBe('function');
   }
+});
+
+const REAL_E2E_WEBHOOK_A = 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=e2e-alpha-999';
+const REAL_E2E_WEBHOOK_B = 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=e2e-beta-888';
+const REAL_E2E_TOKEN_A = 'tok-e2e-user-a-0001';
+const REAL_E2E_TOKEN_B = 'tok-e2e-user-b-0002';
+
+const REAL_FASTAPI_HARNESS_PY = `
+import datetime
+import importlib.util
+import json
+import os
+import socket
+import sqlite3
+import sys
+import uuid
+from pathlib import Path
+
+import commentjson
+import uvicorn
+from fastapi import Depends, FastAPI, Header, Response
+from fastapi.responses import HTMLResponse
+from fastapi.staticfiles import StaticFiles
+
+repo_root = Path(sys.argv[1])
+run_dir = Path(sys.argv[2])
+sys.path.insert(0, str(repo_root / "src"))
+
+with (repo_root / "config" / "config.example.jsonc").open(encoding="utf-8") as fh:
+    cfg = commentjson.load(fh)
+cfg["language"] = "zh-CN"
+cfg["web"]["timezone"] = "Asia/Shanghai"
+_logger_py = repo_root / "src" / "video_transcript_api" / "utils" / "logging" / "logger.py"
+_spec = importlib.util.spec_from_file_location("video_transcript_api.utils.logging.logger", _logger_py)
+_logger_mod = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_logger_mod)
+_logger_mod._config_cache = cfg
+sys.modules["video_transcript_api.utils.logging.logger"] = _logger_mod
+
+from video_transcript_api.api.context import ApiError, install_api_error_handlers
+from video_transcript_api.api.processing_options import normalize_processing_options
+from video_transcript_api.api.routes import audit
+from video_transcript_api.api.services.request_models import TranscribeRequest
+from video_transcript_api.api.services.transcription import TranscribeResponse, verify_token
+from video_transcript_api.cache.cache_manager import CacheManager
+from video_transcript_api.i18n import web_catalog_script
+from video_transcript_api.utils.logging.audit_logger import AuditLogger
+
+al = AuditLogger(db_path=str(run_dir / "audit.db"))
+cache = CacheManager(str(run_dir / "cache"))
+audit.audit_logger = al
+audit.get_cache_manager = lambda: cache
+
+WEBHOOK_A = ${JSON.stringify(REAL_E2E_WEBHOOK_A)}
+WEBHOOK_B = ${JSON.stringify(REAL_E2E_WEBHOOK_B)}
+USERS = {
+    ${JSON.stringify(REAL_E2E_TOKEN_A)}: {"user_id": "user-a", "api_key": ${JSON.stringify(REAL_E2E_TOKEN_A)}},
+    ${JSON.stringify(REAL_E2E_TOKEN_B)}: {"user_id": "user-b", "api_key": ${JSON.stringify(REAL_E2E_TOKEN_B)}},
+}
+
+def seed():
+    rows = [
+        (USERS[${JSON.stringify(REAL_E2E_TOKEN_A)}], "t-before", "前一日任务", WEBHOOK_A, "2026-06-01 15:55:00"),
+        (USERS[${JSON.stringify(REAL_E2E_TOKEN_A)}], "t-shanghai-a", "跨零点搜索目标", WEBHOOK_A, "2026-06-01 16:05:00"),
+        (USERS[${JSON.stringify(REAL_E2E_TOKEN_A)}], "t-shanghai-b", "跨零点搜索目标", WEBHOOK_B, "2026-06-01 16:10:00"),
+        (USERS[${JSON.stringify(REAL_E2E_TOKEN_B)}], "t-user-b", "用户B任务", WEBHOOK_A, "2026-06-01 16:05:00"),
+    ]
+    conn = sqlite3.connect(al.db_path)
+    try:
+        for user, tid, title, hook, ts in rows:
+            masked = al._mask_api_key(user["api_key"])
+            conn.execute(
+                "INSERT INTO api_audit_logs (api_key_masked, user_id, endpoint, video_url, task_id, wechat_webhook, request_time, status_code) "
+                "VALUES (?, ?, '/api/transcribe', ?, ?, ?, ?, 202)",
+                (masked, user["user_id"], f"https://example.com/{tid}", tid, hook, ts),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+    for user, tid, title, _hook, _ts in rows:
+        al.archive_task_snapshot({
+            "task_id": tid,
+            "view_token": f"vt-{tid}",
+            "platform": "youtube",
+            "title": title,
+            "author": "E2E Channel",
+            "status": "success",
+            "submitted_by": user["user_id"],
+        })
+
+    now_ms = int(datetime.datetime.now(datetime.timezone.utc).timestamp() * 1000)
+    for idx, (label, title, ts) in enumerate([
+        ("up-before", "前一日上传样本", "2026-06-01 15:55:00"),
+        ("up-shanghai", "上海零点上传样本", "2026-06-01 16:05:00"),
+    ]):
+        intent = cache.register_local_upload(
+            owner_user_id="user-a",
+            idempotency_key=f"{now_ms + idx}-{uuid.uuid4()}",
+            retention="never",
+            intent_metadata={"filename": f"{label}.mp3", "title": title},
+        )
+        accepted = cache.accept_local_upload(
+            intent["upload_id"],
+            media_id=f"upload_{label}",
+            task_id=f"task-{label}",
+            filename=f"{label}.mp3",
+            title=title,
+            source_url=None,
+            request_metadata={"filename": f"{label}.mp3", "title": title},
+            media_path=str(run_dir / f"{label}.mp3"),
+            byte_size=64,
+            sha256="b" * 64,
+        )
+        with cache._get_cursor() as cursor:
+            cursor.execute(
+                "UPDATE task_status SET status = 'success', created_at = ?, completed_at = ? WHERE task_id = ?",
+                (ts, ts, accepted["root_task_id"]),
+            )
+
+seed()
+
+app = FastAPI()
+install_api_error_handlers(app)
+
+async def _verify(authorization: str = Header(None)):
+    if not authorization or not authorization.startswith("Bearer "):
+        raise ApiError(401, "authorization_token_invalid")
+    user = USERS.get(authorization.split(" ", 1)[1].strip())
+    if not user:
+        raise ApiError(401, "authorization_token_invalid")
+    return user
+
+app.dependency_overrides[verify_token] = _verify
+app.include_router(audit.router)
+
+@app.post("/api/transcribe")
+async def real_transcribe(body: TranscribeRequest, _user: dict = Depends(_verify)):
+    normalized = normalize_processing_options(body.processing_options)
+    return TranscribeResponse(
+        code=202,
+        message="ok",
+        data={
+            "task_id": "real-e2e-task",
+            "view_token": "vt-real-e2e",
+            "processing_options": normalized,
+        },
+    )
+
+@app.get("/api/uploads/capabilities")
+async def upload_caps(_user: dict = Depends(_verify)):
+    return {"enabled": False, "default_retention": "30d", "retention_options": ["30d"], "limits": {}}
+
+@app.get("/i18n.js")
+async def i18n_js():
+    return Response(content=web_catalog_script("zh-CN"), media_type="application/javascript; charset=utf-8")
+
+@app.get("/sw.js")
+async def sw_js():
+    return Response(
+        content=(repo_root / "src" / "web" / "static" / "sw.js").read_text(encoding="utf-8"),
+        media_type="application/javascript; charset=utf-8",
+    )
+
+@app.get("/favicon.ico")
+async def favicon():
+    return Response(status_code=204)
+
+@app.get("/add_task_by_web")
+async def add_task():
+    return HTMLResponse((repo_root / "src" / "web" / "static" / "index.html").read_text(encoding="utf-8"))
+
+app.mount("/static", StaticFiles(directory=str(repo_root / "src" / "web" / "static")), name="static")
+
+sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+sock.bind(("127.0.0.1", 0))
+port = sock.getsockname()[1]
+sock.listen(128)
+
+print(f"REAL_API_READY http://127.0.0.1:{port}", flush=True)
+uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error")).run(sockets=[sock])
+`;
+
+test.describe('real FastAPI + Chromium cross-boundary regression (#422, #438, #440, #441, #459)', () => {
+  let serverProc: ChildProcessWithoutNullStreams;
+  let serverDir: string;
+  let realApiURL = '';
+
+  test.beforeAll(async () => {
+    serverDir = mkdtempSync(join(tmpdir(), 'vta-real-fe-e2e-'));
+    const scriptPath = join(serverDir, 'server.py');
+    writeFileSync(scriptPath, REAL_FASTAPI_HARNESS_PY, 'utf-8');
+    const python = join(REPO_ROOT, '.venv', 'bin', 'python');
+    let output = '';
+    realApiURL = await new Promise<string>((resolveReady, rejectReady) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          rejectReady(new Error(`real FastAPI server timed out:\n${output}`));
+        }
+      }, 20_000);
+      serverProc = spawn(python, [scriptPath, REPO_ROOT, serverDir], {
+        cwd: REPO_ROOT,
+        env: {
+          PATH: process.env.PATH ?? '/usr/bin:/bin',
+          HOME: process.env.HOME ?? '/tmp',
+          PYTHONSAFEPATH: '1',
+          PYTHONUNBUFFERED: '1',
+          VTA_BUSY_LOCK_PATH: 'disabled',
+        },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      serverProc.stdout.on('data', (chunk: Buffer) => {
+        output += chunk.toString('utf-8');
+        const match = output.match(/REAL_API_READY (http:\/\/127\.0\.0\.1:\d+)/);
+        if (match && !settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolveReady(match[1]);
+        }
+      });
+      serverProc.stderr.on('data', (chunk: Buffer) => { output += chunk.toString('utf-8'); });
+      serverProc.once('exit', (code) => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          rejectReady(new Error(`real FastAPI server exited (${code}):\n${output}`));
+        }
+      });
+    });
+    for (let i = 0; i < 40; i += 1) {
+      try {
+        const res = await fetch(`${realApiURL}/i18n.js`);
+        if (res.ok) break;
+      } catch {}
+      await new Promise((r) => setTimeout(r, 100));
+    }
+  });
+
+  test.afterAll(async () => {
+    serverProc?.kill('SIGTERM');
+    if (serverDir) rmSync(serverDir, { recursive: true, force: true });
+  });
+
+  test('URL submission sends explicit processing_options bytes accepted by real FastAPI /api/transcribe (#440)', async ({ page }) => {
+    await page.goto(`${realApiURL}/add_task_by_web`);
+    await page.locator('#advanced-toggle').click();
+    await page.locator('#bearer-token').fill(REAL_E2E_TOKEN_A);
+    await page.locator('#transcription-options-toggle').click();
+    await page.locator('#calibrate-option').uncheck();
+    await page.locator('#summarize-option').uncheck();
+    await page.locator('#share-content').fill('https://www.youtube.com/watch?v=real-opt-off');
+    await expect(page.locator('.url-option').first()).toBeVisible();
+
+    const reqPromise = page.waitForRequest(
+      (req) => req.url().endsWith('/api/transcribe') && req.method() === 'POST',
+    );
+    const resPromise = page.waitForResponse(
+      (res) => res.url().endsWith('/api/transcribe') && res.request().method() === 'POST',
+    );
+    await page.locator('#submit-btn').click();
+    const [req, res] = await Promise.all([reqPromise, resPromise]);
+
+    expect(JSON.parse(req.postData() ?? '{}')).toEqual({
+      url: 'https://www.youtube.com/watch?v=real-opt-off',
+      use_speaker_recognition: false,
+      processing_options: { calibrate: false, summarize: false, chapters: false },
+    });
+    expect(res.status()).toBe(200);
+    expect((await res.json()).data.processing_options).toEqual({
+      calibrate: false,
+      summarize: false,
+      infer_speaker_names: true,
+      chapters: false,
+    });
+    await expect(page.locator('#status-content')).toContainText('任务提交成功！');
+  });
+
+  test('history preserves webhook across search without URL leak, keeps aliases across reload, isolates users, and filters/displays Asia/Shanghai dates (#422, #438, #459)', async ({ page }) => {
+    await page.goto(`${realApiURL}/static/history.html`);
+    await page.locator('#apiKeyInput').fill(REAL_E2E_TOKEN_A);
+    await page.locator('#historyQueryBtn').click();
+    await expect(page.locator('#filterBar')).toBeVisible();
+
+    // Save webhook alias and confirm it persists across full page reload in dropdown + list
+    await page.locator('#aliasToggle').click();
+    await page.locator(`.alias-input[data-url="${REAL_E2E_WEBHOOK_A}"]`).fill('研发通知群');
+    await page.locator('#aliasPanel button').click();
+    await expect(page.locator(`#filterWebhook option[value="${REAL_E2E_WEBHOOK_A}"]`)).toHaveText('研发通知群');
+    await expect(page.locator('.task-row[data-vt="vt-t-shanghai-a"] .task-webhook')).toHaveText('研发通知群');
+
+    await page.reload();
+    await expect(page.locator('#filterBar')).toBeVisible();
+    await expect(page.locator(`#filterWebhook option[value="${REAL_E2E_WEBHOOK_A}"]`)).toHaveText('研发通知群');
+    await expect(page.locator('.task-row[data-vt="vt-t-shanghai-a"] .task-webhook')).toHaveText('研发通知群');
+
+    // Select webhook + search term: actual GET /api/audit/history includes both, URL hides secret webhook
+    await page.locator('#filterWebhook').selectOption(REAL_E2E_WEBHOOK_A);
+    await page.locator('#filterQ').fill('跨零点搜索目标');
+    const searchReqPromise = page.waitForRequest((req) => {
+      const u = new URL(req.url());
+      return u.pathname === '/api/audit/history' && u.searchParams.get('q') === '跨零点搜索目标';
+    });
+    await page.locator('.filter-actions .btn-primary').click();
+    const searchReq = await searchReqPromise;
+    const searchUrl = new URL(searchReq.url());
+    expect(searchUrl.searchParams.get('webhook')).toBe(REAL_E2E_WEBHOOK_A);
+    expect(searchUrl.searchParams.get('q')).toBe('跨零点搜索目标');
+    await expect(page.locator('#filterWebhook')).toHaveValue(REAL_E2E_WEBHOOK_A);
+    expect(page.url()).not.toContain('webhook');
+    expect(page.url()).not.toContain('e2e-alpha-999');
+    await expect(page.locator('.task-row')).toHaveCount(1);
+    await expect(page.locator('.task-row[data-vt="vt-t-shanghai-a"] .task-time')).toHaveText('2026-06-02 00:05');
+
+    // Asia/Shanghai calendar date filtering for both URL and upload sources
+    await page.locator('.filter-actions .btn-ghost').click();
+    await expect(page.locator('#filterWebhook')).toHaveValue('');
+    await page.locator('#filterStartDate').fill('2026-06-02');
+    await page.locator('#filterEndDate').fill('2026-06-02');
+    await page.locator('.filter-actions .btn-primary').click();
+    await expect(page.locator('.task-row[data-vt="vt-t-shanghai-a"]')).toBeVisible();
+    await expect(page.locator('.task-row[data-vt="vt-t-before"]')).toHaveCount(0);
+    await expect(page.locator('.task-row[data-vt="vt-t-shanghai-a"] .task-time')).toHaveText('2026-06-02 00:05');
+
+    await page.locator('#filterSource').selectOption('upload');
+    await expect(page.locator('.task-row')).toHaveCount(1);
+    await expect(page.locator('.task-row .task-title')).toHaveText('上海零点上传样本');
+    await expect(page.locator('.task-row .task-time')).toHaveText('2026-06-02 00:05');
+
+    // Switch authenticated user -> webhook selection cleared and User A's alias bucket is not reused
+    await page.locator('#apiKeyInput').fill(REAL_E2E_TOKEN_B);
+    await page.locator('#historyQueryBtn').click();
+    await expect(page.locator('.task-row[data-vt="vt-t-user-b"]')).toBeVisible();
+    await expect(page.locator('#filterWebhook')).toHaveValue('');
+    await expect(page.locator(`#filterWebhook option[value="${REAL_E2E_WEBHOOK_A}"]`)).not.toHaveText('研发通知群');
+    await expect(page.locator('.task-row[data-vt="vt-t-user-b"] .task-webhook')).not.toHaveText('研发通知群');
+  });
+
+  test('history removes processing option, normalizes legacy ?status=processing, and classifies 403/400/network errors (#441)', async ({ page }) => {
+    const historyStatuses: Array<string | null> = [];
+    page.on('request', (req) => {
+      const u = new URL(req.url());
+      if (u.pathname === '/api/audit/history') historyStatuses.push(u.searchParams.get('status'));
+    });
+
+    await page.goto(`${realApiURL}/static/history.html?status=processing&read=unread`);
+    await page.locator('#apiKeyInput').fill(REAL_E2E_TOKEN_A);
+    await page.locator('#historyQueryBtn').click();
+    await expect(page.locator('#filterBar')).toBeVisible();
+    await expect(page.locator('#filterStatus option[value="processing"]')).toHaveCount(0);
+    await expect(page.locator('#filterNotice')).toBeVisible();
+    await expect(page.locator('#filterNotice')).toContainText('处理中');
+    await expect(page.locator('#filterRead')).toHaveValue('unread');
+    expect(historyStatuses).not.toContain('processing');
+    expect(historyStatuses).toContain('all');
+    expect(page.url()).not.toContain('status=processing');
+    expect(page.url()).toContain('read=unread');
+
+    // 403 permission error
+    await page.route('**/api/audit/history*', async (route) => {
+      expectHttpError(page, 'GET', '/api/audit/history', 403);
+      await route.fulfill({
+        status: 403,
+        contentType: 'application/json; charset=utf-8',
+        body: JSON.stringify({ detail: '无权访问该资源', error_code: 'task_access_denied' }),
+      });
+    });
+    await page.locator('.filter-actions .btn-primary').click();
+    await expect(page.locator('#listArea')).toContainText('无权访问');
+    await expect(page.locator('#listArea')).not.toContainText('网络错误');
+    await expect(page.locator('#apiKeyInput')).toHaveValue(REAL_E2E_TOKEN_A);
+
+    // 400 parameter error
+    await page.unroute('**/api/audit/history*');
+    await page.route('**/api/audit/history*', async (route) => {
+      expectHttpError(page, 'GET', '/api/audit/history', 400);
+      await route.fulfill({
+        status: 400,
+        contentType: 'application/json; charset=utf-8',
+        body: JSON.stringify({ detail: 'source 仅支持 upload 或 url', error_code: 'invalid_history_source' }),
+      });
+    });
+    await page.locator('.filter-actions .btn-primary').click();
+    await expect(page.locator('#listArea')).toContainText('查询参数无效');
+    await expect(page.locator('#listArea')).toContainText('source 仅支持 upload 或 url');
+    await expect(page.locator('#listArea')).not.toContainText('网络错误');
+
+    // Genuine network error
+    await page.unroute('**/api/audit/history*');
+    await page.route('**/api/audit/history*', async (route) => {
+      expectRequestFail(page, 'GET', '/api/audit/history');
+      await route.abort('failed');
+    });
+    await page.locator('.filter-actions .btn-primary').click();
+    await expect(page.locator('#listArea')).toContainText('网络错误');
+  });
 });

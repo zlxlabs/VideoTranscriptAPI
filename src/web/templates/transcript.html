@@ -488,7 +488,9 @@
             {% if interrupted_reason %}
             <p class="interrupted-reason">{{ t('web.transcript.interrupted_reason', reason=interrupted_reason) }}</p>
             {% endif %}
-            {% if interrupted_at %}
+            {% if interrupted_at_display %}
+            <p class="interrupted-at">{{ t('web.transcript.interrupted_at', time=interrupted_at_display) }}</p>
+            {% elif interrupted_at %}
             <p class="interrupted-at">{{ t('web.transcript.interrupted_at', time=interrupted_at) }}</p>
             {% endif %}
         </div>

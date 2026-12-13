@@ -548,7 +548,6 @@
             <select id="filterStatus">
                 <option value="success" data-i18n="web.history.status_success">已完成</option>
                 <option value="all" data-i18n="web.history.filter_all">全部</option>
-                <option value="processing" data-i18n="web.history.status_processing">处理中</option>
                 <option value="failed" data-i18n="web.history.status_failed">失败</option>
             </select>
         </div>
@@ -571,6 +570,8 @@
             <button class="btn btn-ghost" onclick="resetFilter()" data-i18n="web.history.reset">重置</button>
         </div>
     </div>
+
+    <div id="filterNotice" class="auth-status err" role="status" style="display:none; margin-bottom:12px"></div>
 
     <!-- 统计条 -->
     <div class="stats-bar" id="statsBar" style="display:none">
@@ -627,6 +628,7 @@ function trackA7sEvent(name, props) {
 const STORAGE_KEY_READ  = () => `vta_read_${getMasked()}`;
 const STORAGE_KEY_ALIAS = () => `vta_webhook_alias_${getMasked()}`;
 const PAGE_SIZE = 20;
+const VALID_HISTORY_STATUSES = new Set(['success', 'failed', 'all']);
 const authStorage = typeof window !== 'undefined' ? window.VideoTranscriptAuthStorage : null;
 const HISTORY_AUTH_ERROR = () => t('web.history.auth_module_failed');
 let historyAuthUnavailable = !authStorage;
@@ -637,6 +639,9 @@ let currentPage = 0;
 let totalItems  = 0;
 let currentMasked = '';
 let currentIdentity = '';
+let selectedWebhook = '';
+let currentTimezone = '';
+let currentPageItems = [];
 let filterOptions = { webhooks: [], platforms: [], authors: [] };
 let summaryDebounce = null;
 let tooltipHideTimer = null;
@@ -702,18 +707,25 @@ function resetPrivateHistoryState() {
     totalItems = 0;
     currentMasked = '';
     currentIdentity = '';
+    selectedWebhook = '';
+    currentTimezone = '';
+    currentPageItems = [];
     filterOptions = { webhooks: [], platforms: [], authors: [] };
     _filteredItems = null;
     selectedSet.clear();
     summaryVisible = false;
     _authorDropOpen = false;
+    setFilterNotice('');
     const list = document.getElementById('listArea');
     if (list) list.innerHTML = `<div class="state-box"><div class="icon">🔑</div><div>${t('web.history.need_token_box')}</div></div>`;
-    ['filterBar', 'statsBar', 'paginationBar', 'aliasToggle', 'aliasPanel'].forEach(id => {
+    ['filterBar', 'statsBar', 'paginationBar', 'aliasToggle'].forEach(id => {
         const element = document.getElementById(id);
-        if (element) element.style.display = id === 'aliasPanel' ? 'none' : 'none';
+        if (element) element.style.display = 'none';
     });
-    ['filterStartDate', 'filterEndDate', 'filterWebhook', 'filterPlatform', 'filterAuthor', 'filterQ'].forEach(id => {
+    const aliasPanel = document.getElementById('aliasPanel');
+    if (aliasPanel) { aliasPanel.classList.remove('visible'); aliasPanel.style.display = ''; }
+    renderWebhookOptions();
+    ['filterStartDate', 'filterEndDate', 'filterPlatform', 'filterAuthor', 'filterQ'].forEach(id => {
         const element = document.getElementById(id);
         if (element) element.value = '';
     });
@@ -871,7 +883,6 @@ function serializeFiltersToURL() {
     const source    = get('filterSource');
     const startDate = get('filterStartDate');
     const endDate   = get('filterEndDate');
-    const webhook   = get('filterWebhook');
     const platform  = get('filterPlatform');
     const author    = get('filterAuthor');
     const status    = get('filterStatus');
@@ -885,7 +896,7 @@ function serializeFiltersToURL() {
     if (platform)  params.set('platform', platform);
     if (author)    params.set('author', author);
     // 默认值不写入 URL，保持简洁
-    if (status && status !== 'success') params.set('status', status);
+    if (status && VALID_HISTORY_STATUSES.has(status) && status !== 'success') params.set('status', status);
     if (read   && read   !== 'all')     params.set('read', read);
 
     const qs = params.toString();
@@ -893,7 +904,7 @@ function serializeFiltersToURL() {
 }
 
 function loadFiltersFromURL() {
-    // 必须在 populateFilterDropdowns() 之后调用，webhook 选项才存在
+    // 必须在 populateFilterDropdowns() 之后调用，下拉选项才存在
     const params = new URLSearchParams(window.location.search);
     const set = (id, key) => {
         const val = params.get(key);
@@ -915,8 +926,22 @@ function loadFiltersFromURL() {
         document.getElementById('filterAuthor').value = authorParam;
         updateAuthorDisplay();
     }
-    set('filterStatus',     'status');
     set('filterRead',       'read');
+    const statusParam = params.get('status');
+    const statusEl = document.getElementById('filterStatus');
+    if (statusParam !== null && statusEl) {
+        if (VALID_HISTORY_STATUSES.has(statusParam)) {
+            statusEl.value = statusParam;
+        } else {
+            statusEl.value = 'all';
+            setFilterNotice(
+                statusParam === 'processing'
+                    ? t('web.history.status_processing_unsupported')
+                    : t('web.history.status_invalid_reset', { status: statusParam })
+            );
+            serializeFiltersToURL();
+        }
+    }
 }
 
 function getAliasMap() {
@@ -969,7 +994,11 @@ async function loadHistory(page = 0) {
         return;
     }
     if (keyInput !== canonical) {
-        resetPrivateHistoryState();
+        if (canonical) {
+            resetPrivateHistoryState();
+        } else {
+            beginPrivateHistoryRequestGeneration();
+        }
         if (!storage.writeAuthToken(keyInput)) {
             showStatus('err', t('web.history.auth_save_failed'));
             return;
@@ -999,19 +1028,18 @@ async function loadFilterOptions(requestGeneration = privateRequestGeneration) {
         if (requestGeneration !== privateRequestGeneration) return;
         if (res.code === 200 && res.data) {
             filterOptions = {
-                webhooks: res.data.webhooks,
-                platforms: res.data.platforms,
-                authors: res.data.authors,
+                webhooks: res.data.webhooks || [],
+                platforms: res.data.platforms || [],
+                authors: res.data.authors || [],
             };
-            currentMasked = res.data.api_key_masked || '';
+            if (res.data.api_key_masked) currentMasked = res.data.api_key_masked;
+            if (res.data.timezone) applyConfiguredTimezone(res.data.timezone);
             populateFilterDropdowns();
             loadFiltersFromURL();   // 恢复 URL 里的过滤条件（必须在下拉填充后）
             document.getElementById('filterBar').style.display = 'flex';
             document.getElementById('statsBar').style.display = 'flex';
             // 只在有 webhook 记录时才显示别名设置入口
-            if (filterOptions.webhooks && filterOptions.webhooks.length > 0) {
-                document.getElementById('aliasToggle').style.display = '';
-            }
+            document.getElementById('aliasToggle').style.display = filterOptions.webhooks.length > 0 ? '' : 'none';
         }
     } catch(e) {
         if (requestGeneration !== privateRequestGeneration || e.name === 'AbortError') return;
@@ -1019,16 +1047,24 @@ async function loadFilterOptions(requestGeneration = privateRequestGeneration) {
     }
 }
 
-function populateFilterDropdowns() {
+function renderWebhookOptions() {
     const aliasMap = getAliasMap();
     const webhookSel = document.getElementById('filterWebhook');
     webhookSel.innerHTML = `<option value="">${t('web.history.filter_all')}</option>`;
-    filterOptions.webhooks.forEach(w => {
+    const list = selectedWebhook && !filterOptions.webhooks.includes(selectedWebhook)
+        ? [...filterOptions.webhooks, selectedWebhook]
+        : filterOptions.webhooks;
+    list.forEach(w => {
         const opt = document.createElement('option');
         opt.value = w;
         opt.textContent = aliasMap[w] || shortWebhook(w);
         webhookSel.appendChild(opt);
     });
+    webhookSel.value = selectedWebhook;
+}
+
+function populateFilterDropdowns() {
+    renderWebhookOptions();
 
     const platformSel = document.getElementById('filterPlatform');
     platformSel.innerHTML = `<option value="">${t('web.history.filter_all')}</option>`;
@@ -1121,6 +1157,8 @@ document.addEventListener('click', () => {
 // ===================== 过滤 =====================
 function applyFilter() { serializeFiltersToURL(); loadHistory(0); }
 function resetFilter() {
+    selectedWebhook = '';
+    setFilterNotice('');
     document.getElementById('filterSource').value = 'url';
     document.getElementById('filterStartDate').value = '';
     document.getElementById('filterEndDate').value = '';
@@ -1149,6 +1187,23 @@ function changePage(delta) {
         const requestGeneration = beginPrivateHistoryRequestGeneration();
         fetchHistory(requestGeneration);
     }
+}
+
+function extractApiErrorDetail(body) {
+    if (!body || typeof body !== 'object') return '';
+    if (typeof body.detail === 'string') return body.detail;
+    if (Array.isArray(body.detail)) return body.detail.map(i => (i && i.msg) || '').filter(Boolean).join('; ');
+    return typeof body.message === 'string' ? body.message : '';
+}
+
+function formatHistoryError(err) {
+    if (!err || !err.isHttpError) return t('web.history.network_error');
+    const detail = err.detail || '';
+    if (err.status === 403) return detail ? t('web.history.permission_error_detail', { detail }) : t('web.history.permission_error');
+    if (err.status === 400 || err.status === 422) return detail ? t('web.history.param_error_detail', { detail }) : t('web.history.param_error');
+    return detail
+        ? t('web.history.server_error_detail', { status: err.status, detail })
+        : t('web.history.server_error', { status: err.status });
 }
 
 // ===================== API 请求 =====================
@@ -1182,10 +1237,16 @@ async function apiFetch(url, params = {}, requestGeneration = privateRequestGene
             showStatus('err', t('web.history.token_invalid'));
             throw new Error('401');
         }
-        const body = await res.json();
+        let body = null;
+        try { body = await res.json(); } catch (_) {}
         if (requestGeneration !== privateRequestGeneration) throw createSupersededPrivateHistoryError();
         if (!res.ok) {
-            throw new Error(body.detail || body.message || `HTTP ${res.status}`);
+            const detail = extractApiErrorDetail(body);
+            const err = new Error(detail || `HTTP ${res.status}`);
+            err.status = res.status;
+            err.detail = detail;
+            err.isHttpError = true;
+            throw err;
         }
         return body;
     } finally {
@@ -1252,10 +1313,11 @@ async function fetchHistory(requestGeneration = privateRequestGeneration) {
     const source    = document.getElementById('filterSource')?.value || 'url';
     const startDate = document.getElementById('filterStartDate').value;
     const endDate   = document.getElementById('filterEndDate').value;
-    const webhook   = document.getElementById('filterWebhook').value;
+    const webhook   = selectedWebhook || document.getElementById('filterWebhook').value;
     const platform  = document.getElementById('filterPlatform').value;
     const author    = document.getElementById('filterAuthor').value;
-    const status    = document.getElementById('filterStatus').value;
+    const rawStatus = document.getElementById('filterStatus').value;
+    const status    = VALID_HISTORY_STATUSES.has(rawStatus) ? rawStatus : 'success';
     const q = document.getElementById('filterQ')?.value.trim() || '';
 
     if (source)    params.source = source;
@@ -1272,7 +1334,13 @@ async function fetchHistory(requestGeneration = privateRequestGeneration) {
         if (requestGeneration !== privateRequestGeneration) return;
         if (res.code !== 200) { showError(res.message || t('web.history.query_failed')); return; }
 
-        currentMasked = res.data.api_key_masked || currentMasked;
+        const prevMasked = currentMasked;
+        if (res.data.api_key_masked) currentMasked = res.data.api_key_masked;
+        if (res.data.timezone) applyConfiguredTimezone(res.data.timezone);
+        if (currentMasked && currentMasked !== prevMasked) {
+            renderWebhookOptions();
+            if (document.getElementById('aliasPanel')?.classList.contains('visible')) buildAliasRows();
+        }
         showStatus('ok', t('web.history.auth_ok'));
         selectedSet.clear();
         updateSelectionUI();
@@ -1303,12 +1371,36 @@ async function fetchHistory(requestGeneration = privateRequestGeneration) {
         });
     } catch(e) {
         if (requestGeneration !== privateRequestGeneration || e.name === 'AbortError') return;
-        if (e.message !== '401') showError(t('web.history.network_error'));
+        if (e.message !== '401' && e.status !== 401) {
+            const msg = formatHistoryError(e);
+            showStatus('err', msg);
+            showError(msg);
+        }
     }
+}
+
+function applyConfiguredTimezone(tzName) {
+    currentTimezone = tzName || '';
+    const bar = document.getElementById('filterBar');
+    if (bar && currentTimezone) bar.dataset.timezone = currentTimezone;
+    ['filterStartDate', 'filterEndDate'].forEach(id => {
+        const el = document.getElementById(id);
+        if (el && currentTimezone) el.title = currentTimezone;
+    });
+}
+
+function formatHistoryTime(item) {
+    const displayTime = item && (item.request_time_display || item.request_time);
+    if (!displayTime) return { text: '—', title: '' };
+    const normalized = String(displayTime).replace('T', ' ');
+    const text = normalized.slice(0, 16);
+    const title = currentTimezone ? `${normalized} (${currentTimezone})` : normalized;
+    return { text, title };
 }
 
 // ===================== 渲染 =====================
 function renderList(items) {
+    currentPageItems = items || [];
     const area = document.getElementById('listArea');
     if (!items.length) {
         area.innerHTML = `<div class="state-box"><div class="icon">📭</div><div>${t('web.history.empty')}</div></div>`;
@@ -1343,9 +1435,7 @@ function buildRow(item, readSet) {
         const canClick = Boolean(isCompleted && activeToken && item.share_active);
         const isRead = Boolean(canClick && activeToken && readSet.has(activeToken));
 
-        const time = item.request_time
-            ? item.request_time.replace('T', ' ').slice(0, 16)
-            : '—';
+        const timeInfo = formatHistoryTime(item);
 
         const displayTitle = item.title || item.filename || t('web.history.local_upload');
         const retentionLabel = item.retention === 'never' ? t('web.history.retention_never') : (item.retention === '30d' ? t('web.history.retention_30d') : (item.retention || t('web.history.retention_30d')));
@@ -1401,7 +1491,7 @@ function buildRow(item, readSet) {
             <div class="${classes.join(' ')}" ${vtAttr} ${clickHandler}>
                 ${!isRead && canClick ? '<div class="read-dot"></div>' : ''}
                 ${checkboxHtml}
-                <div class="task-time">${esc(time)}</div>
+                <div class="task-time" title="${esc(timeInfo.title)}">${esc(timeInfo.text)}</div>
                 <div class="task-title-cell">${titleHtml}</div>
                 <div class="task-row-action">${actionHtml}</div>
             </div>`;
@@ -1413,9 +1503,7 @@ function buildRow(item, readSet) {
     const statusKey = ({ success: 'web.history.status_success', processing: 'web.history.status_processing', failed: 'web.history.status_failed' })[item.status];
     const statusLabel = statusKey ? window.t(statusKey) : item.status;
 
-    const time = item.request_time
-        ? item.request_time.replace('T', ' ').slice(0, 16)
-        : '—';
+    const timeInfo = formatHistoryTime(item);
 
     const titleHtml = item.title
         ? `<div class="task-title" title="${esc(item.title)}">${esc(item.title)}</div><div class="task-author" title="${esc(item.author || '')}">${esc(item.author || '')}</div>`
@@ -1423,7 +1511,9 @@ function buildRow(item, readSet) {
            ${!isCompleted ? `<div class="task-author"><span class="task-status-badge status-${esc(item.status)}">${esc(statusLabel)}</span></div>` : ''}`;
 
     const platformLabel = esc(item.platform ? (PLATFORM_LABELS[item.platform] || item.platform) : '—');
-    const webhookLabel = item.wechat_webhook ? shortWebhook(item.wechat_webhook) : '—';
+    const webhookHtml = item.wechat_webhook
+        ? `<div class="task-webhook">${esc(shortWebhook(item.wechat_webhook))}</div>`
+        : '';
 
     const classes = ['task-row'];
     if (isRead) classes.push('read');
@@ -1442,8 +1532,8 @@ function buildRow(item, readSet) {
         <div class="${classes.join(' ')}" ${vtAttr} ${clickHandler}>
             ${!isRead && canClick ? '<div class="read-dot"></div>' : ''}
             ${checkboxHtml}
-            <div class="task-time">${esc(time)}</div>
-            <div class="task-title-cell">${titleHtml}</div>
+            <div class="task-time" title="${esc(timeInfo.title)}">${esc(timeInfo.text)}</div>
+            <div class="task-title-cell">${titleHtml}${webhookHtml}</div>
             <div class="task-platform" title="${platformLabel}">${platformLabel}</div>
         </div>`;
 }
@@ -1589,11 +1679,18 @@ function saveAliases() {
         if (alias) map[url] = alias;
     });
     saveAliasMap(map);
-    populateFilterDropdowns();
+    renderWebhookOptions();
+    if (currentPageItems.length > 0) renderList(currentPageItems);
     showStatus('ok', t('web.history.alias_saved'));
 }
 
 // ===================== UI 辅助 =====================
+function setFilterNotice(msg) {
+    const el = document.getElementById('filterNotice');
+    if (!el) return;
+    el.textContent = msg || '';
+    el.style.display = msg ? '' : 'none';
+}
 function showListLoading() {
     document.getElementById('listArea').innerHTML =
         `<div class="state-box"><div class="icon">⏳</div><div>${t('web.history.loading')}</div></div>`;
@@ -1622,6 +1719,8 @@ function esc(s) {
 document.getElementById('apiKeyInput').addEventListener('keydown', e => {
     if (e.key === 'Enter') loadHistory(0);
 });
+document.getElementById('filterWebhook').addEventListener('change', e => { selectedWebhook = e.target.value; });
+document.getElementById('filterStatus').addEventListener('change', () => setFilterNotice(''));
 
 // 过滤栏任意子元素 change → 实时写入 URL（冒泡监听，无需逐一绑定）
 document.addEventListener('DOMContentLoaded', () => {
