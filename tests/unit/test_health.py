@@ -201,3 +201,17 @@ class TestTerminalNotifyConsumerCheck:
 
         assert result["healthy"] is True
         assert result["state"] == "stopped"
+
+    def test_dispatcher_logs_critical_if_preloop_setup_raises(self):
+        from video_transcript_api.api.services import terminal_status
+
+        mock_cm = MagicMock()
+        mock_logger = MagicMock()
+        with patch.object(terminal_status, "logger", mock_logger), \
+             patch("video_transcript_api.api.context.get_cache_manager", return_value=mock_cm), \
+             patch("video_transcript_api.api.context.get_runtime", side_effect=RuntimeError("runtime missing")):
+            with pytest.raises(RuntimeError, match="runtime missing"):
+                terminal_status.run_terminal_notification_dispatcher()
+
+        mock_logger.critical.assert_called_once()
+        mock_cm.close.assert_called_once()

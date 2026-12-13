@@ -186,9 +186,14 @@ class LLMClient:
         """
         try:
             snapshots = pop_chat_result_usage()
-            if self.usage_recorder is None:
-                return
             context = get_context()
+            if self.usage_recorder is None:
+                final_model = (snapshots[-1].model or model) if snapshots else model
+                stage = context.get("stage") or "unknown"
+                logger.warning(
+                    f"llm_usage_recorder_unconfigured model={final_model} stage={stage}"
+                )
+                return
 
             if not snapshots:
                 # call_llm_api() 从未走到任何真实 API 往返（如参数构建阶段就失败），
