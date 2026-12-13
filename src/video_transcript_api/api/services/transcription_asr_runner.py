@@ -395,16 +395,17 @@ def _run_standard_download_and_asr(
                             "transcription_data": transcription_data,
                         }
                     else:
-                        # 使用普通 CapsWriter 转录器
-                        transcriber = _facade.Transcriber()
+                        # 使用普通 CapsWriter 转录器：产物统一落入本次任务目录，随最外层 finally 清理
+                        task_dir = temp_manager.get_task_dir(task_id)
+                        if task_dir is None:
+                            _facade.logger.warning(
+                                f"capswriter-task-dir-missing route=standard task_id={task_id}"
+                            )
+                            raise RuntimeError(
+                                f"capswriter-task-dir-missing: task temp directory missing: {task_id}"
+                            )
+                        transcriber = _facade.Transcriber(output_dir=str(task_dir))
                         if local_media_path is not None:
-                            local_task_dir = temp_manager.get_task_dir(task_id)
-                            if local_task_dir is None:
-                                raise RuntimeError(
-                                    f"local upload task temp directory missing: {task_id}"
-                                )
-                            transcriber.output_dir = str(local_task_dir)
-                            transcriber.capswriter_client.output_dir = str(local_task_dir)
                             transcriber.capswriter_client.write_admission = (
                                 _local_upload_write_admission(task_id)
                             )

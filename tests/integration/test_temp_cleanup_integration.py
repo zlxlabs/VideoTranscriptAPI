@@ -65,6 +65,9 @@ class FakeDownloader:
 class FakeTranscriber:
     raise_it = False
 
+    def __init__(self, *_args, **_kwargs):
+        pass
+
     def transcribe(self, local_file, output_base=None):
         if FakeTranscriber.raise_it:
             raise RuntimeError("transcription boom")

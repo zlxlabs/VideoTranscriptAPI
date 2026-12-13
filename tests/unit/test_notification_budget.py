@@ -83,7 +83,7 @@ def harness(tmp_path, monkeypatch):
     monkeypatch.setattr(transcription, "llm_task_queue", queue)
     monkeypatch.setattr(transcription, "get_notification_router", lambda: router)
     monkeypatch.setattr(transcription, "_ensure_audio_track", lambda *_: 12.0)
-    monkeypatch.setattr(transcription, "Transcriber", lambda: SimpleNamespace(
+    monkeypatch.setattr(transcription, "Transcriber", lambda *_a, **_k: SimpleNamespace(
         transcribe=lambda *_a, **_k: {"transcript": "downloaded audio transcript fixture"},
     ))
     monkeypatch.setattr(llm_ops, "cache_manager", cm)

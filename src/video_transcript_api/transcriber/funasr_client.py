@@ -82,6 +82,20 @@ _TERMS_MAX_ITEMS = 50
 _TERMS_MAX_ITEM_LENGTH = 64
 _TERMS_MAX_TOTAL_LENGTH = 1024
 
+# 与 funasr_spk_server/src/core/config.py 锁定的服务端扩展名白名单保持一致
+_ALLOWED_MEDIA_EXTENSIONS = (
+    ".wav",
+    ".mp3",
+    ".mp4",
+    ".m4a",
+    ".flac",
+    ".aac",
+    ".ogg",
+    ".opus",
+    ".webm",
+)
+_ALLOWED_MEDIA_EXTENSIONS_SET = frozenset(_ALLOWED_MEDIA_EXTENSIONS)
+
 
 def _clamp(value, lo, hi):
     return max(lo, min(hi, value))
@@ -395,6 +409,22 @@ class FunASRSpeakerClient:
             return "queue_full" in blob
         return False
 
+    @staticmethod
+    def _validate_media_format(file_path):
+        """Enforce the FunASR server extension whitelist before transmitting."""
+        path = Path(file_path)
+        suffix = path.suffix.lower()
+        if suffix not in _ALLOWED_MEDIA_EXTENSIONS_SET:
+            ext_label = suffix or "<none>"
+            allowed = ", ".join(_ALLOWED_MEDIA_EXTENSIONS)
+            logger.warning(
+                f"funasr-unsupported-media-format ext={ext_label} file={path.name}"
+            )
+            raise FunASRFatal(
+                f"funasr-unsupported-media-format: unsupported media format {ext_label!r} "
+                f"for FunASR upload; supported extensions: {allowed}"
+            )
+
     async def _submit(self, file_path, file_size, file_hash, output_format, force_refresh, deadline):
         """发起 upload_request 并完成上传。
 
@@ -403,6 +433,7 @@ class FunASRSpeakerClient:
             {"kind": "task", "task_id": <str>, "first_delay": <int>}  已入队待轮询
         异常: FunASRQueueFull / FunASRPollMiss / FunASRFatal
         """
+        self._validate_media_format(file_path)
         if file_size > 5 * 1024 * 1024:  # >5MB 使用分片
             return await self._upload_chunked(
                 file_path, file_size, file_hash, output_format, force_refresh, deadline
@@ -685,6 +716,7 @@ class FunASRSpeakerClient:
         deadline = start_time + self.total_timeout
         self._remaining(deadline, "transcribe")
         audio_path = Path(audio_path)
+        self._validate_media_format(audio_path)
         file_size = audio_path.stat().st_size
         file_hash = self.calculate_file_hash(audio_path)
 

@@ -282,7 +282,7 @@ def test_media_duration_recorded_in_terminal_snapshot(tmp_path, monkeypatch):
     monkeypatch.setattr(transcription, "llm_task_queue", queue)
     monkeypatch.setattr(transcription, "get_notification_router", lambda: recording)
     monkeypatch.setattr(transcription, "_ensure_audio_track", lambda *_: 3600.0)
-    monkeypatch.setattr(transcription, "Transcriber", lambda: SimpleNamespace(
+    monkeypatch.setattr(transcription, "Transcriber", lambda *_a, **_k: SimpleNamespace(
         transcribe=lambda *_a, **_k: {"transcript": "slow-alert transcript"},
     ))
     monkeypatch.setattr(transcription, "create_downloader", lambda _url: Downloader())

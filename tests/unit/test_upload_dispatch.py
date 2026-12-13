@@ -171,7 +171,7 @@ def test_local_media_admission_rejects_before_asr_and_never_uses_url_downloader(
     monkeypatch.setattr(transcription, "get_notification_router", MagicMock)
     monkeypatch.setattr(transcription, "create_downloader", lambda *args: pytest.fail("local upload called URL downloader"))
     monkeypatch.setattr(transcription, "_ensure_audio_track", probe)
-    monkeypatch.setattr(transcription, "Transcriber", lambda: transcriber)
+    monkeypatch.setattr(transcription, "Transcriber", lambda *_a, **_k: transcriber)
     monkeypatch.setattr(transcription.slow_alert, "track_transcription", lambda *args, **kwargs: None)
     monkeypatch.setattr(
         transcription,

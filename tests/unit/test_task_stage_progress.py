@@ -522,7 +522,7 @@ class TestProcessTranscriptionStagePublishing:
         monkeypatch.setattr(
             transcription,
             "Transcriber",
-            lambda: _StubTranscriber(
+            lambda *_a, **_k: _StubTranscriber(
                 cache.db_path, task_id, pipeline["observations"]
             ),
         )
