@@ -108,22 +108,33 @@ def _install_length_truncation_guard(client: SyncLLMClient) -> None:
     client._single_chat = _guarded_single_chat  # type: ignore[method-assign]
 
 
-def _build_sensitive_detector(config: Dict[str, Any]):
-    """从 risk_control 配置构建 SensitiveDetector（如果启用）"""
+def _build_sensitive_detector(config: Dict[str, Any], risk_control=None):
+    """从已装配的风控实例或配置构建 SensitiveDetector（如果启用）"""
     risk_cfg = config.get("risk_control", {})
     if not risk_cfg.get("enabled", False):
         return None
 
-    urls = risk_cfg.get("sensitive_word_urls", [])
-    if not urls:
-        return None
-
     try:
-        from ..risk_control.sensitive_words_manager import SensitiveWordsManager
         from llm_compat.sensitive import SensitiveDetector
 
-        mgr = SensitiveWordsManager(risk_cfg)
-        words = mgr.load_words()
+        if risk_control is None:
+            from ..api.context import get_active_runtime
+
+            runtime = get_active_runtime()
+            if runtime is not None:
+                risk_control = getattr(runtime, "risk_control", None)
+
+        if risk_control is not None:
+            words = risk_control.get_words()
+        else:
+            urls = risk_cfg.get("sensitive_word_urls", [])
+            if not urls:
+                return None
+            from ..risk_control.sensitive_words_manager import SensitiveWordsManager
+
+            mgr = SensitiveWordsManager(risk_cfg)
+            words = mgr.load_words()
+
         if not words:
             logger.warning("[LLM] No sensitive words loaded, skipping SensitiveDetector")
             return None
@@ -165,7 +176,7 @@ def _normalize_provider_patterns(llm_cfg: Dict[str, Any]) -> Optional[Dict[str, 
     return {k: v for k, v in provider_patterns.items()}
 
 
-def set_default_config(config: Optional[Dict[str, Any]]) -> None:
+def set_default_config(config: Optional[Dict[str, Any]], *, risk_control=None) -> None:
     """设置模块级默认配置并初始化 SyncLLMClient"""
     global _default_config, _sync_client
     _default_config = config
@@ -189,8 +200,8 @@ def set_default_config(config: Optional[Dict[str, Any]]) -> None:
         set_custom_patterns(provider_patterns)
         logger.info(f"[LLM] Custom provider patterns set: {list(provider_patterns.keys())}")
 
-    # 从 risk_control 配置加载敏感词库，传给 llm-compat SensitiveDetector 做 pre-scan
-    sensitive_detector = _build_sensitive_detector(config)
+    # 从已装配的风控快照（或独立配置）获取敏感词库，传给 llm-compat SensitiveDetector 做 pre-scan
+    sensitive_detector = _build_sensitive_detector(config, risk_control=risk_control)
 
     _sync_client = SyncLLMClient(
         base_url=base_url,

@@ -7,11 +7,10 @@
 3. 仅在全部来源成功后原子发布快照（内存与磁盘同时换）
 4. 部分来源失败或写盘失败时保留上一份完整快照
 
-发布者唯一：本类按缓存路径在进程内只有一个实例
-（risk_control.init_risk_control 与 llm._build_sensitive_detector 拿到
-的是同一个对象），所以实例上的发布锁覆盖全部发布路径，内存快照也只有
-一份。跨进程只有一个刷新者（API 服务进程）是缓存文件不被并发替换的前提，
-其他进程只读缓存。
+职责与并发模型：每次构造创建独立实例（不跨生命周期共享进程全局单例），
+由 RuntimeContext 在启动时装配一次并持有实例；实例上的发布锁覆盖该实例的
+全部刷新路径，保证内存快照与磁盘缓存原子同步。跨进程只有一个刷新者
+（API 服务进程）是缓存文件不被并发替换的前提，其他进程只读缓存。
 """
 
 import os
@@ -20,7 +19,7 @@ import tempfile
 import threading
 
 import requests
-from typing import Dict, Optional, Set, Tuple
+from typing import Optional, Set
 from ..utils.logging import setup_logger
 
 logger = setup_logger("sensitive_words_manager")
@@ -35,11 +34,6 @@ def _configured_urls(config: dict) -> list:
     return list(config.get("sensitive_word_urls", []))
 
 
-def _cache_identity(config: dict) -> str:
-    """发布者身份的判据：缓存文件路径。"""
-    return os.path.abspath(config.get("cache_file", _DEFAULT_CACHE_FILE))
-
-
 def _default_file_mode() -> int:
     """按当前 umask 得到一个新建文件应有的权限（0o666 & ~umask）。
 
@@ -51,37 +45,7 @@ def _default_file_mode() -> int:
     return 0o666 & ~current_umask
 
 
-class _WordlistOwnerMeta(type):
-    """按缓存路径保证进程内只有一个词库管理器实例。
-
-    两个构造点（风控模块初始化、LLM 敏感词检测器）用同一份配置构造，
-    第二个构造点拿到的就是第一个实例；配置里的来源清单不同则留一条
-    warning，首次构造的配置继续生效。
-    """
-
-    _registry: Dict[str, Tuple["SensitiveWordsManager", list]] = {}
-    _registry_lock = threading.Lock()
-
-    def __call__(cls, config: dict):
-        identity = _cache_identity(config)
-        urls = _configured_urls(config)
-        with cls._registry_lock:
-            owner = cls._registry.get(identity)
-            if owner is not None:
-                instance, owner_urls = owner
-                if owner_urls != urls:
-                    logger.warning(
-                        "wordlist-manager-reused-with-other-sources "
-                        f"path={identity} configured_sources={len(urls)} "
-                        f"active_sources={len(owner_urls)}"
-                    )
-                return instance
-            instance = super().__call__(config)
-            cls._registry[identity] = (instance, urls)
-            return instance
-
-
-class SensitiveWordsManager(metaclass=_WordlistOwnerMeta):
+class SensitiveWordsManager:
     """敏感词库管理器"""
 
     def __init__(self, config: dict):

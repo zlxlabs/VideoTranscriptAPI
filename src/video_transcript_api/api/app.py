@@ -451,6 +451,8 @@ def create_app(
                     close_notifiers=background_started,
                 )
             finally:
+                if background_started:
+                    set_default_config(None)
                 unbind_runtime(token)
 
     app = FastAPI(
@@ -623,8 +625,8 @@ def create_app(
             # the daily bounded repair will retry.
             logger.exception("启动审计快照修复失败: {}", exc)
 
-        # 设置 LLM 模块默认配置（用于 JSON 结构化输出）
-        set_default_config(config)
+        # 设置 LLM 模块默认配置（复用 RuntimeContext 已加载的风控快照）
+        set_default_config(config, risk_control=app.state.runtime.risk_control)
         logger.info("LLM default config set")
 
         # 打印每任务 provider+model+thinking 摘要（set_default_config 已注入 custom_patterns）
@@ -667,18 +669,6 @@ def create_app(
         llm_thread.start()
         app.state.llm_thread = llm_thread
         app.state.runtime.llm_thread = llm_thread
-
-        risk_config = config.get("risk_control", {})
-        if risk_config.get("enabled", False):
-            logger.info("正在初始化风控模块...")
-            try:
-                from ..risk_control import init_risk_control
-
-                init_risk_control(config)
-                logger.info("风控模块初始化完成")
-            except Exception as exc:
-                logger.exception("风控模块初始化失败: {}", exc)
-                logger.warning("风控模块将被禁用")
 
         # 启动 ASR 服务监控
         try:

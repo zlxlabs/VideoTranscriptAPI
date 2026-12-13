@@ -9,15 +9,107 @@
 注意：只对即将发送到企业微信的文本进行消敏，不修改数据源
 """
 
+import os
+
 from ..utils.logging import setup_logger
-from .sensitive_words_manager import SensitiveWordsManager
+from .sensitive_words_manager import _DEFAULT_CACHE_FILE, SensitiveWordsManager
 from .text_sanitizer import TextSanitizer
 
 logger = setup_logger("risk_control")
 
-# 全局实例
+# 兼容路径全局实例（仅在未绑定 RuntimeContext 的独立/测试路径使用）
 _words_manager = None
 _text_sanitizer = None
+
+
+def _init_words_manager(existing_manager, config: dict):
+    """按 config 装配并加载一次词库快照；同路径同来源时复用既有管理器以保留旧快照。"""
+    risk_config = (config or {}).get("risk_control", {})
+    if not risk_config.get("enabled", False):
+        return None
+
+    urls = list(risk_config.get("sensitive_word_urls", []))
+    target_cache = os.path.abspath(
+        risk_config.get("cache_file") or _DEFAULT_CACHE_FILE
+    )
+    if existing_manager is not None:
+        existing_cache = os.path.abspath(
+            getattr(existing_manager, "cache_file", "") or _DEFAULT_CACHE_FILE
+        )
+        existing_urls = getattr(existing_manager, "urls", None)
+        if existing_cache == target_cache and existing_urls == urls:
+            manager = existing_manager
+        else:
+            manager = SensitiveWordsManager(risk_config)
+    else:
+        manager = SensitiveWordsManager(risk_config)
+
+    sensitive_words = manager.load_words()
+    if not sensitive_words:
+        # 零词不报告已启用：不完整刷新且没有旧快照，或合法空词表。
+        logger.warning(
+            "risk-control-word-snapshot-empty: risk control is not active "
+            "because the word snapshot has zero words"
+        )
+    return manager
+
+
+def _resolve_sanitizer(words_manager, current_sanitizer):
+    """按词库管理器当前生效的词集给出消敏器。"""
+    words = words_manager.get_words() if words_manager is not None else set()
+    if not words:
+        return None
+    if current_sanitizer is None or current_sanitizer.sensitive_words is not words:
+        return TextSanitizer(words)
+    return current_sanitizer
+
+
+class RiskControl:
+    """运行时作用域的风控实例：持有一份词库管理器与消敏器快照。"""
+
+    def __init__(self, config: dict | None = None):
+        self._words_manager = None
+        self._text_sanitizer = None
+        if config is not None:
+            self.init(config)
+
+    def init(self, config: dict) -> None:
+        previous_manager = self._words_manager
+        self._words_manager = _init_words_manager(previous_manager, config)
+        if self._words_manager is not previous_manager:
+            self._text_sanitizer = None
+
+    def get_words(self) -> set[str]:
+        if self._words_manager is None:
+            return set()
+        return self._words_manager.get_words()
+
+    def is_enabled(self) -> bool:
+        self._text_sanitizer = _resolve_sanitizer(
+            self._words_manager, self._text_sanitizer
+        )
+        return self._text_sanitizer is not None
+
+    def sanitize_text(self, text: str, text_type: str = "general") -> dict:
+        self._text_sanitizer = _resolve_sanitizer(
+            self._words_manager, self._text_sanitizer
+        )
+        if self._text_sanitizer is None:
+            return {
+                "has_sensitive": False,
+                "sensitive_words": [],
+                "sanitized_text": text,
+            }
+        return self._text_sanitizer.sanitize(text, text_type)
+
+
+def _runtime_risk_control():
+    from ..api.context import get_active_runtime
+
+    runtime = get_active_runtime()
+    if runtime is not None:
+        return getattr(runtime, "risk_control", None)
+    return None
 
 
 def init_risk_control(config):
@@ -27,23 +119,12 @@ def init_risk_control(config):
     Args:
         config: 配置字典
     """
-    global _words_manager
+    global _words_manager, _text_sanitizer
 
-    risk_config = config.get("risk_control", {})
-
-    if not risk_config.get("enabled", False):
-        return
-
-    # 词库管理器按缓存路径进程内单实例：重新初始化拿到的是同一个对象，
-    # 它自己留着正在生效的快照，刷新失败不会用空集覆盖消敏器。
-    _words_manager = SensitiveWordsManager(risk_config)
-    sensitive_words = _words_manager.load_words()
-    if not sensitive_words:
-        # 零词不报告已启用：不完整刷新且没有旧快照，或合法空词表。
-        logger.warning(
-            "risk-control-word-snapshot-empty: risk control is not active "
-            "because the word snapshot has zero words"
-        )
+    previous_manager = _words_manager
+    _words_manager = _init_words_manager(previous_manager, config)
+    if _words_manager is not previous_manager:
+        _text_sanitizer = None
 
 
 def _live_sanitizer():
@@ -55,11 +136,7 @@ def _live_sanitizer():
     """
     global _text_sanitizer
 
-    words = _words_manager.get_words() if _words_manager is not None else set()
-    if not words:
-        return None
-    if _text_sanitizer is None or _text_sanitizer.sensitive_words is not words:
-        _text_sanitizer = TextSanitizer(words)
+    _text_sanitizer = _resolve_sanitizer(_words_manager, _text_sanitizer)
     return _text_sanitizer
 
 
@@ -69,6 +146,9 @@ def is_enabled():
     未初始化、配置未开启、合法空词表，以及没有旧快照的不完整刷新，
     都返回 False。保留下来的非空快照仍返回 True。
     """
+    runtime_rc = _runtime_risk_control()
+    if runtime_rc is not None:
+        return runtime_rc.is_enabled()
     return _live_sanitizer() is not None
 
 
@@ -91,6 +171,10 @@ def sanitize_text(text: str, text_type: str = "general") -> dict:
             "sanitized_text": str       # 消敏后的文本
         }
     """
+    runtime_rc = _runtime_risk_control()
+    if runtime_rc is not None:
+        return runtime_rc.sanitize_text(text, text_type=text_type)
+
     sanitizer = _live_sanitizer()
     if sanitizer is None:
         return {
@@ -103,6 +187,7 @@ def sanitize_text(text: str, text_type: str = "general") -> dict:
 
 
 __all__ = [
+    "RiskControl",
     "init_risk_control",
     "is_enabled",
     "sanitize_text",

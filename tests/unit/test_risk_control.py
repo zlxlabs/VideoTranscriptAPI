@@ -539,3 +539,75 @@ class TestSensitiveWordsManagerCache:
 
         manager.sensitive_words = {"test1", "test2"}
         assert manager.get_words() == {"test1", "test2"}
+
+
+class TestRiskControlRuntimeIsolation:
+    """Ensure independent RiskControl / SensitiveWordsManager instances do not collide."""
+
+    def setup_method(self):
+        import src.video_transcript_api.risk_control as rc_module
+        rc_module._words_manager = None
+        rc_module._text_sanitizer = None
+
+    def teardown_method(self):
+        import src.video_transcript_api.risk_control as rc_module
+        rc_module._words_manager = None
+        rc_module._text_sanitizer = None
+
+    def test_risk_control_instances_isolate_different_configs_sharing_cache_path(self, tmp_path):
+        from src.video_transcript_api.risk_control import RiskControl
+
+        shared_cache = str(tmp_path / "shared_words.txt")
+        url_a = "https://fixtures.invalid/a.txt"
+        url_b = "https://fixtures.invalid/b.txt"
+
+        def fake_get(url, timeout=30, **_kwargs):
+            resp = MagicMock()
+            resp.raise_for_status = MagicMock()
+            resp.text = "alphaonly\n" if url == url_a else "betaonly\n"
+            return resp
+
+        with patch("requests.get", side_effect=fake_get):
+            rc_a = RiskControl({
+                "risk_control": {
+                    "enabled": True,
+                    "sensitive_word_urls": [url_a],
+                    "cache_file": shared_cache,
+                }
+            })
+            rc_b = RiskControl({
+                "risk_control": {
+                    "enabled": True,
+                    "sensitive_word_urls": [url_b],
+                    "cache_file": shared_cache,
+                }
+            })
+
+        assert rc_a.is_enabled() is True
+        assert rc_b.is_enabled() is True
+        assert rc_a.sanitize_text("see alphaonly")["has_sensitive"] is True
+        assert rc_a.sanitize_text("see betaonly")["has_sensitive"] is False
+        assert rc_b.sanitize_text("see betaonly")["has_sensitive"] is True
+        assert rc_b.sanitize_text("see alphaonly")["has_sensitive"] is False
+
+    def test_init_risk_control_clears_state_when_subsequently_disabled(self, tmp_path):
+        from src.video_transcript_api.risk_control import init_risk_control, is_enabled, sanitize_text
+
+        cache_file = str(tmp_path / "words.txt")
+        resp = MagicMock()
+        resp.text = "forbiddenterm\n"
+        resp.raise_for_status = MagicMock()
+
+        with patch("requests.get", return_value=resp):
+            init_risk_control({
+                "risk_control": {
+                    "enabled": True,
+                    "sensitive_word_urls": ["https://fixtures.invalid/w.txt"],
+                    "cache_file": cache_file,
+                }
+            })
+        assert is_enabled() is True
+
+        init_risk_control({"risk_control": {"enabled": False}})
+        assert is_enabled() is False
+        assert sanitize_text("see forbiddenterm")["has_sensitive"] is False

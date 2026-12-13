@@ -463,7 +463,8 @@ def test_failed_reinit_keeps_in_process_snapshot(wordlist_dir):
 
 
 def test_one_manager_instance_is_shared_by_every_publisher(wordlist_dir):
-    """Both construction points get the same manager, so one lock owns publishing."""
+    """A single RiskControl instance owns one publisher, and a complete refresh recovers it;
+    meanwhile separate SensitiveWordsManager instances with different sources do not collide."""
     cache, sources = wordlist_dir
     sources.fail(SOURCE_A)
     sources.fail(SOURCE_B)
@@ -471,12 +472,20 @@ def test_one_manager_instance_is_shared_by_every_publisher(wordlist_dir):
         risk_control.init_risk_control(_config(cache))
     assert risk_control.is_enabled() is False
 
-    other_publisher = SensitiveWordsManager(_config(cache)["risk_control"])
-    assert other_publisher is risk_control._words_manager
+    # Same cache path with different sources must build an independent manager (no first-wins).
+    other_sources_cfg = {
+        "enabled": True,
+        "sensitive_word_urls": ["https://fixtures.invalid/other.txt"],
+        "cache_file": str(cache),
+    }
+    separate_manager = SensitiveWordsManager(other_sources_cfg)
+    assert separate_manager is not risk_control._words_manager
+    assert separate_manager.urls == ["https://fixtures.invalid/other.txt"]
 
+    # Refreshing the active publisher recovers live risk control without restart.
     sources.down.clear()
     with patch("requests.get", side_effect=sources.get):
-        published = other_publisher.load_words()
+        published = risk_control._words_manager.load_words()
 
     assert SYNTHETIC in published
     assert risk_control.is_enabled() is True
