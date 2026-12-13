@@ -233,11 +233,19 @@ def test_discard_temp_does_not_touch_other_tasks(tmp_path, monkeypatch):
 # ---------------------------------------------------------------------------
 
 class _FakeResp:
+    def __init__(self):
+        self.headers = {"Content-Length": "11"}
+        self.status_code = 200
+        self.closed = False
+
     def raise_for_status(self):
         return None
 
     def iter_content(self, chunk_size=8192):
         yield b"audio-bytes"
+
+    def close(self):
+        self.closed = True
 
 
 def test_youtube_api_download_lands_in_task_dir(tmp_path, monkeypatch):
@@ -246,7 +254,11 @@ def test_youtube_api_download_lands_in_task_dir(tmp_path, monkeypatch):
 
     mgr = TempFileManager(str(tmp_path / "temp"))
     monkeypatch.setattr(tfm, "_shared_manager", mgr)
-    monkeypatch.setattr(yac.requests, "get", lambda *a, **k: _FakeResp())
+    # 文件落盘统一从受管出站入口发出，测试只在这一个接缝上打桩
+    monkeypatch.setattr(
+        "src.video_transcript_api.utils.outbound_request_policy.managed_request",
+        lambda *a, **k: _FakeResp(),
+    )
 
     mgr.create_task_dir("YT")
     mgr.set_current_task("YT")

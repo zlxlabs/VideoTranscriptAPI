@@ -459,3 +459,58 @@ class TestConfigSummary:
         assert "Cookie enabled: True" in summary
         assert "Cookie file: /some/path.txt" in summary
         assert "Fallback mode: True" in summary
+
+
+class TestDownloadByteLimit:
+    """yt-dlp 下载选项必须执行与其他落盘路径同一个字节上限 (#454)."""
+
+    LIMIT_MB = 1
+
+    def _builder(self, limit_mb):
+        return YtdlpConfigBuilder({"storage": {"max_download_size_mb": limit_mb}})
+
+    def test_limit_is_passed_as_max_filesize(self):
+        builder = self._builder(self.LIMIT_MB)
+        opts = builder.build_download_opts("/tmp/out.%(ext)s")
+        assert opts["max_filesize"] == self.LIMIT_MB * 1024 * 1024
+
+    def test_progress_hook_rejects_bytes_over_the_limit(self):
+        from video_transcript_api.utils.outbound_request_policy import (
+            DownloadSizeLimitExceeded,
+        )
+
+        builder = self._builder(self.LIMIT_MB)
+        opts = builder.build_download_opts("/tmp/out.%(ext)s")
+        hook = opts["progress_hooks"][0]
+        limit = self.LIMIT_MB * 1024 * 1024
+
+        hook({"downloaded_bytes": limit})
+        with pytest.raises(DownloadSizeLimitExceeded):
+            hook({"downloaded_bytes": limit + 1})
+
+    def test_unknown_length_is_checked_from_the_downloaded_byte_count(self):
+        from video_transcript_api.utils.outbound_request_policy import (
+            DownloadSizeLimitExceeded,
+        )
+
+        builder = self._builder(self.LIMIT_MB)
+        hook = builder.build_download_opts("/tmp/out.%(ext)s")["progress_hooks"][0]
+
+        with pytest.raises(DownloadSizeLimitExceeded):
+            hook({"total_bytes": None, "downloaded_bytes": self.LIMIT_MB * 1024 * 1024 + 1})
+
+    def test_zero_limit_disables_every_byte_check(self):
+        builder = self._builder(0)
+        assert builder.max_download_bytes() == 0
+        opts = builder.build_download_opts("/tmp/out.%(ext)s")
+        assert "max_filesize" not in opts
+        assert "progress_hooks" not in opts
+
+    def test_default_limit_comes_from_the_shared_config_reader(self):
+        from video_transcript_api.utils.outbound_request_policy import (
+            DEFAULT_MAX_DOWNLOAD_SIZE_MB,
+        )
+
+        builder = YtdlpConfigBuilder({})
+        opts = builder.build_download_opts("/tmp/out.%(ext)s")
+        assert opts["max_filesize"] == DEFAULT_MAX_DOWNLOAD_SIZE_MB * 1024 * 1024

@@ -8,6 +8,10 @@ import os
 from pathlib import Path
 
 from ..logging import setup_logger
+from ..outbound_request_policy import (
+    check_written_bytes,
+    max_download_bytes_from_config,
+)
 from .cookie_validator import (
     CookieValidationResult,
     validate_youtube_cookie_file,
@@ -210,6 +214,21 @@ class YtdlpConfigBuilder:
             },
         }
 
+    def max_download_bytes(self) -> int:
+        """单文件下载字节上限；与 HTTP 落盘路径共用同一个配置读取点。"""
+        return max_download_bytes_from_config(self.config)
+
+    @staticmethod
+    def _size_limit_hook(max_bytes: int):
+        """yt-dlp 的真实写入边界：每写完一块就按同一上限判定一次。"""
+
+        def hook(status):
+            check_written_bytes(
+                "ytdlp", int(status.get("downloaded_bytes") or 0), max_bytes
+            )
+
+        return hook
+
     def build_info_opts(self, use_cookie: bool = True) -> dict:
         """Build yt-dlp options for extracting video info only.
 
@@ -263,6 +282,13 @@ class YtdlpConfigBuilder:
         # Additional download options
         opts['skip_unavailable_fragments'] = False
         opts['hls_prefer_native'] = True
+
+        # 字节上限：已知长度时 yt-dlp 自己拒绝下载，长度未知时由进度钩子在
+        # 写入过程中中止——两条路径都复用 HTTP 落盘的同一个判定函数。
+        max_bytes = self.max_download_bytes()
+        if max_bytes:
+            opts['max_filesize'] = max_bytes
+            opts['progress_hooks'] = [self._size_limit_hook(max_bytes)]
 
         # Add cookie if requested and available
         if use_cookie:
