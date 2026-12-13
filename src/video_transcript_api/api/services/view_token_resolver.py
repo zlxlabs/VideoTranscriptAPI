@@ -198,12 +198,7 @@ class ViewTokenResolver:
         self._plain_structured_enabled = plain_structured_enabled
 
     def _resolve_task_cache(
-        self,
-        platform: str,
-        media_id: str,
-        use_speaker_recognition: Any,
-        *,
-        exact_only: bool = False,
+        self, platform: str, media_id: str, use_speaker_recognition: Any, *, exact_only: bool = False
     ) -> Optional[Dict[str, Any]]:
         """Resolve a task's own cache variant before legacy read-side reuse."""
         variant = bool(use_speaker_recognition)
@@ -231,8 +226,7 @@ class ViewTokenResolver:
         self, task_info: Dict[str, Any], *, exact_only: bool = False
     ) -> tuple[Optional[str], Optional[str], Optional[Dict[str, Any]]]:
         """Resolve storage identity and look up cache with legacy generic fallback."""
-        raw_platform = task_info.get("platform")
-        raw_media_id = task_info.get("media_id")
+        raw_platform, raw_media_id = task_info.get("platform"), task_info.get("media_id")
         platform, media_id = resolve_media_storage_identity(
             raw_platform, raw_media_id, download_url=task_info.get("download_url")
         )
@@ -240,28 +234,34 @@ class ViewTokenResolver:
             return platform, media_id, None
 
         use_speaker = task_info.get("use_speaker_recognition", False)
-        cache_data = self._resolve_task_cache(
-            platform, media_id, use_speaker, exact_only=exact_only
-        )
-        # Only historical generic rows with an explicit non-empty media_id may
-        # fall back to the legacy ("generic", raw_media_id) key; native
-        # platforms stay isolated in download_source.
+        cache_data = self._resolve_task_cache(platform, media_id, use_speaker, exact_only=exact_only)
+        if exact_only and cache_data is not None and not self._cache_has_usable_payload(cache_data):
+            cache_data = None
+        # Only historical generic rows with an explicit non-empty media_id and
+        # matching source URL may fall back to legacy ("generic", raw_media_id).
         if (
             cache_data is None
             and raw_platform == "generic"
             and raw_media_id
             and (platform, media_id) != ("generic", raw_media_id)
         ):
-            cache_data = self._resolve_task_cache(
-                "generic", raw_media_id, use_speaker, exact_only=exact_only
-            )
-            if cache_data is not None:
+            fallback = self._resolve_task_cache("generic", raw_media_id, use_speaker, exact_only=exact_only)
+            if fallback is not None:
+                cache_url = str(fallback.get("url") or "").strip()
+                task_url = str(task_info.get("url") or "").strip()
+                if not cache_url or not task_url or cache_url != task_url:
+                    logger.warning(
+                        "legacy-generic-download-url-view-url-mismatch: "
+                        f"task_id={task_info.get('task_id')} raw_media_id={raw_media_id}"
+                    )
+                    return platform, media_id, None
+                if exact_only and not self._cache_has_usable_payload(fallback):
+                    return platform, media_id, None
                 logger.info(
                     "legacy-generic-download-url-view-fallback: "
-                    f"task_id={task_info.get('task_id')} "
-                    f"raw_media_id={raw_media_id} storage_media_id={media_id}"
+                    f"task_id={task_info.get('task_id')} raw_media_id={raw_media_id} storage_media_id={media_id}"
                 )
-                return "generic", raw_media_id, cache_data
+                return "generic", raw_media_id, fallback
         return platform, media_id, cache_data
 
     def _resolve_summary_state(
@@ -708,10 +708,8 @@ class ViewTokenResolver:
                 }
 
             if task_info["status"] == "failed":
-                _, _, cache_data = self._resolve_cache_for_task(
-                    task_info, exact_only=True
-                )
-                if cache_data and self._cache_has_usable_payload(cache_data):
+                _, _, cache_data = self._resolve_cache_for_task(task_info, exact_only=True)
+                if cache_data:
                     return self._assemble_content_view(
                         task_info, cache_data, display_url, status="interrupted"
                     )
@@ -719,8 +717,7 @@ class ViewTokenResolver:
                     "status": "failed",
                     "title": task_info.get("title", "转录失败"),
                     "url": display_url,
-                    "message": task_info.get("error_message")
-                    or "转录任务失败，请重新提交",
+                    "message": task_info.get("error_message") or "转录任务失败，请重新提交",
                 }
 
             platform, media_id, cache_data = self._resolve_cache_for_task(task_info)
@@ -766,9 +763,7 @@ class ViewTokenResolver:
 
             if cache_data:
                 cache_data["task_info"] = task_info
-                logger.info(
-                    f"通过 view_token 获取缓存成功: platform={platform}, media_id={media_id}"
-                )
+                logger.info(f"通过 view_token 获取缓存成功: platform={platform}, media_id={media_id}")
             return cache_data
         except Exception as exc:
             logger.error(f"通过 view_token 获取缓存失败: {exc}")
