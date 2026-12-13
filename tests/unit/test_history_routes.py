@@ -454,7 +454,8 @@ class TestHistoryEndpoint:
 
         assert item["video_url"] == "https://youtube.com/watch?v=poll-dedup"
         assert item["wechat_webhook"] == _WEBHOOK_A
-        assert item["request_time"] == format_datetime_with_timezone(submission_request_time)
+        assert item["request_time"] == submission_request_time
+        assert item["request_time_display"] == format_datetime_with_timezone(submission_request_time)
         assert data["total"] == 1
 
     def test_left_join_null_task_included_when_status_all(self, history_client):
@@ -2037,8 +2038,10 @@ class TestHistoryTimezoneAndAliasIdentity:
             assert data["timezone"] == "Asia/Shanghai"
             by_id = {item["task_id"]: item for item in data["items"]}
             assert set(by_id) == {"inside-shanghai-start", "inside-shanghai-end"}
-            assert by_id["inside-shanghai-start"]["request_time"] == "2026-06-02 00:05:00"
-            assert by_id["inside-shanghai-end"]["request_time"] == "2026-06-02 23:59:59"
+            assert by_id["inside-shanghai-start"]["request_time"] == "2026-06-01 16:05:00"
+            assert by_id["inside-shanghai-start"]["request_time_display"] == "2026-06-02 00:05:00"
+            assert by_id["inside-shanghai-end"]["request_time"] == "2026-06-02 15:59:59"
+            assert by_id["inside-shanghai-end"]["request_time_display"] == "2026-06-02 23:59:59"
 
             config["web"]["timezone"] = "UTC"
             utc_resp = client.get("/api/audit/history?source=url&start_date=2026-06-02&end_date=2026-06-02")
@@ -2048,6 +2051,11 @@ class TestHistoryTimezoneAndAliasIdentity:
             utc_by_id = {item["task_id"]: item for item in utc_data["items"]}
             assert set(utc_by_id) == {"inside-shanghai-end", "after-shanghai-day"}
             assert utc_by_id["inside-shanghai-end"]["request_time"] == "2026-06-02 15:59:59"
+            assert utc_by_id["inside-shanghai-end"]["request_time_display"] == "2026-06-02 15:59:59"
+
+            extreme = client.get("/api/audit/history?source=url&start_date=0001-01-01&end_date=9999-12-31")
+            assert extreme.status_code == 200
+            assert extreme.json()["data"]["total"] == 4
         finally:
             config["web"]["timezone"] = original_tz
 
@@ -2103,8 +2111,10 @@ class TestHistoryTimezoneAndAliasIdentity:
                 assert data["timezone"] == "Asia/Shanghai"
                 by_title = {item["title"]: item for item in data["items"]}
                 assert set(by_title) == {"upload-after-midnight", "upload-end-of-day"}
-                assert by_title["upload-after-midnight"]["request_time"] == "2026-06-02 00:05:00"
-                assert by_title["upload-end-of-day"]["request_time"] == "2026-06-02 23:59:59"
+                assert by_title["upload-after-midnight"]["request_time"] == "2026-06-01 16:05:00"
+                assert by_title["upload-after-midnight"]["request_time_display"] == "2026-06-02 00:05:00"
+                assert by_title["upload-end-of-day"]["request_time"] == "2026-06-02 15:59:59"
+                assert by_title["upload-end-of-day"]["request_time_display"] == "2026-06-02 23:59:59"
 
                 config["web"]["timezone"] = "UTC"
                 utc_resp = client.get("/api/audit/history?source=upload&start_date=2026-06-02&end_date=2026-06-02")
@@ -2112,5 +2122,45 @@ class TestHistoryTimezoneAndAliasIdentity:
                 utc_by_title = {item["title"]: item for item in utc_resp.json()["data"]["items"]}
                 assert set(utc_by_title) == {"upload-end-of-day", "upload-next-day"}
                 assert utc_by_title["upload-next-day"]["request_time"] == "2026-06-02 16:00:00"
+                assert utc_by_title["upload-next-day"]["request_time_display"] == "2026-06-02 16:00:00"
         finally:
             config["web"]["timezone"] = original_tz
+
+    def test_history_order_preserves_fractional_seconds_and_stable_tie_breaker(self, history_client):
+        client, setup = history_client
+        al = setup["audit_logger"]
+        insert = setup["insert_task"]
+
+        rows = [
+            ("task-frac-early", "2026-06-02 10:00:00.123456"),
+            ("task-frac-mid", "2026-06-02 10:00:00.123789"),
+            ("task-frac-late", "2026-06-02T10:00:00.900000+00:00"),
+            ("task-tie-a", "2026-06-02 10:00:00"),
+            ("task-tie-b", "2026-06-02 10:00:00"),
+        ]
+        conn = sqlite3.connect(al.db_path)
+        try:
+            for tid, ts in rows:
+                conn.execute(
+                    "INSERT INTO api_audit_logs "
+                    "(api_key_masked, user_id, endpoint, task_id, wechat_webhook, request_time, status_code) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (_API_KEY_MASK, "test-user", "/api/transcribe", tid, _WEBHOOK_A, ts, 202),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+        for tid, _ in rows:
+            insert(tid, f"vt-{tid}", submitted_by="test-user")
+
+        page1 = client.get("/api/audit/history?source=url&limit=2&offset=0").json()["data"]["items"]
+        page2 = client.get("/api/audit/history?source=url&limit=2&offset=2").json()["data"]["items"]
+        page3 = client.get("/api/audit/history?source=url&limit=2&offset=4").json()["data"]["items"]
+        ordered_ids = [item["task_id"] for item in page1 + page2 + page3]
+        assert ordered_ids == [
+            "task-frac-late",
+            "task-frac-mid",
+            "task-frac-early",
+            "task-tie-b",
+            "task-tie-a",
+        ]

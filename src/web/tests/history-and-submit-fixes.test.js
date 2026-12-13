@@ -95,7 +95,8 @@ describe('history webhook retention, aliases, status filter, and error classific
               author: 'Chan A',
               platform: 'youtube',
               status: 'success',
-              request_time: '2026-06-02 00:05:00',
+              request_time: '2026-06-01 16:05:00',
+              request_time_display: '2026-06-02 00:05:00',
               wechat_webhook: WEBHOOK_A,
             }],
           },
@@ -118,13 +119,15 @@ describe('history webhook retention, aliases, status filter, and error classific
     expect(window.location.search).toContain('q=Alpha');
     expect(window.location.search).not.toContain('webhook');
     expect(window.location.href).not.toContain('secret-alpha-111');
+    expect(document.querySelector('.task-row[data-vt="vt-1"] .task-time')?.textContent).toBe('2026-06-02 00:05');
 
-    // If server no longer lists WEBHOOK_A, rebuilding dropdown clears it
+    // If server top-50 list omits WEBHOOK_A, rebuilding dropdown preserves selectedWebhook via dynamic option
     activeWebhooks = [WEBHOOK_B];
     await window.applyFilter();
     await flush();
-    expect(webhookSel.value).toBe('');
-    expect(new URL(historyCalls.at(-1), 'https://vta.test').searchParams.get('webhook')).toBeNull();
+    expect(webhookSel.value).toBe(WEBHOOK_A);
+    expect(document.querySelector(`#filterWebhook option[value="${WEBHOOK_A}"]`)).not.toBeNull();
+    expect(new URL(historyCalls.at(-1), 'https://vta.test').searchParams.get('webhook')).toBe(WEBHOOK_A);
 
     // Select WEBHOOK_B, then switch user -> webhook selection cleared
     webhookSel.value = WEBHOOK_B;
@@ -165,7 +168,8 @@ describe('history webhook retention, aliases, status filter, and error classific
               author: 'Chan A',
               platform: 'youtube',
               status: 'success',
-              request_time: '2026-06-02 00:05:00',
+              request_time: '2026-06-01 16:05:00',
+              request_time_display: '2026-06-02 00:05:00',
               wechat_webhook: WEBHOOK_A,
             }],
           },
@@ -208,7 +212,8 @@ describe('history webhook retention, aliases, status filter, and error classific
               author: 'Chan B',
               platform: 'youtube',
               status: 'success',
-              request_time: '2026-06-02 00:05:00',
+              request_time: '2026-06-01 16:05:00',
+              request_time_display: '2026-06-02 00:05:00',
               wechat_webhook: WEBHOOK_A,
             }],
           },
@@ -230,7 +235,7 @@ describe('history webhook retention, aliases, status filter, and error classific
     });
 
     const { window, document } = mountHistory({
-      url: 'https://vta.test/static/history.html?status=processing&q=demo',
+      url: 'https://vta.test/static/history.html?status=processing&read=unread&q=demo',
       fetchImpl: async (url) => {
         if (url.includes('/api/audit/filter-options')) {
           return jsonResp({
@@ -249,6 +254,9 @@ describe('history webhook retention, aliases, status filter, and error classific
     expect(firstQuery.searchParams.get('status')).not.toBe('processing');
     expect(firstQuery.searchParams.get('status')).toBe('all');
     expect(window.location.search).not.toContain('status=processing');
+    expect(window.location.search).toContain('read=unread');
+    expect(window.location.search).toContain('q=demo');
+    expect(document.getElementById('filterRead').value).toBe('unread');
     const notice = document.getElementById('filterNotice');
     expect(notice).not.toBeNull();
     expect(notice.style.display).not.toBe('none');

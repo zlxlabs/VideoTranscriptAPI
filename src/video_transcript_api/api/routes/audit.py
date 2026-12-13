@@ -327,7 +327,7 @@ async def get_history(
                         FROM local_uploads u
                         JOIN task_status t ON t.task_id = u.root_task_id
                         WHERE {where_clause}
-                        ORDER BY datetime({timestamp}) DESC, u.upload_id
+                        ORDER BY strftime('%Y-%m-%d %H:%M:%f', {timestamp}) DESC, {timestamp} DESC, u.upload_id DESC
                         LIMIT ? OFFSET ?""",
                     params + [limit, offset],
                 )
@@ -350,7 +350,8 @@ async def get_history(
                     "task_id": row["root_task_id"],
                     "video_url": row.get("source_url") or "",
                     "wechat_webhook": None,
-                    "request_time": (
+                    "request_time": raw_request_time,
+                    "request_time_display": (
                         format_datetime_with_timezone(raw_request_time)
                         if raw_request_time
                         else None
@@ -550,7 +551,7 @@ async def get_history(
             calibration_status, summary_status, chapters_status, content_expired
         FROM combined
         WHERE {where_clause}
-        ORDER BY datetime(request_time) DESC
+        ORDER BY strftime('%Y-%m-%d %H:%M:%f', request_time) DESC, request_time DESC, task_id DESC
     """
 
     count_sql = combined_cte + f"""
@@ -579,7 +580,8 @@ async def get_history(
                     "task_id": row[0],
                     "video_url": row[1],
                     "wechat_webhook": row[2],
-                    "request_time": (
+                    "request_time": row[3],
+                    "request_time_display": (
                         format_datetime_with_timezone(row[3]) if row[3] else None
                     ),
                     "api_key_masked": row[4],

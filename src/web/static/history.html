@@ -926,6 +926,7 @@ function loadFiltersFromURL() {
         document.getElementById('filterAuthor').value = authorParam;
         updateAuthorDisplay();
     }
+    set('filterRead',       'read');
     const statusParam = params.get('status');
     const statusEl = document.getElementById('filterStatus');
     if (statusParam !== null && statusEl) {
@@ -941,7 +942,6 @@ function loadFiltersFromURL() {
             serializeFiltersToURL();
         }
     }
-    set('filterRead',       'read');
 }
 
 function getAliasMap() {
@@ -1050,11 +1050,11 @@ async function loadFilterOptions(requestGeneration = privateRequestGeneration) {
 function renderWebhookOptions() {
     const aliasMap = getAliasMap();
     const webhookSel = document.getElementById('filterWebhook');
-    const candidate = webhookSel.options.length > 1 ? webhookSel.value : selectedWebhook;
-    selectedWebhook = filterOptions.webhooks.includes(candidate) ? candidate : '';
-
     webhookSel.innerHTML = `<option value="">${t('web.history.filter_all')}</option>`;
-    filterOptions.webhooks.forEach(w => {
+    const list = selectedWebhook && !filterOptions.webhooks.includes(selectedWebhook)
+        ? [...filterOptions.webhooks, selectedWebhook]
+        : filterOptions.webhooks;
+    list.forEach(w => {
         const opt = document.createElement('option');
         opt.value = w;
         opt.textContent = aliasMap[w] || shortWebhook(w);
@@ -1390,8 +1390,9 @@ function applyConfiguredTimezone(tzName) {
 }
 
 function formatHistoryTime(item) {
-    if (!item || !item.request_time) return { text: '—', title: '' };
-    const normalized = String(item.request_time).replace('T', ' ');
+    const displayTime = item && (item.request_time_display || item.request_time);
+    if (!displayTime) return { text: '—', title: '' };
+    const normalized = String(displayTime).replace('T', ' ');
     const text = normalized.slice(0, 16);
     const title = currentTimezone ? `${normalized} (${currentTimezone})` : normalized;
     return { text, title };

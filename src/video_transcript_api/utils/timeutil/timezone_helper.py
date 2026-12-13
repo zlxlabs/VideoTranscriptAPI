@@ -65,15 +65,11 @@ def parse_timezone_offset(timezone_str: str) -> Optional[tzinfo]:
             offset = timedelta(minutes=total_minutes)
             return timezone(offset)
 
-        if "/" in raw:
-            try:
-                return ZoneInfo(raw)
-            except (ZoneInfoNotFoundError, ValueError) as exc:
-                logger.warning(f"不支持的时区格式: {raw} ({exc})")
-                return None
-
-        logger.warning(f"不支持的时区格式: {raw}")
-        return None
+        try:
+            return ZoneInfo(raw)
+        except (ZoneInfoNotFoundError, ValueError) as exc:
+            logger.warning(f"不支持的时区格式: {raw} ({exc})")
+            return None
 
     except (ValueError, IndexError) as e:
         logger.error(f"解析时区失败 {timezone_str}: {e}")
@@ -155,11 +151,22 @@ def local_date_range_to_utc_bounds(
     if start_date:
         start_day = date.fromisoformat(start_date)
         start_local = datetime(start_day.year, start_day.month, start_day.day, tzinfo=target_tz)
-        utc_start = start_local.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        try:
+            start_utc = start_local.astimezone(timezone.utc)
+            utc_start = f"{start_utc.year:04d}-{start_utc.month:02d}-{start_utc.day:02d} {start_utc:%H:%M:%S}"
+        except OverflowError:
+            utc_start = None
     if end_date:
-        next_day = date.fromisoformat(end_date) + timedelta(days=1)
-        end_local = datetime(next_day.year, next_day.month, next_day.day, tzinfo=target_tz)
-        utc_end_exclusive = end_local.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        end_day = date.fromisoformat(end_date)
+        try:
+            if end_day < date.max:
+                next_day = end_day + timedelta(days=1)
+                end_utc = datetime(next_day.year, next_day.month, next_day.day, tzinfo=target_tz).astimezone(timezone.utc)
+            else:
+                end_utc = datetime(9999, 12, 31, 23, 59, 59, tzinfo=target_tz).astimezone(timezone.utc) + timedelta(seconds=1)
+            utc_end_exclusive = f"{end_utc.year:04d}-{end_utc.month:02d}-{end_utc.day:02d} {end_utc:%H:%M:%S}"
+        except OverflowError:
+            utc_end_exclusive = None
     return utc_start, utc_end_exclusive
 
 

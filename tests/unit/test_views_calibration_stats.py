@@ -959,7 +959,9 @@ def test_interrupted_view_route_prepares_success_view(tmp_path):
     assert "任务被中断判定" in body
     assert "以下是中断前已生成的部分" in body
     assert "orphan recovered after deploy restart" in body
-    assert "2026-09-21 13:04:00" in body
+    from video_transcript_api.utils.timeutil import format_datetime_for_display
+
+    assert format_datetime_for_display("2026-09-21 13:04:00") in body
 
 
 def test_transcript_template_banner_only_for_interrupted():

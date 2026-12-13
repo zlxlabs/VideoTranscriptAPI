@@ -211,6 +211,11 @@ def test_iana_timezone_parsing_and_iso_offset_formatting():
     assert new_york.utcoffset(datetime(2026, 1, 15, 12, 0)) == timedelta(hours=-5)
     assert new_york.utcoffset(datetime(2026, 7, 15, 12, 0)) == timedelta(hours=-4)
 
+    for slashless in ("GMT", "CET", "EST"):
+        assert th.parse_timezone_offset(slashless) is not None
+    for invalid in ("INVALID", "GMT+8", "UTC+abc", ""):
+        assert th.parse_timezone_offset(invalid) is None
+
     config = th.load_config()
     original_tz = config["web"]["timezone"]
     try:
@@ -251,6 +256,22 @@ def test_local_date_range_to_utc_bounds_shanghai_and_utc():
         assert th.local_date_range_to_utc_bounds("2026-06-02", "2026-06-02") == (
             "2026-06-02 00:00:00",
             "2026-06-03 00:00:00",
+        )
+        assert th.local_date_range_to_utc_bounds("0001-01-01", "9999-12-31") == (
+            "0001-01-01 00:00:00",
+            None,
+        )
+
+        config["web"]["timezone"] = "Asia/Shanghai"
+        assert th.local_date_range_to_utc_bounds("0001-01-01", "9999-12-31") == (
+            None,
+            "9999-12-31 16:00:00",
+        )
+
+        config["web"]["timezone"] = "America/New_York"
+        assert th.local_date_range_to_utc_bounds("9999-12-31", "9999-12-31") == (
+            "9999-12-31 05:00:00",
+            None,
         )
     finally:
         config["web"]["timezone"] = original_tz

@@ -639,13 +639,13 @@ async def add_task():
 
 app.mount("/static", StaticFiles(directory=str(repo_root / "src" / "web" / "static")), name="static")
 
-sock = socket.socket()
+sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 sock.bind(("127.0.0.1", 0))
 port = sock.getsockname()[1]
-sock.close()
+sock.listen(128)
 
 print(f"REAL_API_READY http://127.0.0.1:{port}", flush=True)
-uvicorn.run(app, host="127.0.0.1", port=port, log_level="error")
+uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error")).run(sockets=[sock])
 `;
 
 test.describe('real FastAPI + Chromium cross-boundary regression (#422, #438, #440, #441, #459)', () => {
@@ -811,16 +811,18 @@ test.describe('real FastAPI + Chromium cross-boundary regression (#422, #438, #4
       if (u.pathname === '/api/audit/history') historyStatuses.push(u.searchParams.get('status'));
     });
 
-    await page.goto(`${realApiURL}/static/history.html?status=processing`);
+    await page.goto(`${realApiURL}/static/history.html?status=processing&read=unread`);
     await page.locator('#apiKeyInput').fill(REAL_E2E_TOKEN_A);
     await page.locator('#historyQueryBtn').click();
     await expect(page.locator('#filterBar')).toBeVisible();
     await expect(page.locator('#filterStatus option[value="processing"]')).toHaveCount(0);
     await expect(page.locator('#filterNotice')).toBeVisible();
     await expect(page.locator('#filterNotice')).toContainText('处理中');
+    await expect(page.locator('#filterRead')).toHaveValue('unread');
     expect(historyStatuses).not.toContain('processing');
     expect(historyStatuses).toContain('all');
     expect(page.url()).not.toContain('status=processing');
+    expect(page.url()).toContain('read=unread');
 
     // 403 permission error
     await page.route('**/api/audit/history*', async (route) => {
