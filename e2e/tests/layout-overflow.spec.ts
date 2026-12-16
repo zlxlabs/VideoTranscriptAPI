@@ -184,9 +184,10 @@ for (const viewport of viewports) {
   });
 }
 
-// Reading-page wide layout (#532): card capped at 1200px, docked TOC at
-// >=1280px reserves space through body padding so the card stays centered
-// in the remaining space. Status pages keep the 900px card.
+// Reading-page wide layout (#532): docked TOC (>=1280px) caps card at 1200px
+// and reserves space via body padding; chapterless / overlay pages reserve space
+// symmetrically around the expanded overlay TOC (900px/1080px/1200px at
+// 1280/1720/2560px). Status pages keep the 900px card.
 const layoutViewports = [375, 768, 1024, 1279, 1280, 1400, 1720, 2560];
 
 interface ContainerMetrics {
@@ -274,21 +275,42 @@ for (const width of layoutViewports) {
   });
 }
 
+const chapterlessExpectedWidth: Record<number, number> = {
+  1280: 900,
+  1720: 1080,
+  2560: 1200,
+};
+
 for (const width of [1280, 1720, 2560]) {
-  test(`chapterless reading page stays centered at ${width}px`, async ({ page }) => {
+  test(`chapterless reading page stays centered and clear of expanded TOC at ${width}px`, async ({ page }) => {
     await page.setViewportSize({ width, height: 900 });
     await page.goto('/view/browser-layout-overflow');
     await expectNoHorizontalOverflow(page);
     const metrics = await measureContainer(page);
-    expect(metrics.wideMargin, 'chapterless page must not reserve TOC space').toBe(false);
+    expect(metrics.wideMargin, 'chapterless page must not reserve docked TOC space').toBe(false);
     const viewportWidth = await page.evaluate(() => document.documentElement.clientWidth);
     const leftBlank = metrics.left;
     const rightBlank = viewportWidth - metrics.right;
     expect(Math.abs(leftBlank - rightBlank), 'card must stay centered without chapters')
       .toBeLessThanOrEqual(2);
+    expect(
+      Math.abs(metrics.width - chapterlessExpectedWidth[width]),
+      `chapterless card width must stay near ${chapterlessExpectedWidth[width]}px at ${width}px`,
+    ).toBeLessThanOrEqual(1.5);
+
+    const toc = page.locator('#floating-toc');
+    await expect(toc, 'chapterless fixture page must attach floating TOC').toBeAttached();
+    await toc.hover();
+    await page.locator('#toc-pin-btn').click();
+    await expect(toc).toHaveClass(/\bpinned\b/);
+    await toc.evaluate((el) => el.getAnimations().forEach((animation) => animation.finish()));
+    await expect.poll(async () => (await toc.boundingBox())?.width ?? 0).toBeGreaterThanOrEqual(280);
+
     if (width >= 1720) {
-      expect(Math.abs(metrics.width - 1200), 'card must cap at 1200px on wide viewports')
-        .toBeLessThanOrEqual(1.5);
+      const tocBox = await toc.boundingBox();
+      expect(tocBox).not.toBeNull();
+      expect(tocBox!.x, 'expanded TOC left edge must not overlap card right edge')
+        .toBeGreaterThanOrEqual(metrics.right);
     }
   });
 }

@@ -40,10 +40,13 @@
 {% block extra_css %}
 <link rel="stylesheet" href="/static/css/floating-toc.css?v={{ asset_v }}">
 <style>
-/* 阅读页正文卡片仅在目录停靠区间（>=1280px）放宽至 1200px；更窄时目录仍为浮层，
-   沿用 base 的 900px，避免浮层遮挡比停靠下限前更深（窄于 1280px 行为不变） */
-@media (min-width: 1280px) {
-    .container { max-width: 1200px; }
+/* 目录停靠时正文卡片放宽至 1200px；其余情况（无章节或 <1280px 浮层模式）
+   按展开浮层宽度与右侧偏移对称收窄上限（900px-1200px），为浮层留出空间 */
+.container {
+    max-width: max(900px, min(1200px, calc(100vw - 2 * (var(--toc-width-expanded) + 2 * var(--toc-right-offset)))));
+}
+body.toc-wide-margin .container {
+    max-width: 1200px;
 }
 
 /* Section header with inline action */

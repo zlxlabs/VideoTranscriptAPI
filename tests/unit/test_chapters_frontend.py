@@ -714,13 +714,23 @@ class TestReadingPageLayout:
         assert "margin: 0 auto" in container_rule.group(1)
 
     def test_reading_page_caps_container_at_1200px(self, repo_root: Path):
-        """1200px applies only in the docked-TOC range (>=1280px); below it the
-        TOC is an overlay and the card keeps the 900px cap so it is not
-        covered deeper than before."""
+        """Docked TOC pages allow 1200px; overlay/chapterless pages shrink the
+        cap symmetrically around --toc-width-expanded and --toc-right-offset
+        (clamped between 900px and 1200px), with no media query needed."""
         transcript = self._read(repo_root, "src/web/templates/transcript.html")
+        style_block = re.search(r"<style>(.*?)</style>", transcript, re.DOTALL)
+        assert style_block, "inline style block missing from transcript.html"
+        css = style_block.group(1)
+        assert "@media (min-width: 1280px)" not in css
         assert re.search(
-            r"@media \(min-width: 1280px\) \{\s*\.container \{ max-width: 1200px; \}",
-            transcript,
+            r"\.container\s*\{\s*max-width:\s*max\(900px,\s*min\(1200px,\s*"
+            r"calc\(100vw\s*-\s*2\s*\*\s*\(var\(--toc-width-expanded\)\s*\+\s*"
+            r"2\s*\*\s*var\(--toc-right-offset\)\)\)\)\);\s*\}",
+            css,
+        )
+        assert re.search(
+            r"body\.toc-wide-margin\s+\.container\s*\{\s*max-width:\s*1200px;\s*\}",
+            css,
         )
 
     def test_docked_width_has_single_variable_source(self, repo_root: Path):
