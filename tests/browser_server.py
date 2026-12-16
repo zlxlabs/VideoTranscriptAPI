@@ -770,6 +770,7 @@ class BrowserFixtureHandler(BaseHTTPRequestHandler):
                 else _fixture_summary_html()
             ),
             "summary_state": "generated",
+            "share_overview": "这是原页面模板显示的样例总结。" if view_token == VIEW_TOKEN else "",
             "calibrated_html": (
                 _fixture_multi_speaker_html(
                     parse_qs(query_string).get("speaker-risk", ["low_confidence_cluster_dropped"])[0],
