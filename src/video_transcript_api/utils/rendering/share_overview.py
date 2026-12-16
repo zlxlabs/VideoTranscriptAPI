@@ -21,12 +21,12 @@ def _is_overview_heading(title: str) -> bool:
     # Test before trimming each suffix: the closing parenthesis can belong
     # to a valid bilingual title rather than being decorative punctuation.
     title = title.strip()
-    while title and (unicodedata.category(title[0])[0] in "NPSZC" or title[0] in "一二三四五六七八九十"):
+    while title and (unicodedata.category(title[0])[0] in "MNPSZC" or title[0] in "一二三四五六七八九十"):
         title = title[1:]
     while title:
         if _OVERVIEW_TITLE_RE.fullmatch(title):
             return True
-        if unicodedata.category(title[-1])[0] not in "NPSZC":
+        if unicodedata.category(title[-1])[0] not in "MNPSZC":
             break
         title = title[:-1]
     return False
