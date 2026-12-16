@@ -683,3 +683,84 @@ class TestChapterPanelGistItems:
     def test_title_clamped_to_one_line(self, toc_css: str):
         """Titles still collapse to a single line with an ellipsis."""
         assert "text-overflow: ellipsis" in toc_css
+
+
+# ---------------------------------------------------------------------------
+# Reading-page layout: container width + docked-TOC reservation (#532)
+# ---------------------------------------------------------------------------
+
+
+class TestReadingPageLayout:
+    """Width limit lives on .container (900px default, 1200px on the reading
+    page); a docked TOC reserves space through one CSS variable shared by
+    the body padding and the panel width. No hardcoded viewport formula."""
+
+    @pytest.fixture
+    def repo_root(self) -> Path:
+        return Path(__file__).resolve().parents[2]
+
+    def _read(self, repo_root: Path, rel: str) -> str:
+        return (repo_root / rel).read_text(encoding="utf-8")
+
+    def test_body_has_no_max_width_and_container_caps_at_900px(self, repo_root: Path):
+        base = self._read(repo_root, "src/web/templates/base.html")
+        body_rule = re.search(r"(?m)^\s*body\s*\{([^}]*)\}", base)
+        assert body_rule, "body rule missing from base.html"
+        assert "max-width" not in body_rule.group(1)
+        assert "box-sizing: border-box" in body_rule.group(1)
+        container_rule = re.search(r"\.container\s*\{([^}]*)\}", base)
+        assert container_rule, ".container rule missing from base.html"
+        assert "max-width: 900px" in container_rule.group(1)
+        assert "margin: 0 auto" in container_rule.group(1)
+
+    def test_reading_page_caps_container_at_1200px(self, repo_root: Path):
+        """Docked TOC pages allow 1200px; overlay/chapterless pages shrink the
+        cap symmetrically around --toc-width-expanded and --toc-right-offset
+        (clamped between 900px and 1200px), with no media query needed."""
+        transcript = self._read(repo_root, "src/web/templates/transcript.html")
+        style_block = re.search(r"<style>(.*?)</style>", transcript, re.DOTALL)
+        assert style_block, "inline style block missing from transcript.html"
+        css = style_block.group(1)
+        assert "@media (min-width: 1280px)" not in css
+        assert re.search(
+            r"\.container\s*\{\s*max-width:\s*max\(900px,\s*min\(1200px,\s*"
+            r"calc\(100vw\s*-\s*2\s*\*\s*\(var\(--toc-width-expanded\)\s*\+\s*"
+            r"2\s*\*\s*var\(--toc-right-offset\)\)\)\)\);\s*\}",
+            css,
+        )
+        assert re.search(
+            r"body\.toc-wide-margin\s+\.container\s*\{\s*max-width:\s*1200px;\s*\}",
+            css,
+        )
+
+    def test_docked_width_has_single_variable_source(self, repo_root: Path):
+        css = self._read(repo_root, "src/web/static/css/floating-toc.css")
+        assert css.count("--toc-docked-width:") == 1
+        assert "--toc-docked-width: 380px" in css
+        docked = re.search(r"\.floating-toc-container\.toc-docked\s*\{([^}]*)\}", css)
+        assert docked, "docked panel rule missing"
+        assert "width: var(--toc-docked-width)" in docked.group(1)
+
+    def test_body_reservation_uses_variable_not_viewport_formula(self, repo_root: Path):
+        css = self._read(repo_root, "src/web/static/css/floating-toc.css")
+        assert "940px" not in css
+        wide = re.search(r"body\.toc-wide-margin\s*\{([^}]*)\}", css)
+        assert wide, "body.toc-wide-margin rule missing"
+        assert "padding-right: calc(var(--toc-docked-width) + 20px)" in wide.group(1)
+        assert "100vw" not in wide.group(1)
+        assert "margin-right" not in wide.group(1)
+
+    def test_print_resets_docked_reservation(self, repo_root: Path):
+        css = self._read(repo_root, "src/web/static/css/floating-toc.css")
+        after_wide = css.split("body.toc-wide-margin", 1)[1]
+        print_reset = re.search(
+            r"@media print\s*\{[^}]*body\.toc-wide-margin\s*\{([^}]*)\}",
+            after_wide,
+        )
+        assert print_reset, "print padding reset must follow the wide rule"
+        assert "padding-right: 20px" in print_reset.group(1)
+
+    def test_wide_breakpoint_is_1280px(self, repo_root: Path):
+        js = self._read(repo_root, "src/web/static/js/floating-toc.js")
+        assert "(min-width: 1280px)" in js
+        assert "1400px" not in js

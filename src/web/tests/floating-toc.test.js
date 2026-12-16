@@ -41,6 +41,7 @@ function createFixture({
   calibratedTop = 0,
   notesOpen = true,
   mobile = false,
+  wide = false,
 } = {}) {
   const summaryMarkup = includeSummary ? `
     <div class="section" id="summary-section" data-section="summary">
@@ -75,7 +76,8 @@ function createFixture({
 
   TestIntersectionObserver.instances = [];
   dom.window.matchMedia = vi.fn(query => ({
-    matches: mobile && query === '(max-width: 768px)',
+    matches: (mobile && query === '(max-width: 768px)')
+      || (wide && query === '(min-width: 1280px)'),
     addEventListener: vi.fn(),
     addListener: vi.fn(),
   }));
@@ -252,6 +254,34 @@ describe('floating chapter-axis TOC', () => {
     expect(main.dataset.notesTargetId).toBeUndefined();
     expect(main.dataset.calTargetId).toBeUndefined();
     expect(main.dataset.calFallbackId).toBeUndefined();
+  });
+
+  it('docks the chapter panel and reserves body padding on wide viewports', () => {
+    const { dom } = createFixture({
+      chapters: [{ index: 0, title: '第一章', start_time: 1, start_seg: 0, jump_ok: true }],
+      notes: [{ index: 0, title: '笔记第一章' }],
+      calibrated: [0],
+      dialogs: [0],
+      wide: true,
+    });
+    const container = dom.window.document.querySelector('#floating-toc');
+
+    expect(container.classList.contains('toc-docked')).toBe(true);
+    expect(container.classList.contains('toc-collapsed')).toBe(false);
+    expect(dom.window.document.body.classList.contains('toc-wide-margin')).toBe(true);
+  });
+
+  it('does not dock the chapter panel below the wide breakpoint', () => {
+    const { dom } = createFixture({
+      chapters: [{ index: 0, title: '第一章', start_time: 1, start_seg: 0, jump_ok: true }],
+      notes: [{ index: 0, title: '笔记第一章' }],
+      calibrated: [0],
+      dialogs: [0],
+    });
+    const container = dom.window.document.querySelector('#floating-toc');
+
+    expect(container.classList.contains('toc-docked')).toBe(false);
+    expect(dom.window.document.body.classList.contains('toc-wide-margin')).toBe(false);
   });
 
   it('renders the full chapter gist as text', () => {
