@@ -15,9 +15,8 @@
  * - Chapter pages track the current chapter through notes and calibrated
  *   anchors, while summary headings and full-text sections use scrollspy
  * - Breakpoints on chapter pages:
- *     >=1280px: docked expanded panel, body padding reserves the panel width
- *       (toc-wide-margin)
- *     769-1279px: overlay panel, expanded by default, manually collapsible
+ *     >=1400px: docked expanded panel, body gets a right margin (toc-wide-margin)
+ *     769-1399px: overlay panel, expanded by default, manually collapsible
  *       (state in localStorage key vta_toc_panel_collapsed)
  *     <=768px: sticky current-chapter bar + FAB + bottom drawer
  * - Pages without chapters use a collapsed indicator bar with optional pinning
@@ -46,7 +45,7 @@
             rootMargin: '-100px 0px -60% 0px'
         },
         MOBILE_QUERY: '(max-width: 768px)',
-        WIDE_QUERY: '(min-width: 1280px)'
+        WIDE_QUERY: '(min-width: 1400px)'
     };
 
     // ========== State ==========

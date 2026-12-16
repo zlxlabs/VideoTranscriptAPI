@@ -8,7 +8,6 @@
     /* PC 端浮动 TOC */
     --toc-width-collapsed: 2.5rem;
     --toc-width-expanded: 280px;
-    --toc-docked-width: 380px;
     --toc-right-offset: 20px;
     --toc-top-offset: 100px;
 
@@ -596,25 +595,18 @@
     cursor: pointer;
 }
 
-/* 宽屏（>=1280px）：面板停靠为常驻侧栏，正文在面板左侧剩余空间内居中。
-   body.toc-wide-margin 的 padding-right 精确预留停靠面板宽度（变量单源，
-   与面板自身宽度共用），.container 的 margin: 0 auto 随后在剩余空间内居中，
-   卡片不会滑到面板之下，左右空白自然对称。 */
+/* 宽屏（>=1400px）：面板停靠为常驻侧栏，正文在面板左侧剩余空间内居中。
+   body 为 content-box：max-width 900px + 左右 padding 各 20px，实际占位 940px；
+   margin-right 预留 420px 面板位后，再吸收剩余空间的一半，margin-left auto 吸收另一半。 */
 body.toc-wide-margin {
-    padding-right: calc(var(--toc-docked-width) + 20px);
-}
-
-/* 打印时面板隐藏，正文不因停靠让位留出右侧空白（须在宽屏规则之后覆盖） */
-@media print {
-    body.toc-wide-margin {
-        padding-right: 20px;
-    }
+    margin-left: auto;
+    margin-right: calc(420px + (100vw - 420px - 940px) / 2);
 }
 
 .floating-toc-container.toc-docked {
     top: 0;
     right: 0;
-    width: var(--toc-docked-width);
+    width: 380px;
     height: 100vh;
     max-height: 100vh;
     border-radius: 0;
