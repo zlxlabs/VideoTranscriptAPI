@@ -142,7 +142,9 @@ class TestProductionStrictContract:
             ShareCardProcessor,
         )
 
-        recorder = self._recorder([{"headline": "Title", "points": ["Point"]}])
+        recorder = self._recorder(
+            [{"headline": "Title", "points": ["Point"], "overview": "An overview."}]
+        )
         processor = ShareCardProcessor(
             llm_client=self._llm_client(),
             config=LLMConfig.from_dict(

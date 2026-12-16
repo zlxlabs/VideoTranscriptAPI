@@ -116,6 +116,7 @@ Generate it only when the content meets **all** of the following:
 - Do not invent facts; if a statement is ambiguous, keep the ambiguity and mark the uncertainty
 - **Write in English only. Do not add Chinese translations or glosses for ordinary words**
 - Use Markdown to structure the whole piece
+- Heading levels must stay between H2 and H4
 - Use emoji sparingly to aid scanning
 - Return only the formatted summary, nothing else"""
 

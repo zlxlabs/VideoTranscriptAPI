@@ -615,7 +615,7 @@
   "web.transcript.section_summary": "📝 Summary",
   "web.transcript.section_summary_plain": "Summary",
   "web.transcript.share_action": "Copy summary",
-  "web.transcript.share_desc": "Title, original URL, and first summary paragraph",
+  "web.transcript.share_desc": "Title, original URL, and overview",
   "web.transcript.share_label": "Share summary",
   "web.transcript.share_original": "Original URL: {url}",
   "web.transcript.share_title": "Copy share summary",

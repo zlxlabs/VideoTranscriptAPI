@@ -90,6 +90,11 @@ def test_chinese_prompt_module_matches_base_except_speaker_evidence_definitions(
             "并为每章撰写标题与梗概。",
             "并为每章撰写标题与梗概。所有章节的标题概括措辞与梗概一律使用简体中文撰写，即使转录文本包含其他语言；人名、产品名、作品名、歌名等专有名词以及必要的引文可保留原文。",
         ),
+        # #530：中文多人对话总结提示词补齐单人版已有的标题层级规则。
+        (
+            "- 以 Markdown 语法来强化全文的结构，提升可读性\n- 多使用emoji增加可读性\n- 只返回按照格式要求的内容，不要返回无关信息",
+            "- 以 Markdown 语法来强化全文的结构，提升可读性\n- # 标题层级请控制在二级-四级之间\n- 多使用emoji增加可读性\n- 只返回按照格式要求的内容，不要返回无关信息",
+        ),
     )
     for old, new in changes:
         assert baseline.count(old.encode()) == 1
@@ -149,6 +154,7 @@ def test_chinese_system_prompts_keep_hard_language_constraints(language_config):
     language_config("zh-CN")
     assert "只能使用中文书写" in SUMMARY_SYSTEM_PROMPT_SINGLE_SPEAKER
     assert "只能使用中文书写" in SUMMARY_SYSTEM_PROMPT_MULTI_SPEAKER
+    assert "# 标题层级请控制在二级-四级之间" in SUMMARY_SYSTEM_PROMPT_MULTI_SPEAKER
     assert "用中文书写" in NOTES_SYSTEM_PROMPT_BASE
     assert "Speaker[x]" in SUMMARY_SYSTEM_PROMPT_SINGLE_SPEAKER
     assert "不超过 20 个字" in CHAPTERS_SYSTEM_PROMPT
@@ -216,6 +222,7 @@ def test_english_prompts_are_native_not_chinese_plus_write_in_english(language_c
         assert "You are" in prompt or "You are the" in prompt or "close-reading" in prompt
 
     assert "Write in English only" in single
+    assert "Heading levels must stay between H2 and H4" in multi
     assert "Speaker N" in single
     assert "Speaker[x]" not in single
     assert "at most 12 words" in chapters

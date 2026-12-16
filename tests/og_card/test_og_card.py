@@ -91,6 +91,24 @@ class TestLoadShareCard:
             "generated_at": "2026-10-15T16:00:00+08:00",
         }
 
+    def test_card_with_overview_keeps_it(self, tmp_path):
+        overview = "A coherent overview paragraph for loading."
+        _write_card(tmp_path, {**CARD, "overview": overview})
+        card = load_share_card(tmp_path)
+        assert card["overview"] == overview
+
+    @pytest.mark.parametrize(
+        "overview",
+        ["", "   ", "x" * 501, 42],
+        ids=["empty", "blank", "too-long", "non-string"],
+    )
+    def test_invalid_overview_dropped_but_card_loads(self, tmp_path, overview):
+        _write_card(tmp_path, {**CARD, "overview": overview})
+        card = load_share_card(tmp_path)
+        assert card is not None
+        assert "overview" not in card
+        assert card["headline"] == HEADLINE
+
     def test_invalid_version_returns_none(self, tmp_path):
         _write_card(tmp_path, {**CARD, "version": 2})
         assert load_share_card(tmp_path) is None

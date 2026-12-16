@@ -424,6 +424,16 @@ test('share view with card emits twitter large image and og tags', async ({ page
   );
 });
 
+test('copy summary ends with the card overview, not the summary opening', async ({ page }) => {
+  await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+  await page.goto('/view/browser-fixture-view-og');
+  await page.evaluate(() => { Object.defineProperty(navigator, 'share', { configurable: true, value: undefined }); });
+  await page.locator('.share-summary-btn').click();
+  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toContain('/view/browser-fixture-view-og');
+  const copied = await page.evaluate(() => navigator.clipboard.readText());
+  expect(copied.trimEnd().endsWith('Fixture structured overview paragraph.')).toBe(true);
+});
+
 test('share view without card omits twitter card and og image tags', async ({ page }) => {
   await page.goto('/view/browser-fixture-view');
   await expect(page.locator('meta[name="twitter:card"]')).toHaveCount(0);

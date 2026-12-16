@@ -32,6 +32,7 @@ def _base_context(**overrides) -> dict:
         "summary_state": "generated",
         "calibrated_html": "<p>Calibrated body.</p>",
         "view_token": "test-view-token-123",
+        "share_overview": "Structured overview paragraph.",
         "stats": {
             "original_length": 250,
             "calibrated_length": 100,
@@ -122,15 +123,18 @@ class TestSummaryShareButton:
         assert share_button not in _render(view_token=None)
         assert share_button not in _render(summary_html="")
 
-    def test_share_builder_uses_canonical_view_url_and_first_paragraph(self):
+    def test_share_builder_uses_canonical_view_url_and_structured_overview(self):
         source = TRANSCRIPT_TEMPLATE.read_text(encoding="utf-8")
         assert "function buildSummaryShareText()" in source
         assert "window.location.origin + '/view/' + encodeURIComponent(summaryShareViewToken)" in source
-        assert "document.getElementById('summary-content-block')" in source
-        assert "summaryBlock.querySelector('p')" in source
-        assert "paragraph.innerText || paragraph.textContent" in source
-        assert "shareLines.push('', summaryParagraph)" in source
+        assert "summaryShareOverview" in source
+        assert "shareLines.push('', summaryShareOverview)" in source
+        assert "readSummaryFirstParagraph" not in source
+        assert "querySelector('p')" not in source
         assert "window.location.href" not in source
+        html = _render()
+        assert "var summaryShareOverview = " in html
+        assert '"Structured overview paragraph."' in html
 
     def test_share_copy_reuses_clipboard_helper_and_excludes_generic_url_listener(self):
         transcript_source = TRANSCRIPT_TEMPLATE.read_text(encoding="utf-8")
@@ -145,12 +149,15 @@ class TestSummaryShareButton:
             title='</script><script>alert("title")</script>',
             url='https://example.com/video?quote="&amp;\'\n',
             view_token='token"><script>alert("token")</script>',
+            share_overview='</script><script>alert("overview")</script>',
         )
         assert '<script>alert("title")</script>' not in html
         assert '<script>alert("token")</script>' not in html
+        assert '<script>alert("overview")</script>' not in html
         assert "summaryShareTitle" in html
         assert "summaryShareOriginalUrl" in html
         assert "summaryShareViewToken" in html
+        assert "summaryShareOverview" in html
 
     def test_share_text_format_documents_optional_original_url_line(self):
         source = TRANSCRIPT_TEMPLATE.read_text(encoding="utf-8")
