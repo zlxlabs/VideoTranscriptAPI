@@ -186,7 +186,7 @@ class TestPersistedCompletionRendering:
         router = _accepted_router()
         snapshot = {
             "result": {
-                "内容总结": "summary restored from terminal_snapshot.result",
+                "内容总结": "## 概述\n\nsummary restored from terminal_snapshot.result",
                 "校对文本": "calibrated text",
                 "stats": {
                     "original_length": 23,

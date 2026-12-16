@@ -43,7 +43,7 @@ TENANT_USER = "tenant-user-1"
 BASE_URL = "https://share.example.test"
 TITLE = "E2E 贯通标题"
 PERSISTED_SUMMARY = (
-    "# E2E 摘要标题\n\n"
+    "# E2E 摘要标题\n\n## 概述\n\n"
     "第一段含 **重点**、[链接文本](https://example.test/summary) 和中文。\n\n"
     "第二段必须完整发送但不能进入短回执。"
 )
@@ -243,6 +243,27 @@ def test_accepted_upload_link_reaches_final_http_payload_with_public_capability(
         assert "https://source.example.test/watch" in content
         assert "fakepath" not in content
         assert "server-owned" not in content
+
+
+def test_card_overview_reaches_http_receipt(cm, delivery):
+    original_url = "https://youtube.com/watch?v=card-overview"
+    task_id = cm.create_task(url=original_url)["task_id"]
+    cm.update_task_status(task_id, TaskStatus.PROCESSING)
+    overview = "来自分享卡片的专用概述。"
+    snapshot = {**SNAPSHOT, "result": {**SNAPSHOT["result"], "share_card": {"overview": overview}}}
+    assert finalize_terminal_status_and_notify(
+        task_id, TaskStatus.SUCCESS, title=TITLE, terminal_snapshot=snapshot,
+        cache_manager=cm, defer_delivery=True,
+    ) is True
+    deliver_terminal_notification(
+        task_id, TaskStatus.SUCCESS, cache_manager=cm, router=delivery["router"],
+        webhooks={"wechat": TENANT_WECHAT, "feishu": TENANT_FEISHU},
+    )
+    records = _wait_payloads(delivery, 4)
+    for url in (TENANT_WECHAT, TENANT_FEISHU):
+        receipt = _payload_content(*[record for record in records if record[0] == url][-1])
+        assert overview in receipt
+        assert FIRST_PARAGRAPH not in receipt
 
 
 @pytest.mark.parametrize("entry_point", ["inline", "replay"])
