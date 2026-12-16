@@ -223,8 +223,8 @@ describe('A7s business events', () => {
     expect(JSON.stringify(calls)).not.toMatch(/secret|private/);
   });
 
-  it('reports native sharing only on success and copy only after a successful fallback', async () => {
-    for (const [result, copyOk] of [['resolve', true], ['abort', true], ['error', true], ['error', false]]) {
+  it('copies the summary directly and never opens the system share sheet', async () => {
+    for (const copyOk of [true, false]) {
       dom = new JSDOM('<button class="share-summary-btn"><span class="quick-copy-action">share</span></button>',
         { url: 'https://vta.test/', runScripts: 'outside-only' });
       const w = dom.window;
@@ -232,23 +232,20 @@ describe('A7s business events', () => {
       w.a7s = vi.fn();
       w.document.execCommand = vi.fn(() => false);
       w.console.warn = vi.fn();
-      Object.defineProperty(w.navigator, 'share', { value: vi.fn(() => result === 'resolve'
-        ? Promise.resolve() : Promise.reject(new w.DOMException('denied', result === 'abort' ? 'AbortError' : 'NotAllowedError'))) });
+      Object.defineProperty(w.navigator, 'share', { value: vi.fn(() => Promise.resolve()) });
       Object.defineProperty(w.navigator, 'clipboard', { value: { writeText: vi.fn(() => copyOk ? Promise.resolve() : Promise.reject(Error('denied'))) } });
       w.eval(copyScript);
       w.eval(shareScript);
       await new Promise(resolve => w.addEventListener('DOMContentLoaded', resolve, { once: true }));
       w.document.querySelector('.share-summary-btn').click();
       for (let i = 0; i < 4; i++) await Promise.resolve();
-      if (result === 'resolve') {
-        expect(w.a7s).toHaveBeenCalledWith('summary_shared', { method: 'web_share' });
-        expect(w.navigator.clipboard.writeText).not.toHaveBeenCalled();
-      } else if (result === 'error' && copyOk) {
+      expect(w.navigator.share).not.toHaveBeenCalled();
+      expect(w.navigator.clipboard.writeText).toHaveBeenCalledOnce();
+      if (copyOk) {
         expect(w.a7s).toHaveBeenCalledWith('summary_shared', { method: 'copy' });
       } else {
         expect(w.a7s).not.toHaveBeenCalled();
       }
-      if (result === 'abort') expect(w.navigator.clipboard.writeText).not.toHaveBeenCalled();
       w.close();
     }
   });

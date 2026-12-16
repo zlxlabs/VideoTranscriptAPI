@@ -162,13 +162,14 @@ test('public reading page displays transcript and opens a working text export', 
   }));
   const copyEvents = await page.evaluate(() => ((window as unknown as { a7s: { q: IArguments[] } }).a7s.q || []).filter((args) => args[0] === 'content_copied').length);
   expect(copyEvents).toBe(1);
-  await page.evaluate(() => { Object.defineProperty(navigator, 'share', { configurable: true, value: () => Promise.resolve() }); });
+  await page.evaluate(() => {
+    Object.defineProperty(navigator, 'share', { configurable: true, value: () => { (window as unknown as { shareSheetOpened: boolean }).shareSheetOpened = true; return Promise.resolve(); } });
+  });
   await page.locator('.share-summary-btn').click();
-  await expectA7s(page, 'summary_shared', { method: 'web_share' });
-  await page.evaluate(() => { Object.defineProperty(navigator, 'share', { configurable: true, value: () => Promise.reject(new DOMException('cancelled', 'AbortError')) }); });
-  await page.locator('.share-summary-btn').click();
-  const shareEvents = await page.evaluate(() => ((window as unknown as { a7s: { q: IArguments[] } }).a7s.q || []).filter((args) => args[0] === 'summary_shared').length);
-  expect(shareEvents).toBe(1);
+  await expectA7s(page, 'summary_shared', { method: 'copy' });
+  await expect(page.locator('.share-summary-btn')).toHaveClass(/copied/);
+  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toContain('/view/browser-fixture-view?lang=');
+  expect(await page.evaluate(() => 'shareSheetOpened' in window)).toBe(false);
   const ossBar = page.locator('.oss-bar');
   await expect(ossBar).toBeVisible();
   await expect(ossBar.locator('a[href="https://github.com/zlxlabs/VideoTranscriptAPI"]')).toBeVisible();
