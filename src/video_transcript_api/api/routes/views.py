@@ -43,7 +43,6 @@ from ...i18n import (
     ui_language_scope,
 )
 from ...utils.rendering.home_page import render_home_html
-from ...utils.rendering.share_overview import resolve_share_overview
 from ...utils.rendering.i18n_jinja import install_i18n
 from ...utils.rendering.source_link_renderer import render_source_link_html
 from ...utils.timeutil import format_datetime_for_display
@@ -1639,9 +1638,6 @@ async def _render_view_transcript(
             return card, f"{get_base_url()}/og/{view_token}.png?v={mtime_ns}"
 
         share_card, og_image_url = await asyncio.to_thread(_read_share_card_for_view)
-        share_overview = resolve_share_overview(
-            view_data.get("summary") or "", share_card
-        )
 
         return templates.TemplateResponse(
             "transcript.html",
@@ -1651,7 +1647,6 @@ async def _render_view_transcript(
                 "view_token": view_token,
                 "stats": stats,
                 "share_card": share_card,
-                "share_overview": share_overview,
                 "og_image_url": (
                     f"{og_image_url}&lang={ui_language}" if og_image_url else None
                 ),

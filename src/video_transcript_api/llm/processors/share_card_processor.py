@@ -11,7 +11,6 @@ failed share-card round can never flip the task's terminal status or
 affect the summary artifact.
 """
 
-import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Dict, Mapping, Optional, Tuple
@@ -22,7 +21,6 @@ from ..core.llm_client import LLMClient
 from ..prompts.schemas.share_card import (
     SHARE_CARD_FORMAT_VERSION,
     SHARE_CARD_HEADLINE_MAX_UNITS,
-    SHARE_CARD_OVERVIEW_MAX_UNITS,
     SHARE_CARD_POINT_MAX_UNITS,
     SHARE_CARD_SCHEMA,
     SHARE_CARD_SYSTEM_PROMPT,
@@ -51,25 +49,6 @@ def _effective_length(text: str) -> float:
     which matches the contract wording "≤30 汉字（英文 ≤60 字符）".
     """
     return sum(1.0 if _is_cjk_char(ch) else 0.5 for ch in text)
-
-
-def _overview_or_reason(data: Dict) -> Tuple[Optional[str], Optional[str]]:
-    """Normalize an optional overview field.
-
-    Returns ``(overview, None)`` when valid, otherwise ``(None, reason)``.
-    A missing/invalid overview never invalidates headline/points: the
-    caller drops only this field (locked decision 3).
-    """
-    overview = data.get("overview")
-    if not isinstance(overview, str) or not overview.strip():
-        return None, f"overview missing or empty: {type(overview).__name__}"
-    normalized = re.sub(r"\s+", " ", overview).strip()
-    if _effective_length(normalized) > SHARE_CARD_OVERVIEW_MAX_UNITS:
-        return None, (
-            f"overview too long: effective_length="
-            f"{_effective_length(normalized):.1f} > {SHARE_CARD_OVERVIEW_MAX_UNITS}"
-        )
-    return normalized, None
 
 
 def _validate_card(data: Dict) -> Optional[str]:
@@ -197,11 +176,6 @@ class ShareCardProcessor:
                 "points": [point.strip() for point in data["points"]],
                 "generated_at": datetime.now(timezone.utc).isoformat(),
             }
-            overview, overview_reason = _overview_or_reason(data)
-            if overview is not None:
-                card["overview"] = overview
-            else:
-                logger.warning(f"share-card-overview-rejected: {overview_reason}")
             logger.info(
                 f"Share card generated (headline_length={len(card['headline'])}, "
                 f"points={len(card['points'])})"

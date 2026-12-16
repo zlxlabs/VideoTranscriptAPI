@@ -615,7 +615,7 @@
   "web.transcript.section_summary": "📝 内容总结",
   "web.transcript.section_summary_plain": "内容总结",
   "web.transcript.share_action": "复制摘要",
-  "web.transcript.share_desc": "标题、原始地址与概述",
+  "web.transcript.share_desc": "标题、原始地址与总结首段",
   "web.transcript.share_label": "分享摘要",
   "web.transcript.share_original": "原始地址：{url}",
   "web.transcript.share_title": "复制分享摘要",
