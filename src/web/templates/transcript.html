@@ -1344,20 +1344,10 @@
     function installSummaryShareClick() {
         var shareButton = document.querySelector('.share-summary-btn');
         if (!shareButton) return;
-        shareButton.addEventListener('click', async function() {
+        shareButton.addEventListener('click', function() {
             if (shareButton.classList.contains('copied')) return;
             var actionEl = shareButton.querySelector('.quick-copy-action');
             var originalText = actionEl ? actionEl.textContent : '';
-            var text = buildSummaryShareText();
-            if (typeof navigator.share === 'function') {
-                try {
-                    await navigator.share({ text: text });
-                    trackA7sEvent('summary_shared', { method: 'web_share' });
-                    return;
-                } catch (error) {
-                    if (error && error.name === 'AbortError') return;
-                }
-            }
             copyTextToClipboard(buildSummaryShareText(), function() {
                 trackA7sEvent('summary_shared', { method: 'copy' });
                 shareButton.classList.add('copied');
