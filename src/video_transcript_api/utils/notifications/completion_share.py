@@ -1,7 +1,58 @@
 """Build the short, copyable receipt appended after a full completion summary."""
 
+from html.parser import HTMLParser
+import re
+
 from .channel import _apply_risk_control_safe, build_task_notification_heading
-from ..rendering.share_overview import resolve_share_overview
+from ..rendering.markdown_renderer import render_markdown_to_html
+
+
+class _FirstParagraphText(HTMLParser):
+    """Collect visible text from the first rendered HTML paragraph only."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.started = False
+        self.finished = False
+        self.depth = 0
+        self.parts = []
+
+    def handle_starttag(self, tag, _attrs):
+        if tag == "p" and not self.started:
+            self.started = True
+            self.depth = 1
+        elif self.started and not self.finished and self.depth:
+            if tag == "br":
+                self.parts.append("\n")
+            elif tag == "p":
+                self.depth += 1
+
+    def handle_endtag(self, tag):
+        if self.started and not self.finished and tag == "p":
+            self.depth -= 1
+            if self.depth == 0:
+                self.finished = True
+
+    def handle_data(self, data):
+        if self.started and not self.finished and self.depth:
+            self.parts.append(data)
+
+    def visible_text(self):
+        lines = [
+            re.sub(r"\s+", " ", line).strip()
+            for line in "".join(self.parts).splitlines()
+        ]
+        return "\n".join(line for line in lines if line).strip()
+
+
+def extract_first_summary_paragraph(summary_markdown: str) -> str:
+    """Return visible text of the first ``<p>`` after rendering summary Markdown."""
+    if not isinstance(summary_markdown, str) or not summary_markdown:
+        return ""
+    parser = _FirstParagraphText()
+    parser.feed(render_markdown_to_html(summary_markdown))
+    parser.close()
+    return parser.visible_text()
 
 
 def build_completion_share_receipt(task: dict, view_url: str) -> str:
@@ -45,7 +96,7 @@ def build_completion_share_receipt(task: dict, view_url: str) -> str:
             if not isinstance(summary, str) or not summary.strip():
                 notice = "ℹ️ 总结未生成"
             else:
-                paragraph = resolve_share_overview(summary, result.get("share_card"))
+                paragraph = extract_first_summary_paragraph(summary)
                 if paragraph:
                     paragraph = _apply_risk_control_safe(
                         paragraph, text_type="summary",

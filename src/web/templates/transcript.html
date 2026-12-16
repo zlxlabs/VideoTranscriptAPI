@@ -1313,14 +1313,22 @@
 </script>
 {% if view_token and summary_html %}
 <script>
-/* Share summary text uses the canonical view page and the structured overview. */
+/* Share summary text uses the canonical view page and the first summary paragraph. */
 (function installSummaryShareButton() {
     'use strict';
 
     var summaryShareTitle = {{ (title or t('web.viewer.transcript_title'))|tojson }};
     var summaryShareOriginalUrl = {{ (url|default(""))|tojson }};
     var summaryShareViewToken = {{ view_token|tojson }};
-    var summaryShareOverview = {{ (share_overview|default('', true))|tojson }};
+
+    function readSummaryFirstParagraph() {
+        var summaryBlock = document.getElementById('summary-content-block');
+        if (!summaryBlock) return '';
+        var paragraph = summaryBlock.querySelector('p');
+        if (!paragraph) return '';
+        var paragraphText = paragraph.innerText || paragraph.textContent || '';
+        return paragraphText.trim();
+    }
 
     function buildSummaryShareText() {
         var shareLines = [summaryShareTitle || window.t('web.viewer.transcript_title')];
@@ -1328,7 +1336,8 @@
             shareLines.push(window.t('web.transcript.share_original', {url: summaryShareOriginalUrl}));
         }
         shareLines.push('', window.t('web.transcript.share_view', {url: window.location.origin + '/view/' + encodeURIComponent(summaryShareViewToken) + '?lang={{ ui_language }}'}));
-        if (summaryShareOverview) shareLines.push('', summaryShareOverview);
+        var summaryParagraph = readSummaryFirstParagraph();
+        if (summaryParagraph) shareLines.push('', summaryParagraph);
         return shareLines.join('\n');
     }
 
