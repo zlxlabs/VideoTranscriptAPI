@@ -247,7 +247,9 @@ def test_accepted_upload_link_reaches_final_http_payload_with_public_capability(
 
 def test_card_overview_reaches_http_receipt(cm, delivery):
     original_url = "https://youtube.com/watch?v=card-overview"
-    task_id = cm.create_task(url=original_url)["task_id"]
+    task_id = cm.create_task(
+        url=original_url, notify_targets={"wechat": TENANT_WECHAT, "feishu": TENANT_FEISHU},
+    )["task_id"]
     cm.update_task_status(task_id, TaskStatus.PROCESSING)
     overview = "来自分享卡片的专用概述。"
     snapshot = {**SNAPSHOT, "result": {**SNAPSHOT["result"], "share_card": {"overview": overview}}}
