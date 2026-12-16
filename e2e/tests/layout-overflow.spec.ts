@@ -187,7 +187,7 @@ for (const viewport of viewports) {
 // Reading-page wide layout (#532): card capped at 1200px, docked TOC at
 // >=1280px reserves space through body padding so the card stays centered
 // in the remaining space. Status pages keep the 900px card.
-const layoutViewports = [375, 768, 1280, 1400, 1720, 2560];
+const layoutViewports = [375, 768, 1024, 1279, 1280, 1400, 1720, 2560];
 
 interface ContainerMetrics {
   left: number;
@@ -255,6 +255,15 @@ for (const width of layoutViewports) {
     } else {
       expect(metrics.docked, 'TOC must not dock below 1280px').toBe(false);
       expect(metrics.wideMargin, 'body must not reserve panel space below 1280px').toBe(false);
+      const viewportWidth = await page.evaluate(() => document.documentElement.clientWidth);
+      expect(
+        Math.abs(metrics.left - (viewportWidth - metrics.right)),
+        'card must stay centered below the dock breakpoint',
+      ).toBeLessThanOrEqual(2);
+      if (width === 1024 || width === 1279) {
+        expect(Math.abs(metrics.width - 900), 'card must keep the 900px cap below 1280px')
+          .toBeLessThanOrEqual(1.5);
+      }
     }
 
     if (width >= 1720) {
@@ -262,9 +271,6 @@ for (const width of layoutViewports) {
         .toBeLessThanOrEqual(1.5);
     }
 
-    if (width === 1280 || width === 1720) {
-      await page.screenshot({ path: `/tmp/vta-reading-layout-${width}.png` });
-    }
   });
 }
 

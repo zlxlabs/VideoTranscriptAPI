@@ -714,8 +714,14 @@ class TestReadingPageLayout:
         assert "margin: 0 auto" in container_rule.group(1)
 
     def test_reading_page_caps_container_at_1200px(self, repo_root: Path):
+        """1200px applies only in the docked-TOC range (>=1280px); below it the
+        TOC is an overlay and the card keeps the 900px cap so it is not
+        covered deeper than before."""
         transcript = self._read(repo_root, "src/web/templates/transcript.html")
-        assert re.search(r"\.container\s*\{\s*max-width:\s*1200px", transcript)
+        assert re.search(
+            r"@media \(min-width: 1280px\) \{\s*\.container \{ max-width: 1200px; \}",
+            transcript,
+        )
 
     def test_docked_width_has_single_variable_source(self, repo_root: Path):
         css = self._read(repo_root, "src/web/static/css/floating-toc.css")
