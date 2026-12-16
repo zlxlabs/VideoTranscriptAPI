@@ -40,6 +40,9 @@
 {% block extra_css %}
 <link rel="stylesheet" href="/static/css/floating-toc.css?v={{ asset_v }}">
 <style>
+/* 阅读页正文卡片放宽至 1200px（其余页面沿用 base 的 900px） */
+.container { max-width: 1200px; }
+
 /* Section header with inline action */
 .section-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
 .section-header h2 { margin-bottom: 0; }

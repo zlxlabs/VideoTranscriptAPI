@@ -183,3 +183,117 @@ for (const viewport of viewports) {
     }
   });
 }
+
+// Reading-page wide layout (#532): card capped at 1200px, docked TOC at
+// >=1280px reserves space through body padding so the card stays centered
+// in the remaining space. Status pages keep the 900px card.
+const layoutViewports = [375, 768, 1280, 1400, 1720, 2560];
+
+interface ContainerMetrics {
+  left: number;
+  right: number;
+  width: number;
+  tocLeft: number | null;
+  docked: boolean;
+  wideMargin: boolean;
+}
+
+async function measureContainer(page: import('@playwright/test').Page): Promise<ContainerMetrics> {
+  return page.evaluate(() => {
+    const card = document.querySelector('.container')!.getBoundingClientRect();
+    const toc = document
+      .querySelector('.floating-toc-container.toc-docked')
+      ?.getBoundingClientRect();
+    return {
+      left: card.left,
+      right: card.right,
+      width: card.width,
+      tocLeft: toc ? toc.left : null,
+      docked: Boolean(toc),
+      wideMargin: document.body.classList.contains('toc-wide-margin'),
+    };
+  });
+}
+
+async function gotoChapteredTranscript(page: import('@playwright/test').Page): Promise<void> {
+  const island =
+    '<script type="application/json" id="chapters-data">'
+    + JSON.stringify([
+      { index: 0, title: 'Chapter One', gist: 'Opening gist', start_time: 0, start_seg: 0, jump_ok: false },
+    ])
+    + '</script>';
+  await page.route('**/view/browser-layout-overflow', async (route) => {
+    const response = await route.fetch();
+    const body = await response.text();
+    const marker = '<script src="/static/js/floating-toc.js';
+    expect(body, 'fixture page must load the floating TOC script').toContain(marker);
+    await route.fulfill({ response, body: body.replace(marker, island + marker) });
+  });
+  await page.goto('/view/browser-layout-overflow');
+  await expect(page.locator('.floating-toc-container')).toBeAttached();
+}
+
+for (const width of layoutViewports) {
+  test(`chaptered reading page keeps card clear of the TOC at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 900 });
+    await gotoChapteredTranscript(page);
+    await expectNoHorizontalOverflow(page);
+    const metrics = await measureContainer(page);
+
+    if (width >= 1280) {
+      expect(metrics.docked, 'TOC must dock at or above 1280px').toBe(true);
+      expect(metrics.wideMargin, 'body must reserve docked panel space').toBe(true);
+      expect(metrics.tocLeft).not.toBeNull();
+      expect(metrics.right, 'card right edge must not pass the TOC left edge')
+        .toBeLessThanOrEqual(metrics.tocLeft! + 0.5);
+      const leftBlank = metrics.left;
+      const rightGap = metrics.tocLeft! - metrics.right;
+      expect(
+        Math.abs(leftBlank - rightGap),
+        'card must stay centered in the space left of the docked TOC',
+      ).toBeLessThanOrEqual(2);
+    } else {
+      expect(metrics.docked, 'TOC must not dock below 1280px').toBe(false);
+      expect(metrics.wideMargin, 'body must not reserve panel space below 1280px').toBe(false);
+    }
+
+    if (width >= 1720) {
+      expect(Math.abs(metrics.width - 1200), 'card must cap at 1200px on wide viewports')
+        .toBeLessThanOrEqual(1.5);
+    }
+
+    if (width === 1280 || width === 1720) {
+      await page.screenshot({ path: `/tmp/vta-reading-layout-${width}.png` });
+    }
+  });
+}
+
+for (const width of [1280, 1720, 2560]) {
+  test(`chapterless reading page stays centered at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 900 });
+    await page.goto('/view/browser-layout-overflow');
+    await expectNoHorizontalOverflow(page);
+    const metrics = await measureContainer(page);
+    expect(metrics.wideMargin, 'chapterless page must not reserve TOC space').toBe(false);
+    const viewportWidth = await page.evaluate(() => document.documentElement.clientWidth);
+    const leftBlank = metrics.left;
+    const rightBlank = viewportWidth - metrics.right;
+    expect(Math.abs(leftBlank - rightBlank), 'card must stay centered without chapters')
+      .toBeLessThanOrEqual(2);
+    if (width >= 1720) {
+      expect(Math.abs(metrics.width - 1200), 'card must cap at 1200px on wide viewports')
+        .toBeLessThanOrEqual(1.5);
+    }
+  });
+}
+
+test('status pages keep the 900px card at 1720px', async ({ page }) => {
+  await page.setViewportSize({ width: 1720, height: 900 });
+  for (const path of ['/view/processing', '/view/failed', '/view/cleaned']) {
+    await page.goto(path);
+    await expectNoHorizontalOverflow(page);
+    const metrics = await measureContainer(page);
+    expect(Math.abs(metrics.width - 900), `${path} card must stay at 900px`)
+      .toBeLessThanOrEqual(1.5);
+  }
+});
