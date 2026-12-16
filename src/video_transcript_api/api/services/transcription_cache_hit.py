@@ -315,9 +315,16 @@ def _try_handle_cache_hit(
             cache_data["llm_summary"] if summary_layer_satisfied else calibrated_text
         )
         skip_summary = not summary_layer_satisfied or summary_text == calibrated_text
+        cached_share_card = None
+        cache_dir_for_card = cache_data.get("file_path")
+        if cache_dir_for_card:
+            from ...utils.rendering.og_card import load_share_card
+
+            cached_share_card = load_share_card(cache_dir_for_card)
         completion_result = {
             "校对文本": calibrated_text,
             "内容总结": summary_text,
+            "share_card": cached_share_card,
             "skip_summary": skip_summary,
             "stats": {
                 "original_length": len(transcript),

@@ -24,7 +24,10 @@ from urllib.parse import urlparse
 from PIL import Image, ImageDraw, ImageFont
 
 from ...i18n import get_language, t
-from ...llm.processors.share_card_processor import _validate_card
+from ...llm.processors.share_card_processor import (
+    _overview_or_reason,
+    _validate_card,
+)
 from ...llm.prompts.schemas.share_card import SHARE_CARD_FORMAT_VERSION
 from ..logging import setup_logger
 
@@ -122,11 +125,15 @@ def load_share_card(cache_dir: str | Path) -> Optional[Dict[str, Any]]:
     except ValueError:
         logger.warning("分享卡片不合契约 {}: generated_at 无法解析: {!r}", path, generated_at)
         return None
-    return {
+    card: Dict[str, Any] = {
         "headline": data["headline"].strip(),
         "points": [p.strip() for p in data["points"]],
         "generated_at": generated_at,
     }
+    overview, _reason = _overview_or_reason(data)
+    if overview is not None:
+        card["overview"] = overview
+    return card
 
 
 def _tokenize(text: str) -> List[str]:

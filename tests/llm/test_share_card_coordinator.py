@@ -39,6 +39,7 @@ CONFIG_DICT = {
 VALID_CARD = {
     "headline": "吸睛标题",
     "points": ["要点一", "要点二"],
+    "overview": "Structured overview paragraph from the coordinator mock.",
 }
 
 
@@ -113,7 +114,13 @@ class TestShareCardWiring:
 
         assert result["summary_text"] is not None
         card = result["share_card"]
-        assert set(card.keys()) == {"version", "headline", "points", "generated_at"}
+        assert set(card.keys()) == {
+            "version",
+            "headline",
+            "points",
+            "overview",
+            "generated_at",
+        }
         assert card["version"] == 1
         assert result["share_card_error"] is None
 

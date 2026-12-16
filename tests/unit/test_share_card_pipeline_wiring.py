@@ -26,6 +26,7 @@ VALID_CARD = {
     "version": 1,
     "headline": "吸睛标题",
     "points": ["要点一", "要点二", "要点三"],
+    "overview": "结构化概述段落，点明核心论题与结论。",
     "generated_at": "2026-10-15T12:00:00+00:00",
 }
 
@@ -119,7 +120,13 @@ class TestShareCardPersistence:
         card_file = tmp_path / "llm_share_card.json"
         assert card_file.exists()
         card = json.loads(card_file.read_bytes().decode("utf-8"))
-        assert set(card.keys()) == {"version", "headline", "points", "generated_at"}
+        assert set(card.keys()) == {
+            "version",
+            "headline",
+            "points",
+            "overview",
+            "generated_at",
+        }
         assert card["version"] == 1
         assert isinstance(card["headline"], str) and card["headline"]
         assert isinstance(card["points"], list) and 1 <= len(card["points"]) <= 3

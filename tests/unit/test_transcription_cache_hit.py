@@ -664,3 +664,69 @@ def test_per_layer_fingerprint_isolation_and_speaker_parity(monkeypatch, tmp_pat
         )
     finally:
         cm.close()
+
+
+def test_cache_full_hit_carries_share_card_overview_into_snapshot(monkeypatch, tmp_path):
+    """A full cache hit must put the on-disk share card (with overview)
+    into the completion snapshot so its notification matches a fresh run."""
+    import json as _json
+
+    from video_transcript_api.utils.notifications.completion_share import (
+        build_completion_share_receipt,
+    )
+
+    overview = "Cache-hit structured overview paragraph."
+    (tmp_path / "llm_share_card.json").write_text(
+        _json.dumps(
+            {
+                "version": 1,
+                "headline": "Cached headline",
+                "points": ["Cached point"],
+                "overview": overview,
+                "generated_at": "2026-10-15T12:00:00+00:00",
+            }
+        ),
+        encoding="utf-8",
+    )
+    cache_data = {
+        "cache_id": 1,
+        "platform": "youtube",
+        "media_id": "vid1",
+        "files_loc": "2026/youtube/vid1",
+        "file_path": str(tmp_path),
+        "title": "Demo Video",
+        "author": "Alice",
+        "description": "",
+        "transcript_type": "capswriter",
+        "transcript_data": "RAW transcript",
+        "use_speaker_recognition": False,
+        "llm_calibrated": "calibrated body",
+        "llm_summary": "# Title\n\n**Subtitle opening.**\n\n## Overview\n\nHeading overview.",
+        "llm_status": {
+            "calibration_status": CalibrationStatus.FULL,
+            "summary_status": SummaryStatus.GENERATED,
+            "chapters_status": ChaptersStatus.SKIPPED_NO_TIMELINE,
+        },
+    }
+    registry = _InflightTaskRegistry({"transcription": 8, "llm": 8})
+
+    result, queued, _mock_logger, finalize_calls = _invoke_cache_hit(
+        monkeypatch, cache_data, registry=registry
+    )
+
+    assert result["status"] == "success"
+    assert queued == []
+    assert len(finalize_calls) == 1
+    snapshot = finalize_calls[0][1]["terminal_snapshot"]
+    assert snapshot["result"]["share_card"]["overview"] == overview
+    receipt = build_completion_share_receipt(
+        {
+            "task_id": "task-next",
+            "title": "Demo Video",
+            "url": cache_data["platform"],
+            "terminal_snapshot": snapshot,
+        },
+        "https://view.test/view/token",
+    )
+    assert receipt.endswith(overview)
+    assert "Subtitle opening" not in receipt

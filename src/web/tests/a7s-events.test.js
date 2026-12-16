@@ -17,6 +17,7 @@ const shareScript = transcript.slice(shareStart, transcript.indexOf('</script>',
   .replace("{{ (title or t('web.viewer.transcript_title'))|tojson }}", '"title"')
   .replace('{{ (url|default(""))|tojson }}', '""')
   .replace('{{ view_token|tojson }}', '"secret"')
+  .replace("{{ (share_overview|default('', true))|tojson }}", '"overview"')
   .replace('{{ ui_language }}', 'en');
 let dom;
 afterEach(() => { dom?.window.close(); vi.restoreAllMocks(); });

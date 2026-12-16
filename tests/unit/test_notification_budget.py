@@ -17,7 +17,7 @@ from video_transcript_api.utils.notifications import slow_alert
 from video_transcript_api.utils.notifications.channel import build_task_status_content
 from video_transcript_api.utils.task_status import TaskStatus
 
-SUMMARY = "persisted notification-budget summary fixture"
+SUMMARY = "## 概述\n\npersisted notification-budget summary fixture"
 CALIBRATED = "calibrated notification-budget transcript fixture"
 
 
@@ -214,7 +214,7 @@ def _assert_notice(harness, icon, *, summary=None, error=None):
     if summary is not None:
         assert summary in content
         receipt = kwargs["completion_receipt"]
-        assert summary in receipt
+        assert summary.removeprefix("## 概述\n\n") in receipt
         assert "总结和校对：" in receipt
         assert "原始地址：" in receipt
     else:

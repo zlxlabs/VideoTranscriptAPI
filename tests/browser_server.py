@@ -770,6 +770,7 @@ class BrowserFixtureHandler(BaseHTTPRequestHandler):
                 else _fixture_summary_html()
             ),
             "summary_state": "generated",
+            "share_overview": "这是原页面模板显示的样例总结。" if view_token == VIEW_TOKEN else "",
             "calibrated_html": (
                 _fixture_multi_speaker_html(
                     parse_qs(query_string).get("speaker-risk", ["low_confidence_cluster_dropped"])[0],
@@ -803,8 +804,10 @@ class BrowserFixtureHandler(BaseHTTPRequestHandler):
             context["share_card"] = {
                 "headline": 'Fixture "headline" & alt',
                 "points": ["First fixture point", "Second fixture point"],
+                "overview": "Fixture structured overview paragraph.",
                 "generated_at": "2026-10-16T12:00:00+08:00",
             }
+            context["share_overview"] = "Fixture structured overview paragraph."
             context["og_image_url"] = f"http://127.0.0.1:{port}/og/{view_token}.png?v=1&lang={ui_language}"
         context["ui_language"] = ui_language
         query = [(key, value) for key, values in parse_qs(query_string, keep_blank_values=True).items() if key != "lang" for value in values]

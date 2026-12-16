@@ -3,14 +3,17 @@
 总结成功后另发一次小的大模型调用，产出分享卡片文案
 （吸睛标题 + 最多 3 条要点），由 ShareCardProcessor 校验后落盘为
 llm_share_card.json。契约（A 写、B 读，字段名与含义不得改动）：
-{"version": 1, "headline": str, "points": [str, ...], "generated_at": ISO8601}
+{"version": 1, "headline": str, "points": [str, ...],
+ "overview": str（可选，旧卡可缺失）, "generated_at": ISO8601}
 """
 
 # 关键内容权重长度上限（1 个 CJK 字符计 1，其余字符计 0.5，
 # 纯英文文本因此自动获得 2 倍字符数上限，与落盘契约表述一致）：
-# headline ≤30 个汉字（英文 ≤60 字符），每条要点 ≤40 个汉字（英文 ≤80 字符）。
+# headline ≤30 个汉字（英文 ≤60 字符），每条要点 ≤40 个汉字（英文 ≤80 字符），
+# overview ≤250 个汉字（英文 ≤500 字符）。
 SHARE_CARD_HEADLINE_MAX_UNITS = 30
 SHARE_CARD_POINT_MAX_UNITS = 40
+SHARE_CARD_OVERVIEW_MAX_UNITS = 250
 
 # 喂给模型的总结正文最大字符数（超长截断；总结正文篇幅预算通常远小于此值）。
 SHARE_CARD_MAX_SUMMARY_CHARS = 6000
@@ -36,8 +39,14 @@ SHARE_CARD_SCHEMA = {
             "description": "内容要点：从总结中提炼的 1-3 条关键信息，"
             "每条不超过 40 个汉字（英文不超过 80 个字符），单行纯文本",
         },
+        "overview": {
+            "type": "string",
+            "description": "概述：一段连贯纯文本，点明内容核心论题与结论，"
+            "目标 100-150 个汉字（英文约 40-60 词），不超过 250 个汉字"
+            "（英文不超过 500 个字符），不使用 Markdown 标题、列表或 emoji",
+        },
     },
-    "required": ["headline", "points"],
+    "required": ["headline", "points", "overview"],
     # 严格模式（strict）要求：根对象必须关闭（additionalProperties: false）。
     "additionalProperties": False,
 }
@@ -56,9 +65,14 @@ SHARE_CARD_SYSTEM_PROMPT = """你是一位社交媒体内容编辑。你的任�
    - 每条是一个完整的短句，不超过 40 个汉字（英文内容不超过 80 个字符）。
    - 单行纯文本：不用 emoji、不用序号前缀、不分行。
 
-3. **语言**：与总结正文的语言保持一致（中文总结出中文文案，英文总结出英文文案）。
+3. **overview（概述）**：
+   - 一段连贯纯文本，点明内容的核心论题与结论，不要写成要点列表。
+   - 目标 100-150 个汉字（英文内容约 40-60 词），不超过 250 个汉字（英文不超过 500 个字符）。
+   - 单段纯文本：不使用 Markdown 标题、列表、emoji 或换行分段。
 
-4. **忠于原文**：只从总结内容中提炼，不要编造总结里没有的信息。"""
+4. **语言**：与总结正文的语言保持一致（中文总结出中文文案，英文总结出英文文案）。
+
+5. **忠于原文**：只从总结内容中提炼，不要编造总结里没有的信息。"""
 
 
 def build_share_card_user_prompt(
