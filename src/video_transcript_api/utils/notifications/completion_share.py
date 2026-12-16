@@ -45,10 +45,7 @@ def build_completion_share_receipt(task: dict, view_url: str) -> str:
             if not isinstance(summary, str) or not summary.strip():
                 notice = "ℹ️ 总结未生成"
             else:
-                share_card = result.get("share_card")
-                if not isinstance(share_card, dict) and isinstance(snapshot, dict):
-                    share_card = snapshot.get("share_card")
-                paragraph = resolve_share_overview(summary, share_card)
+                paragraph = resolve_share_overview(summary, result.get("share_card"))
                 if paragraph:
                     paragraph = _apply_risk_control_safe(
                         paragraph, text_type="summary",

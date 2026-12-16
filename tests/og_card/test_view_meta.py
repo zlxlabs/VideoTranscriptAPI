@@ -220,6 +220,41 @@ class TestViewShareCardMeta:
         assert second_v == str(json_path.stat().st_mtime_ns)
         assert urlparse(first_url).path == urlparse(second_url).path
 
+    def test_view_injects_card_overview_as_share_overview(self, view_client):
+        """Real /view route: a card with overview wins over a summary that
+        opens with a subtitle paragraph."""
+        client, _cache, token, cache_dir = view_client
+        _write_card(
+            cache_dir,
+            {**SAMPLE_CARD, "overview": "Card structured overview wins."},
+        )
+        (cache_dir / "llm_summary.txt").write_text(
+            "**Subtitle opening paragraph.**\n\n"
+            "## Overview\n\nHeading overview paragraph.\n\n## Details\n\nBody.",
+            encoding="utf-8",
+        )
+
+        response = client.get(f"/view/{token}")
+
+        assert response.status_code == 200
+        assert 'var summaryShareOverview = "Card structured overview wins."' in response.text
+
+    def test_view_old_card_without_overview_uses_overview_heading(self, view_client):
+        """Real /view route: an old card without overview falls back to the
+        paragraph under the Overview heading, not the subtitle opening."""
+        client, _cache, token, cache_dir = view_client
+        _write_card(cache_dir, SAMPLE_CARD)
+        (cache_dir / "llm_summary.txt").write_text(
+            "**Subtitle opening paragraph.**\n\n"
+            "## Overview\n\nHeading overview paragraph.\n\n## Details\n\nBody.",
+            encoding="utf-8",
+        )
+
+        response = client.get(f"/view/{token}")
+
+        assert response.status_code == 200
+        assert 'var summaryShareOverview = "Heading overview paragraph."' in response.text
+
     def test_page_export_omits_share_tags(self, view_client):
         client, _cache, token, cache_dir = view_client
         _write_card(cache_dir, SAMPLE_CARD)

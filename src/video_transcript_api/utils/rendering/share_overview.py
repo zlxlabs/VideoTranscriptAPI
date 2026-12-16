@@ -22,9 +22,16 @@ _FENCE_RE = re.compile(r"^\s*(```|~~~)")
 # Leading numbering such as "1.", "1、", "1)", "(1)", "第1章" style prefixes
 # are stripped as punctuation/number runs before the overview check.
 _LEADING_JUNK_RE = re.compile(
-    r"^[\s0-9０-９一二三四五六七八九十\.、\)\]）】:：\-—–·•・*#_~`\"'“”‘’\(\[（【\u3000]+"
+    r"^[\s0-9０-９一二三四五六七八九十\.、\)\]）】:：\-—–·•・*#_~`\"'“”‘’\(\[（【\u3000\ufe0f\u200d\u200c]+"
 )
-_OVERVIEW_RE = re.compile(r"^(概述|overview\b)", re.IGNORECASE)
+# After prefix stripping the whole title must be exactly one of these
+# forms (a trailing colon is allowed): 概述 / Overview, or either word
+# with the other in a parenthetical, e.g. 概述（Overview）.
+_OVERVIEW_TITLE_RE = re.compile(
+    r"^(?:概述|overview|概述\s*[（(]\s*overview\s*[）)]"
+    r"|overview\s*[（(]\s*概述\s*[）)])\s*[:：]?\s*$",
+    re.IGNORECASE,
+)
 
 
 class _ParagraphText(HTMLParser):
@@ -68,6 +75,9 @@ class _ParagraphText(HTMLParser):
 def _strip_heading_prefix(text: str) -> str:
     cleaned = text.strip().rstrip("#").strip()
     cleaned = cleaned.replace("**", "").replace("__", "").replace("`", "")
+    # Variation selectors and joiners trail many emoji (e.g. the map emoji
+    # is base char + U+FE0F); they are invisible and never part of a title.
+    cleaned = cleaned.replace("\ufe0f", "").replace("\u200d", "").replace("\u200c", "")
     # Drop leading emoji/symbols and numbering repeatedly, e.g.
     # "📌 1. 概述（Overview）" -> "概述（Overview）".
     while True:
@@ -88,7 +98,7 @@ def _is_overview_heading(line: str) -> bool:
     if not 2 <= level <= 4:
         return False
     title = _strip_heading_prefix(match.group(2))
-    return bool(_OVERVIEW_RE.match(title))
+    return bool(_OVERVIEW_TITLE_RE.match(title))
 
 
 def _visible_paragraph(markdown: str) -> str:
