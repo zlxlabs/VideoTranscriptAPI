@@ -43,6 +43,7 @@ def test_release_train_workflow_contract():
     assert workflow["permissions"]["contents"] == "read"
     assert workflow["permissions"]["actions"] == "read"
     assert workflow["env"]["SSH_USER"] == "${{ vars.VTA_DEPLOY_SSH_USER }}"
+    assert workflow["env"]["DEPLOY_HOST"] == "${{ vars.VTA_DEPLOY_HOST }}"
     jobs = workflow["jobs"]
     gate = jobs["gate"]
     assert gate["uses"] == "zlxlabs/ci-templates/.github/workflows/release-train-gate.yml@main"
@@ -66,6 +67,15 @@ def test_release_train_workflow_contract():
     assert ship["uses"] == "zlxlabs/ci-templates/.github/workflows/build-deploy.yml@main"
     assert ship["with"]["ci_templates_ref"] == "main"
     assert ship["with"]["ssh_user"] == "${{ vars.VTA_DEPLOY_SSH_USER }}"
+    assert ship["with"]["host"] == "${{ vars.VTA_DEPLOY_HOST }}"
+    for name in ("pre-flight", "verify-busy-lock-inode"):
+        job = jobs[name]
+        assert "DEPLOY_HOST" not in job.get("env", {})
+        ssh_steps = [step for step in job["steps"] if '"${SSH_USER}@${DEPLOY_HOST}"' in step.get("run", "")]
+        assert len(ssh_steps) == (1 if name == "pre-flight" else 2)
+        for step in ssh_steps:
+            assert "DEPLOY_HOST" not in step.get("env", {})
+            assert '[[ "$DEPLOY_HOST" =~ ^[A-Za-z0-9._-]+$ ]]' in step["run"]
     target = "${{ needs.gate.outputs.target_sha }}"
     assert ship["with"]["deploy_sha"] == target
     verify = next(step for step in jobs["verify-busy-lock-inode"]["steps"] if step.get("id") == "verify")

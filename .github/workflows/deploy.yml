@@ -32,6 +32,7 @@ concurrency:
 # 碰生产。workflow 级 env 同时供 pre-flight / verify 两个 job 的 SSH 使用。
 env:
   SSH_USER: ${{ vars.VTA_DEPLOY_SSH_USER }}
+  DEPLOY_HOST: ${{ vars.VTA_DEPLOY_HOST }}
 
 jobs:
   gate:
@@ -73,7 +74,6 @@ jobs:
 
       - name: Pre-flight busy.lock host/container inode
         env:
-          DEPLOY_HOST: 100.68.21.80
           DEPLOY_DIR: /opt/media/VideoTranscriptAPI
           CONTAINER_NAME: video-transcript-api
         run: |
@@ -131,7 +131,7 @@ jobs:
       environment: production
       image_name: video-transcript-api                  # == ACR 镜像名 == 宿主 compose 的 image(本地 tag 形态,见 docker/docker-compose.deploy.yml)
       dockerfile: docker/Dockerfile                     # Dockerfile 在 docker/ 子目录(build_context 默认仓根:COPY 的 pyproject/uv.lock/src 都在根)
-      host: 100.68.21.80                                # n305 的 Tailscale IP
+      host: ${{ vars.VTA_DEPLOY_HOST }}
       deploy_dir: /opt/media/VideoTranscriptAPI
       busy_lock_file: /opt/media/VideoTranscriptAPI/.deploy-state/busy.lock   # 与容器 /app/.deploy-state/busy.lock 同 inode（compose bind mount + 本 workflow 对账）
       busy_lock_timeout: "600"
@@ -193,7 +193,6 @@ jobs:
         id: verify
         timeout-minutes: 2
         env:
-          DEPLOY_HOST: 100.68.21.80
           DEPLOY_DIR: /opt/media/VideoTranscriptAPI
           CONTAINER_NAME: video-transcript-api
           IMAGE_NAME: video-transcript-api
@@ -332,7 +331,6 @@ jobs:
       - name: Rollback to last verified good image (post-verify failed)
         if: always()
         env:
-          DEPLOY_HOST: 100.68.21.80
           DEPLOY_DIR: /opt/media/VideoTranscriptAPI
           CONTAINER_NAME: video-transcript-api
           IMAGE_NAME: video-transcript-api
