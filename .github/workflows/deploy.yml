@@ -1,5 +1,4 @@
-# ci-templates 已迁移到 zlxlabs org；部署工作流与脚本钉到同一移动版本 tag，随上游 v2 被动升级。
-# push main 自动 build→ACR→SSH n305→探针→部署。
+# 定时发布通过 gate 选择已通过主干全量验证的版本；手动触发供急修使用。
 #
 # 忙锁门禁 fail-closed 全链：服务侧 BusyLock 只认部署侧预建的锁文件（缺失即拒绝新任务，
 # HTTP 503）；部署脚本对同一文件申请排他锁。事前 pre-flight：对当前运行容器对账宿主/容器
@@ -11,19 +10,16 @@
 # 与 ship 的 ssh_user 输入，同名变量）；未配置时 pre-flight 第一步即失败并给配置指引。
 name: deploy
 on:
-  push:
-    branches: [main]            # 本仓默认分支是 main（live-recorder 先例是 master，勿抄错）
-    # 仅改 CI/文档不触发生产部署:改 workflow/文档不该扇出一次 D3 应用部署。
-    # 真实 src 改动(不在下列路径)照常部署。
-    paths-ignore:
-      - '**.md'
-      - 'docs/**'
-      - '.github/**'
-  # 手动触发口:paths-ignore 排除了 .github/**,workflow 自身修复后需手动补发部署
+  schedule:
+    - cron: '0 2,14 * * *'
   workflow_dispatch:
 
+permissions:
+  contents: read
+  actions: read
+
 # 部署 run 全局串行（PR #246 gate 第 8 轮两条 major 的消解手段）:组名固定不掺分支名,
-# 跨分支互斥排队(main push 与 workflow_dispatch 不并发);不设取消语义(排队而不是取消,
+# 跨定时与 workflow_dispatch 不并发；不设取消语义(排队而不是取消,
 # 取消会让先到的部署静默丢失)。串行后后一 run 的 pre-flight 对账
 # 前一 run 的最终状态(锚点时序自然正确),回滚也不会与其他 run 的镜像替换并发;
 # 回滚与替换的互斥由「run 全局串行」+ ship 内 host 部署锁共同保证。
@@ -38,8 +34,27 @@ env:
   SSH_USER: ${{ vars.VTA_DEPLOY_SSH_USER }}
 
 jobs:
+  gate:
+    uses: zlxlabs/ci-templates/.github/workflows/release-train-gate.yml@main
+    with:
+      environment: production
+      verify_workflow: quality-main.yml
+      branch: main
+      host: ${{ vars.VTA_DEPLOY_HOST }}
+      ssh_user: ${{ vars.VTA_DEPLOY_SSH_USER }}
+      deploy_dir: /opt/media/VideoTranscriptAPI
+      runner: self
+      ci_templates_ref: main
+      force_deploy: ${{ github.event_name == 'workflow_dispatch' }}
+    secrets:
+      SSH_DEPLOY_KEY: ${{ secrets.SSH_DEPLOY_KEY }}
+      KNOWN_HOSTS: ${{ secrets.KNOWN_HOSTS }}
+      TS_AUTHKEY: ${{ secrets.TS_AUTHKEY }}
+
   # 替换前对当前运行容器做 inode 对账。失败 → ship 不执行（首次无挂载/inode 不一致/容器不存在均 fail-closed）。
   pre-flight:
+    needs: gate
+    if: ${{ needs.gate.outputs.should_deploy == 'true' }}
     environment: production
     runs-on: [self-hosted, linux, x64, codex]
     timeout-minutes: 5
@@ -108,9 +123,11 @@ jobs:
           REMOTE
 
   ship:
-    needs: pre-flight
-    uses: zlxlabs/ci-templates/.github/workflows/build-deploy.yml@v2
+    needs: [gate, pre-flight]
+    if: ${{ needs.gate.outputs.should_deploy == 'true' }}
+    uses: zlxlabs/ci-templates/.github/workflows/build-deploy.yml@main
     with:
+      deploy_sha: ${{ needs.gate.outputs.target_sha }}
       environment: production
       image_name: video-transcript-api                  # == ACR 镜像名 == 宿主 compose 的 image(本地 tag 形态,见 docker/docker-compose.deploy.yml)
       dockerfile: docker/Dockerfile                     # Dockerfile 在 docker/ 子目录(build_context 默认仓根:COPY 的 pyproject/uv.lock/src 都在根)
@@ -126,7 +143,7 @@ jobs:
       healthcheck_url: http://localhost:8200/livez      # 宿主发布端口 8200(容器内 8000);探针用 /livez 纯存活恒 200,不用深度检查的 /health(依赖下游,抖动误触发回滚)
       healthcheck_warmup: "20"                          # 生产实测启动到 healthy 约 10-25s(startup ~10s 内完成),warmup 给 2 倍裕度
       healthcheck_interval: "3"                         # 默认 5 次探针,末次最晚 ~35s,覆盖 25s 上界
-      ci_templates_ref: v2
+      ci_templates_ref: main
       ssh_user: ${{ vars.VTA_DEPLOY_SSH_USER }}         # 与上方 env 同一 repo variable，替代 ci-templates default 的隐式耦合
     secrets:                                            # 逐个显式传,最小权限
       ACR_USERNAME: ${{ secrets.ACR_USERNAME }}
@@ -143,7 +160,8 @@ jobs:
   # 仅在身份已确认而 inode 对账失败时按总时限推导预算执行回滚；回滚自身失败则双重失败，
   # 不吞错、不自动重试部署。
   verify-busy-lock-inode:
-    needs: ship
+    needs: [gate, ship]
+    if: ${{ needs.gate.outputs.should_deploy == 'true' }}
     environment: production
     runs-on: [self-hosted, linux, x64, codex]
     timeout-minutes: 20
@@ -181,7 +199,7 @@ jobs:
           IMAGE_NAME: video-transcript-api
           ACR_REGISTRY: crpi-0vsre5argteykh9m.cn-guangzhou.personal.cr.aliyuncs.com
           ACR_NAMESPACE: zlx-personal
-          GIT_SHA: ${{ github.sha }}
+          GIT_SHA: ${{ needs.gate.outputs.target_sha }}
         run: |
           set -euo pipefail
           if [ -z "${SSH_USER:-}" ]; then
