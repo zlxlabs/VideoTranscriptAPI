@@ -443,6 +443,11 @@ def test_rollback_gating_refuses_unrelated_container_and_allows_inode_failure(tm
     workflow = _load_workflow()
     job = workflow["jobs"]["verify-busy-lock-inode"]
     rollback_step = _get_step(job, name_contains="Rollback")
+    assert workflow["env"]["DEPLOY_HOST"] == "${{ vars.VTA_DEPLOY_HOST }}"
+    assert workflow["jobs"]["gate"]["with"]["host"] == workflow["env"]["DEPLOY_HOST"]
+    assert workflow["jobs"]["ship"]["with"]["host"] == workflow["env"]["DEPLOY_HOST"]
+    assert "DEPLOY_HOST" not in job.get("env", {})
+    assert "DEPLOY_HOST" not in rollback_step["env"]
 
     assert "steps.verify.outputs.rollback_eligible" in rollback_step["run"]
     assert (
