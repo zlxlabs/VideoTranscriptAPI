@@ -36,7 +36,7 @@ env:
 
 jobs:
   gate:
-    uses: zlxlabs/ci-templates/.github/workflows/release-train-gate.yml@main
+    uses: zlxlabs/ci-templates/.github/workflows/release-train-gate.yml@v2
     with:
       environment: production
       verify_workflow: quality-main.yml
@@ -45,7 +45,7 @@ jobs:
       ssh_user: ${{ vars.VTA_DEPLOY_SSH_USER }}
       deploy_dir: /opt/media/VideoTranscriptAPI
       runner: self
-      ci_templates_ref: main
+      ci_templates_ref: v2
       force_deploy: ${{ github.event_name == 'workflow_dispatch' }}
     secrets:
       SSH_DEPLOY_KEY: ${{ secrets.SSH_DEPLOY_KEY }}
@@ -125,7 +125,7 @@ jobs:
   ship:
     needs: [gate, pre-flight]
     if: ${{ needs.gate.outputs.should_deploy == 'true' }}
-    uses: zlxlabs/ci-templates/.github/workflows/build-deploy.yml@main
+    uses: zlxlabs/ci-templates/.github/workflows/build-deploy.yml@v2
     with:
       deploy_sha: ${{ needs.gate.outputs.target_sha }}
       environment: production
@@ -143,7 +143,7 @@ jobs:
       healthcheck_url: http://localhost:8200/livez      # 宿主发布端口 8200(容器内 8000);探针用 /livez 纯存活恒 200,不用深度检查的 /health(依赖下游,抖动误触发回滚)
       healthcheck_warmup: "20"                          # 生产实测启动到 healthy 约 10-25s(startup ~10s 内完成),warmup 给 2 倍裕度
       healthcheck_interval: "3"                         # 默认 5 次探针,末次最晚 ~35s,覆盖 25s 上界
-      ci_templates_ref: main
+      ci_templates_ref: v2
       ssh_user: ${{ vars.VTA_DEPLOY_SSH_USER }}         # 与上方 env 同一 repo variable，替代 ci-templates default 的隐式耦合
     secrets:                                            # 逐个显式传,最小权限
       ACR_USERNAME: ${{ secrets.ACR_USERNAME }}

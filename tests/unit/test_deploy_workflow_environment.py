@@ -46,13 +46,13 @@ def test_release_train_workflow_contract():
     assert workflow["env"]["DEPLOY_HOST"] == "${{ vars.VTA_DEPLOY_HOST }}"
     jobs = workflow["jobs"]
     gate = jobs["gate"]
-    assert gate["uses"] == "zlxlabs/ci-templates/.github/workflows/release-train-gate.yml@main"
+    assert gate["uses"] == "zlxlabs/ci-templates/.github/workflows/release-train-gate.yml@v2"
     assert gate["with"] == {
         "environment": "production", "verify_workflow": "quality-main.yml",
         "branch": "main", "host": "${{ vars.VTA_DEPLOY_HOST }}",
         "ssh_user": "${{ vars.VTA_DEPLOY_SSH_USER }}",
         "deploy_dir": "/opt/media/VideoTranscriptAPI", "runner": "self",
-        "ci_templates_ref": "main",
+        "ci_templates_ref": "v2",
         "force_deploy": "${{ github.event_name == 'workflow_dispatch' }}",
     }
     assert gate["secrets"] == {
@@ -64,8 +64,8 @@ def test_release_train_workflow_contract():
         assert jobs[name]["needs"] == needs
         assert jobs[name]["if"] == "${{ needs.gate.outputs.should_deploy == 'true' }}"
     ship = jobs["ship"]
-    assert ship["uses"] == "zlxlabs/ci-templates/.github/workflows/build-deploy.yml@main"
-    assert ship["with"]["ci_templates_ref"] == "main"
+    assert ship["uses"] == "zlxlabs/ci-templates/.github/workflows/build-deploy.yml@v2"
+    assert ship["with"]["ci_templates_ref"] == "v2"
     assert ship["with"]["ssh_user"] == "${{ vars.VTA_DEPLOY_SSH_USER }}"
     assert ship["with"]["host"] == "${{ vars.VTA_DEPLOY_HOST }}"
     for name in ("pre-flight", "verify-busy-lock-inode"):
