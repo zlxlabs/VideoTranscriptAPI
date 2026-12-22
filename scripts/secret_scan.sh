@@ -14,7 +14,7 @@ for args in (['-c'], ['-o', '--exclude-standard']):
     output = subprocess.check_output(['git', 'ls-files', *args, '-z'])
     files.update(name.decode('utf-8', 'surrogateescape') for name in output.split(b'\0') if name)
 files = sorted(name for name in files if not excluded.search(name))
-scan = subprocess.run(['uvx', '--python', '3.12', '--from', 'detect-secrets==1.5.0', 'detect-secrets', '-c', '1', 'scan', '--no-verify', *files], check=True, stdout=subprocess.PIPE)
+scan = subprocess.run(['uvx', '--python', '3.12', '--from', 'detect-secrets==1.5.0', 'detect-secrets', '-c', '1', 'scan', '--no-verify', '--disable-filter', 'detect_secrets.filters.heuristic.is_lock_file', *files], check=True, stdout=subprocess.PIPE)
 current = json.loads(scan.stdout)
 staged = subprocess.check_output(['git', 'diff', '--cached', '--name-only', '--diff-filter=ACMR', '-z'])
 with tempfile.TemporaryDirectory() as directory:
@@ -30,7 +30,7 @@ with tempfile.TemporaryDirectory() as directory:
         target.write_bytes(subprocess.check_output(['git', 'show', ':' + name]))
         paths[name] = name
     if paths:
-        index_scan = subprocess.run(['uvx', '--python', '3.12', '--from', 'detect-secrets==1.5.0', 'detect-secrets', '-c', '1', 'scan', '--no-verify', *paths], cwd=directory, check=True, stdout=subprocess.PIPE)
+        index_scan = subprocess.run(['uvx', '--python', '3.12', '--from', 'detect-secrets==1.5.0', 'detect-secrets', '-c', '1', 'scan', '--no-verify', '--disable-filter', 'detect_secrets.filters.heuristic.is_lock_file', *paths], cwd=directory, check=True, stdout=subprocess.PIPE)
         for filename, items in json.loads(index_scan.stdout)['results'].items():
             current['results'].setdefault(paths[filename], []).extend(items)
 if sys.argv[1:] == ['--create-baseline']:

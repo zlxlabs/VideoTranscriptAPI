@@ -145,6 +145,10 @@ def test_secret_scan_real_git(tmp_path):
     assert baseline['results'].get('tracked.txt')
     assert 'ignored.txt' not in baseline['results']
     assert scan().returncode == 0
+    (tmp_path / 'package-lock.json').write_text('password = "' + second + '"\n')
+    result = scan()
+    assert result.returncode != 0 and 'package-lock.json' in result.stderr
+    (tmp_path / 'package-lock.json').unlink()
     (tmp_path / 'untracked.txt').write_text('password = "' + second + '"\n')
     result = scan()
     assert result.returncode != 0
