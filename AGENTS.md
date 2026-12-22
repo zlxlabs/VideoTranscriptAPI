@@ -41,7 +41,13 @@ uv lock
 ```
 
 ## Coding Style & Naming Conventions
-Route logging through `video_transcript_api.utils.logging.setup_logger`. Logs default to `./logs/app.log`; `config.example.jsonc` overrides this to `./data/logs/app.log`. ASCII-only console output applies to test scripts, as specified in `CLAUDE.md`.
+Route logging through `video_transcript_api.utils.logging.setup_logger`. Logs default to `./logs/app.log`; `config.example.jsonc` overrides this to `./data/logs/app.log`. Test scripts must use ASCII-only English console output (no emoji or Chinese).
+
+## Design and workflow
+- Run Python code in a configured virtual environment.
+- Prefer a single programming language; avoid unnecessary language mixing.
+- Consider cross-platform compatibility, especially paths and text encoding.
+- Run `make lint` (ruff F821); CI quality-main invokes it.
 
 ## Testing Guidelines
 
