@@ -1,4 +1,5 @@
 *
+# Default deny: the build context only receives the runtime inputs listed below.
 !pyproject.toml
 !uv.lock
 !main.py
@@ -6,13 +7,23 @@
 !src/**/*.html
 !src/**/*.css
 !src/**/*.js
-!src/**/*.json
 !src/**/*.png
 !src/**/*.webmanifest
+# JSON is re-added by exact path only: a broad !src/**/*.json would ship any
+# local data or config dump placed under src/.
+!src/video_transcript_api/i18n/locales/en.json
+!src/video_transcript_api/i18n/locales/zh-CN.json
+# Local data dumps are never build inputs. The single packaged data file is
+# re-added by exact path; it is the only exception after a trailing exclusion.
+**/data/**
+!src/video_transcript_api/terminology/data/default_terms.json
+# Sensitive and non-runtime paths. Nothing may be re-included after this line.
 .env*
 **/.env*
 config/config.jsonc
 config/users.json
+**/users.json
+**/config*.json*
 **/__pycache__
 **/*.pyc
 **/*.pyo
