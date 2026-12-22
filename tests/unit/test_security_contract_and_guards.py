@@ -1,3 +1,4 @@
+import base64
 import fnmatch
 import hashlib
 import json
@@ -13,6 +14,7 @@ ROOT_EXEMPT = {
     'GOALS.md', 'LICENSE', 'README.en.md', 'README.md', 'TODOS.md', 'docs',
     'e2e', 'goals', 'test_cache_dir', 'tests',
 }
+ROOT_INPUTS = ('pyproject.toml', 'uv.lock', 'main.py')
 # The single exception granted after a trailing exclusion.
 PACKAGED_DATA = 'src/video_transcript_api/terminology/data/default_terms.json'
 # Trailing exclusions: no ! line may follow any of them.
@@ -66,20 +68,20 @@ def test_ignore_policy():
     for pattern in FINAL_EXCLUDED:
         assert pattern in root
         assert not any(line.startswith('!') for line in root[root.index(pattern) + 1:])
-    # JSON is re-added by exact path only: a suffix-wide !src/**/*.json would ship local data.
-    json_readded = [line[1:] for line in root if line.startswith('!') and line.endswith('.json')]
-    assert json_readded and all(not any(char in path for char in '*?[') for path in json_readded)
+    # Every re-inclusion is an exact path, so no local file can ride on a runtime suffix,
+    # and the list is exactly the tracked runtime input: nothing missing, nothing stale.
+    readded = [line[1:] for line in root if line.startswith('!')]
+    assert all(not any(char in path for char in '*?[') for path in readded)
+    assert sorted(readded) == sorted(ROOT_INPUTS + tuple(runtime_assets()))
     assert [line for line in root[root.index('**/data/**') + 1:] if line.startswith('!')] == ['!' + PACKAGED_DATA]
-    assets = runtime_assets()
-    assert assets
-    for path in assets:
-        assert ('!' + path if path.endswith('.json') else '!src/**/*' + Path(path).suffix) in root, path
 
 
 def test_baseline_format():
     baseline = json.loads((ROOT / '.secrets.baseline').read_text())
     assert baseline['results']
     assert all(item['hashed_secret'] for items in baseline['results'].values() for item in items)
+    # Lock files stay out of the baseline: their integrity hashes are filtered, not reviewed.
+    assert not any(Path(name).name in ('package-lock.json', 'npm-shrinkwrap.json') for name in baseline['results'])
 
 
 def docker_match(pattern, path):
@@ -135,6 +137,9 @@ def test_docker_matching_and_runtime_assets():
     never_in_context = (
         '.env', 'src/api/.env.py', 'config/config.jsonc', 'config/users.json',
         'src/web/tests/example.js', 'src/web/tests/nested/example.js',
+        # Local files are excluded even when they use a runtime suffix: only exact paths return.
+        'src/local.py', 'src/video_transcript_api/settings_local.py', 'src/web/static/local.js',
+        'src/web/templates/local.html', 'src/web/static/local.css', 'src/web/static/local.png',
         'src/local_data.json', 'src/video_transcript_api/local.json',
         'src/video_transcript_api/data/cache.json',
         'src/video_transcript_api/terminology/data/local.json',
@@ -147,8 +152,12 @@ def test_docker_matching_and_runtime_assets():
     lines = ignore_lines()
     for name in never_in_context:
         assert ignored(lines, name), name
-    # The .env.py suffix whitelist cannot override the trailing .env* exclusions.
-    assert not ignored([line for line in lines if line not in ('.env*', '**/.env*')], 'src/api/.env.py')
+    # Even a .env file wrongly listed among the exact re-adds stays out, and only because
+    # the trailing .env* exclusions come after the list.
+    tail = lines.index('.env*')
+    listed = lines[:tail] + ['!src/api/.env.py'] + lines[tail:]
+    assert ignored(listed, 'src/api/.env.py')
+    assert not ignored([line for line in listed if line not in ('.env*', '**/.env*')], 'src/api/.env.py')
     # The packaged data file is carried by its exact exception alone.
     assert not ignored(lines, PACKAGED_DATA)
     assert ignored([line for line in lines if line != '!' + PACKAGED_DATA], PACKAGED_DATA)
@@ -176,6 +185,7 @@ def test_secret_scan_real_git(tmp_path):
     # Synthetic high-entropy values are derived at runtime; no credential fixture is stored.
     first = hashlib.sha256(b'fixture-one').hexdigest()
     second = hashlib.sha256(b'fixture-two').hexdigest()
+    digest = base64.b64encode(hashlib.sha512(b'fixture-package').digest()).decode()
     (tmp_path / '.gitignore').write_text('ignored.txt\n')
     write('tracked.txt', first)
     write('ignored.txt', second)
@@ -195,10 +205,23 @@ def test_secret_scan_real_git(tmp_path):
     git('add', '.secrets.baseline')
     assert scan().returncode == 0
 
-    # Lock files are scanned: neither the path nor the lock-file heuristic is excluded.
-    write('package-lock.json', second)
+    # Lock files: a strictly shaped integrity hash is not a finding ...
+    (tmp_path / 'package-lock.json').write_text(json.dumps({'packages': {'node_modules/x': {
+        'integrity': 'sha512-' + digest,
+        'resolved': 'https://registry.npmjs.org/x/-/x-1.0.0.tgz',
+    }}}, indent=2) + '\n')
+    assert scan().returncode == 0
+    # ... but a credential anywhere else in the lock file is, and so is a malformed hash.
+    (tmp_path / 'package-lock.json').write_text(json.dumps({'packages': {'node_modules/x': {
+        'integrity': 'sha512-' + digest,
+        'resolved': 'https://user:' + second + '@registry.example/x.tgz',
+    }}}, indent=2) + '\n')
     result = scan()
     assert result.returncode != 0 and 'package-lock.json' in result.stderr
+    (tmp_path / 'package-lock.json').write_text(json.dumps({'integrity': 'sha512-' + digest.rstrip('=')}, indent=2) + '\n')
+    result = scan()
+    assert result.returncode != 0 and 'package-lock.json' in result.stderr
+    assert second not in result.stderr and digest not in result.stderr
     (tmp_path / 'package-lock.json').unlink()
 
     write('untracked.txt', second)

@@ -12,6 +12,10 @@ BASELINE = '.secrets.baseline'
 # Untracked cache and tool directories are never commit candidates. A tracked file is
 # always scanned, whatever directory it lives in; only the baseline itself is skipped.
 excluded = re.compile(r'(^|/)(\.git|\.ruff_cache|\.pytest_cache|\.venv|__pycache__|node_modules|_gate-[a-z0-9.-]+-src)(/|$)')
+# npm integrity hashes are not secrets. Dropping only strictly shaped integrity lines keeps lock
+# files scanned for real credentials without churning the baseline on dependency updates.
+LOCKFILES = ('package-lock.json', 'npm-shrinkwrap.json')
+INTEGRITY = re.compile(r'^\s*"integrity":\s*"sha(?:256-[A-Za-z0-9+/]{43}=|384-[A-Za-z0-9+/]{64}|512-[A-Za-z0-9+/]{86}==)",?\s*$')
 
 
 def ls_files(*args):
@@ -24,7 +28,12 @@ def scan(root, files):
         'uvx', '--python', '3.12', '--from', 'detect-secrets==1.5.0', 'detect-secrets', '-c', '1',
         'scan', '--no-verify', '--disable-filter', 'detect_secrets.filters.heuristic.is_lock_file', *files,
     ], cwd=root)
-    return json.loads(output)
+    data = json.loads(output)
+    for filename, items in data['results'].items():
+        if Path(filename).name in LOCKFILES:
+            lines = (Path(root) / filename).read_text(encoding='utf-8').splitlines()
+            data['results'][filename] = [item for item in items if not INTEGRITY.match(lines[item['line_number'] - 1])]
+    return {**data, 'results': {filename: items for filename, items in data['results'].items() if items}}
 
 
 def entries(data):
