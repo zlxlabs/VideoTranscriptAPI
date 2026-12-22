@@ -6,6 +6,7 @@ docker/*
 scripts/*
 skill/*
 .dockerignore
+.gitignore
 # CI, supply chain and security contract
 .github/*
 .gate/*

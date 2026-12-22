@@ -8,7 +8,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 ROOT_EXEMPT = {
-    '.devcontainer', '.file-size-exceptions.json', '.gitattributes', '.gitignore',
+    '.devcontainer', '.file-size-exceptions.json', '.gitattributes',
     '.python-version', 'AGENTS.md', 'BBDown', 'CHANGELOG.md', 'CLAUDE.md',
     'GOALS.md', 'LICENSE', 'README.en.md', 'README.md', 'TODOS.md', 'docs',
     'e2e', 'goals', 'test_cache_dir', 'tests',
@@ -111,6 +111,7 @@ def test_docker_matching_and_runtime_assets():
     assert not docker_match('[!a]', 'b')
     for ignore_file in (ROOT / '.dockerignore', ROOT / 'docker/.dockerignore'):
         lines = ignore_file.read_text().splitlines()
+        assert ignored(lines, 'src/foo/untracked_secret.bin')
         assert ignored(lines, 'src/api/.env.py')
         assert not ignored([line for line in lines if line not in ('.env*', '**/.env*')], 'src/api/.env.py')
         for name in ('.env', 'src/api/.env.py', 'config/config.jsonc', 'config/users.json', 'src/web/tests/example.js'):
@@ -151,6 +152,10 @@ def test_secret_scan_real_git(tmp_path):
     assert first not in result.stderr and second not in result.stderr
     git('add', 'untracked.txt')
     assert scan().returncode != 0
+    (tmp_path / 'untracked.txt').write_text('clean\n')
+    result = scan()
+    assert result.returncode != 0 and 'untracked.txt' in result.stderr
+    assert second not in result.stderr
     (tmp_path / 'untracked.txt').unlink()
     (tmp_path / 'tracked.txt').write_text('password = "' + first + '"\npassword = "' + second + '"\n')
     result = scan()

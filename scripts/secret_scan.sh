@@ -5,8 +5,10 @@ import json
 import re
 import subprocess
 import sys
+import tempfile
+from pathlib import Path
 
-excluded = re.compile(r'(^|/)(\.git|\.ruff_cache|\.pytest_cache|\.venv|__pycache__|node_modules|\.secrets\.baseline|package-lock\.json|_gate-[a-z0-9.-]+-src)(/|$)')
+excluded = re.compile(r'(^|/)(\.git|\.ruff_cache|\.pytest_cache|\.venv|__pycache__|node_modules|_gate-[a-z0-9.-]+-src)(/|$)|^\.secrets\.baseline$')
 files = set()
 for args in (['-c'], ['-o', '--exclude-standard']):
     output = subprocess.check_output(['git', 'ls-files', *args, '-z'])
@@ -14,6 +16,23 @@ for args in (['-c'], ['-o', '--exclude-standard']):
 files = sorted(name for name in files if not excluded.search(name))
 scan = subprocess.run(['uvx', '--python', '3.12', '--from', 'detect-secrets==1.5.0', 'detect-secrets', '-c', '1', 'scan', '--no-verify', *files], check=True, stdout=subprocess.PIPE)
 current = json.loads(scan.stdout)
+staged = subprocess.check_output(['git', 'diff', '--cached', '--name-only', '--diff-filter=ACMR', '-z'])
+with tempfile.TemporaryDirectory() as directory:
+    paths = {}
+    for raw in staged.split(b'\0'):
+        if not raw:
+            continue
+        name = raw.decode('utf-8', 'surrogateescape')
+        if excluded.search(name):
+            continue
+        target = Path(directory) / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(subprocess.check_output(['git', 'show', ':' + name]))
+        paths[name] = name
+    if paths:
+        index_scan = subprocess.run(['uvx', '--python', '3.12', '--from', 'detect-secrets==1.5.0', 'detect-secrets', '-c', '1', 'scan', '--no-verify', *paths], cwd=directory, check=True, stdout=subprocess.PIPE)
+        for filename, items in json.loads(index_scan.stdout)['results'].items():
+            current['results'].setdefault(paths[filename], []).extend(items)
 if sys.argv[1:] == ['--create-baseline']:
     with open('.secrets.baseline', 'w', encoding='utf-8') as f:
         json.dump(current, f, indent=2, sort_keys=True)

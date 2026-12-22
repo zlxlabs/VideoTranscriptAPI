@@ -2,8 +2,6 @@
 !pyproject.toml
 !uv.lock
 !main.py
-!src/
-!src/**/
 !src/**/*.py
 !src/**/*.html
 !src/**/*.css
