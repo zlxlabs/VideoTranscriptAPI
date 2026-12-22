@@ -143,22 +143,22 @@ def test_docker_matching_and_runtime_assets():
         'src/video_transcript_api/__pycache__/app.cpython-311.pyc', 'src/video_transcript_api/app.pyc',
         'src/foo/untracked_secret.bin',
     )
-    for ignore_file in (ROOT / '.dockerignore', ROOT / 'docker/.dockerignore'):
-        lines = ignore_file.read_text().splitlines()
-        for name in never_in_context:
-            assert ignored(lines, name), name
-        # The .env.py suffix whitelist cannot override the trailing .env* exclusions.
-        assert not ignored([line for line in lines if line not in ('.env*', '**/.env*')], 'src/api/.env.py')
-        # The packaged data file is carried by its exact exception alone.
-        assert not ignored(lines, PACKAGED_DATA)
-        assert ignored([line for line in lines if line != '!' + PACKAGED_DATA], PACKAGED_DATA)
-        # The real tree is walked, but only tracked files are runtime assets: local untracked
-        # files (data dumps, caches) must not fail this check.
-        assets = set(runtime_assets())
-        for path in (ROOT / 'src').rglob('*'):
-            relative = path.relative_to(ROOT).as_posix()
-            if path.is_file() and relative in assets:
-                assert not ignored(lines, relative), relative
+    # Both ignore files are read through one loader that asserts they are identical.
+    lines = ignore_lines()
+    for name in never_in_context:
+        assert ignored(lines, name), name
+    # The .env.py suffix whitelist cannot override the trailing .env* exclusions.
+    assert not ignored([line for line in lines if line not in ('.env*', '**/.env*')], 'src/api/.env.py')
+    # The packaged data file is carried by its exact exception alone.
+    assert not ignored(lines, PACKAGED_DATA)
+    assert ignored([line for line in lines if line != '!' + PACKAGED_DATA], PACKAGED_DATA)
+    # The real tree is walked, but only tracked files are runtime assets: local untracked
+    # files (data dumps, caches) must not fail this check.
+    assets = set(runtime_assets())
+    for path in (ROOT / 'src').rglob('*'):
+        relative = path.relative_to(ROOT).as_posix()
+        if path.is_file() and relative in assets:
+            assert not ignored(lines, relative), relative
 
 
 def test_secret_scan_real_git(tmp_path):
