@@ -171,12 +171,20 @@ def test_docker_matching_and_runtime_assets():
 
 
 def test_centralized_gate_v2_secret_scan_contract():
-    """Secret scanning is enforced centrally by zlxlabs/gate@v2 preflight."""
-    gate_workflow = (ROOT / ".github" / "workflows" / "gate.yml").read_text(encoding="utf-8")
-    assert "zlxlabs/gate/.github/workflows/gate-v2.yml@v2" in gate_workflow
+    """Secret scanning is enforced centrally by zlxlabs/gate@v2 preflight on PRs."""
+    import json as _json
+    import yaml as _yaml
+
+    gate_doc = _yaml.safe_load((ROOT / ".github" / "workflows" / "gate.yml").read_text(encoding="utf-8"))
+    on_block = gate_doc.get("on") or gate_doc.get(True) or {}
+    assert "pull_request" in on_block
+    jobs = gate_doc.get("jobs") or {}
+    assert any(
+        isinstance(job, dict) and job.get("uses") == "zlxlabs/gate/.github/workflows/gate-v2.yml@v2"
+        for job in jobs.values()
+    )
     baseline_raw = (ROOT / ".secrets.baseline").read_bytes()
     assert 0 < len(baseline_raw) < 1024 * 1024
     assert baseline_raw.endswith(b"\n")
-    import json as _json
     baseline = _json.loads(baseline_raw.decode("utf-8"))
     assert isinstance(baseline.get("results"), dict)
