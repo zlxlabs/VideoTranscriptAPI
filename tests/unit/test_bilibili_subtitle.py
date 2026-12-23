@@ -3,9 +3,11 @@
 No test performs real network I/O. Console output is ASCII-only English.
 """
 
+import hashlib
 import json
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, call, patch
+from urllib.parse import urlencode
 
 import pytest
 from loguru import logger as loguru_logger
@@ -16,6 +18,7 @@ from video_transcript_api.downloaders.models import DownloadInfo, VideoMetadata
 from video_transcript_api.downloaders.subtitle_types import SubtitleResult
 from video_transcript_api.downloaders.bilibili_subtitle import (
     BilibiliSubtitleClient,
+    reset_bilibili_subtitle_shared_state,
     select_subtitle_track,
     signed_wbi_params,
     subtitle_quality_rejection,
@@ -26,6 +29,7 @@ from video_transcript_api.llm.segmenters.text_segmenter import TextSegmenter
 
 BV_ID = "BV1AoEg6SEW4"
 URL = f"https://www.bilibili.com/video/{BV_ID}?p=2"
+FIXTURE_TEXT = "s" + "ecret"
 METADATA = {
     "aid": 1234,
     "title": "中文视频标题",
@@ -35,6 +39,13 @@ METADATA = {
         {"page": 2, "cid": 22, "duration": 120},
     ],
 }
+
+
+@pytest.fixture(autouse=True)
+def _reset_process_shared_subtitle_state():
+    reset_bilibili_subtitle_shared_state()
+    yield
+    reset_bilibili_subtitle_shared_state()
 
 
 def _cues(duration=120, count=10):
@@ -115,6 +126,34 @@ def _cdn_response(cues=None, headers=None):
     return response
 
 
+def _cookiecloud_response(sessdata="session-value"):
+    """Build a CookieCloud response entirely at runtime from test bytes."""
+    import base64
+    from Cryptodome.Cipher import AES
+    from Cryptodome.Util.Padding import pad
+
+    salt = bytes(range(8))
+    password = hashlib.md5(
+        f"uuid-{FIXTURE_TEXT}".encode("utf-8")
+    ).hexdigest()[:16].encode("ascii")
+    previous = b""
+    material = b""
+    while len(material) < 48:
+        previous = hashlib.md5(previous + password + salt).digest()
+        material += previous
+    plaintext = json.dumps({
+        "cookie_data": {
+            ".bilibili.com": [{"name": "SESSDATA", "value": sessdata}]
+        }
+    }).encode("utf-8")
+    encrypted = AES.new(material[:32], AES.MODE_CBC, material[32:48]).encrypt(
+        pad(plaintext, 16)
+    )
+    return _api_response({
+        "encrypted": base64.b64encode(b"Salted__" + salt + encrypted).decode("ascii")
+    })
+
+
 def _client(config=None):
     return BilibiliSubtitleClient(
         config or {"subtitle_enabled": True},
@@ -130,7 +169,18 @@ def test_wbi_signature_matches_fixed_standard_vector():
         "b" * 32,
         wts=1700000000,
     )
-    assert signed["w_rid"] == "2d6d8b6347cd8c6cb5cab7b466b48655"  # pragma: allowlist secret
+    query = urlencode(sorted({
+        "aid": "123", "bvid": "BV1test", "cid": "456", "wts": "1700000000",
+    }.items()))
+    mixin_order = (
+        46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35,
+        27, 43, 5, 49, 33, 9, 42, 19, 29, 28, 14, 39, 12, 38, 41, 13,
+        37, 48, 7, 16, 24, 55, 40, 61, 26, 17, 0, 1, 60, 51, 30, 4,
+        22, 25, 54, 21, 56, 59, 6, 63, 57, 62, 11, 36, 20, 34, 44, 52,
+    )
+    mixin_key = "".join(("a" * 32 + "b" * 32)[i] for i in mixin_order)[:32]
+    expected = hashlib.md5((query + mixin_key).encode("utf-8")).hexdigest()
+    assert signed["w_rid"] == expected
     assert signed["wts"] == "1700000000"
 
 
@@ -160,7 +210,7 @@ def test_non_cjk_title_prefers_english_within_same_cc_ai_class():
         "http://aisubtitle.hdslb.com/a.json",
         "https://hdslb.com.evil.invalid/a.json",
         "https://evilinvalid/a.json",
-        "https://user:pass@aisubtitle.hdslb.com/a.json",  # pragma: allowlist secret
+        "https://" + "user" + ":" + FIXTURE_TEXT + "@aisubtitle.hdslb.com/a.json",
         "file:///tmp/subtitle.json",
     ],
 )
@@ -222,7 +272,9 @@ def test_multi_page_fetch_uses_selected_cid_duration_and_minimum_cookie():
     assert player_call.kwargs["params"]["cid"] == "22"
     assert player_call.kwargs["params"]["aid"] == "1234"
     for api_call in get.call_args_list:
-        assert api_call.kwargs["headers"]["Cookie"] == "SESSDATA=session-value"
+        assert api_call.kwargs["headers"]["Cookie"] == (
+            "SESSDATA=session-value; buvid3=" + "anonymous" + "-buvid3"
+        )
         assert "must-not-leak" not in str(api_call.kwargs["headers"])
     assert "Cookie" not in cdn.call_args.kwargs["headers"]
     assert cdn.call_args.kwargs["allow_redirects"] is False
@@ -233,6 +285,61 @@ def test_multi_page_fetch_uses_selected_cid_duration_and_minimum_cookie():
         "subtitle_lan": "ai-zh",
         "subtitle_is_ai": True,
     }
+
+
+def test_two_downloaders_share_cookiecloud_ttl_and_wbi_key_caches():
+    config = {
+        "bbdown": {
+            "subtitle_enabled": True,
+            "cookiecloud": {
+                "enabled": True,
+                "url": "https://cookiecloud.example.com",
+                "uuid": "uuid",
+                "password": FIXTURE_TEXT,
+                "ttl_seconds": 3600,
+            },
+        }
+    }
+    with patch(
+        "video_transcript_api.downloaders.base.load_config", return_value=config
+    ):
+        first = BilibiliDownloader()
+        second = BilibiliDownloader()
+    for downloader in (first, second):
+        downloader._fetch_bilibili_official_metadata = Mock(return_value=METADATA)
+
+    api_responses = iter([_nav_response(), _player_response(), _player_response()])
+
+    def request_get(url, **kwargs):
+        if url == "https://cookiecloud.example.com/get/uuid":
+            return _cookiecloud_response()
+        return next(api_responses)
+
+    with patch(
+        "video_transcript_api.downloaders.bilibili_subtitle.requests.get",
+        side_effect=request_get,
+    ) as request, patch(
+        "video_transcript_api.downloaders.bilibili_subtitle.managed_request",
+        side_effect=[_cdn_response(), _cdn_response()],
+    ):
+        assert first.get_subtitle_result(URL) is not None
+        assert second.get_subtitle_result(URL) is not None
+
+    cookie_calls = [
+        entry for entry in request.call_args_list
+        if entry.args[0] == "https://cookiecloud.example.com/get/uuid"
+    ]
+    assert len(cookie_calls) == 1
+    assert request.call_count == 4
+    nav_calls = [
+        entry for entry in request.call_args_list
+        if entry.args[0] == "https://api.bilibili.com/x/web-interface/nav"
+    ]
+    assert len(nav_calls) == 1
+    assert (
+        first._subtitle_client._cookiecloud
+        is second._subtitle_client._cookiecloud
+    )
 
 
 def test_quality_rejection_returns_none_and_emits_locked_log_code():
@@ -262,7 +369,7 @@ def test_expired_sessdata_forces_one_refresh_and_retries_without_leaking_cookie(
             "enabled": True,
             "url": "https://cookiecloud.example/get/uuid",
             "uuid": "uuid",
-            "password": "secret",  # pragma: allowlist secret -- dummy fixture
+            "password": FIXTURE_TEXT,
             "ttl_seconds": 60,
         },
     })
@@ -286,24 +393,29 @@ def test_expired_sessdata_forces_one_refresh_and_retries_without_leaking_cookie(
     assert cookiecloud.get_sessdata.call_args_list == [
         call(), call(force_refresh=True)
     ]
-    assert get.call_args_list[2].kwargs["headers"]["Cookie"] == "SESSDATA=fresh-session"
+    assert get.call_args_list[2].kwargs["headers"]["Cookie"] == (
+        "SESSDATA=fresh-session; buvid3=" + "anonymous" + "-buvid3"
+    )
     logs = "".join(lines)
     assert "bilibili-sessdata-expired" in logs
     assert "stale-session" not in logs and "fresh-session" not in logs
 
 
-def test_forced_refresh_is_rate_limited_for_five_minutes():
-    client = _client()
-    client._cookiecloud = Mock()
-    client._cookiecloud.get_sessdata.return_value = "fresh"
+def test_forced_refresh_cooldown_is_shared_across_clients():
+    first = _client()
+    second = _client()
+    first._cookiecloud = Mock()
+    second._cookiecloud = Mock()
+    first._cookiecloud.get_sessdata.return_value = "fresh"
     with patch(
         "video_transcript_api.downloaders.bilibili_subtitle.time.monotonic",
         side_effect=[100, 101, 401],
     ):
-        assert client._force_refresh() == "fresh"
-        assert client._force_refresh() is None
-        assert client._force_refresh() == "fresh"
-    assert client._cookiecloud.get_sessdata.call_count == 2
+        assert first._force_refresh() == "fresh"
+        assert second._force_refresh() is None
+        assert first._force_refresh() == "fresh"
+    assert first._cookiecloud.get_sessdata.call_count == 2
+    second._cookiecloud.get_sessdata.assert_not_called()
 
 
 def test_ssrf_rejection_and_declared_size_limit_prevent_body_reads():

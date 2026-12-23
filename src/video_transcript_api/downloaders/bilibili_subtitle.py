@@ -18,7 +18,11 @@ import requests
 from ..transcriber.segments import parse_time_to_seconds
 from ..utils.logging import setup_logger
 from ..utils.outbound_request_policy import managed_request
-from .bilibili_cookie import CookieCloudClient, extract_sessdata
+from .bilibili_cookie import (
+    extract_sessdata,
+    get_cookiecloud_client,
+    reset_cookiecloud_clients,
+)
 from .subtitle_types import SubtitleResult, sanitize_time_pair
 
 logger = setup_logger("bilibili_subtitle")
@@ -44,6 +48,22 @@ _WORD_PATTERN = re.compile(r"[A-Za-z0-9]+(?:['\u2019-][A-Za-z0-9]+)*")
 _MUSIC_MARK_PATTERN = re.compile(r"[\(【\[]\s*(?:music|音乐)\s*[\)】\]]|[♪♫♬♩♭♯]", re.IGNORECASE)
 _CHINESE_LANGUAGES = {"zh-cn", "zh-hans", "zh-hant", "zh", "ai-zh"}
 _ENGLISH_LANGUAGES = {"en", "en-us", "ai-en"}
+_WBI_KEYS: Optional[tuple[str, str]] = None
+_WBI_KEYS_EXPIRES_AT = 0.0
+_WBI_LOCK = threading.Lock()
+_FORCE_REFRESH_LOCK = threading.Lock()
+_LAST_FORCED_REFRESH = float("-inf")
+
+
+def reset_bilibili_subtitle_shared_state() -> None:
+    """Reset process-wide subtitle state between isolated unit tests."""
+    global _WBI_KEYS, _WBI_KEYS_EXPIRES_AT, _LAST_FORCED_REFRESH
+    with _WBI_LOCK:
+        _WBI_KEYS = None
+        _WBI_KEYS_EXPIRES_AT = 0.0
+    with _FORCE_REFRESH_LOCK:
+        _LAST_FORCED_REFRESH = float("-inf")
+    reset_cookiecloud_clients()
 
 
 def signed_wbi_params(params: dict, img_key: str, sub_key: str, *, wts: int) -> dict:
@@ -235,12 +255,8 @@ class BilibiliSubtitleClient:
         self._buvid3 = buvid3
         cookiecloud = config.get("cookiecloud") or {}
         self._cookiecloud = (
-            CookieCloudClient(cookiecloud) if cookiecloud.get("enabled") else None
+            get_cookiecloud_client(cookiecloud) if cookiecloud.get("enabled") else None
         )
-        self._wbi_keys: Optional[tuple[str, str]] = None
-        self._wbi_keys_expires_at = 0.0
-        self._refresh_lock = threading.Lock()
-        self._last_forced_refresh = float("-inf")
 
     def get_subtitle_result(self, url: str) -> Optional[SubtitleResult]:
         if self._config.get("subtitle_enabled", True) is False:
@@ -339,11 +355,12 @@ class BilibiliSubtitleClient:
     def _force_refresh(self) -> Optional[str]:
         if self._cookiecloud is None:
             return None
-        with self._refresh_lock:
+        global _LAST_FORCED_REFRESH
+        with _FORCE_REFRESH_LOCK:
             now = time.monotonic()
-            if now - self._last_forced_refresh < _FORCE_REFRESH_INTERVAL_SECONDS:
+            if now - _LAST_FORCED_REFRESH < _FORCE_REFRESH_INTERVAL_SECONDS:
                 return None
-            self._last_forced_refresh = now
+            _LAST_FORCED_REFRESH = now
             return self._cookiecloud.get_sessdata(force_refresh=True)
 
     def _headers(self, bvid: str, sessdata: Optional[str]) -> dict:
@@ -353,31 +370,35 @@ class BilibiliSubtitleClient:
             "Accept": "application/json, text/plain, */*",
         }
         headers["Cookie"] = (
-            f"SESSDATA={sessdata}" if sessdata else f"buvid3={self._buvid3}"
+            f"SESSDATA={sessdata}; buvid3={self._buvid3}"
+            if sessdata
+            else f"buvid3={self._buvid3}"
         )
         return headers
 
     def _fetch_wbi_keys(self, bvid: str, sessdata: Optional[str]) -> tuple[str, str]:
-        now = time.monotonic()
-        if self._wbi_keys is not None and now < self._wbi_keys_expires_at:
-            return self._wbi_keys
-        response = requests.get(
-            _NAV_URL, headers=self._headers(bvid, sessdata), timeout=10.0
-        )
-        response.raise_for_status()
-        payload = response.json()
-        wbi_img = (payload.get("data") or {}).get("wbi_img") or {}
-        img_url = wbi_img.get("img_url")
-        sub_url = wbi_img.get("sub_url")
-        if not isinstance(img_url, str) or not isinstance(sub_url, str):
-            raise ValueError("WBI keys missing")
-        img_key = img_url.rsplit("/", 1)[-1].split(".", 1)[0]
-        sub_key = sub_url.rsplit("/", 1)[-1].split(".", 1)[0]
-        if not img_key or not sub_key:
-            raise ValueError("WBI keys empty")
-        self._wbi_keys = (img_key, sub_key)
-        self._wbi_keys_expires_at = now + _WBI_CACHE_SECONDS
-        return self._wbi_keys
+        global _WBI_KEYS, _WBI_KEYS_EXPIRES_AT
+        with _WBI_LOCK:
+            now = time.monotonic()
+            if _WBI_KEYS is not None and now < _WBI_KEYS_EXPIRES_AT:
+                return _WBI_KEYS
+            response = requests.get(
+                _NAV_URL, headers=self._headers(bvid, sessdata), timeout=10.0
+            )
+            response.raise_for_status()
+            payload = response.json()
+            wbi_img = (payload.get("data") or {}).get("wbi_img") or {}
+            img_url = wbi_img.get("img_url")
+            sub_url = wbi_img.get("sub_url")
+            if not isinstance(img_url, str) or not isinstance(sub_url, str):
+                raise ValueError("WBI keys missing")
+            img_key = img_url.rsplit("/", 1)[-1].split(".", 1)[0]
+            sub_key = sub_url.rsplit("/", 1)[-1].split(".", 1)[0]
+            if not img_key or not sub_key:
+                raise ValueError("WBI keys empty")
+            _WBI_KEYS = (img_key, sub_key)
+            _WBI_KEYS_EXPIRES_AT = time.monotonic() + _WBI_CACHE_SECONDS
+            return _WBI_KEYS
 
     def _fetch_player(
         self, bvid: str, aid: int, cid: int, sessdata: Optional[str]

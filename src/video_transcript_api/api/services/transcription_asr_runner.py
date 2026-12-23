@@ -109,19 +109,20 @@ def _run_standard_download_and_asr(
         if get_subtitle_result is not None:
             _facade.logger.info(f"不需要说话人识别，尝试获取平台字幕: {url}")
             subtitle_result = get_subtitle_result(parse_url)
+            subtitle_text = getattr(subtitle_result, "text", None)
+            subtitle_segments = getattr(subtitle_result, "segments", None)
             if subtitle_result and (
-                subtitle_result.text.strip() or subtitle_result.segments
+                (isinstance(subtitle_text, str) and subtitle_text.strip())
+                or (isinstance(subtitle_segments, list) and subtitle_segments)
             ):
-                subtitle = subtitle_result.text
+                subtitle = subtitle_text or ""
                 # 空 text + 非空 segments 兜底（同 [youtube-api]
                 # 快速路径）：纯数字字幕正文被文本提取逻辑跳过而
                 # segments 保留时，从 segments 重建非空正文。
-                if not subtitle.strip() and subtitle_result.segments:
-                    subtitle = _rebuild_text_from_segments(
-                        subtitle_result.segments
-                    )
-                if subtitle_result.segments:
-                    subtitle_extra_json = {"segments": subtitle_result.segments}
+                if not subtitle.strip() and subtitle_segments:
+                    subtitle = _rebuild_text_from_segments(subtitle_segments)
+                if subtitle_segments:
+                    subtitle_extra_json = {"segments": subtitle_segments}
                 source_metadata = getattr(subtitle_result, "metadata", None) or {}
                 for key in ("source", "subtitle_lan", "subtitle_is_ai"):
                     if key in source_metadata:
@@ -131,7 +132,7 @@ def _run_standard_download_and_asr(
                 _facade.logger.info(
                     f"Platform subtitle result: "
                     f"text_len={len(subtitle)}, "
-                    f"segments={len(subtitle_result.segments) if subtitle_result.segments else 0}"
+                    f"segments={len(subtitle_segments) if subtitle_segments else 0}"
                 )
 
     if subtitle is not None and (

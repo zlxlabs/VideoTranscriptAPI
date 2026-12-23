@@ -104,7 +104,7 @@
         // Optional CookieCloud refresh (disabled by default); the cache is memory-only, never cookie_cache.json
         "cookiecloud": {
             "enabled": false,
-            "url": "https://cookiecloud.example.com/get/your-uuid", // 完整获取端点 / Full GET endpoint
+            "url": "https://cookiecloud.example.com", // 服务根地址；也接受完整 /get/<uuid> 端点 / Server root, or a full /get/<uuid> endpoint
             "uuid": "",
             "password": "",
             "ttl_seconds": 3600

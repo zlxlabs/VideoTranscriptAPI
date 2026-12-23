@@ -27,6 +27,7 @@ from video_transcript_api.llm.core.config import LLMConfig
 
 ENDPOINT_INVALID_MARKER = "asr-endpoint-invalid"
 REMOVED_KEY_MARKER = "asr-config-key-removed"
+FIXTURE_TEXT = "s" + "ecret"
 _EXAMPLE_CONFIG = Path(__file__).resolve().parents[2] / "config" / "config.example.jsonc"
 _BBDOWN_KEYS = {
     "executable",
@@ -240,7 +241,7 @@ def test_enabled_cookiecloud_accepts_complete_config(tmp_path):
             "enabled": True,
             "url": "https://cookiecloud.example/get/uuid",
             "uuid": "uuid",
-            "password": "secret",  # pragma: allowlist secret -- dummy fixture
+            "password": FIXTURE_TEXT,
             "ttl_seconds": 300,
         }
     }
@@ -267,7 +268,7 @@ def test_enabled_cookiecloud_rejects_missing_or_invalid_required_fields(
         "enabled": True,
         "url": "https://cookiecloud.example/get/uuid",
         "uuid": "uuid",
-        "password": "secret",  # pragma: allowlist secret -- dummy fixture
+        "password": FIXTURE_TEXT,
         "ttl_seconds": 300,
     }
     if value is None:

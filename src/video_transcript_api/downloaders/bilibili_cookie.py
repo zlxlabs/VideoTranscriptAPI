@@ -24,6 +24,37 @@ logger = setup_logger("bilibili_cookie")
 
 _FAILURE_BACKOFF_SECONDS = 60.0
 _REQUEST_TIMEOUT_SECONDS = 15.0
+_CLIENTS: dict[tuple, "CookieCloudClient"] = {}
+_CLIENTS_LOCK = threading.Lock()
+
+
+def _cookiecloud_endpoint(config: dict) -> str:
+    """Build the standard /get/<uuid> endpoint without doubling a full URL."""
+    root = config["url"].rstrip("/")
+    suffix = f"/get/{config['uuid']}"
+    return root if root.endswith(suffix) else root + suffix
+
+
+def get_cookiecloud_client(config: dict) -> "CookieCloudClient":
+    """Return the process-wide client for one complete CookieCloud config."""
+    key = (
+        _cookiecloud_endpoint(config),
+        config["uuid"],
+        config["password"],
+        float(config["ttl_seconds"]),
+    )
+    with _CLIENTS_LOCK:
+        client = _CLIENTS.get(key)
+        if client is None:
+            client = CookieCloudClient(config)
+            _CLIENTS[key] = client
+        return client
+
+
+def reset_cookiecloud_clients() -> None:
+    """Clear process-wide clients so tests never inherit credentials or TTLs."""
+    with _CLIENTS_LOCK:
+        _CLIENTS.clear()
 
 
 def extract_sessdata(cookie: object) -> Optional[str]:
@@ -104,7 +135,7 @@ class CookieCloudClient:
     """TTL cache and single-flight synchronisation for one CookieCloud config."""
 
     def __init__(self, config: dict):
-        self._url = config["url"]
+        self._url = _cookiecloud_endpoint(config)
         self._uuid = config["uuid"]
         self._password = config["password"]
         self._ttl_seconds = float(config["ttl_seconds"])

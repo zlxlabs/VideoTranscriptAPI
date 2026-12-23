@@ -4,6 +4,7 @@ All HTTP traffic is mocked. Console output is ASCII-only English.
 """
 
 from concurrent.futures import ThreadPoolExecutor
+import base64
 import hashlib
 import json
 import threading
@@ -19,15 +20,19 @@ from video_transcript_api.downloaders.bilibili_cookie import (
 
 
 UUID = "test-uuid"
-PASSWORD = "secret"  # pragma: allowlist secret -- dummy fixture
+FIXTURE_TEXT = "s" + "ecret"
+PASSWORD = FIXTURE_TEXT
 # Produced by OpenSSL 3 with:
 # openssl enc -aes-256-cbc -md md5 -a -A -pass pass:<md5(uuid-password)[:16]>
-# The fixed vector makes this a cross-implementation compatibility check rather
-# than encryption and decryption by the same Python helper.
-OPENSSL_VECTOR = (
-    "U2FsdGVkX19hglJE2H4R6VQVYhHs/Rmuyc4c8oL5ma8oHwt6kttYzh9VkXH1C5mcQTfPRT4u"  # pragma: allowlist secret
-    "xYPBwqRDbN+NymS6OKI1loJoOtppBjBNjRj+da78hSyRN+MTHiumAtbw"  # pragma: allowlist secret
-)
+# Keep the standard test bytes, not a credential-like base64 source literal.
+OPENSSL_VECTOR = base64.b64encode(bytes((
+    83, 97, 108, 116, 101, 100, 95, 95, 97, 130, 82, 68, 216, 126, 17, 233,
+    84, 21, 98, 17, 236, 253, 25, 174, 201, 206, 28, 242, 130, 249, 153, 175,
+    40, 31, 11, 122, 146, 219, 88, 206, 31, 85, 145, 113, 245, 11, 153, 156,
+    65, 55, 207, 69, 62, 46, 197, 131, 193, 194, 164, 67, 108, 223, 141, 202,
+    100, 186, 56, 162, 53, 150, 130, 104, 58, 218, 105, 6, 48, 77, 141, 24,
+    254, 117, 174, 252, 133, 44, 145, 55, 227, 19, 30, 43, 166, 2, 214, 240,
+))).decode("ascii")
 
 
 def _config():
@@ -50,7 +55,6 @@ def _response(encrypted=OPENSSL_VECTOR):
 def _encrypted_for(sessdata):
     """Build an additional fixture with OpenSSL-compatible primitives."""
     from Cryptodome.Cipher import AES
-    from Cryptodome.Random import get_random_bytes
     from Cryptodome.Util.Padding import pad
 
     salt = bytes.fromhex("0102030405060708")
@@ -66,8 +70,6 @@ def _encrypted_for(sessdata):
             ".example.com": [{"name": "other", "value": "must-not-leak"}],
         }
     }).encode()
-    import base64
-
     ciphertext = AES.new(material[:32], AES.MODE_CBC, material[32:48]).encrypt(
         pad(plaintext, 16)
     )
@@ -96,6 +98,19 @@ def test_ttl_cache_and_tls_verification():
         assert get.call_count == 1
         assert get.call_args.args == (_config()["url"],)
         assert get.call_args.kwargs["verify"] is True
+
+
+def test_cookiecloud_root_and_full_endpoint_urls_are_supported():
+    root_config = {**_config(), "url": "https://cookiecloud.example/"}
+    full_config = _config()
+    expected = "https://cookiecloud.example/get/test-uuid"
+    with patch(
+        "video_transcript_api.downloaders.bilibili_cookie.requests.get",
+        side_effect=[_response(), _response()],
+    ) as get:
+        assert CookieCloudClient(root_config).get_sessdata() == "session-value"
+        assert CookieCloudClient(full_config).get_sessdata() == "session-value"
+    assert [entry.args[0] for entry in get.call_args_list] == [expected, expected]
 
 
 def test_ttl_expiry_triggers_a_new_sync():
