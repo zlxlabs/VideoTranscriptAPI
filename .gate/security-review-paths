@@ -1,0 +1,20 @@
+# Production source, runtime config templates, container and scripts
+src/*
+main.py
+config/*
+docker/*
+scripts/*
+skill/*
+.dockerignore
+.gitignore
+# CI, supply chain and security contract
+.github/*
+.gate/*
+THREAT-MODEL.md
+.secrets.baseline
+Makefile
+pyproject.toml
+uv.lock
+package.json
+package-lock.json
+vitest.config.mjs
