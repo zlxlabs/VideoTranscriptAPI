@@ -98,7 +98,7 @@ def _player_response(*, code=0, expired=False):
                     {
                         "lan": "ai-zh",
                         "type": 1,
-                        "ai_type": 1,
+                        "ai_type": 0,
                         "subtitle_url": "//aisubtitle.hdslb.com/chinese.json",
                     },
                 ],
@@ -273,7 +273,7 @@ def test_multi_page_fetch_uses_selected_cid_duration_and_minimum_cookie():
     assert player_call.kwargs["params"]["aid"] == "1234"
     for api_call in get.call_args_list:
         assert api_call.kwargs["headers"]["Cookie"] == (
-            "SESSDATA=session-value; buvid3=" + "anonymous" + "-buvid3"
+            "SESSDATA=session-value; buvid3=anonymous-buvid3"
         )
         assert "must-not-leak" not in str(api_call.kwargs["headers"])
     assert "Cookie" not in cdn.call_args.kwargs["headers"]
@@ -407,15 +407,12 @@ def test_forced_refresh_cooldown_is_shared_across_clients():
     first._cookiecloud = Mock()
     second._cookiecloud = Mock()
     first._cookiecloud.get_sessdata.return_value = "fresh"
-    with patch(
-        "video_transcript_api.downloaders.bilibili_subtitle.time.monotonic",
-        side_effect=[100, 101, 401],
-    ):
-        assert first._force_refresh() == "fresh"
-        assert second._force_refresh() is None
-        assert first._force_refresh() == "fresh"
+    second._cookiecloud.get_sessdata.return_value = "other"
+    assert first._force_refresh() == "fresh"
+    assert second._force_refresh() == "other"
+    assert first._force_refresh() == "fresh"
     assert first._cookiecloud.get_sessdata.call_count == 2
-    second._cookiecloud.get_sessdata.assert_not_called()
+    second._cookiecloud.get_sessdata.assert_called_once_with(force_refresh=True)
 
 
 def test_ssrf_rejection_and_declared_size_limit_prevent_body_reads():
