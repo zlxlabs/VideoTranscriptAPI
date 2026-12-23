@@ -10,10 +10,12 @@ from unittest.mock import MagicMock, Mock, call, patch
 from urllib.parse import urlencode
 
 import pytest
+import requests
 from loguru import logger as loguru_logger
 
 import video_transcript_api.api.services.transcription as transcription_service
 from video_transcript_api.downloaders.bilibili import BilibiliDownloader
+from video_transcript_api.downloaders.bilibili_cookie import get_cookiecloud_client
 from video_transcript_api.downloaders.models import DownloadInfo, VideoMetadata
 from video_transcript_api.downloaders.subtitle_types import SubtitleResult
 from video_transcript_api.downloaders.bilibili_subtitle import (
@@ -29,6 +31,7 @@ from video_transcript_api.llm.segmenters.text_segmenter import TextSegmenter
 
 BV_ID = "BV1AoEg6SEW4"
 URL = f"https://www.bilibili.com/video/{BV_ID}?p=2"
+_TEST_BUVID3 = "anonymous-buvid3"
 FIXTURE_TEXT = "s" + "ecret"
 METADATA = {
     "aid": 1234,
@@ -60,8 +63,9 @@ def _cues(duration=120, count=10):
     ]
 
 
-def _api_response(payload):
+def _api_response(payload, status_code=200):
     response = Mock()
+    response.status_code = status_code
     response.raise_for_status.return_value = None
     response.json.return_value = payload
     return response
@@ -93,6 +97,7 @@ def _player_response(*, code=0, expired=False):
                     {
                         "lan": "ai-en",
                         "type": 1,
+                        "ai_type": 0,
                         "subtitle_url": "//aisubtitle.hdslb.com/english.json",
                     },
                     {
@@ -158,7 +163,7 @@ def _client(config=None):
     return BilibiliSubtitleClient(
         config or {"subtitle_enabled": True},
         Mock(return_value=METADATA),
-        "anonymous-buvid3",
+        _TEST_BUVID3,
     )
 
 
@@ -186,22 +191,51 @@ def test_wbi_signature_matches_fixed_standard_vector():
 
 def test_track_selection_prioritizes_human_cc_and_matching_language():
     tracks = [
-        {"lan": "ai-zh", "type": 1, "subtitle_url": "//a.hdslb.com/ai"},
+        {"lan": "ai-zh", "type": 1, "ai_type": 0, "subtitle_url": "//a.hdslb.com/ai"},
         {"lan": "zh-CN", "type": 0, "ai_type": 0, "subtitle_url": "//a.hdslb.com/cc"},
         {"lan": "en", "type": 0, "ai_type": 0, "subtitle_url": "//a.hdslb.com/en"},
     ]
     assert select_subtitle_track(tracks, "中文标题")["lan"] == "zh-CN"
     assert select_subtitle_track(tracks[2:], "中文标题") is None
-    assert select_subtitle_track(tracks[:2], "English title")["lan"] == "zh-CN"
+    assert select_subtitle_track([tracks[1]], "English title") is None
+    assert select_subtitle_track(tracks[:2], "English title")["lan"] == "ai-zh"
     assert select_subtitle_track(tracks, "English title")["lan"] == "en"
 
 
 def test_non_cjk_title_prefers_english_within_same_cc_ai_class():
     tracks = [
-        {"lan": "ai-zh", "type": 1, "subtitle_url": "//a.hdslb.com/zh"},
-        {"lan": "ai-en", "type": 1, "subtitle_url": "//a.hdslb.com/en"},
+        {"lan": "ai-zh", "type": 1, "ai_type": 0, "subtitle_url": "//a.hdslb.com/zh"},
+        {"lan": "ai-en", "type": 1, "ai_type": 0, "subtitle_url": "//a.hdslb.com/en"},
     ]
     assert select_subtitle_track(tracks, "English title")["lan"] == "ai-en"
+
+
+def test_ai_tracks_require_explicit_original_sound_ai_type():
+    missing_ai_type = {
+        "lan": "ai-zh", "type": 1, "subtitle_url": "//a.hdslb.com/missing",
+    }
+    translation = {
+        "lan": "ai-zh", "type": 1, "ai_type": 1, "subtitle_url": "//a.hdslb.com/tr",
+    }
+    original_str = {
+        "lan": "ai-zh", "type": 1, "ai_type": "0", "subtitle_url": "//a.hdslb.com/ok",
+    }
+    assert select_subtitle_track([missing_ai_type], "中文标题") is None
+    assert select_subtitle_track([translation], "中文标题") is None
+    assert select_subtitle_track([missing_ai_type, translation, original_str], "中文标题") == original_str
+
+
+def test_non_cjk_title_never_selects_chinese_human_cc():
+    chinese_cc = {
+        "lan": "zh-CN", "type": 0, "ai_type": 0, "subtitle_url": "//a.hdslb.com/zh",
+    }
+    english_ai = {
+        "lan": "ai-en", "type": 1, "ai_type": 0, "subtitle_url": "//a.hdslb.com/en",
+    }
+    assert select_subtitle_track([chinese_cc], "English video title") is None
+    assert select_subtitle_track(
+        [chinese_cc, english_ai], "English video title"
+    ) == english_ai
 
 
 @pytest.mark.parametrize(
@@ -243,6 +277,30 @@ def test_quality_m3_rejects_truncated_and_out_of_bounds_timelines():
     assert subtitle_quality_rejection(out_of_bounds, 600, "zh") == "M3_out_of_bounds"
 
 
+def test_quality_m3_rejects_low_coverage_despite_late_end_time():
+    text = "这是一句内容充足且不重复的中文原声字幕文本用于质量门禁验证"
+    # Continuous coverage of 0..120 plus a tail cue at 285..290: 125/300 = 41.7%
+    # coverage while max_end_time/duration = 96.7%.
+    cues = [
+        {"start_time": index * 20, "end_time": (index + 1) * 20, "text": text}
+        for index in range(6)
+    ]
+    cues.append({"start_time": 285, "end_time": 290, "text": text + "末尾"})
+    assert subtitle_quality_rejection(cues, 300, "zh") == "M3_sparse"
+
+
+def test_quality_m3_rejects_sixty_percent_end_coverage():
+    text = "这是一句内容充足且不重复的中文原声字幕文本用于质量门禁验证"
+    cues = [
+        {"start_time": index * 20, "end_time": (index + 1) * 20, "text": text}
+        for index in range(9)
+    ]
+    # Ends at 180s of 300s (60%) with continuous coverage: rejected as truncated.
+    assert subtitle_quality_rejection(cues, 300, "zh") == "M3_truncated"
+    full_cues = _cues(duration=240, count=12)
+    assert subtitle_quality_rejection(full_cues, 300, "zh") is None
+
+
 def test_quality_m4_rejects_repeated_hallucination_over_half():
     cues = _cues(duration=30, count=10)
     for index in range(6):
@@ -273,7 +331,7 @@ def test_multi_page_fetch_uses_selected_cid_duration_and_minimum_cookie():
     assert player_call.kwargs["params"]["aid"] == "1234"
     for api_call in get.call_args_list:
         assert api_call.kwargs["headers"]["Cookie"] == (
-            "SESSDATA=session-value; buvid3=anonymous-buvid3"
+            f"SESSDATA=session-value; buvid3={_TEST_BUVID3}"
         )
         assert "must-not-leak" not in str(api_call.kwargs["headers"])
     assert "Cookie" not in cdn.call_args.kwargs["headers"]
@@ -394,7 +452,7 @@ def test_expired_sessdata_forces_one_refresh_and_retries_without_leaking_cookie(
         call(), call(force_refresh=True)
     ]
     assert get.call_args_list[2].kwargs["headers"]["Cookie"] == (
-        "SESSDATA=fresh-session; buvid3=" + "anonymous" + "-buvid3"
+        f"SESSDATA=fresh-session; buvid3={_TEST_BUVID3}"
     )
     logs = "".join(lines)
     assert "bilibili-sessdata-expired" in logs
@@ -402,17 +460,144 @@ def test_expired_sessdata_forces_one_refresh_and_retries_without_leaking_cookie(
 
 
 def test_forced_refresh_cooldown_is_shared_across_clients():
-    first = _client()
-    second = _client()
-    first._cookiecloud = Mock()
-    second._cookiecloud = Mock()
-    first._cookiecloud.get_sessdata.return_value = "fresh"
-    second._cookiecloud.get_sessdata.return_value = "other"
-    assert first._force_refresh() == "fresh"
-    assert second._force_refresh() == "other"
-    assert first._force_refresh() == "fresh"
-    assert first._cookiecloud.get_sessdata.call_count == 2
-    second._cookiecloud.get_sessdata.assert_called_once_with(force_refresh=True)
+    config_a = {
+        "enabled": True,
+        "url": "https://cookiecloud.example.com",
+        "uuid": "uuid",
+        "password": FIXTURE_TEXT,
+        "ttl_seconds": 60,
+    }
+    config_b = {
+        **config_a,
+        "url": "https://cookiecloud-b.example.com",
+    }
+    first_a = get_cookiecloud_client(config_a)
+    second_a = get_cookiecloud_client(dict(config_a))
+    other_config = get_cookiecloud_client(config_b)
+    assert first_a is second_a
+
+    clock = [1000.0]
+    plan = [
+        _cookiecloud_response("session-one"),
+        _cookiecloud_response("session-two"),
+        requests.RequestException("simulated network failure"),
+        _cookiecloud_response("session-three"),
+        _cookiecloud_response("session-b"),
+    ]
+
+    def fake_get(url, **kwargs):
+        item = plan.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    with patch(
+        "video_transcript_api.downloaders.bilibili_cookie.requests.get",
+        side_effect=fake_get,
+    ) as get, patch(
+        "video_transcript_api.downloaders.bilibili_cookie.time.monotonic",
+        side_effect=lambda: clock[0],
+    ):
+        assert first_a.get_sessdata() == "session-one"
+        clock[0] = 1010.0
+        assert second_a.get_sessdata(force_refresh=True) == "session-two"
+        # (a) Within 300s, another client sharing the config reuses SESSDATA.
+        clock[0] = 1020.0
+        assert first_a.get_sessdata(force_refresh=True) == "session-two"
+        assert get.call_count == 2
+
+        # (b) After 300s a new forced refresh is attempted; failure must NOT
+        # (c) enter the 300s cooldown and only applies the 60s failure backoff.
+        clock[0] = 1315.0
+        assert first_a.get_sessdata(force_refresh=True) is None
+        assert get.call_count == 3
+        clock[0] = 1345.0
+        assert first_a.get_sessdata(force_refresh=True) is None
+        assert get.call_count == 3
+        clock[0] = 1376.0
+        assert second_a.get_sessdata(force_refresh=True) == "session-three"
+        assert get.call_count == 4
+
+        # (d) A different CookieCloud config is not blocked by A's cooldown.
+        assert other_config.get_sessdata(force_refresh=True) == "session-b"
+        assert get.call_count == 5
+        assert not plan
+
+
+def test_first_track_fetch_error_falls_back_to_second_candidate_track():
+    tracks = [
+        {
+            "lan": "ai-zh", "type": 1, "ai_type": 0,
+            "subtitle_url": "//aisubtitle.hdslb.com/first.json",
+        },
+        {
+            "lan": "ai-zh", "type": 1, "ai_type": 0,
+            "subtitle_url": "//aisubtitle.hdslb.com/second.json",
+        },
+    ]
+    payload = {
+        "code": 0,
+        "data": {
+            "login_mid": 123,
+            "need_login_subtitle": False,
+            "subtitle": {"subtitles": tracks},
+        },
+    }
+    client = _client()
+    lines = []
+    sink = loguru_logger.add(lambda message: lines.append(str(message)), level="WARNING")
+    try:
+        with patch(
+            "video_transcript_api.downloaders.bilibili_subtitle.requests.get",
+            side_effect=[_nav_response(), _api_response(payload)],
+        ), patch(
+            "video_transcript_api.downloaders.bilibili_subtitle.managed_request",
+            side_effect=[requests.ConnectionError("cdn down"), _cdn_response()],
+        ) as cdn:
+            result = client.get_subtitle_result(URL)
+    finally:
+        loguru_logger.remove(sink)
+    assert result is not None
+    assert cdn.call_count == 2
+    assert "aisubtitle.hdslb.com/second.json" in cdn.call_args_list[1].args[1]
+    assert any(
+        "bilibili-subtitle-rejected" in line and "reason=fetch_error" in line
+        for line in lines
+    )
+
+
+def test_first_track_quality_rejection_falls_back_to_second_track():
+    tracks = [
+        {
+            "lan": "ai-zh", "type": 1, "ai_type": 0,
+            "subtitle_url": "//aisubtitle.hdslb.com/bad.json",
+        },
+        {
+            "lan": "ai-zh", "type": 1, "ai_type": 0,
+            "subtitle_url": "//aisubtitle.hdslb.com/good.json",
+        },
+    ]
+    payload = {
+        "code": 0,
+        "data": {"subtitle": {"subtitles": tracks}},
+    }
+    client = _client()
+    with patch(
+        "video_transcript_api.downloaders.bilibili_subtitle.requests.get",
+        side_effect=[_nav_response(), _api_response(payload)],
+    ), patch(
+        "video_transcript_api.downloaders.bilibili_subtitle.managed_request",
+        side_effect=[
+            _cdn_response(
+                cues=[{"start_time": 0, "end_time": 1, "text": "太少"}]
+            ),
+            _cdn_response(),
+        ],
+    ) as cdn:
+        result = client.get_subtitle_result(URL)
+    assert result is not None
+    assert cdn.call_count == 2
+    assert result.text == "\n".join(cue["text"] for cue in _cues())
 
 
 def test_ssrf_rejection_and_declared_size_limit_prevent_body_reads():

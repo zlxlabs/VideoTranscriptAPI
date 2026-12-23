@@ -10,6 +10,7 @@ import json
 import threading
 from unittest.mock import Mock, patch
 
+import requests
 from loguru import logger as loguru_logger
 
 from video_transcript_api.downloaders.bilibili_cookie import (
@@ -45,8 +46,9 @@ def _config():
     }
 
 
-def _response(encrypted=OPENSSL_VECTOR):
+def _response(encrypted=OPENSSL_VECTOR, status_code=200):
     response = Mock()
+    response.status_code = status_code
     response.raise_for_status.return_value = None
     response.json.return_value = {"encrypted": encrypted}
     return response
@@ -98,6 +100,7 @@ def test_ttl_cache_and_tls_verification():
         assert get.call_count == 1
         assert get.call_args.args == (_config()["url"],)
         assert get.call_args.kwargs["verify"] is True
+        assert get.call_args.kwargs["allow_redirects"] is False
 
 
 def test_cookiecloud_root_and_full_endpoint_urls_are_supported():
@@ -182,3 +185,58 @@ def test_forced_refresh_replaces_server_rejected_cached_value():
         assert client.get_sessdata(force_refresh=True) == "fresh-session"
         assert client.get_sessdata() == "fresh-session"
         assert get.call_count == 2
+
+
+def test_redirect_response_is_rejected_without_following_or_leaking():
+    client = CookieCloudClient(_config())
+    lines = []
+    sink = loguru_logger.add(lambda message: lines.append(str(message)), level="ERROR")
+    redirect = _response(status_code=302)
+    try:
+        with patch(
+            "video_transcript_api.downloaders.bilibili_cookie.requests.get",
+            return_value=redirect,
+        ) as get:
+            assert client.get_sessdata() is None
+            assert client.get_sessdata() is None
+    finally:
+        loguru_logger.remove(sink)
+    assert get.call_count == 1
+    assert get.call_args.kwargs["allow_redirects"] is False
+    assert redirect.status_code == 302
+    redirect.raise_for_status.assert_not_called()
+    redirect.json.assert_not_called()
+    logs = "".join(lines)
+    assert "bilibili-cookiecloud-sync-failed" in logs
+    assert PASSWORD not in logs and "session-value" not in logs
+
+
+def test_failed_forced_refresh_does_not_set_300s_cooldown():
+    client = CookieCloudClient(_config())
+    clock = [1000.0]
+    calls = []
+
+    def fake_get(*args, **kwargs):
+        calls.append(clock[0])
+        if len(calls) == 2:
+            raise requests.RequestException("network down")
+        return _response(_encrypted_for(f"session-{len(calls)}"))
+
+    with patch(
+        "video_transcript_api.downloaders.bilibili_cookie.requests.get",
+        side_effect=fake_get,
+    ), patch(
+        "video_transcript_api.downloaders.bilibili_cookie.time.monotonic",
+        side_effect=lambda: clock[0],
+    ):
+        assert client.get_sessdata(force_refresh=True) == "session-1"
+        clock[0] = 1005.0
+        # Inside the 300s cooldown: cached result reused, no HTTP.
+        assert client.get_sessdata(force_refresh=True) == "session-1"
+        clock[0] = 1301.0
+        assert client.get_sessdata(force_refresh=True) is None
+        clock[0] = 1330.0
+        assert client.get_sessdata(force_refresh=True) is None
+        clock[0] = 1362.0
+        assert client.get_sessdata(force_refresh=True) == "session-3"
+    assert len(calls) == 3

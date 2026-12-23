@@ -155,12 +155,11 @@ class CookieCloudClient:
                 and now < self._expires_at
             ):
                 return self._sessdata
-            if not force_refresh and now < self._retry_after:
+            if now < self._retry_after:
                 return None
             if force_refresh and now - self._last_forced_refresh < 300:
                 return self._sessdata
             if force_refresh:
-                self._last_forced_refresh = now
                 # A server-reported expired credential must not reappear from the
                 # local TTL cache when the forced refresh fails.
                 self._sessdata = None
@@ -183,6 +182,8 @@ class CookieCloudClient:
             self._sessdata = sessdata
             self._expires_at = time.monotonic() + self._ttl_seconds
             self._retry_after = 0.0
+            if force_refresh:
+                self._last_forced_refresh = time.monotonic()
             return sessdata
 
     def _sync(self) -> Optional[str]:
@@ -190,7 +191,10 @@ class CookieCloudClient:
             self._url,
             timeout=_REQUEST_TIMEOUT_SECONDS,
             verify=True,
+            allow_redirects=False,
         )
+        if 300 <= response.status_code < 400:
+            raise ValueError("CookieCloud redirect rejected")
         response.raise_for_status()
         body = response.json()
         encrypted = body.get("encrypted") if isinstance(body, dict) else body

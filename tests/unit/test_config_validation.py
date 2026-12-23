@@ -248,6 +248,27 @@ def test_enabled_cookiecloud_accepts_complete_config(tmp_path):
     assert validate_config(config)["bbdown"]["cookiecloud"]["enabled"] is True
 
 
+def test_cookiecloud_url_requires_https_except_on_loopback(tmp_path):
+    config = _minimal_config(tmp_path)
+
+    def with_url(url):
+        config["bbdown"] = {
+            "cookiecloud": {
+                "enabled": True,
+                "url": url,
+                "uuid": "uuid",
+                "password": FIXTURE_TEXT,
+                "ttl_seconds": 300,
+            }
+        }
+        return config
+
+    with pytest.raises(ConfigError, match=r"bbdown\.cookiecloud\.url"):
+        validate_config(with_url("http://cookiecloud.example/get/uuid"))
+    assert validate_config(with_url("https://cookiecloud.example/get/uuid"))
+    assert validate_config(with_url("http://127.0.0.1:8088"))
+
+
 @pytest.mark.parametrize(
     ("field", "value", "message"),
     [

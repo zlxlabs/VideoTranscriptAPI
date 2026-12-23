@@ -92,22 +92,28 @@ def rank_subtitle_tracks(tracks: object, title: str) -> list[dict]:
         return []
     candidates = [track for track in tracks if isinstance(track, dict)]
     prefer_chinese = _CJK_PATTERN.search(title or "") is not None
-    allowed = _CHINESE_LANGUAGES if prefer_chinese else (
-        _ENGLISH_LANGUAGES | _CHINESE_LANGUAGES
+    cc_languages = _CHINESE_LANGUAGES if prefer_chinese else _ENGLISH_LANGUAGES
+    ai_languages = cc_languages if prefer_chinese else (
+        _ENGLISH_LANGUAGES | {"ai-zh"}
     )
     language_order = (
         {"zh-cn": 0, "zh-hans": 0, "zh-hant": 1, "zh": 2, "ai-zh": 2}
         if prefer_chinese
-        else {"en": 0, "en-us": 0, "ai-en": 0, "zh-cn": 1,
-              "zh-hans": 1, "zh-hant": 2, "zh": 3, "ai-zh": 3}
+        else {"en": 0, "en-us": 0, "ai-en": 0, "ai-zh": 1}
     )
-    matching = [
-        track for track in candidates
-        if track.get("ai_type") in (None, 0, "0")
-        and str(track.get("lan", "")).lower() in allowed
-        and isinstance(track.get("subtitle_url"), str)
-        and track.get("subtitle_url")
-    ]
+    matching = []
+    for track in candidates:
+        language = str(track.get("lan", "")).lower()
+        url = track.get("subtitle_url")
+        if not isinstance(url, str) or not url or language not in language_order:
+            continue
+        if _is_ai_track(track):
+            # Only explicitly tagged original-sound AI tracks; never translations.
+            if track.get("ai_type") not in (0, "0") or language not in ai_languages:
+                continue
+        elif language not in cc_languages:
+            continue
+        matching.append(track)
     return sorted(
         matching,
         key=lambda track: (
@@ -182,7 +188,9 @@ def subtitle_quality_rejection(
             and math.isfinite(cue["end_time"])
         ]
         max_end_time = max(end_times, default=0.0)
-        if max_end_time / duration < 0.70:
+        if max_end_time > duration + 30:
+            return "M3_out_of_bounds"
+        if max_end_time / duration < 0.75:
             return "M3_truncated"
         intervals = sorted(
             (max(0.0, cue["start_time"]), min(duration, cue["end_time"]))
@@ -197,10 +205,8 @@ def subtitle_quality_rejection(
         for start, stop in intervals:
             coverage += max(0.0, stop - max(start, end))
             end = max(end, stop)
-        if coverage / duration < 0.20:
+        if coverage / duration < 0.50:
             return "M3_sparse"
-        if max_end_time > duration + 30:
-            return "M3_out_of_bounds"
 
     if len(cues) >= 10:
         normalized = [_quality_text(cue["text"]).casefold() for cue in cues]
@@ -328,7 +334,17 @@ class BilibiliSubtitleClient:
                 )
                 for track in tracks:
                     language = str(track["lan"])
-                    cues = self._fetch_cues(track["subtitle_url"])
+                    try:
+                        cues = self._fetch_cues(track["subtitle_url"])
+                    except (
+                        requests.RequestException,
+                        json.JSONDecodeError,
+                        ValueError,
+                    ):
+                        logger.warning(
+                            f"bilibili-subtitle-rejected bvid={bvid} reason=fetch_error"
+                        )
+                        continue
                     reason = subtitle_quality_rejection(cues, duration, language)
                     if reason is not None:
                         logger.warning(
