@@ -87,6 +87,22 @@ def _official_response(code: int = 0, title: str = "Real Title",
     return resp
 
 
+def test_official_metadata_preserves_pages_and_selects_page_duration():
+    downloader = _make_downloader()
+    response = _official_response()
+    pages = [
+        {"page": 1, "cid": 11, "duration": 30},
+        {"page": 2, "cid": 22, "duration": 70},
+    ]
+    response.json.return_value["data"].update(aid=1234, pages=pages)
+    with patch("video_transcript_api.downloaders.bilibili.requests.get", return_value=response):
+        official = downloader._fetch_bilibili_official_metadata(BV_ID)
+        metadata = downloader.get_metadata(URL + "?p=2")
+    assert official["aid"] == 1234
+    assert official["pages"] == pages
+    assert metadata.duration == 70
+
+
 def _tikhub_stub() -> Mock:
     """A working TikHub client for the retired Bilibili path.
 

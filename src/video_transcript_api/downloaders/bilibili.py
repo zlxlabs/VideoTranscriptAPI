@@ -213,6 +213,8 @@ class BilibiliDownloader(BaseDownloader):
                     "author": video_data.get("owner", {}).get("name", ""),
                     "author_id": video_data.get("owner", {}).get("mid", ""),
                     "duration": video_data.get("duration", 0),
+                    "aid": video_data.get("aid"),
+                    "pages": video_data.get("pages", []),
                     "pubdate": video_data.get("pubdate", 0),
                 }
 
@@ -668,6 +670,11 @@ class BilibiliDownloader(BaseDownloader):
         author = official_metadata.get("author") or ""
         description = official_metadata.get("description", "")
         duration = official_metadata.get("duration")
+        pages = official_metadata.get("pages") or []
+        page_num = self._extract_page_number(url)
+        page = next((item for item in pages if item.get("page") == page_num), None)
+        if page is not None:
+            duration = page.get("duration")
 
         extra = {}
         if official_metadata.get("author_id"):
