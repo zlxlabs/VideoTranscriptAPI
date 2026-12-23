@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[2]
 ROOT_EXEMPT = {
     '.devcontainer', '.file-size-exceptions.json', '.gitattributes',
     '.python-version', 'AGENTS.md', 'BBDown', 'CHANGELOG.md', 'CLAUDE.md',
-    'GOALS.md', 'LICENSE', 'README.en.md', 'README.md', 'TODOS.md', 'docs',
+    'GOALS.md', 'LICENSE', 'README.en.md', 'README.md', 'REVIEW.md', 'TODOS.md', 'docs',
     'e2e', 'goals', 'test_cache_dir', 'tests',
 }
 ROOT_INPUTS = ('pyproject.toml', 'uv.lock', 'main.py')
@@ -170,95 +170,25 @@ def test_docker_matching_and_runtime_assets():
             assert not ignored(lines, relative), relative
 
 
-def test_secret_scan_real_git(tmp_path):
-    def git(*args):
-        return subprocess.run(['git', *args], cwd=tmp_path, check=True, capture_output=True)
+def test_centralized_gate_v2_secret_scan_contract():
+    """Secret scanning is enforced centrally by zlxlabs/gate@v2 preflight on PRs."""
+    import json as _json
+    import yaml as _yaml
 
-    def scan(*args):
-        return subprocess.run([str(tmp_path / 'scan.sh'), *args], cwd=tmp_path, check=False, capture_output=True, text=True)
-
-    def write(name, *secrets):
-        (tmp_path / name).write_text(''.join('password = "' + secret + '"\n' for secret in secrets))
-
-    git('init', '-q')
-    shutil.copy2(ROOT / 'scripts/secret_scan.sh', tmp_path / 'scan.sh')
-    # Synthetic high-entropy values are derived at runtime; no credential fixture is stored.
-    first = hashlib.sha256(b'fixture-one').hexdigest()
-    second = hashlib.sha256(b'fixture-two').hexdigest()
-    digest = base64.b64encode(hashlib.sha512(b'fixture-package').digest()).decode()
-    (tmp_path / '.gitignore').write_text('ignored.txt\n')
-    write('tracked.txt', first)
-    write('ignored.txt', second)
-    git('add', 'tracked.txt', '.gitignore')
-
-    # A tracked secret is baselined; the ignored file is never scanned.
-    created = scan('--create-baseline')
-    assert created.returncode == 0, created.stderr
-    baseline = json.loads((tmp_path / '.secrets.baseline').read_text())
-    assert baseline['results'].get('tracked.txt')
-    assert 'ignored.txt' not in baseline['results']
-    assert first not in created.stderr and second not in created.stderr
-    # Without a staged baseline the index is compared with an empty set.
-    result = scan()
-    assert result.returncode != 0 and 'in index: tracked.txt' in result.stderr
-    assert first not in result.stderr
-    git('add', '.secrets.baseline')
-    assert scan().returncode == 0
-
-    # Lock files: a strictly shaped integrity hash is not a finding ...
-    (tmp_path / 'package-lock.json').write_text(json.dumps({'packages': {'node_modules/x': {
-        'integrity': 'sha512-' + digest,
-        'resolved': 'https://registry.npmjs.org/x/-/x-1.0.0.tgz',
-    }}}, indent=2) + '\n')
-    assert scan().returncode == 0
-    # ... but a credential anywhere else in the lock file is, and so is a malformed hash.
-    (tmp_path / 'package-lock.json').write_text(json.dumps({'packages': {'node_modules/x': {
-        'integrity': 'sha512-' + digest,
-        'resolved': 'https://user:' + second + '@registry.example/x.tgz',
-    }}}, indent=2) + '\n')
-    result = scan()
-    assert result.returncode != 0 and 'package-lock.json' in result.stderr
-    (tmp_path / 'package-lock.json').write_text(json.dumps({'integrity': 'sha512-' + digest.rstrip('=')}, indent=2) + '\n')
-    result = scan()
-    assert result.returncode != 0 and 'package-lock.json' in result.stderr
-    assert second not in result.stderr and digest not in result.stderr
-    (tmp_path / 'package-lock.json').unlink()
-
-    write('untracked.txt', second)
-    result = scan()
-    assert result.returncode != 0 and 'in working tree: untracked.txt' in result.stderr
-    # A staged secret hidden by a cleaned working tree is still read from the index snapshot.
-    git('add', 'untracked.txt')
-    (tmp_path / 'untracked.txt').write_text('clean\n')
-    result = scan()
-    assert result.returncode != 0 and 'in index: untracked.txt' in result.stderr
-    assert 'in working tree: untracked.txt' not in result.stderr
-    assert second not in result.stderr
-    # A baseline refreshed only in the working tree does not clear the staged secret.
-    write('untracked.txt', second)
-    assert scan('--create-baseline').returncode == 0
-    result = scan()
-    assert result.returncode != 0 and 'in index: untracked.txt' in result.stderr
-    assert 'in working tree: untracked.txt' not in result.stderr
-    # Only the staged baseline, the copy that would be committed, clears it.
-    git('add', '.secrets.baseline')
-    assert scan().returncode == 0
-
-    # A second secret in an already baselined file is new.
-    write('tracked.txt', first, second)
-    result = scan()
-    assert result.returncode != 0 and 'tracked.txt' in result.stderr
-    assert first not in result.stderr and second not in result.stderr
-    write('tracked.txt', first)
-    assert scan().returncode == 0
-
-    # Tracked files are scanned wherever they live; cache directories only excuse untracked files.
-    (tmp_path / 'node_modules').mkdir()
-    write('node_modules/dep.js', second)
-    assert scan().returncode == 0
-    git('add', 'node_modules/dep.js')
-    result = scan()
-    assert result.returncode != 0
-    assert 'in working tree: node_modules/dep.js' in result.stderr
-    assert 'in index: node_modules/dep.js' in result.stderr
-    assert second not in result.stderr
+    gate_doc = _yaml.safe_load((ROOT / ".github" / "workflows" / "gate.yml").read_text(encoding="utf-8"))
+    on_block = gate_doc.get("on") or gate_doc.get(True) or {}
+    assert "pull_request" in on_block
+    jobs = gate_doc.get("jobs") or {}
+    assert any(
+        isinstance(job, dict) and job.get("uses") == "zlxlabs/gate/.github/workflows/gate-v2.yml@v2"
+        for job in jobs.values()
+    )
+    baseline_raw = (ROOT / ".secrets.baseline").read_bytes()
+    assert 0 < len(baseline_raw) < 1024 * 1024
+    assert baseline_raw.endswith(b"\n")
+    baseline = _json.loads(baseline_raw.decode("utf-8"))
+    assert isinstance(baseline.get("results"), dict)
+    assert isinstance(baseline.get("plugins_used"), list) and len(baseline["plugins_used"]) > 0
+    assert isinstance(baseline.get("filters_used"), list) and len(baseline["filters_used"]) > 0
+    filter_paths = {f.get("path") for f in baseline["filters_used"] if isinstance(f, dict)}
+    assert "detect_secrets.filters.heuristic.is_lock_file" not in filter_paths
