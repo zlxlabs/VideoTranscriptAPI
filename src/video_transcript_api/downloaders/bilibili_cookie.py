@@ -143,6 +143,7 @@ class CookieCloudClient:
         self._sessdata: Optional[str] = None
         self._expires_at = 0.0
         self._retry_after = 0.0
+        self._last_forced_refresh = float("-inf")
 
     def get_sessdata(self, *, force_refresh: bool = False) -> Optional[str]:
         """Return cached SESSDATA, or synchronise once across concurrent callers."""
@@ -156,7 +157,10 @@ class CookieCloudClient:
                 return self._sessdata
             if not force_refresh and now < self._retry_after:
                 return None
+            if force_refresh and now - self._last_forced_refresh < 300:
+                return self._sessdata
             if force_refresh:
+                self._last_forced_refresh = now
                 # A server-reported expired credential must not reappear from the
                 # local TTL cache when the forced refresh fails.
                 self._sessdata = None

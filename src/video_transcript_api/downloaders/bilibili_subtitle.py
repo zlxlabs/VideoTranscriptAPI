@@ -30,7 +30,6 @@ logger = setup_logger("bilibili_subtitle")
 _NAV_URL = "https://api.bilibili.com/x/web-interface/nav"
 _PLAYER_URL = "https://api.bilibili.com/x/player/wbi/v2"
 _WBI_CACHE_SECONDS = 3600.0
-_FORCE_REFRESH_INTERVAL_SECONDS = 300.0
 _SUBTITLE_MAX_BYTES = 10 * 1024 * 1024
 _USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -51,18 +50,14 @@ _ENGLISH_LANGUAGES = {"en", "en-us", "ai-en"}
 _WBI_KEYS: Optional[tuple[str, str]] = None
 _WBI_KEYS_EXPIRES_AT = 0.0
 _WBI_LOCK = threading.Lock()
-_FORCE_REFRESH_LOCK = threading.Lock()
-_LAST_FORCED_REFRESH = float("-inf")
 
 
 def reset_bilibili_subtitle_shared_state() -> None:
     """Reset process-wide subtitle state between isolated unit tests."""
-    global _WBI_KEYS, _WBI_KEYS_EXPIRES_AT, _LAST_FORCED_REFRESH
+    global _WBI_KEYS, _WBI_KEYS_EXPIRES_AT
     with _WBI_LOCK:
         _WBI_KEYS = None
         _WBI_KEYS_EXPIRES_AT = 0.0
-    with _FORCE_REFRESH_LOCK:
-        _LAST_FORCED_REFRESH = float("-inf")
     reset_cookiecloud_clients()
 
 
@@ -91,10 +86,10 @@ def _is_ai_track(track: dict) -> bool:
     )
 
 
-def select_subtitle_track(tracks: object, title: str) -> Optional[dict]:
-    """Select a same-language CC/AI track, never a cross-language translation."""
+def rank_subtitle_tracks(tracks: object, title: str) -> list[dict]:
+    """Rank original-language CC/AI tracks, excluding translations."""
     if not isinstance(tracks, list):
-        return None
+        return []
     candidates = [track for track in tracks if isinstance(track, dict)]
     prefer_chinese = _CJK_PATTERN.search(title or "") is not None
     allowed = _CHINESE_LANGUAGES if prefer_chinese else (
@@ -108,19 +103,23 @@ def select_subtitle_track(tracks: object, title: str) -> Optional[dict]:
     )
     matching = [
         track for track in candidates
-        if str(track.get("lan", "")).lower() in allowed
+        if track.get("ai_type") in (None, 0, "0")
+        and str(track.get("lan", "")).lower() in allowed
         and isinstance(track.get("subtitle_url"), str)
         and track.get("subtitle_url")
     ]
-    if not matching:
-        return None
-    return min(
+    return sorted(
         matching,
         key=lambda track: (
             _is_ai_track(track),
             language_order[str(track.get("lan", "")).lower()],
         ),
     )
+
+
+def select_subtitle_track(tracks: object, title: str) -> Optional[dict]:
+    ranked = rank_subtitle_tracks(tracks, title)
+    return ranked[0] if ranked else None
 
 
 def validated_subtitle_url(url: str) -> Optional[str]:
@@ -183,8 +182,23 @@ def subtitle_quality_rejection(
             and math.isfinite(cue["end_time"])
         ]
         max_end_time = max(end_times, default=0.0)
-        if max_end_time / duration < 0.35:
+        if max_end_time / duration < 0.70:
             return "M3_truncated"
+        intervals = sorted(
+            (max(0.0, cue["start_time"]), min(duration, cue["end_time"]))
+            for cue in cues
+            if isinstance(cue.get("start_time"), (int, float))
+            and isinstance(cue.get("end_time"), (int, float))
+            and math.isfinite(cue["start_time"])
+            and math.isfinite(cue["end_time"])
+        )
+        coverage = 0.0
+        end = 0.0
+        for start, stop in intervals:
+            coverage += max(0.0, stop - max(start, end))
+            end = max(end, stop)
+        if coverage / duration < 0.20:
+            return "M3_sparse"
         if max_end_time > duration + 30:
             return "M3_out_of_bounds"
 
@@ -309,33 +323,28 @@ class BilibiliSubtitleClient:
                         f"bilibili-subtitle-fetch-failed bvid={bvid} code={code}"
                     )
                     return None
-                track = select_subtitle_track(
+                tracks = rank_subtitle_tracks(
                     subtitle_data.get("subtitles"), str(metadata.get("title", ""))
                 )
-                if track is None:
-                    return None
-                language = str(track["lan"])
-                cues = self._fetch_cues(track["subtitle_url"])
-                if not cues:
-                    logger.warning(
-                        f"bilibili-subtitle-rejected bvid={bvid} reason=M1_empty"
+                for track in tracks:
+                    language = str(track["lan"])
+                    cues = self._fetch_cues(track["subtitle_url"])
+                    reason = subtitle_quality_rejection(cues, duration, language)
+                    if reason is not None:
+                        logger.warning(
+                            f"bilibili-subtitle-rejected bvid={bvid} reason={reason}"
+                        )
+                        continue
+                    return SubtitleResult(
+                        text="\n".join(cue["text"] for cue in cues),
+                        segments=cues,
+                        metadata={
+                            "source": "bilibili_wbi",
+                            "subtitle_lan": language,
+                            "subtitle_is_ai": _is_ai_track(track),
+                        },
                     )
-                    return None
-                reason = subtitle_quality_rejection(cues, duration, language)
-                if reason is not None:
-                    logger.warning(
-                        f"bilibili-subtitle-rejected bvid={bvid} reason={reason}"
-                    )
-                    return None
-                return SubtitleResult(
-                    text="\n".join(cue["text"] for cue in cues),
-                    segments=cues,
-                    metadata={
-                        "source": "bilibili_wbi",
-                        "subtitle_lan": language,
-                        "subtitle_is_ai": _is_ai_track(track),
-                    },
-                )
+                return None
             return None
         except Exception as exc:
             # All subtitle failures fall back to the existing audio/ASR path.
@@ -355,13 +364,7 @@ class BilibiliSubtitleClient:
     def _force_refresh(self) -> Optional[str]:
         if self._cookiecloud is None:
             return None
-        global _LAST_FORCED_REFRESH
-        with _FORCE_REFRESH_LOCK:
-            now = time.monotonic()
-            if now - _LAST_FORCED_REFRESH < _FORCE_REFRESH_INTERVAL_SECONDS:
-                return None
-            _LAST_FORCED_REFRESH = now
-            return self._cookiecloud.get_sessdata(force_refresh=True)
+        return self._cookiecloud.get_sessdata(force_refresh=True)
 
     def _headers(self, bvid: str, sessdata: Optional[str]) -> dict:
         headers = {

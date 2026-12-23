@@ -173,8 +173,12 @@ def _validate_bilibili_config(config: dict) -> None:
         return
     url = _require_non_empty(cookiecloud, "url", "bbdown.cookiecloud.url")
     parsed = urlparse(url)
-    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
         raise ConfigError("bbdown.cookiecloud.url must be an http(s) URL")
+    if parsed.scheme.lower() == "http" and parsed.hostname.lower() not in (
+        "localhost", "127.0.0.1", "::1"
+    ):
+        raise ConfigError("bbdown.cookiecloud.url requires HTTPS except on loopback")
     _require_non_empty(cookiecloud, "uuid", "bbdown.cookiecloud.uuid")
     _require_non_empty(cookiecloud, "password", "bbdown.cookiecloud.password")
     if "ttl_seconds" not in cookiecloud:
