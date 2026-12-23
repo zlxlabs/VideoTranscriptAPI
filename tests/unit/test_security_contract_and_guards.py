@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[2]
 ROOT_EXEMPT = {
     '.devcontainer', '.file-size-exceptions.json', '.gitattributes',
     '.python-version', 'AGENTS.md', 'BBDown', 'CHANGELOG.md', 'CLAUDE.md',
-    'GOALS.md', 'LICENSE', 'README.en.md', 'README.md', 'TODOS.md', 'docs',
+    'GOALS.md', 'LICENSE', 'README.en.md', 'README.md', 'REVIEW.md', 'TODOS.md', 'docs',
     'e2e', 'goals', 'test_cache_dir', 'tests',
 }
 ROOT_INPUTS = ('pyproject.toml', 'uv.lock', 'main.py')
@@ -168,3 +168,15 @@ def test_docker_matching_and_runtime_assets():
         relative = path.relative_to(ROOT).as_posix()
         if path.is_file() and relative in assets:
             assert not ignored(lines, relative), relative
+
+
+def test_centralized_gate_v2_secret_scan_contract():
+    """Secret scanning is enforced centrally by zlxlabs/gate@v2 preflight."""
+    gate_workflow = (ROOT / ".github" / "workflows" / "gate.yml").read_text(encoding="utf-8")
+    assert "zlxlabs/gate/.github/workflows/gate-v2.yml@v2" in gate_workflow
+    baseline_raw = (ROOT / ".secrets.baseline").read_bytes()
+    assert 0 < len(baseline_raw) < 1024 * 1024
+    assert baseline_raw.endswith(b"\n")
+    import json as _json
+    baseline = _json.loads(baseline_raw.decode("utf-8"))
+    assert isinstance(baseline.get("results"), dict)
