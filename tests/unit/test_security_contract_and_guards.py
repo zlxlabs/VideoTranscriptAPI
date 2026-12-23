@@ -188,3 +188,7 @@ def test_centralized_gate_v2_secret_scan_contract():
     assert baseline_raw.endswith(b"\n")
     baseline = _json.loads(baseline_raw.decode("utf-8"))
     assert isinstance(baseline.get("results"), dict)
+    assert isinstance(baseline.get("plugins_used"), list) and len(baseline["plugins_used"]) > 0
+    assert isinstance(baseline.get("filters_used"), list) and len(baseline["filters_used"]) > 0
+    filter_paths = {f.get("path") for f in baseline["filters_used"] if isinstance(f, dict)}
+    assert "detect_secrets.filters.heuristic.is_lock_file" not in filter_paths
