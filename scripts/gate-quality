@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# 部分单测/集成测试需要历史提交（如 git archive/show/merge-base）；
+# gate@v2 将 preflight 迁出 quality 后 quality 默认为 shallow checkout，按需补齐历史。
+if [ "$(git rev-parse --is-shallow-repository 2>/dev/null || echo false)" = "true" ]; then
+  git fetch --unshallow --no-tags origin
+fi
+
 # 常规模式等价 Makefile test 目标:运行期临时补齐示例配置,EXIT trap 清理。
 created_config=0
 if [ ! -f config/config.jsonc ]; then
