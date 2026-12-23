@@ -1,0 +1,166 @@
+"""Optional in-memory CookieCloud refresh for Bilibili ``SESSDATA``.
+
+Only the configured CookieCloud endpoint receives the UUID/password-derived
+payload.  The downloader receives just the resulting ``SESSDATA`` value; raw
+cookies, decrypted payloads and the CookieCloud password are never logged or
+written to disk.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import threading
+import time
+from typing import Optional
+
+import requests
+from Cryptodome.Cipher import AES
+
+from ..utils.logging import setup_logger
+
+logger = setup_logger("bilibili_cookie")
+
+_FAILURE_BACKOFF_SECONDS = 60.0
+_REQUEST_TIMEOUT_SECONDS = 15.0
+
+
+def extract_sessdata(cookie: object) -> Optional[str]:
+    """Extract only SESSDATA from a cookie string without retaining the rest."""
+    if not isinstance(cookie, str):
+        return None
+    for item in cookie.split(";"):
+        name, separator, value = item.strip().partition("=")
+        if separator and name.strip() == "SESSDATA":
+            value = value.strip()
+            if value and not any(char in value for char in "\r\n;"):
+                return value
+            return None
+    return None
+
+
+def _evp_bytes_to_key(password: bytes, salt: bytes) -> tuple[bytes, bytes]:
+    """OpenSSL EVP_BytesToKey with MD5, a 32-byte key and a 16-byte IV."""
+    material = b""
+    previous = b""
+    while len(material) < 48:
+        previous = hashlib.md5(previous + password + salt).digest()
+        material += previous
+    return material[:32], material[32:48]
+
+
+def decrypt_cookiecloud(encrypted: str, uuid: str, password: str) -> dict:
+    """Decrypt CookieCloud's OpenSSL ``Salted__`` AES-256-CBC payload.
+
+    CookieCloud first derives a 16-byte password as
+    ``MD5(uuid + "-" + password).hexdigest()[:16]`` and then applies
+    EVP_BytesToKey to that ASCII password and the eight-byte salt.
+    """
+    packed = base64.b64decode(encrypted, validate=True)
+    if len(packed) < 32 or packed[:8] != b"Salted__" or len(packed) % 16:
+        raise ValueError("invalid CookieCloud ciphertext framing")
+    salt = packed[8:16]
+    ciphertext = packed[16:]
+    password_digest = hashlib.md5(
+        f"{uuid}-{password}".encode("utf-8")
+    ).hexdigest()[:16].encode("ascii")
+    key, iv = _evp_bytes_to_key(password_digest, salt)
+    plaintext = AES.new(key, AES.MODE_CBC, iv).decrypt(ciphertext)
+    padding = plaintext[-1]
+    if not 1 <= padding <= 16 or plaintext[-padding:] != bytes([padding]) * padding:
+        raise ValueError("invalid CookieCloud plaintext padding")
+    decoded = json.loads(plaintext[:-padding].decode("utf-8"))
+    if not isinstance(decoded, dict):
+        raise ValueError("CookieCloud plaintext must be an object")
+    return decoded
+
+
+def _sessdata_from_cookiecloud(payload: dict) -> Optional[str]:
+    cookie_data = payload.get("cookie_data")
+    if not isinstance(cookie_data, dict):
+        return None
+    for domain, cookies in cookie_data.items():
+        normalized_domain = str(domain).lower().lstrip(".")
+        if not (
+            normalized_domain == "bilibili.com"
+            or normalized_domain.endswith(".bilibili.com")
+        ):
+            continue
+        if not isinstance(cookies, list):
+            continue
+        for cookie in cookies:
+            if not isinstance(cookie, dict) or cookie.get("name") != "SESSDATA":
+                continue
+            value = cookie.get("value")
+            if isinstance(value, str) and value and not any(
+                char in value for char in "\r\n;"
+            ):
+                return value
+    return None
+
+
+class CookieCloudClient:
+    """TTL cache and single-flight synchronisation for one CookieCloud config."""
+
+    def __init__(self, config: dict):
+        self._url = config["url"]
+        self._uuid = config["uuid"]
+        self._password = config["password"]
+        self._ttl_seconds = float(config["ttl_seconds"])
+        self._lock = threading.Lock()
+        self._sessdata: Optional[str] = None
+        self._expires_at = 0.0
+        self._retry_after = 0.0
+
+    def get_sessdata(self, *, force_refresh: bool = False) -> Optional[str]:
+        """Return cached SESSDATA, or synchronise once across concurrent callers."""
+        with self._lock:
+            now = time.monotonic()
+            if (
+                not force_refresh
+                and self._sessdata is not None
+                and now < self._expires_at
+            ):
+                return self._sessdata
+            if not force_refresh and now < self._retry_after:
+                return None
+            if force_refresh:
+                # A server-reported expired credential must not reappear from the
+                # local TTL cache when the forced refresh fails.
+                self._sessdata = None
+                self._expires_at = 0.0
+            try:
+                sessdata = self._sync()
+                if sessdata is None:
+                    raise ValueError("SESSDATA missing from CookieCloud payload")
+            except Exception as exc:
+                # Sync/decrypt failure is an expected ASR-fallback path.  Log only
+                # the exception class: request errors can contain credential URLs.
+                self._sessdata = None
+                self._expires_at = 0.0
+                self._retry_after = time.monotonic() + _FAILURE_BACKOFF_SECONDS
+                logger.error(
+                    "bilibili-cookiecloud-sync-failed "
+                    f"error={type(exc).__name__} backoff_seconds=60"
+                )
+                return None
+            self._sessdata = sessdata
+            self._expires_at = time.monotonic() + self._ttl_seconds
+            self._retry_after = 0.0
+            return sessdata
+
+    def _sync(self) -> Optional[str]:
+        response = requests.get(
+            self._url,
+            timeout=_REQUEST_TIMEOUT_SECONDS,
+            verify=True,
+        )
+        response.raise_for_status()
+        body = response.json()
+        encrypted = body.get("encrypted") if isinstance(body, dict) else body
+        if not isinstance(encrypted, str) or not encrypted:
+            raise ValueError("CookieCloud response has no encrypted payload")
+        return _sessdata_from_cookiecloud(
+            decrypt_cookiecloud(encrypted, self._uuid, self._password)
+        )

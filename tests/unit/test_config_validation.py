@@ -35,6 +35,8 @@ _BBDOWN_KEYS = {
     "audio_only",
     "timeout",
     "bilibili_cookie",
+    "subtitle_enabled",
+    "cookiecloud",
 }
 
 
@@ -219,6 +221,61 @@ def test_validate_config_rejects_non_string_funasr_auth_token(tmp_path):
     with pytest.raises(
         ConfigError, match=r"funasr_spk_server\.auth_token must be a string"
     ):
+        validate_config(config)
+
+
+def test_bilibili_subtitle_defaults_enabled_and_rejects_non_bool(tmp_path):
+    config = _minimal_config(tmp_path)
+    config["bbdown"] = {}
+    assert validate_config(config)["bbdown"]["subtitle_enabled"] is True
+    config["bbdown"]["subtitle_enabled"] = "yes"
+    with pytest.raises(ConfigError, match=r"bbdown\.subtitle_enabled"):
+        validate_config(config)
+
+
+def test_enabled_cookiecloud_accepts_complete_config(tmp_path):
+    config = _minimal_config(tmp_path)
+    config["bbdown"] = {
+        "cookiecloud": {
+            "enabled": True,
+            "url": "https://cookiecloud.example/get/uuid",
+            "uuid": "uuid",
+            "password": "secret",  # pragma: allowlist secret -- dummy fixture
+            "ttl_seconds": 300,
+        }
+    }
+    assert validate_config(config)["bbdown"]["cookiecloud"]["enabled"] is True
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "message"),
+    [
+        ("url", "", "url"),
+        ("url", "file:///tmp/cookiecloud", "url"),
+        ("uuid", "", "uuid"),
+        ("password", "", "password"),
+        ("ttl_seconds", 0, "ttl_seconds"),
+        ("ttl_seconds", True, "ttl_seconds"),
+        ("ttl_seconds", None, "ttl_seconds"),
+    ],
+)
+def test_enabled_cookiecloud_rejects_missing_or_invalid_required_fields(
+    tmp_path, field, value, message
+):
+    config = _minimal_config(tmp_path)
+    cookiecloud = {
+        "enabled": True,
+        "url": "https://cookiecloud.example/get/uuid",
+        "uuid": "uuid",
+        "password": "secret",  # pragma: allowlist secret -- dummy fixture
+        "ttl_seconds": 300,
+    }
+    if value is None:
+        cookiecloud.pop(field)
+    else:
+        cookiecloud[field] = value
+    config["bbdown"] = {"cookiecloud": cookiecloud}
+    with pytest.raises(ConfigError, match=rf"bbdown\.cookiecloud\.{message}"):
         validate_config(config)
 
 

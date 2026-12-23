@@ -7,6 +7,7 @@ from abc import ABC, abstractmethod
 from typing import Dict, Optional
 from urllib.parse import urlparse, parse_qs
 from .models import VideoMetadata, DownloadInfo
+from .subtitle_types import SubtitleResult
 from ..errors import (
     DownloadFailedError,
     DownloadTimeoutError,
@@ -129,6 +130,14 @@ class BaseDownloader(ABC):
     def _fetch_download_info(self, url: str, video_id: str) -> DownloadInfo:
         """子类实现：实际获取下载信息的逻辑"""
         pass
+
+    def get_subtitle_result(self, url: str) -> Optional[SubtitleResult]:
+        """Return a platform subtitle with optional timeline/source metadata.
+
+        Downloaders without a subtitle fast path inherit this no-op implementation,
+        allowing the transcription pipeline to use one polymorphic entry point.
+        """
+        return None
 
     @abstractmethod
     def get_subtitle(self, url):
