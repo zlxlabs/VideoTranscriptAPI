@@ -1,7 +1,8 @@
 """Pure-Python Bilibili WBI ``playurl`` audio fetch and bounded Range download.
 
 The audio stream is resolved through the official signed
-``x/player/wbi/playurl`` endpoint (``fnval=16``, ``try_look=1``) and then
+``x/player/wbi/playurl`` endpoint (``fnval=16``, no ``try_look``, so the
+API is never asked for a preview stream) and then
 downloaded with explicit ``Range: bytes=start-end`` requests through the
 managed outbound policy.  Signed CDN URLs are used verbatim; only their
 attempt order changes (official CDN before PCDN).  CDN requests never carry
@@ -43,7 +44,9 @@ logger = setup_logger("bilibili_playurl")
 PLAYURL_URL = "https://api.bilibili.com/x/player/wbi/playurl"
 # 受管有界分块大小：B 站部分 CDN 对无 Range 或超大 Range 响应 403/567。
 RANGE_CHUNK_BYTES = 4 * 1024 * 1024
-_PLAYURL_FIXED_PARAMS = {"fnval": 16, "fnver": 0, "fourk": 0, "try_look": 1}
+_PLAYURL_FIXED_PARAMS = {"fnval": 16, "fnver": 0, "fourk": 0}
+# 低于该时长不比对（过短视频的试看与正片无法可靠区分）。
+_MIN_EXPECTED_DURATION_SEC = 15.0
 _LOSSLESS_AUDIO_IDS = frozenset({30250, 30251})
 _PCDN_HOST_MARKERS = ("mcdn", "szbdyd")
 _AUTH_FAILURE_STATUSES = frozenset({403, 567})
@@ -75,10 +78,17 @@ def fetch_playurl(
     sessdata: Optional[str] = None,
     buvid3: Optional[str] = None,
     timeout: float | tuple[float, float] = 15.0,
+    budget: Optional[DownloadBudget] = None,
 ) -> dict:
-    """Call the signed WBI playurl endpoint and return its ``data`` object."""
+    """Call the signed WBI playurl endpoint and return its ``data`` object.
+
+    When ``budget`` is given, the key fetch and the playurl request each draw
+    their timeout from the same absolute deadline instead of each receiving
+    the full ``timeout``.
+    """
+    key_timeout = budget.request_timeout("bilibili") if budget else timeout
     img_key, sub_key = fetch_wbi_keys(
-        bvid, sessdata=sessdata, buvid3=buvid3, timeout=timeout
+        bvid, sessdata=sessdata, buvid3=buvid3, timeout=key_timeout
     )
     params = signed_wbi_params(
         {"aid": aid, "bvid": bvid, "cid": cid, **_PLAYURL_FIXED_PARAMS},
@@ -90,7 +100,7 @@ def fetch_playurl(
         PLAYURL_URL,
         params=params,
         headers=bilibili_headers(bvid, sessdata=sessdata, buvid3=buvid3),
-        timeout=timeout,
+        timeout=budget.request_timeout("bilibili") if budget else timeout,
     )
     response.raise_for_status()
     payload = response.json()
@@ -357,18 +367,37 @@ def _download_candidate(
         raise
 
 
+def is_shorter_than_expected(
+    actual_duration_sec: Optional[float], expected_duration_sec: Optional[float]
+) -> bool:
+    """True when ``actual`` is far below ``expected`` (a preview or truncated
+    stream).  Applies from ``expected >= 15s``; a shortfall of up to
+    ``max(5s, 15%)`` is tolerated.  Unknown or invalid values never match."""
+    if (
+        not isinstance(expected_duration_sec, (int, float))
+        or isinstance(expected_duration_sec, bool)
+        or not math.isfinite(expected_duration_sec)
+        or expected_duration_sec < _MIN_EXPECTED_DURATION_SEC
+    ):
+        return False
+    if (
+        not isinstance(actual_duration_sec, (int, float))
+        or isinstance(actual_duration_sec, bool)
+        or not math.isfinite(actual_duration_sec)
+        or actual_duration_sec <= 0
+    ):
+        return False
+    return (
+        actual_duration_sec
+        < expected_duration_sec - max(5.0, expected_duration_sec * 0.15)
+    )
+
+
 def _is_preview_duration(
     data: dict, expected_duration_sec: Optional[float]
 ) -> bool:
     """Detect a preview stream whose declared duration is far too short."""
     if expected_duration_sec is None:
-        return False
-    if (
-        not isinstance(expected_duration_sec, (int, float))
-        or isinstance(expected_duration_sec, bool)
-        or not math.isfinite(expected_duration_sec)
-        or expected_duration_sec < 60
-    ):
         return False
     timelength = data.get("timelength")
     if (
@@ -378,7 +407,7 @@ def _is_preview_duration(
         or timelength <= 0
     ):
         return False
-    return timelength / 1000 < expected_duration_sec * 0.8
+    return is_shorter_than_expected(timelength / 1000, expected_duration_sec)
 
 
 def download_audio(
@@ -406,7 +435,7 @@ def download_audio(
                 cid,
                 sessdata=sessdata,
                 buvid3=buvid3,
-                timeout=budget.request_timeout("bilibili"),
+                budget=budget,
             )
         except BilibiliPlayurlError:
             raise

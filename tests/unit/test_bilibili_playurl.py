@@ -21,6 +21,7 @@ from video_transcript_api.downloaders.bilibili_playurl import (
     BilibiliPlayurlError,
     download_audio,
     fetch_playurl,
+    is_shorter_than_expected,
     ordered_candidate_urls,
     select_audio_tracks,
 )
@@ -128,7 +129,10 @@ def test_playurl_request_uses_wbi_signature_and_public_params():
     assert params["fnval"] == "16"
     assert params["fnver"] == "0"
     assert params["fourk"] == "0"
-    assert params["try_look"] == "1"
+    assert "try_look" not in params
+    assert set(params) == {
+        "aid", "bvid", "cid", "fnval", "fnver", "fourk", "wts", "w_rid"
+    }
     assert params["wts"] and params["w_rid"]
     assert request.kwargs["headers"]["Cookie"] == "buvid3=anon-buvid3"
 
@@ -738,24 +742,84 @@ def test_expected_duration_within_tolerance_downloads_normally(tmp_path):
     assert (tmp_path / "audio.m4a").read_bytes() == content
 
 
-def test_download_audio_passes_shared_budget_timeout_to_fetch_playurl(tmp_path):
-    class _StubBudget:
-        def ensure(self, source="http"):
-            return None
-
-        def request_timeout(self, source="http"):
-            return (1.5, 2.5)
-
+def test_download_audio_passes_shared_budget_to_fetch_playurl(tmp_path):
+    budget = DownloadBudget(seconds=60)
     with patch(
         "video_transcript_api.downloaders.bilibili_playurl.fetch_playurl",
         return_value={"dash": {"audio": []}},
     ) as fetch:
         with pytest.raises(BilibiliPlayurlError):
-            download_audio(
-                **_download_kwargs(tmp_path, budget=_StubBudget())
-            )
+            download_audio(**_download_kwargs(tmp_path, budget=budget))
 
-    assert fetch.call_args.kwargs["timeout"] == (1.5, 2.5)
+    assert fetch.call_args.kwargs["budget"] is budget
+    assert "timeout" not in fetch.call_args.kwargs
+
+
+def test_fetch_playurl_with_budget_redraws_timeout_before_each_request():
+    class _FakeBudget:
+        def __init__(self):
+            self.calls = 0
+
+        def request_timeout(self, source="http"):
+            self.calls += 1
+            return (float(self.calls), float(self.calls))
+
+    budget = _FakeBudget()
+    with patch(
+        "video_transcript_api.downloaders.bilibili_playurl.fetch_wbi_keys",
+        return_value=_API_KEYS,
+    ) as keys, patch(
+        "video_transcript_api.downloaders.bilibili_playurl.requests.get",
+        return_value=_playurl_ok({"dash": {"audio": []}}),
+    ) as get:
+        fetch_playurl(BV_ID, 1234, 22, buvid3="anon", budget=budget)
+
+    assert keys.call_args.kwargs["timeout"] == (1.0, 1.0)
+    assert get.call_args.kwargs["timeout"] == (2.0, 2.0)
+    assert budget.calls == 2
+
+
+def test_fetch_playurl_without_budget_uses_plain_timeout():
+    with patch(
+        "video_transcript_api.downloaders.bilibili_playurl.fetch_wbi_keys",
+        return_value=_API_KEYS,
+    ) as keys, patch(
+        "video_transcript_api.downloaders.bilibili_playurl.requests.get",
+        return_value=_playurl_ok({"dash": {"audio": []}}),
+    ) as get:
+        fetch_playurl(BV_ID, 1234, 22, buvid3="anon", timeout=(1.5, 2.5))
+
+    assert keys.call_args.kwargs["timeout"] == (1.5, 2.5)
+    assert get.call_args.kwargs["timeout"] == (1.5, 2.5)
+
+
+def test_playurl_request_stops_when_key_fetch_exhausts_shared_budget():
+    clock = [1000.0]
+    budget_holder = {}
+
+    def fake_fetch_keys(*args, **kwargs):
+        # The nav request consumed the whole deadline.
+        clock[0] = 1010.0
+        return _API_KEYS
+
+    with patch(
+        "video_transcript_api.utils.outbound_request_policy.time.monotonic",
+        side_effect=lambda: clock[0],
+    ):
+        budget = DownloadBudget(seconds=5)
+        budget_holder["budget"] = budget
+        with patch(
+            "video_transcript_api.downloaders.bilibili_playurl.fetch_wbi_keys",
+            side_effect=fake_fetch_keys,
+        ) as keys, patch(
+            "video_transcript_api.downloaders.bilibili_playurl.requests.get"
+        ) as get:
+            with pytest.raises(DownloadDeadlineExceeded):
+                fetch_playurl(BV_ID, 1234, 22, buvid3="anon", budget=budget)
+
+    keys.assert_called_once()
+    assert keys.call_args.kwargs["timeout"] == (5.0, 5.0)
+    get.assert_not_called()
 
 
 def test_fetch_playurl_propagates_shared_timeout_to_keys_and_request():
@@ -790,6 +854,124 @@ def test_playurl_timeout_after_budget_expiry_raises_deadline(tmp_path):
         ):
             with pytest.raises(DownloadDeadlineExceeded):
                 download_audio(**_download_kwargs(tmp_path, budget=budget))
+
+
+def test_short_video_preview_stream_rejected_by_declared_timelength(tmp_path):
+    payload = {
+        **_dash_payload(_track(30216, 64000, "https://official.example/a.m4s")),
+        "timelength": 10000,
+    }
+    with patch(
+        "video_transcript_api.downloaders.bilibili_playurl.fetch_playurl",
+        return_value=payload,
+    ), patch(
+        "video_transcript_api.downloaders.bilibili_playurl.managed_request"
+    ) as managed:
+        with pytest.raises(BilibiliPlayurlError, match="preview_only"):
+            download_audio(**_download_kwargs(tmp_path, expected_duration_sec=30))
+
+    managed.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("expected", "actual", "rejected"),
+    [
+        (30, 25.0, False),
+        (30, 24.9, True),
+        (100, 86.0, False),
+        (100, 84.9, True),
+        (1840, 1839.488, False),
+        (14, 1.0, False),
+        (None, 1.0, False),
+        (100, None, False),
+        (100, 0, False),
+    ],
+)
+def test_shortfall_threshold_covers_short_medium_long_videos(
+    expected, actual, rejected
+):
+    assert is_shorter_than_expected(actual, expected) is rejected
+
+
+def _downloader_with_probed_duration(tmp_path, probed_duration, download_calls):
+    config = {"tikhub": {"api_key": "test_key"}}
+    with patch(
+        "video_transcript_api.downloaders.base.load_config", return_value=config
+    ):
+        downloader = BilibiliDownloader()
+    downloader.config = config
+
+    class _TempManager:
+        def create_temp_file(self, suffix=""):
+            return str(tmp_path / f"e2e{suffix}")
+
+        def untrack_file(self, path):
+            download_calls.append(("untrack", path))
+            return None
+
+    downloader.temp_manager = _TempManager()
+
+    def validate(path):
+        downloader.last_media_duration = probed_duration
+        return True
+
+    downloader._validate_media_file = validate
+    return downloader
+
+
+@pytest.mark.parametrize(
+    ("probed_duration", "rejected"),
+    [(10.0, True), (65.5, False), (None, False)],
+    ids=["preview_rejected", "within_tolerance", "duration_unknown"],
+)
+def test_downloaded_audio_far_shorter_than_expected_is_deleted(
+    tmp_path, probed_duration, rejected
+):
+    """Page 2 lasts 70s in official metadata; a 10s file must not survive."""
+    content = b"probed-audio-bytes"
+    audio_url = "https://upos-sz-mirrorcos.bilivideo.com/e2e.m4s?sign=ok"
+    playurl_data = _dash_payload(_track(30216, 64000, audio_url))
+    download_calls = []
+    downloader = _downloader_with_probed_duration(
+        tmp_path, probed_duration, download_calls
+    )
+
+    def request_get(url, **kwargs):
+        if "x/web-interface/view" in url:
+            return _official_view_response()
+        if url == PLAYURL_URL:
+            return _playurl_ok(playurl_data)
+        raise AssertionError(f"unexpected outbound url: {url}")
+
+    with patch(
+        "video_transcript_api.downloaders.bilibili.requests.get",
+        side_effect=request_get,
+    ), patch(
+        "video_transcript_api.downloaders.bilibili_playurl.fetch_wbi_keys",
+        return_value=_API_KEYS,
+    ), patch(
+        "video_transcript_api.downloaders.bilibili_playurl.managed_request",
+        return_value=_cdn_response(200, chunks=[content]),
+    ) as managed, _captured_warnings() as lines:
+        if rejected:
+            with pytest.raises(BilibiliPlayurlError, match="preview_only"):
+                downloader.get_download_info(URL)
+        else:
+            info = downloader.get_download_info(URL)
+            assert Path(info.local_file).read_bytes() == content
+
+    assert managed.call_count == 1
+    local_file = tmp_path / "e2e.m4a"
+    assert local_file.exists() is not rejected
+    if rejected:
+        assert any(
+            "stage=media_duration" in line and "reason=preview_only" in line
+            for line in lines
+        )
+        assert download_calls == [("untrack", local_file)]
+    else:
+        assert not any("reason=preview_only" in line for line in lines)
+        assert download_calls == []
 
 
 def test_single_segment_durl_fallback_downloads_normally(tmp_path):

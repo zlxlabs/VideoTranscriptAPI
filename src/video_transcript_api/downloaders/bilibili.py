@@ -7,7 +7,11 @@ import uuid
 import requests
 from .base import BaseDownloader
 from .bilibili_cookie import extract_sessdata, get_cookiecloud_client
-from .bilibili_playurl import BilibiliPlayurlError, download_audio
+from .bilibili_playurl import (
+    BilibiliPlayurlError,
+    download_audio,
+    is_shorter_than_expected,
+)
 from .models import VideoMetadata, DownloadInfo
 from ..utils.logging import setup_logger
 from ..utils.outbound_request_policy import DownloadBudget
@@ -317,6 +321,21 @@ class BilibiliDownloader(BaseDownloader):
             )
             raise BilibiliPlayurlError(
                 f"bilibili-playurl-failed: invalid media for {video_id}"
+            )
+        # 落盘物理兜底：_validate_media_file 已经用同一次 ffprobe 解析出实际时长，
+        # 这里不再探测，直接核对，防止试看/残缺音频流入 ASR。
+        if is_shorter_than_expected(
+            self.last_media_duration, expected_duration_sec
+        ):
+            self._discard_temp(target_path)
+            logger.warning(
+                "bilibili-playurl-failed stage=media_duration "
+                f"bvid={bv_id} page={page_num} reason=preview_only "
+                f"actual_duration_sec={self.last_media_duration:.3f} "
+                f"expected_duration_sec={expected_duration_sec:.3f}"
+            )
+            raise BilibiliPlayurlError(
+                f"bilibili-playurl-failed: reason=preview_only for {video_id}"
             )
         return {
             "video_id": video_id,
