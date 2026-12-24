@@ -111,7 +111,7 @@ HTTP 500                   | 服务端错          | ResolverServerError(新) | 
 
 ## NOT in scope
 - E2 translate 中文描述（仅跨语言有意义）。
-- B站/YouTube/小宇宙 → 保留原生纯 Python WBI playurl + 有界 Range / yt-dlp（质量更高、可拿字幕，不走 resolver）。
+- B站/YouTube/小宇宙 → 保留原生 BBDown/yt-dlp（质量更高、可拿字幕，不走 resolver）。
 
 ## What already exists（复用）
 - `BaseDownloader` 契约、`VideoMetadata`/`DownloadInfo`、`download_file()` 重试与媒体校验、`factory` 路由。
