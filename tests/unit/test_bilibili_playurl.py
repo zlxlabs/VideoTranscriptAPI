@@ -4,7 +4,12 @@ No test performs real network I/O or spawns external binaries. Console output
 is ASCII-only English.
 """
 
+import functools
 import inspect
+import json
+import os
+import tempfile
+import subprocess
 from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -21,9 +26,14 @@ from video_transcript_api.downloaders.bilibili_playurl import (
     BilibiliPlayurlError,
     download_audio,
     fetch_playurl,
-    is_shorter_than_expected,
+    is_duration_mismatch,
+    probe_audio_duration,
     ordered_candidate_urls,
     select_audio_tracks,
+)
+from video_transcript_api.downloaders.bilibili_wbi import (
+    NAV_URL,
+    reset_wbi_key_cache,
 )
 from video_transcript_api.utils.outbound_request_policy import (
     DownloadBudget,
@@ -54,8 +64,41 @@ def _api_response(payload):
     response = Mock()
     response.status_code = 200
     response.raise_for_status.return_value = None
-    response.json.return_value = payload
+    response.iter_content.return_value = iter([json.dumps(payload).encode()])
+    response.close = Mock()
     return response
+
+
+def _nav_response():
+    return _api_response({
+        "code": 0,
+        "data": {
+            "wbi_img": {
+                "img_url": "https://i0.hdslb.com/" + "a" * 32 + ".png",
+                "sub_url": "https://i0.hdslb.com/" + "b" * 32 + ".png",
+            }
+        },
+    })
+
+
+def _budget():
+    return DownloadBudget(seconds=60)
+
+
+@functools.lru_cache(maxsize=None)
+def _real_audio(*ffmpeg_args):
+    """Bytes of a tiny real media file produced by the image's ffmpeg."""
+    with tempfile.TemporaryDirectory() as workdir:
+        target = os.path.join(workdir, "sample.mp4")
+        result = subprocess.run(
+            ["ffmpeg", "-nostdin", "-loglevel", "error", "-f", "lavfi", "-i",
+             "sine=frequency=440:duration=2", *ffmpeg_args, target],
+            capture_output=True,
+            timeout=60,
+        )
+        assert result.returncode == 0, result.stderr.decode(errors="replace")[-300:]
+        with open(target, "rb") as handle:
+            return handle.read()
 
 
 def _cdn_response(status, *, headers=None, chunks=()):
@@ -117,7 +160,7 @@ def test_playurl_request_uses_wbi_signature_and_public_params():
         "video_transcript_api.downloaders.bilibili_playurl.requests.get",
         return_value=_playurl_ok({"dash": {"audio": []}}),
     ) as get:
-        data = fetch_playurl(BV_ID, 1234, 22, sessdata=None, buvid3="anon-buvid3")
+        data = fetch_playurl(BV_ID, 1234, 22, sessdata=None, buvid3="anon-buvid3", budget=_budget())
 
     assert data == {"dash": {"audio": []}}
     request = get.call_args
@@ -135,6 +178,36 @@ def test_playurl_request_uses_wbi_signature_and_public_params():
     }
     assert params["wts"] and params["w_rid"]
     assert request.kwargs["headers"]["Cookie"] == "buvid3=anon-buvid3"
+    assert request.kwargs["stream"] is True
+    assert request.kwargs["timeout"] == pytest.approx((30.0, 60.0), abs=0.01)
+
+
+def test_fetch_playurl_with_budget_redraws_timeout_before_each_request():
+    class _FakeBudget:
+        def __init__(self):
+            self.calls = 0
+
+        def ensure(self, source="http"):
+            return None
+
+        def request_timeout(self, source="http"):
+            self.calls += 1
+            return (float(self.calls), float(self.calls))
+
+    budget = _FakeBudget()
+    with patch(
+        "video_transcript_api.downloaders.bilibili_playurl.fetch_wbi_keys",
+        return_value=_API_KEYS,
+    ) as keys, patch(
+        "video_transcript_api.downloaders.bilibili_playurl.requests.get",
+        return_value=_playurl_ok({"dash": {"audio": []}}),
+    ) as get:
+        fetch_playurl(BV_ID, 1234, 22, buvid3="anon", budget=budget)
+
+    assert keys.call_args.kwargs["budget"] is budget
+    assert get.call_args.kwargs["timeout"] == (1.0, 1.0)
+    assert get.call_args.kwargs["stream"] is True
+    assert budget.calls == 1
 
 
 def test_playurl_request_sends_sessdata_only_when_configured():
@@ -145,7 +218,7 @@ def test_playurl_request_sends_sessdata_only_when_configured():
         "video_transcript_api.downloaders.bilibili_playurl.requests.get",
         return_value=_playurl_ok({}),
     ) as get:
-        fetch_playurl(BV_ID, 1234, 22, sessdata="session-value", buvid3="anon")
+        fetch_playurl(BV_ID, 1234, 22, sessdata="session-value", buvid3="anon", budget=_budget())
 
     assert get.call_args.kwargs["headers"]["Cookie"] == (
         "SESSDATA=session-value; buvid3=anon"
@@ -161,7 +234,7 @@ def test_playurl_nonzero_code_raises_and_logs_failure_token():
         return_value=_api_response({"code": -404, "message": "nope"}),
     ), _captured_warnings() as lines:
         with pytest.raises(BilibiliPlayurlError, match="bilibili-playurl-failed"):
-            fetch_playurl(BV_ID, 1234, 22, buvid3="anon")
+            fetch_playurl(BV_ID, 1234, 22, buvid3="anon", budget=_budget())
 
     logs = "".join(lines)
     assert "bilibili-playurl-failed" in logs
@@ -199,9 +272,11 @@ def test_durl_fallback_used_when_dash_missing():
         {
             "id": None,
             "bandwidth": 0,
-            "urls": [
-                "https://cdn.example/audio.m4a?sig=one",
-                "https://backup.example/audio.m4a?sig=two",
+            "segments": [
+                [
+                    "https://cdn.example/audio.m4a?sig=one",
+                    "https://backup.example/audio.m4a?sig=two",
+                ]
             ],
         }
     ]
@@ -599,9 +674,14 @@ def test_bilibili_downloader_e2e_uses_playurl_and_range_without_subprocess(tmp_p
     ), patch(
         "video_transcript_api.downloaders.bilibili_playurl.managed_request",
         return_value=_cdn_response(200, chunks=[content]),
-    ) as managed:
+    ) as managed, patch(
+        "video_transcript_api.downloaders.bilibili.probe_audio_duration",
+        return_value=70.0,
+    ) as probe:
         info = downloader.get_download_info(URL)
 
+    probe.assert_called_once()
+    assert Path(probe.call_args.args[0]).parent == tmp_path
     assert info.downloaded is True
     assert info.file_ext == "m4a"
     assert info.local_file == str(tmp_path / "e2e.m4a")
@@ -628,23 +708,128 @@ def test_bbdown_binary_and_docker_stage_are_removed():
 # durl segmentation, preview rejection and shared deadline hardening
 # ---------------------------------------------------------------------------
 
-def test_multi_segment_durl_fails_loudly_and_logs_token():
-    data = {
+S1_MAIN = "https://upos.example/seg1.m4s?sig=one"
+S1_BACKUP = "https://backup.example/seg1.m4s?sig=oneb"
+S2_MAIN = "https://upos.example/seg2.m4s?sig=two"
+S2_BACKUP = "https://backup.example/seg2.m4s?sig=twob"
+
+
+def _durl_payload(*segments):
+    return {
         "durl": [
-            {"url": "https://cdn.example/part1.m4a?sig=one"},
-            {"url": "https://cdn.example/part2.m4a?sig=two"},
+            {"url": main, "backup_url": list(backups)} for main, *backups in segments
         ]
     }
-    with _captured_warnings() as lines:
-        with pytest.raises(
-            BilibiliPlayurlError, match="multi_segment_durl_unsupported"
-        ):
-            select_audio_tracks(data)
 
-    logs = "".join(lines)
-    assert "bilibili-playurl-failed" in logs
-    assert "stage=track_selection" in logs
-    assert "reason=multi_segment_durl_unsupported" in logs
+
+def _by_url(content_by_url, failures=()):
+    def managed(method, url, **kwargs):
+        if url in failures:
+            return _cdn_response(failures[url])
+        return _cdn_response(200, chunks=[content_by_url[url]])
+
+    return managed
+
+
+def _leftovers(tmp_path):
+    return sorted(p.name for p in tmp_path.glob(".bilibili-*"))
+
+
+def test_two_segment_durl_downloads_in_order_and_merges_to_audio(tmp_path):
+    segment_bytes = _real_audio("-c:a", "aac")
+    payload = _durl_payload((S1_MAIN, S1_BACKUP), (S2_MAIN, S2_BACKUP))
+    content_by_url = {S1_MAIN: segment_bytes, S2_MAIN: segment_bytes}
+
+    with patch(
+        "video_transcript_api.downloaders.bilibili_playurl.fetch_playurl",
+        return_value=payload,
+    ), patch(
+        "video_transcript_api.downloaders.bilibili_playurl.managed_request",
+        side_effect=_by_url(content_by_url),
+    ) as managed:
+        written = download_audio(
+            **_download_kwargs(
+                tmp_path, expected_duration_sec=4, validate_candidate=probe_audio_duration
+            )
+        )
+
+    dest = tmp_path / "audio.m4a"
+    assert written == 2 * len(segment_bytes)
+    assert [entry.args[1] for entry in managed.call_args_list] == [S1_MAIN, S2_MAIN]
+    actual = probe_audio_duration(str(dest))
+    assert actual is not None and 3.5 <= actual <= 4.5
+    assert _leftovers(tmp_path) == []
+
+
+def test_mid_segment_main_failure_switches_to_that_segments_backup(tmp_path):
+    segment_bytes = _real_audio("-c:a", "aac")
+    payload = _durl_payload((S1_MAIN, S1_BACKUP), (S2_MAIN, S2_BACKUP))
+    content_by_url = {S1_MAIN: segment_bytes, S2_BACKUP: segment_bytes}
+
+    with patch(
+        "video_transcript_api.downloaders.bilibili_playurl.fetch_playurl",
+        return_value=payload,
+    ), patch(
+        "video_transcript_api.downloaders.bilibili_playurl.managed_request",
+        side_effect=_by_url(content_by_url, {S2_MAIN: 403}),
+    ) as managed, _captured_warnings() as lines:
+        download_audio(
+            **_download_kwargs(tmp_path, expected_duration_sec=4, validate_candidate=probe_audio_duration)
+        )
+
+    assert [entry.args[1] for entry in managed.call_args_list] == [S1_MAIN, S2_MAIN, S2_BACKUP]
+    assert (tmp_path / "audio.m4a").exists()
+    assert any("stage=durl_segment segment=2" in line for line in lines)
+    assert _leftovers(tmp_path) == []
+
+
+def test_any_segment_failing_publishes_nothing_and_cleans_all_segments(tmp_path):
+    segment_bytes = _real_audio("-c:a", "aac")
+    payload = _durl_payload((S1_MAIN, S1_BACKUP), (S2_MAIN, S2_BACKUP))
+    content_by_url = {S1_MAIN: segment_bytes, S1_BACKUP: segment_bytes}
+    failures = {S2_MAIN: 403, S2_BACKUP: 567}
+
+    with patch(
+        "video_transcript_api.downloaders.bilibili_playurl.fetch_playurl",
+        return_value=payload,
+    ), patch(
+        "video_transcript_api.downloaders.bilibili_playurl.managed_request",
+        side_effect=_by_url(content_by_url, failures),
+    ) as managed, _captured_warnings() as lines:
+        with pytest.raises(BilibiliPlayurlError, match="durl_segment_failed:2"):
+            download_audio(**_download_kwargs(tmp_path, validate_candidate=probe_audio_duration))
+
+    # All candidates failed with auth statuses: playurl is refetched once and
+    # the whole track retried before giving up.
+    assert [entry.args[1] for entry in managed.call_args_list] == [
+        S1_MAIN, S2_MAIN, S2_BACKUP, S1_MAIN, S2_MAIN, S2_BACKUP,
+    ]
+    assert not (tmp_path / "audio.m4a").exists()
+    assert _leftovers(tmp_path) == []
+    assert any("reason=durl_segment_failed:2" in line for line in lines)
+
+
+def test_multi_segment_bytes_over_max_bytes_abort_immediately(tmp_path):
+    payload = _durl_payload((S1_MAIN,), (S2_MAIN,), (S2_BACKUP,))
+    content_by_url = {
+        S1_MAIN: b"a" * 10,
+        S2_MAIN: b"b" * 10,
+        S2_BACKUP: b"c" * 10,
+    }
+
+    with patch(
+        "video_transcript_api.downloaders.bilibili_playurl.fetch_playurl",
+        return_value=payload,
+    ), patch(
+        "video_transcript_api.downloaders.bilibili_playurl.managed_request",
+        side_effect=_by_url(content_by_url),
+    ) as managed:
+        with pytest.raises(DownloadSizeLimitExceeded):
+            download_audio(**_download_kwargs(tmp_path, max_bytes=15))
+
+    assert [entry.args[1] for entry in managed.call_args_list] == [S1_MAIN, S2_MAIN]
+    assert not (tmp_path / "audio.m4a").exists()
+    assert _leftovers(tmp_path) == []
 
 
 def test_fetch_playurl_rejects_preview_only_response():
@@ -660,7 +845,7 @@ def test_fetch_playurl_rejects_preview_only_response():
         return_value=_playurl_ok(preview_data),
     ), _captured_warnings() as lines:
         with pytest.raises(BilibiliPlayurlError, match="preview_only"):
-            fetch_playurl(BV_ID, 1234, 22, buvid3="anon-buvid3")
+            fetch_playurl(BV_ID, 1234, 22, buvid3="anon-buvid3", budget=_budget())
 
     logs = "".join(lines)
     assert "bilibili-playurl-failed" in logs
@@ -755,44 +940,6 @@ def test_download_audio_passes_shared_budget_to_fetch_playurl(tmp_path):
     assert "timeout" not in fetch.call_args.kwargs
 
 
-def test_fetch_playurl_with_budget_redraws_timeout_before_each_request():
-    class _FakeBudget:
-        def __init__(self):
-            self.calls = 0
-
-        def request_timeout(self, source="http"):
-            self.calls += 1
-            return (float(self.calls), float(self.calls))
-
-    budget = _FakeBudget()
-    with patch(
-        "video_transcript_api.downloaders.bilibili_playurl.fetch_wbi_keys",
-        return_value=_API_KEYS,
-    ) as keys, patch(
-        "video_transcript_api.downloaders.bilibili_playurl.requests.get",
-        return_value=_playurl_ok({"dash": {"audio": []}}),
-    ) as get:
-        fetch_playurl(BV_ID, 1234, 22, buvid3="anon", budget=budget)
-
-    assert keys.call_args.kwargs["timeout"] == (1.0, 1.0)
-    assert get.call_args.kwargs["timeout"] == (2.0, 2.0)
-    assert budget.calls == 2
-
-
-def test_fetch_playurl_without_budget_uses_plain_timeout():
-    with patch(
-        "video_transcript_api.downloaders.bilibili_playurl.fetch_wbi_keys",
-        return_value=_API_KEYS,
-    ) as keys, patch(
-        "video_transcript_api.downloaders.bilibili_playurl.requests.get",
-        return_value=_playurl_ok({"dash": {"audio": []}}),
-    ) as get:
-        fetch_playurl(BV_ID, 1234, 22, buvid3="anon", timeout=(1.5, 2.5))
-
-    assert keys.call_args.kwargs["timeout"] == (1.5, 2.5)
-    assert get.call_args.kwargs["timeout"] == (1.5, 2.5)
-
-
 def test_playurl_request_stops_when_key_fetch_exhausts_shared_budget():
     clock = [1000.0]
     budget_holder = {}
@@ -818,22 +965,8 @@ def test_playurl_request_stops_when_key_fetch_exhausts_shared_budget():
                 fetch_playurl(BV_ID, 1234, 22, buvid3="anon", budget=budget)
 
     keys.assert_called_once()
-    assert keys.call_args.kwargs["timeout"] == (5.0, 5.0)
+    assert keys.call_args.kwargs["budget"] is budget_holder["budget"]
     get.assert_not_called()
-
-
-def test_fetch_playurl_propagates_shared_timeout_to_keys_and_request():
-    with patch(
-        "video_transcript_api.downloaders.bilibili_playurl.fetch_wbi_keys",
-        return_value=_API_KEYS,
-    ) as keys, patch(
-        "video_transcript_api.downloaders.bilibili_playurl.requests.get",
-        return_value=_playurl_ok({"dash": {"audio": []}}),
-    ) as get:
-        fetch_playurl(BV_ID, 1234, 22, buvid3="anon", timeout=(1.5, 2.5))
-
-    assert keys.call_args.kwargs["timeout"] == (1.5, 2.5)
-    assert get.call_args.kwargs["timeout"] == (1.5, 2.5)
 
 
 def test_playurl_timeout_after_budget_expiry_raises_deadline(tmp_path):
@@ -856,44 +989,268 @@ def test_playurl_timeout_after_budget_expiry_raises_deadline(tmp_path):
                 download_audio(**_download_kwargs(tmp_path, budget=budget))
 
 
-def test_short_video_preview_stream_rejected_by_declared_timelength(tmp_path):
-    payload = {
-        **_dash_payload(_track(30216, 64000, "https://official.example/a.m4s")),
-        "timelength": 10000,
-    }
+class _SlowDripResponse:
+    """Chunks keep arriving, each one on time, but the body outlives the budget."""
+
+    def __init__(self, clock, payload_chunks):
+        self._clock = clock
+        self._payload_chunks = payload_chunks
+        self.status_code = 200
+        self.headers = {}
+        self.closed = False
+
+    def raise_for_status(self):
+        return None
+
+    def iter_content(self, chunk_size=None):
+        for chunk in self._payload_chunks:
+            self._clock[0] += 2.0
+            yield chunk
+
+    def close(self):
+        self.closed = True
+
+
+def _run_with_clock(clock, fn):
+    with patch(
+        "video_transcript_api.utils.outbound_request_policy.time.monotonic",
+        side_effect=lambda: clock[0],
+    ):
+        return fn()
+
+
+def test_slow_drip_nav_body_exhausts_budget_before_playurl_request(monkeypatch):
+    reset_wbi_key_cache()
+    clock = [1000.0]
+    slow_nav = _SlowDripResponse(clock, [b"{"] * 20)
+    with patch(
+        "video_transcript_api.downloaders.bilibili_playurl.requests.get",
+        return_value=slow_nav,
+    ) as get:
+        with pytest.raises(DownloadDeadlineExceeded):
+            _run_with_clock(
+                clock,
+                lambda: fetch_playurl(
+                    BV_ID, 1234, 22, buvid3="anon", budget=DownloadBudget(seconds=5)
+                ),
+            )
+    reset_wbi_key_cache()
+
+    assert get.call_count == 1
+    assert get.call_args.args[0] == NAV_URL
+    assert slow_nav.closed is True
+
+
+def test_slow_drip_playurl_body_exhausts_budget_before_any_cdn_request(tmp_path):
+    reset_wbi_key_cache()
+    clock = [1000.0]
+    slow_playurl = _SlowDripResponse(clock, [b"{"] * 20)
+
+    def request_get(url, **kwargs):
+        return _nav_response() if url == NAV_URL else slow_playurl
+
+    with patch(
+        "video_transcript_api.downloaders.bilibili_playurl.requests.get",
+        side_effect=request_get,
+    ) as get, patch(
+        "video_transcript_api.downloaders.bilibili_playurl.managed_request"
+    ) as managed:
+        with pytest.raises(DownloadDeadlineExceeded):
+            _run_with_clock(
+                clock,
+                lambda: download_audio(
+                    **_download_kwargs(tmp_path, budget=DownloadBudget(seconds=5))
+                ),
+            )
+    reset_wbi_key_cache()
+
+    assert get.call_count == 2
+    assert managed.assert_not_called() is None
+    assert slow_playurl.closed is True
+    assert not (tmp_path / "audio.m4a").exists()
+
+
+def test_oversized_api_body_is_capped():
+    reset_wbi_key_cache()
+    response = _api_response({"code": 0})
+    response.iter_content.return_value = iter([b"x" * (1024 * 1024)] * 3)
+    with patch(
+        "video_transcript_api.downloaders.bilibili_playurl.requests.get",
+        return_value=response,
+    ):
+        with pytest.raises(DownloadSizeLimitExceeded):
+            fetch_playurl(BV_ID, 1234, 22, buvid3="anon", budget=_budget())
+    reset_wbi_key_cache()
+    assert response.close.called
+
+
+def test_single_segment_durl_is_extracted_to_pure_audio(tmp_path):
+    segment_bytes = _real_audio("-c:a", "aac", "-c:v", "libx264", "-pix_fmt", "yuv420p")
+    payload = _durl_payload(
+        ("https://cdn.example/audio.mp4?sig=one", "https://backup.example/a.mp4?sig=two")
+    )
+
     with patch(
         "video_transcript_api.downloaders.bilibili_playurl.fetch_playurl",
         return_value=payload,
     ), patch(
-        "video_transcript_api.downloaders.bilibili_playurl.managed_request"
+        "video_transcript_api.downloaders.bilibili_playurl.managed_request",
+        return_value=_cdn_response(200, chunks=[segment_bytes]),
     ) as managed:
-        with pytest.raises(BilibiliPlayurlError, match="preview_only"):
-            download_audio(**_download_kwargs(tmp_path, expected_duration_sec=30))
+        download_audio(
+            **_download_kwargs(tmp_path, expected_duration_sec=2, validate_candidate=probe_audio_duration)
+        )
 
-    managed.assert_not_called()
+    dest = tmp_path / "audio.m4a"
+    assert managed.call_args.args[1] == "https://cdn.example/audio.mp4?sig=one"
+    actual = probe_audio_duration(str(dest))
+    assert actual is not None and 1.5 <= actual <= 2.5
+    assert _leftovers(tmp_path) == []
+
+
+# ---------------------------------------------------------------------------
+# Candidate validation before publish and strict duration matching
+# ---------------------------------------------------------------------------
+
+def test_probe_audio_duration_real_files(tmp_path):
+    audio_only = tmp_path / "a.m4s"
+    audio_only.write_bytes(_real_audio("-c:a", "aac", "-movflags", "frag_keyframe+empty_moov"))
+    garbage = tmp_path / "g.m4a"
+    garbage.write_bytes(b"not-a-media-file")
+
+    assert 1.5 <= probe_audio_duration(str(audio_only)) <= 2.5
+    assert probe_audio_duration(str(garbage)) is None
+    assert probe_audio_duration(str(tmp_path / "missing.m4a")) is None
+
+
+def test_first_candidate_invalid_media_switches_to_next_and_is_cleaned_up(tmp_path):
+    """Complete bytes but not real media -> next candidate is published."""
+    good = "https://official.example/a.m4s?sign=ok"
+    bad = "https://backup.example/a.m4s?sign=bad"
+    real_bytes = _real_audio("-c:a", "aac", "-movflags", "frag_keyframe+empty_moov")
+    payload = _dash_payload(_track(30216, 64000, bad, good))
+
+    with patch(
+        "video_transcript_api.downloaders.bilibili_playurl.fetch_playurl",
+        return_value=payload,
+    ), patch(
+        "video_transcript_api.downloaders.bilibili_playurl.managed_request",
+        side_effect=_by_url({bad: b"complete-but-broken", good: real_bytes}),
+    ) as managed, _captured_warnings() as lines:
+        download_audio(
+            **_download_kwargs(tmp_path, expected_duration_sec=2, validate_candidate=probe_audio_duration)
+        )
+
+    assert [entry.args[1] for entry in managed.call_args_list] == [bad, good]
+    assert (tmp_path / "audio.m4a").read_bytes() == real_bytes
+    assert any("reason=invalid_media" in line for line in lines)
+    assert _leftovers(tmp_path) == []
+
+
+def test_candidate_shorter_than_baseline_is_deleted_and_next_candidate_used(tmp_path):
+    first = "https://official.example/first.m4s"
+    second = "https://official.example/second.m4s"
+    payload = _dash_payload(_track(30216, 64000, first, second))
+    probed_paths = []
+    durations = iter([10.0, 69.5])
+
+    def validate(path):
+        probed_paths.append(Path(path))
+        return next(durations)
+
+    with patch(
+        "video_transcript_api.downloaders.bilibili_playurl.fetch_playurl",
+        return_value=payload,
+    ), patch(
+        "video_transcript_api.downloaders.bilibili_playurl.managed_request",
+        side_effect=_by_url({first: b"preview-audio", second: b"complete-audio"}),
+    ), _captured_warnings() as lines:
+        download_audio(
+            **_download_kwargs(tmp_path, expected_duration_sec=70, validate_candidate=validate)
+        )
+
+    assert len(probed_paths) == 2
+    assert not probed_paths[0].exists()
+    assert (tmp_path / "audio.m4a").read_bytes() == b"complete-audio"
+    assert any("reason=duration_mismatch" in line for line in lines)
+    assert _leftovers(tmp_path) == []
+
+
+def test_candidate_with_unknown_duration_fails_closed(tmp_path):
+    first = "https://official.example/first.m4s"
+    second = "https://official.example/second.m4s"
+    third = "https://official.example/third.m4s"
+    payload = _dash_payload(_track(30216, 64000, first, second, third))
+    outcomes = iter([None, float("nan"), 69.5])
+
+    with patch(
+        "video_transcript_api.downloaders.bilibili_playurl.fetch_playurl",
+        return_value=payload,
+    ), patch(
+        "video_transcript_api.downloaders.bilibili_playurl.managed_request",
+        side_effect=_by_url({first: b"one", second: b"two", third: b"three"}),
+    ) as managed, _captured_warnings() as lines:
+        download_audio(
+            **_download_kwargs(tmp_path, expected_duration_sec=70, validate_candidate=lambda _: next(outcomes))
+        )
+
+    assert managed.call_count == 3
+    logs = "".join(lines)
+    assert logs.count("reason=invalid_media") == 1
+    assert logs.count("reason=duration_mismatch") == 1
+    assert (tmp_path / "audio.m4a").read_bytes() == b"three"
+    assert _leftovers(tmp_path) == []
+
+
+def test_timelength_is_the_baseline_when_metadata_duration_is_missing(tmp_path):
+    url = "https://official.example/a.m4s"
+    payload = {**_dash_payload(_track(30216, 64000, url)), "timelength": 70000}
+
+    with patch(
+        "video_transcript_api.downloaders.bilibili_playurl.fetch_playurl",
+        return_value=payload,
+    ), patch(
+        "video_transcript_api.downloaders.bilibili_playurl.managed_request",
+        return_value=_cdn_response(200, chunks=[b"too-short"]),
+    ), _captured_warnings() as lines:
+        with pytest.raises(BilibiliPlayurlError, match="duration_mismatch"):
+            download_audio(
+                **_download_kwargs(tmp_path, expected_duration_sec=None, validate_candidate=lambda _: 10.0)
+            )
+
+    assert any("reason=duration_mismatch" in line for line in lines)
+    assert not (tmp_path / "audio.m4a").exists()
 
 
 @pytest.mark.parametrize(
-    ("expected", "actual", "rejected"),
+    ("baseline", "actual", "rejected"),
     [
-        (30, 25.0, False),
-        (30, 24.9, True),
-        (100, 86.0, False),
-        (100, 84.9, True),
+        (30, 29.0, False),
+        (30, 27.9, True),
+        (30, 10.0, True),
+        (100, 98.0, False),
+        (100, 97.9, True),
         (1840, 1839.488, False),
-        (14, 1.0, False),
+        (1840, 1564.0, True),
+        (14, 1.2, True),
+        (100, None, True),
+        (100, 0, True),
+        (100, -3.0, True),
+        (100, float("nan"), True),
+        (100, float("inf"), True),
         (None, 1.0, False),
-        (100, None, False),
-        (100, 0, False),
+        (0, 1.0, False),
+        (-5, 1.0, False),
+        (float("inf"), 1.0, False),
     ],
 )
-def test_shortfall_threshold_covers_short_medium_long_videos(
-    expected, actual, rejected
+def test_duration_mismatch_is_strict_for_short_medium_and_long_videos(
+    baseline, actual, rejected
 ):
-    assert is_shorter_than_expected(actual, expected) is rejected
+    assert is_duration_mismatch(actual, baseline) is rejected
 
 
-def _downloader_with_probed_duration(tmp_path, probed_duration, download_calls):
+def _downloader_with_probed_duration(tmp_path, probed_duration, untracked):
     config = {"tikhub": {"api_key": "test_key"}}
     with patch(
         "video_transcript_api.downloaders.base.load_config", return_value=config
@@ -906,35 +1263,28 @@ def _downloader_with_probed_duration(tmp_path, probed_duration, download_calls):
             return str(tmp_path / f"e2e{suffix}")
 
         def untrack_file(self, path):
-            download_calls.append(("untrack", path))
+            untracked.append(path)
             return None
 
     downloader.temp_manager = _TempManager()
-
-    def validate(path):
-        downloader.last_media_duration = probed_duration
-        return True
-
-    downloader._validate_media_file = validate
+    downloader._validate_media_file = lambda _: True
     return downloader
 
 
 @pytest.mark.parametrize(
     ("probed_duration", "rejected"),
-    [(10.0, True), (65.5, False), (None, False)],
-    ids=["preview_rejected", "within_tolerance", "duration_unknown"],
+    [(10.0, True), (68.5, False), (None, True), (1564.0 / 1840 * 70, True)],
+    ids=["short_rejected", "within_tolerance", "unknown_rejected", "preview_rejected"],
 )
-def test_downloaded_audio_far_shorter_than_expected_is_deleted(
+def test_downloader_publishes_only_candidates_with_full_duration(
     tmp_path, probed_duration, rejected
 ):
-    """Page 2 lasts 70s in official metadata; a 10s file must not survive."""
+    """Page 2 lasts 70s in official metadata; short or unknown audio is dropped."""
     content = b"probed-audio-bytes"
     audio_url = "https://upos-sz-mirrorcos.bilivideo.com/e2e.m4s?sign=ok"
     playurl_data = _dash_payload(_track(30216, 64000, audio_url))
-    download_calls = []
-    downloader = _downloader_with_probed_duration(
-        tmp_path, probed_duration, download_calls
-    )
+    untracked = []
+    downloader = _downloader_with_probed_duration(tmp_path, probed_duration, untracked)
 
     def request_get(url, **kwargs):
         if "x/web-interface/view" in url:
@@ -952,47 +1302,24 @@ def test_downloaded_audio_far_shorter_than_expected_is_deleted(
     ), patch(
         "video_transcript_api.downloaders.bilibili_playurl.managed_request",
         return_value=_cdn_response(200, chunks=[content]),
-    ) as managed, _captured_warnings() as lines:
+    ), patch(
+        "video_transcript_api.downloaders.bilibili.probe_audio_duration",
+        return_value=probed_duration,
+    ) as probe, _captured_warnings() as lines:
         if rejected:
-            with pytest.raises(BilibiliPlayurlError, match="preview_only"):
+            with pytest.raises(BilibiliPlayurlError, match="bilibili-playurl-failed"):
                 downloader.get_download_info(URL)
         else:
             info = downloader.get_download_info(URL)
             assert Path(info.local_file).read_bytes() == content
 
-    assert managed.call_count == 1
     local_file = tmp_path / "e2e.m4a"
+    assert probe.call_count == 1
+    # Probed on the unpublished sibling temp file, not on the final path.
+    assert Path(probe.call_args.args[0]).parent == tmp_path
     assert local_file.exists() is not rejected
+    assert downloader.last_media_duration is None
+    assert _leftovers(tmp_path) == []
     if rejected:
-        assert any(
-            "stage=media_duration" in line and "reason=preview_only" in line
-            for line in lines
-        )
-        assert download_calls == [("untrack", local_file)]
-    else:
-        assert not any("reason=preview_only" in line for line in lines)
-        assert download_calls == []
-
-
-def test_single_segment_durl_fallback_downloads_normally(tmp_path):
-    content = b"durl-audio-bytes"
-    payload = {
-        "durl": [
-            {
-                "url": "https://cdn.example/audio.m4a?sig=one",
-                "backup_url": ["https://backup.example/audio.m4a?sig=two"],
-            }
-        ]
-    }
-    with patch(
-        "video_transcript_api.downloaders.bilibili_playurl.fetch_playurl",
-        return_value=payload,
-    ), patch(
-        "video_transcript_api.downloaders.bilibili_playurl.managed_request",
-        return_value=_cdn_response(200, chunks=[content]),
-    ) as managed:
-        written = download_audio(**_download_kwargs(tmp_path))
-
-    assert written == len(content)
-    assert (tmp_path / "audio.m4a").read_bytes() == content
-    assert managed.call_args.args[1] == "https://cdn.example/audio.m4a?sig=one"
+        assert untracked == []
+        assert any("bilibili-playurl-failed" in line for line in lines)

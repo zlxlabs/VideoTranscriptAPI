@@ -11,12 +11,15 @@ attempt order changes (official CDN before PCDN).  CDN requests never carry
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import re
+import requests
+import subprocess
 import tempfile
 import time
-from typing import Optional
+from typing import Callable, Optional
 from urllib.parse import urlparse
 
 import requests
@@ -36,6 +39,7 @@ from .bilibili_wbi import (
     USER_AGENT,
     bilibili_headers,
     fetch_wbi_keys,
+    read_json_within_budget,
     signed_wbi_params,
 )
 
@@ -45,8 +49,11 @@ PLAYURL_URL = "https://api.bilibili.com/x/player/wbi/playurl"
 # 受管有界分块大小：B 站部分 CDN 对无 Range 或超大 Range 响应 403/567。
 RANGE_CHUNK_BYTES = 4 * 1024 * 1024
 _PLAYURL_FIXED_PARAMS = {"fnval": 16, "fnver": 0, "fourk": 0}
-# 低于该时长不比对（过短视频的试看与正片无法可靠区分）。
-_MIN_EXPECTED_DURATION_SEC = 15.0
+# 时长判据容差：元数据是整数秒，只容忍 max(2s, 2%) 的偏短。
+_MIN_DURATION_TOLERANCE_SEC = 2.0
+_DURATION_TOLERANCE_RATIO = 0.02
+_PROBE_TIMEOUT_SEC = 30.0
+_EXTRACT_TIMEOUT_SEC = 600.0
 _LOSSLESS_AUDIO_IDS = frozenset({30250, 30251})
 _PCDN_HOST_MARKERS = ("mcdn", "szbdyd")
 _AUTH_FAILURE_STATUSES = frozenset({403, 567})
@@ -55,6 +62,85 @@ _CONTENT_RANGE_PATTERN = re.compile(r"^bytes (\d+)-(\d+)/(\d+)$")
 
 class BilibiliPlayurlError(RuntimeError):
     """No audio stream could be delivered for this video page."""
+
+
+def _finite_number(value) -> Optional[float]:
+    if (
+        not isinstance(value, (int, float))
+        or isinstance(value, bool)
+        or not math.isfinite(value)
+    ):
+        return None
+    return float(value)
+
+
+def is_duration_mismatch(
+    actual_duration_sec: Optional[float], baseline_duration_sec: Optional[float]
+) -> bool:
+    """True when the audio is too short for ``baseline`` (a preview/truncation).
+
+    Without a valid positive baseline nothing can be judged (False).  With a
+    baseline, an unknown or non-positive actual duration fails closed.
+    """
+    baseline = _finite_number(baseline_duration_sec)
+    if baseline is None or baseline <= 0:
+        return False
+    actual = _finite_number(actual_duration_sec)
+    if actual is None or actual <= 0:
+        return True
+    return (
+        actual
+        < baseline
+        - max(_MIN_DURATION_TOLERANCE_SEC, baseline * _DURATION_TOLERANCE_RATIO)
+    )
+
+
+def probe_audio_duration(path: str) -> Optional[float]:
+    """Return the audio duration (seconds) of ``path`` via ffprobe.
+
+    ``None`` means the file is not valid media, has no audio stream, or its
+    duration cannot be determined.
+    """
+    try:
+        result = subprocess.run(
+            [
+                "ffprobe", "-v", "quiet", "-print_format", "json",
+                "-show_format", "-show_streams", path,
+            ],
+            capture_output=True,
+            timeout=_PROBE_TIMEOUT_SEC,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode != 0:
+        return None
+    try:
+        data = json.loads(result.stdout.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    streams = data.get("streams") if isinstance(data, dict) else None
+    if not isinstance(streams, list) or not any(
+        isinstance(stream, dict) and stream.get("codec_type") == "audio"
+        for stream in streams
+    ):
+        return None
+    format_info = data.get("format")
+    raw_durations = [
+        format_info.get("duration") if isinstance(format_info, dict) else None,
+        *(
+            stream.get("duration")
+            for stream in streams
+            if isinstance(stream, dict) and stream.get("codec_type") == "audio"
+        ),
+    ]
+    for raw in raw_durations:
+        try:
+            duration = _finite_number(float(raw))
+        except (TypeError, ValueError):
+            continue
+        if duration is not None and duration > 0:
+            return duration
+    return None
 
 
 class _CandidateRejected(Exception):
@@ -77,18 +163,14 @@ def fetch_playurl(
     *,
     sessdata: Optional[str] = None,
     buvid3: Optional[str] = None,
-    timeout: float | tuple[float, float] = 15.0,
-    budget: Optional[DownloadBudget] = None,
+    budget: DownloadBudget,
 ) -> dict:
     """Call the signed WBI playurl endpoint and return its ``data`` object.
 
-    When ``budget`` is given, the key fetch and the playurl request each draw
-    their timeout from the same absolute deadline instead of each receiving
-    the full ``timeout``.
+    The WBI key fetch and the playurl request both run under ``budget``.
     """
-    key_timeout = budget.request_timeout("bilibili") if budget else timeout
     img_key, sub_key = fetch_wbi_keys(
-        bvid, sessdata=sessdata, buvid3=buvid3, timeout=key_timeout
+        bvid, sessdata=sessdata, buvid3=buvid3, budget=budget
     )
     params = signed_wbi_params(
         {"aid": aid, "bvid": bvid, "cid": cid, **_PLAYURL_FIXED_PARAMS},
@@ -96,14 +178,12 @@ def fetch_playurl(
         sub_key,
         wts=int(time.time()),
     )
-    response = requests.get(
+    payload = read_json_within_budget(
         PLAYURL_URL,
-        params=params,
         headers=bilibili_headers(bvid, sessdata=sessdata, buvid3=buvid3),
-        timeout=budget.request_timeout("bilibili") if budget else timeout,
+        budget=budget,
+        params=params,
     )
-    response.raise_for_status()
-    payload = response.json()
     code = payload.get("code") if isinstance(payload, dict) else None
     if code != 0:
         logger.warning(
@@ -162,35 +242,34 @@ def ordered_candidate_urls(track: dict) -> list[str]:
 
 
 def _durl_track(entries: list) -> Optional[dict]:
-    if len(entries) != 1:
-        logger.warning(
-            "bilibili-playurl-failed stage=track_selection "
-            f"reason=multi_segment_durl_unsupported segments={len(entries)}"
-        )
-        raise BilibiliPlayurlError(
-            "bilibili-playurl-failed: multi_segment_durl_unsupported"
-        )
-    entry = entries[0]
-    if not isinstance(entry, dict):
-        return None
-    urls: list[str] = []
-    url = entry.get("url")
-    if isinstance(url, str) and url:
-        urls.append(url)
-    for key in ("backup_url", "backupUrl"):
-        backups = entry.get(key)
-        if not isinstance(backups, list):
-            continue
-        for backup in backups:
-            if isinstance(backup, str) and backup and backup not in urls:
-                urls.append(backup)
-    if not urls:
-        return None
-    return {"id": None, "bandwidth": 0, "urls": urls}
+    """Describe a durl stream: ordered segments, each with its own candidates."""
+    segments: list[list[str]] = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            return None
+        urls: list[str] = []
+        url = entry.get("url")
+        if isinstance(url, str) and url:
+            urls.append(url)
+        for key in ("backup_url", "backupUrl"):
+            backups = entry.get(key)
+            if not isinstance(backups, list):
+                continue
+            for backup in backups:
+                if isinstance(backup, str) and backup and backup not in urls:
+                    urls.append(backup)
+        if not urls:
+            return None
+        segments.append(urls)
+    return {"id": None, "bandwidth": 0, "segments": segments}
 
 
 def select_audio_tracks(data: dict) -> list[dict]:
-    """Pick ordinary AAC tracks by ascending bandwidth, falling back to durl."""
+    """Pick ordinary AAC tracks by ascending bandwidth, falling back to durl.
+
+    DASH tracks carry ``urls`` (alternatives of one stream); a durl track
+    carries ``segments`` (ordered parts, each with its own alternatives).
+    """
     dash = data.get("dash")
     audio = dash.get("audio") if isinstance(dash, dict) else None
     tracks: list[dict] = []
@@ -367,47 +446,112 @@ def _download_candidate(
         raise
 
 
-def is_shorter_than_expected(
-    actual_duration_sec: Optional[float], expected_duration_sec: Optional[float]
-) -> bool:
-    """True when ``actual`` is far below ``expected`` (a preview or truncated
-    stream).  Applies from ``expected >= 15s``; a shortfall of up to
-    ``max(5s, 15%)`` is tolerated.  Unknown or invalid values never match."""
-    if (
-        not isinstance(expected_duration_sec, (int, float))
-        or isinstance(expected_duration_sec, bool)
-        or not math.isfinite(expected_duration_sec)
-        or expected_duration_sec < _MIN_EXPECTED_DURATION_SEC
-    ):
-        return False
-    if (
-        not isinstance(actual_duration_sec, (int, float))
-        or isinstance(actual_duration_sec, bool)
-        or not math.isfinite(actual_duration_sec)
-        or actual_duration_sec <= 0
-    ):
-        return False
-    return (
-        actual_duration_sec
-        < expected_duration_sec - max(5.0, expected_duration_sec * 0.15)
+def _ensure_valid_candidate(
+    temp_path: str,
+    *,
+    validate_candidate: Optional[Callable[[str], Optional[float]]],
+    baseline_duration_sec: Optional[float],
+) -> None:
+    """Probe a finished candidate; on failure delete it and reject."""
+    reason = None
+    if validate_candidate is not None:
+        duration = validate_candidate(temp_path)
+        if duration is None:
+            reason = "invalid_media"
+        elif is_duration_mismatch(duration, baseline_duration_sec):
+            reason = "duration_mismatch"
+    if reason is not None:
+        os.unlink(temp_path)
+        raise _CandidateRejected(reason)
+
+
+def _extract_durl_audio(temp_paths: list[str], directory: str) -> str:
+    """Concatenate downloaded durl segments and extract pure AAC audio."""
+    list_fd, list_path = tempfile.mkstemp(
+        dir=directory, prefix=".bilibili-", suffix=".txt"
     )
+    out_fd, out_path = tempfile.mkstemp(
+        dir=directory, prefix=".bilibili-", suffix=".m4a"
+    )
+    os.close(out_fd)
+    try:
+        with os.fdopen(list_fd, "w", encoding="utf-8") as handle:
+            for path in temp_paths:
+                handle.write(f"file '{os.path.abspath(path)}'\n")
+        result = subprocess.run(
+            [
+                "ffmpeg", "-nostdin", "-loglevel", "error", "-y",
+                "-f", "concat", "-safe", "0", "-i", list_path,
+                "-vn", "-c:a", "aac", out_path,
+            ],
+            capture_output=True,
+            timeout=_EXTRACT_TIMEOUT_SEC,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        os.unlink(out_path)
+        raise _CandidateRejected("durl_extract_failed") from exc
+    finally:
+        os.unlink(list_path)
+    if result.returncode != 0:
+        os.unlink(out_path)
+        raise _CandidateRejected("durl_extract_failed")
+    return out_path
 
 
-def _is_preview_duration(
-    data: dict, expected_duration_sec: Optional[float]
-) -> bool:
-    """Detect a preview stream whose declared duration is far too short."""
-    if expected_duration_sec is None:
-        return False
-    timelength = data.get("timelength")
-    if (
-        not isinstance(timelength, (int, float))
-        or isinstance(timelength, bool)
-        or not math.isfinite(timelength)
-        or timelength <= 0
-    ):
-        return False
-    return is_shorter_than_expected(timelength / 1000, expected_duration_sec)
+def _download_durl_track(
+    track: dict,
+    *,
+    bvid: str,
+    directory: str,
+    budget: DownloadBudget,
+    max_bytes: int,
+) -> tuple[str, int, int, str]:
+    """Download every durl segment in order, then extract the joined audio."""
+    temp_paths: list[str] = []
+    written = 0
+    chunks = 0
+    hosts: list[str] = []
+    try:
+        for index, candidates in enumerate(track["segments"]):
+            remaining_bytes = max_bytes - written if max_bytes else 0
+            last_exc: Optional[_CandidateRejected] = None
+            for url in candidates:
+                try:
+                    temp_path, received, chunk_count, host = _download_candidate(
+                        url,
+                        bvid=bvid,
+                        directory=directory,
+                        budget=budget,
+                        max_bytes=remaining_bytes,
+                    )
+                except _CandidateRejected as exc:
+                    last_exc = exc
+                    logger.warning(
+                        "bilibili-playurl-failed "
+                        f"stage=durl_segment segment={index + 1} bvid={bvid} "
+                        f"host={_url_host(url)} status={exc.status} "
+                        f"reason={exc.reason}"
+                    )
+                    continue
+                temp_paths.append(temp_path)
+                written += received
+                chunks += chunk_count
+                hosts.append(host)
+                last_exc = None
+                break
+            if last_exc is not None:
+                raise _CandidateRejected(
+                    f"durl_segment_failed:{index + 1}:{last_exc.reason}",
+                    status=last_exc.status,
+                )
+        out_path = _extract_durl_audio(temp_paths, directory)
+        return out_path, written, chunks, ",".join(hosts)
+    finally:
+        for path in temp_paths:
+            try:
+                os.unlink(path)
+            except FileNotFoundError:
+                pass
 
 
 def download_audio(
@@ -421,8 +565,14 @@ def download_audio(
     max_bytes: int = 0,
     budget: Optional[DownloadBudget] = None,
     expected_duration_sec: Optional[float] = None,
+    validate_candidate: Optional[Callable[[str], Optional[float]]] = None,
 ) -> int:
-    """Resolve and download one complete audio stream to ``dest_path``."""
+    """Resolve and download one complete audio stream to ``dest_path``.
+
+    ``validate_candidate(temp_path)`` returns the audio duration of a
+    finished candidate (``None`` = invalid); a candidate is published only
+    when it is valid and not shorter than the baseline duration.
+    """
     budget = budget or DownloadBudget()
     directory = os.path.dirname(os.path.abspath(dest_path))
     last_stage = "not_started"
@@ -457,12 +607,24 @@ def download_audio(
             raise BilibiliPlayurlError(
                 f"bilibili-playurl-failed: stage=playurl error={type(exc).__name__}"
             ) from exc
-        if _is_preview_duration(data, expected_duration_sec):
+        baseline_duration_sec = _finite_number(expected_duration_sec)
+        if baseline_duration_sec is None:
+            baseline_duration_sec = _finite_number(data.get("timelength"))
+            if baseline_duration_sec is not None:
+                baseline_duration_sec /= 1000
+        declared_duration_sec = _finite_number(data.get("timelength"))
+        if declared_duration_sec is not None:
+            declared_duration_sec /= 1000
+        # timelength 缺失时无法预判，交给落盘后的实际时长校验。
+        if (
+            declared_duration_sec is not None
+            and is_duration_mismatch(declared_duration_sec, baseline_duration_sec)
+        ):
             logger.warning(
                 "bilibili-playurl-failed stage=playurl "
                 f"bvid={bvid} reason=preview_only "
-                f"timelength={data.get('timelength')} "
-                f"expected_duration_sec={expected_duration_sec}"
+                f"declared_duration_sec={declared_duration_sec} "
+                f"baseline_duration_sec={baseline_duration_sec}"
             )
             raise BilibiliPlayurlError(
                 "bilibili-playurl-failed: reason=preview_only"
@@ -477,14 +639,34 @@ def download_audio(
             )
         all_auth_failures = True
         for track in tracks:
-            for url in ordered_candidate_urls(track):
+            # DASH: every URL is an alternative of the same stream.
+            # durl: one pseudo-candidate joining all ordered segments.
+            candidates = (
+                ordered_candidate_urls(track) if track.get("urls") else [None]
+            )
+            for url in candidates:
+                host = _url_host(url) if url else "durl"
                 try:
-                    temp_path, written, chunks, host = _download_candidate(
-                        url,
-                        bvid=bvid,
-                        directory=directory,
-                        budget=budget,
-                        max_bytes=max_bytes,
+                    if url is None:
+                        temp_path, written, chunks, host = _download_durl_track(
+                            track,
+                            bvid=bvid,
+                            directory=directory,
+                            budget=budget,
+                            max_bytes=max_bytes,
+                        )
+                    else:
+                        temp_path, written, chunks, host = _download_candidate(
+                            url,
+                            bvid=bvid,
+                            directory=directory,
+                            budget=budget,
+                            max_bytes=max_bytes,
+                        )
+                    _ensure_valid_candidate(
+                        temp_path,
+                        validate_candidate=validate_candidate,
+                        baseline_duration_sec=baseline_duration_sec,
                     )
                 except (DownloadSizeLimitExceeded, DownloadDeadlineExceeded):
                     raise
@@ -495,8 +677,7 @@ def download_audio(
                     logger.warning(
                         "bilibili-playurl-failed "
                         f"stage=candidate bvid={bvid} track={track.get('id')} "
-                        f"host={_url_host(url)} status={exc.status} "
-                        f"reason={exc.reason}"
+                        f"host={host} status={exc.status} reason={exc.reason}"
                     )
                     continue
                 except OutboundRequestRejected:
@@ -505,7 +686,7 @@ def download_audio(
                     logger.warning(
                         "bilibili-playurl-failed "
                         f"stage=candidate bvid={bvid} track={track.get('id')} "
-                        f"host={_url_host(url)} reason=outbound_rejected"
+                        f"host={host} reason=outbound_rejected"
                     )
                     continue
                 except DownloadReadError:
@@ -514,7 +695,7 @@ def download_audio(
                     logger.warning(
                         "bilibili-playurl-failed "
                         f"stage=candidate bvid={bvid} track={track.get('id')} "
-                        f"host={_url_host(url)} reason=read_error"
+                        f"host={host} reason=read_error"
                     )
                     continue
                 except requests.RequestException as exc:
@@ -523,7 +704,7 @@ def download_audio(
                     logger.warning(
                         "bilibili-playurl-failed "
                         f"stage=candidate bvid={bvid} track={track.get('id')} "
-                        f"host={_url_host(url)} reason=network_error "
+                        f"host={host} reason=network_error "
                         f"error={type(exc).__name__}"
                     )
                     continue
