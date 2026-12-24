@@ -1,3 +1,4 @@
+# syntax=docker/dockerfile:1@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
 # 外部镜像均显式锁定 digest（#289）；升级依赖时须显式改 digest。
 # BBDown 二进制来自项目私有镜像的已知好版本副本（ACR bbdown-base tag）。
 # 开源用户如需自建须提供含 BBDown 的等效镜像（存量限制，非本卡引入）。
@@ -19,13 +20,15 @@ COPY --from=ffmpeg /ffprobe /usr/local/bin/ffprobe
 # ============================================================
 # 2. System dependencies: curl, unzip (for BBDown download)
 # ============================================================
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
+    rm -f /etc/apt/apt.conf.d/docker-clean && \
+    apt-get update && apt-get install -y --no-install-recommends \
     curl \
     unzip \
     git \
     libjemalloc2 \
-    fonts-noto-cjk \
-    && rm -rf /var/lib/apt/lists/*
+    fonts-noto-cjk
 
 # jemalloc: 替代 glibc malloc，主动归还空闲内存给 OS，
 # 避免长跑后 RSS 因 arena 碎片居高不下
@@ -48,7 +51,13 @@ COPY --from=ghcr.io/astral-sh/uv:0.13.7@sha256:96f40d3904aad8d0bd010539001d36c8e
 # ============================================================
 WORKDIR /app
 COPY pyproject.toml uv.lock ./
-RUN uv sync --frozen --no-dev
+RUN --mount=type=cache,target=/root/.cache/uv \
+    --mount=type=secret,id=uv_config,required=false \
+    if [ -f /run/secrets/uv_config ]; then \
+        UV_CONFIG_FILE=/run/secrets/uv_config uv sync --frozen --no-dev; \
+    else \
+        uv sync --frozen --no-dev; \
+    fi
 
 # Runtime directories change rarely; keep them before application source.
 RUN mkdir -p data/cache data/temp data/workspace data/logs config
