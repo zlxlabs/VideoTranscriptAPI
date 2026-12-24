@@ -83,7 +83,7 @@ def test_transient_connection_error_retries_then_succeeds():
     with patch(
         "video_transcript_api.downloaders.bilibili_cookie.requests.get",
         side_effect=[requests.ConnectionError(), requests.Timeout(), _response()],
-    ) as get, patch("video_transcript_api.downloaders.bilibili_cookie.time.sleep") as sleep:
+    ) as get, patch("video_transcript_api.downloaders.bilibili_cookie._sleep") as sleep:
         assert client.get_sessdata() == "session-value"
         assert get.call_count == 3
         assert sleep.call_count == 2
@@ -98,7 +98,7 @@ def test_expired_cache_survives_failed_sync_until_forced_refresh():
     ) as get, patch(
         "video_transcript_api.downloaders.bilibili_cookie.time.monotonic",
         side_effect=lambda: clock[0],
-    ), patch("video_transcript_api.downloaders.bilibili_cookie.time.sleep"):
+    ), patch("video_transcript_api.downloaders.bilibili_cookie._sleep"):
         assert client.get_sessdata() == "session-value"
         clock[0] = 61
         assert client.get_sessdata() == "session-value"
@@ -106,6 +106,30 @@ def test_expired_cache_survives_failed_sync_until_forced_refresh():
         assert get.call_count == 4
         assert client.get_sessdata(force_refresh=True) is None
         assert client.get_sessdata() is None
+
+
+def test_refresh_does_not_block_cached_concurrent_call():
+    client = CookieCloudClient(_config())
+    entered = threading.Event()
+    release = threading.Event()
+    with patch.object(client, "_sync", return_value="cached"):
+        assert client.get_sessdata() == "cached"
+    client._expires_at = 0
+
+    def slow_sync():
+        entered.set()
+        assert release.wait(timeout=2)
+        return "fresh"
+
+    with patch.object(client, "_sync", side_effect=slow_sync), ThreadPoolExecutor(max_workers=2) as pool:
+        refresh = pool.submit(client.get_sessdata)
+        assert entered.wait(timeout=2)
+        cached = pool.submit(client.get_sessdata)
+        try:
+            assert cached.result(timeout=1) == "cached"
+        finally:
+            release.set()
+        assert refresh.result(timeout=2) == "fresh"
 
 
 def test_openssl_salted_evp_vector_decrypts_and_extracts_only_sessdata():

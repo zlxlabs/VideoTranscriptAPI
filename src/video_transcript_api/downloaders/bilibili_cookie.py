@@ -13,6 +13,7 @@ import hashlib
 import json
 import threading
 import time
+from time import sleep as _sleep
 from typing import Optional
 
 import requests
@@ -139,7 +140,8 @@ class CookieCloudClient:
         self._uuid = config["uuid"]
         self._password = config["password"]
         self._ttl_seconds = float(config["ttl_seconds"])
-        self._lock = threading.Lock()
+        self._lock = threading.Condition()
+        self._syncing = False
         self._sessdata: Optional[str] = None
         self._expires_at = 0.0
         self._retry_after = 0.0
@@ -148,6 +150,10 @@ class CookieCloudClient:
     def get_sessdata(self, *, force_refresh: bool = False) -> Optional[str]:
         """Return cached SESSDATA, or synchronise once across concurrent callers."""
         with self._lock:
+            while self._syncing:
+                if not force_refresh and self._sessdata is not None:
+                    return self._sessdata
+                self._lock.wait()
             now = time.monotonic()
             if (
                 not force_refresh
@@ -167,27 +173,29 @@ class CookieCloudClient:
                 # local TTL cache when the forced refresh fails.
                 self._sessdata = None
                 self._expires_at = 0.0
-            try:
-                sessdata = self._sync()
-                if sessdata is None:
-                    raise ValueError("SESSDATA missing from CookieCloud payload")
-            except Exception as exc:
-                # Sync/decrypt failure is an expected ASR-fallback path.  Log only
-                # the exception class: request errors can contain credential URLs.
-                if force_refresh:
-                    self._sessdata = None
-                    self._expires_at = 0.0
+            self._syncing = True
+        try:
+            sessdata = self._sync()
+            if sessdata is None:
+                raise ValueError("SESSDATA missing from CookieCloud payload")
+        except Exception as exc:
+            with self._lock:
                 self._retry_after = time.monotonic() + _FAILURE_BACKOFF_SECONDS
+                self._syncing = False
+                self._lock.notify_all()
                 logger.error(
                     "bilibili-cookiecloud-sync-failed "
                     f"error={type(exc).__name__} backoff_seconds=60"
                 )
                 return self._sessdata
+        with self._lock:
             self._sessdata = sessdata
             self._expires_at = time.monotonic() + self._ttl_seconds
             self._retry_after = 0.0
             if force_refresh:
                 self._last_forced_refresh = time.monotonic()
+            self._syncing = False
+            self._lock.notify_all()
             return sessdata
 
     def _sync(self) -> Optional[str]:
@@ -203,7 +211,7 @@ class CookieCloudClient:
             except (requests.ConnectionError, requests.Timeout):
                 if attempt == 2:
                     raise
-                time.sleep(0.1 * (attempt + 1))
+                _sleep(0.1 * (attempt + 1))
         if 300 <= response.status_code < 400:
             raise ValueError("CookieCloud redirect rejected")
         response.raise_for_status()
