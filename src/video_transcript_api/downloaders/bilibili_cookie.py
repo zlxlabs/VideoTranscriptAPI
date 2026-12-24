@@ -156,7 +156,10 @@ class CookieCloudClient:
             ):
                 return self._sessdata
             if now < self._retry_after:
-                return None
+                if force_refresh:
+                    self._sessdata = None
+                    self._expires_at = 0.0
+                return self._sessdata
             if force_refresh and now - self._last_forced_refresh < 300:
                 return self._sessdata
             if force_refresh:
@@ -171,14 +174,15 @@ class CookieCloudClient:
             except Exception as exc:
                 # Sync/decrypt failure is an expected ASR-fallback path.  Log only
                 # the exception class: request errors can contain credential URLs.
-                self._sessdata = None
-                self._expires_at = 0.0
+                if force_refresh:
+                    self._sessdata = None
+                    self._expires_at = 0.0
                 self._retry_after = time.monotonic() + _FAILURE_BACKOFF_SECONDS
                 logger.error(
                     "bilibili-cookiecloud-sync-failed "
                     f"error={type(exc).__name__} backoff_seconds=60"
                 )
-                return None
+                return self._sessdata
             self._sessdata = sessdata
             self._expires_at = time.monotonic() + self._ttl_seconds
             self._retry_after = 0.0
@@ -187,12 +191,19 @@ class CookieCloudClient:
             return sessdata
 
     def _sync(self) -> Optional[str]:
-        response = requests.get(
-            self._url,
-            timeout=_REQUEST_TIMEOUT_SECONDS,
-            verify=True,
-            allow_redirects=False,
-        )
+        for attempt in range(3):
+            try:
+                response = requests.get(
+                    self._url,
+                    timeout=_REQUEST_TIMEOUT_SECONDS,
+                    verify=True,
+                    allow_redirects=False,
+                )
+                break
+            except (requests.ConnectionError, requests.Timeout):
+                if attempt == 2:
+                    raise
+                time.sleep(0.1 * (attempt + 1))
         if 300 <= response.status_code < 400:
             raise ValueError("CookieCloud redirect rejected")
         response.raise_for_status()

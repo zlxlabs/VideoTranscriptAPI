@@ -78,6 +78,36 @@ def _encrypted_for(sessdata):
     return base64.b64encode(b"Salted__" + salt + ciphertext).decode()
 
 
+def test_transient_connection_error_retries_then_succeeds():
+    client = CookieCloudClient(_config())
+    with patch(
+        "video_transcript_api.downloaders.bilibili_cookie.requests.get",
+        side_effect=[requests.ConnectionError(), requests.Timeout(), _response()],
+    ) as get, patch("video_transcript_api.downloaders.bilibili_cookie.time.sleep") as sleep:
+        assert client.get_sessdata() == "session-value"
+        assert get.call_count == 3
+        assert sleep.call_count == 2
+
+
+def test_expired_cache_survives_failed_sync_until_forced_refresh():
+    client = CookieCloudClient(_config())
+    clock = [0.0]
+    with patch(
+        "video_transcript_api.downloaders.bilibili_cookie.requests.get",
+        side_effect=[_response(), requests.Timeout(), requests.Timeout(), requests.Timeout()],
+    ) as get, patch(
+        "video_transcript_api.downloaders.bilibili_cookie.time.monotonic",
+        side_effect=lambda: clock[0],
+    ), patch("video_transcript_api.downloaders.bilibili_cookie.time.sleep"):
+        assert client.get_sessdata() == "session-value"
+        clock[0] = 61
+        assert client.get_sessdata() == "session-value"
+        assert client.get_sessdata() == "session-value"
+        assert get.call_count == 4
+        assert client.get_sessdata(force_refresh=True) is None
+        assert client.get_sessdata() is None
+
+
 def test_openssl_salted_evp_vector_decrypts_and_extracts_only_sessdata():
     payload = decrypt_cookiecloud(OPENSSL_VECTOR, UUID, PASSWORD)
     assert payload["cookie_data"][".bilibili.com"][0]["value"] == "session-value"
