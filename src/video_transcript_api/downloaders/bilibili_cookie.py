@@ -22,6 +22,7 @@ from ..utils.logging import setup_logger
 
 logger = setup_logger("bilibili_cookie")
 
+_sleep = time.sleep
 _FAILURE_BACKOFF_SECONDS = 60.0
 _REQUEST_TIMEOUT_SECONDS = 15.0
 _CLIENTS: dict[tuple, "CookieCloudClient"] = {}
@@ -139,7 +140,8 @@ class CookieCloudClient:
         self._uuid = config["uuid"]
         self._password = config["password"]
         self._ttl_seconds = float(config["ttl_seconds"])
-        self._lock = threading.Lock()
+        self._condition = threading.Condition()
+        self._syncing = False
         self._sessdata: Optional[str] = None
         self._expires_at = 0.0
         self._retry_after = 0.0
@@ -147,43 +149,59 @@ class CookieCloudClient:
 
     def get_sessdata(self, *, force_refresh: bool = False) -> Optional[str]:
         """Return cached SESSDATA, or synchronise once across concurrent callers."""
-        with self._lock:
-            now = time.monotonic()
-            if (
-                not force_refresh
-                and self._sessdata is not None
-                and now < self._expires_at
-            ):
+        with self._condition:
+            if self._syncing:
+                if force_refresh:
+                    self._sessdata = None
+                    self._expires_at = 0.0
+                elif self._sessdata is not None:
+                    return self._sessdata
+                while self._syncing:
+                    self._condition.wait()
                 return self._sessdata
-            if now < self._retry_after:
-                return None
+            now = time.monotonic()
+            if not force_refresh and self._sessdata is not None and now < self._expires_at:
+                return self._sessdata
             if force_refresh and now - self._last_forced_refresh < 300:
                 return self._sessdata
             if force_refresh:
-                # A server-reported expired credential must not reappear from the
-                # local TTL cache when the forced refresh fails.
                 self._sessdata = None
                 self._expires_at = 0.0
-            try:
-                sessdata = self._sync()
-                if sessdata is None:
-                    raise ValueError("SESSDATA missing from CookieCloud payload")
-            except Exception as exc:
-                # Sync/decrypt failure is an expected ASR-fallback path.  Log only
-                # the exception class: request errors can contain credential URLs.
-                self._sessdata = None
-                self._expires_at = 0.0
+            if now < self._retry_after:
+                return self._sessdata
+            self._syncing = True
+        try:
+            for attempt in range(3):
+                try:
+                    sessdata = self._sync()
+                    break
+                except (requests.ConnectionError, requests.Timeout):
+                    if attempt == 2:
+                        raise
+                    _sleep(0.1 * (attempt + 1))
+            if sessdata is None:
+                raise ValueError("SESSDATA missing from CookieCloud payload")
+        except Exception as exc:
+            with self._condition:
+                if force_refresh:
+                    self._sessdata = None
+                    self._expires_at = 0.0
                 self._retry_after = time.monotonic() + _FAILURE_BACKOFF_SECONDS
+                self._syncing = False
+                self._condition.notify_all()
                 logger.error(
                     "bilibili-cookiecloud-sync-failed "
                     f"error={type(exc).__name__} backoff_seconds=60"
                 )
-                return None
+                return self._sessdata
+        with self._condition:
             self._sessdata = sessdata
             self._expires_at = time.monotonic() + self._ttl_seconds
             self._retry_after = 0.0
             if force_refresh:
                 self._last_forced_refresh = time.monotonic()
+            self._syncing = False
+            self._condition.notify_all()
             return sessdata
 
     def _sync(self) -> Optional[str]:
