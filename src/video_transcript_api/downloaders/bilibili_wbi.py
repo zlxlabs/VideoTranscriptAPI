@@ -69,12 +69,18 @@ def bilibili_headers(bvid: str, sessdata: Optional[str], buvid3: str) -> dict:
         "Referer": f"https://www.bilibili.com/video/{bvid}",
         "Accept": "application/json, text/plain, */*",
     }
+    anonymous = "buvid3=" + buvid3
     headers["Cookie"] = (
-        f"SESSDATA={sessdata}; buvid3={buvid3}"
-        if sessdata
-        else f"buvid3={buvid3}"
+        f"SESSDATA={sessdata}; {anonymous}" if sessdata else anonymous
     )
     return headers
+
+
+def _response_socket(response) -> object:
+    """Return the socket behind a streamed response, or ``None`` when unavailable."""
+    connection = getattr(getattr(response, "raw", None), "_connection", None)
+    sock = getattr(connection, "sock", None)
+    return sock if hasattr(sock, "settimeout") else None
 
 
 def fetch_json_within_budget(
@@ -87,9 +93,12 @@ def fetch_json_within_budget(
 ) -> dict:
     """Stream a JSON object under an absolute ``DownloadBudget`` deadline.
 
-    Both the connect and the read timeout are taken from the budget's remaining
-    time, and the deadline is re-checked between chunks, so a slow drip that
-    never trips the socket timeout is still cut off once the deadline passes.
+    The deadline is enforced on requests' chunk boundaries: before asking for
+    each ``iter_content`` chunk the budget is checked, and when the response
+    exposes its socket the read timeout is tightened to the remaining budget,
+    so a stalled read cannot outlive the deadline. A single chunk whose bytes
+    keep trickling in without a pause is only cut off once it has been yielded,
+    which can land shortly after the deadline.
     """
     budget.ensure(source)
     response = requests.get(
@@ -105,9 +114,12 @@ def fetch_json_within_budget(
             raise ValueError("bilibili JSON response exceeds size limit")
         chunks = []
         received = 0
+        sock = _response_socket(response)
         try:
             for chunk in response.iter_content(chunk_size=JSON_CHUNK_SIZE):
                 budget.ensure(source)
+                if sock is not None:
+                    sock.settimeout(max(budget.remaining(), 0.0))
                 if not chunk:
                     continue
                 received += len(chunk)
@@ -134,30 +146,32 @@ def fetch_wbi_keys(
     """Return the cached WBI ``img_key``/``sub_key`` pair, refreshing once on expiry.
 
     Callers that run under a download deadline pass ``budget`` so the key fetch is
-    cut by the same absolute deadline as the request it signs.
+    cut by the same absolute deadline as the request it signs. The network call
+    runs outside the cache lock, so concurrent callers may each fetch the keys.
     """
     global _WBI_KEYS, _WBI_KEYS_EXPIRES_AT
     with _WBI_LOCK:
-        now = time.monotonic()
-        if _WBI_KEYS is not None and now < _WBI_KEYS_EXPIRES_AT:
+        if _WBI_KEYS is not None and time.monotonic() < _WBI_KEYS_EXPIRES_AT:
             return _WBI_KEYS
-        if budget is None:
-            response = requests.get(NAV_URL, headers=headers, timeout=10.0)
-            response.raise_for_status()
-            payload = response.json()
-        else:
-            payload = fetch_json_within_budget(
-                NAV_URL, headers, budget, max_bytes=1024 * 1024, source="wbi_keys"
-            )
-        wbi_img = (payload.get("data") or {}).get("wbi_img") or {}
-        img_url = wbi_img.get("img_url")
-        sub_url = wbi_img.get("sub_url")
-        if not isinstance(img_url, str) or not isinstance(sub_url, str):
-            raise ValueError("WBI keys missing")
-        img_key = img_url.rsplit("/", 1)[-1].split(".", 1)[0]
-        sub_key = sub_url.rsplit("/", 1)[-1].split(".", 1)[0]
-        if not img_key or not sub_key:
-            raise ValueError("WBI keys empty")
-        _WBI_KEYS = (img_key, sub_key)
+    if budget is None:
+        response = requests.get(NAV_URL, headers=headers, timeout=10.0)
+        response.raise_for_status()
+        payload = response.json()
+    else:
+        payload = fetch_json_within_budget(
+            NAV_URL, headers, budget, max_bytes=1024 * 1024, source="wbi_keys"
+        )
+    wbi_img = (payload.get("data") or {}).get("wbi_img") or {}
+    img_url = wbi_img.get("img_url")
+    sub_url = wbi_img.get("sub_url")
+    if not isinstance(img_url, str) or not isinstance(sub_url, str):
+        raise ValueError("WBI keys missing")
+    img_key = img_url.rsplit("/", 1)[-1].split(".", 1)[0]
+    sub_key = sub_url.rsplit("/", 1)[-1].split(".", 1)[0]
+    if not img_key or not sub_key:
+        raise ValueError("WBI keys empty")
+    keys = (img_key, sub_key)
+    with _WBI_LOCK:
+        _WBI_KEYS = keys
         _WBI_KEYS_EXPIRES_AT = time.monotonic() + WBI_CACHE_SECONDS
-        return _WBI_KEYS
+    return keys

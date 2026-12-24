@@ -139,22 +139,23 @@ def _reject_unknown(section: dict, allowed: set[str], path: str) -> None:
 _SINGLE_LABEL_SERVICE_NAME = re.compile(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?")
 
 
-def _is_same_host_http_target(hostname: str) -> bool:
-    """True when plaintext HTTP stays on the deploying host or its private network.
+def _allows_cookiecloud_http(hostname: str) -> bool:
+    """True only for plaintext HTTP targets on the deploying host itself.
 
-    CookieCloud commonly runs as a sibling container on the same machine, reached
-    through a single-label compose service name. Forcing HTTPS there only pushed
-    operators to expose it over the public loopback. Public FQDNs still need TLS.
+    CookieCloud commonly runs as a sibling container reached through a
+    single-label compose service name. Forcing HTTPS there only pushed
+    operators to expose it over the public loopback. Private network ranges,
+    public FQDNs and public IPs still need TLS so credentials never cross a
+    network in plaintext.
     """
     host = (hostname or "").lower().rstrip(".")
     if host in ("localhost", "host.docker.internal"):
         return True
     try:
-        address = ipaddress.ip_address(host)
+        return ipaddress.ip_address(host).is_loopback
     except ValueError:
         # A single label cannot be a public FQDN, so it is a local service name.
         return _SINGLE_LABEL_SERVICE_NAME.fullmatch(host) is not None
-    return address.is_loopback or address.is_private
 
 
 def _validate_bilibili_config(config: dict) -> None:
@@ -197,10 +198,10 @@ def _validate_bilibili_config(config: dict) -> None:
     parsed = urlparse(url)
     if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
         raise ConfigError("bbdown.cookiecloud.url must be an http(s) URL")
-    if parsed.scheme.lower() == "http" and not _is_same_host_http_target(parsed.hostname):
+    if parsed.scheme.lower() == "http" and not _allows_cookiecloud_http(parsed.hostname):
         raise ConfigError(
-            "bbdown.cookiecloud.url requires HTTPS except for same-host "
-            "loopback, private-IP, host.docker.internal or single-label service targets"
+            "bbdown.cookiecloud.url requires HTTPS except on the same host "
+            "(loopback, host.docker.internal or a single-label service name)"
         )
     _require_non_empty(cookiecloud, "uuid", "bbdown.cookiecloud.uuid")
     _require_non_empty(cookiecloud, "password", "bbdown.cookiecloud.password")

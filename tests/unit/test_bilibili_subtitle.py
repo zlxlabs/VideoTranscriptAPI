@@ -3,8 +3,11 @@
 No test performs real network I/O. Console output is ASCII-only English.
 """
 
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
+import threading
+import re
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, call, patch
 from urllib.parse import urlencode
@@ -26,6 +29,7 @@ from video_transcript_api.downloaders.bilibili_subtitle import (
     subtitle_quality_rejection,
     validated_subtitle_url,
 )
+from video_transcript_api.downloaders import bilibili_wbi
 from video_transcript_api.downloaders.bilibili_wbi import (
     NAV_URL,
     fetch_json_within_budget,
@@ -881,6 +885,91 @@ def test_no_subtitle_diagnostic_reports_track_counts_without_signed_urls():
     assert "raw_tracks=1 eligible_tracks=0 reason=no_eligible_track" in diagnostics[0]
     assert "raw_tracks=2 eligible_tracks=1 reason=all_tracks_rejected" in diagnostics[1]
     assert "hdslb.com" not in "".join(lines)
+
+
+def test_anonymous_buvid3_fingerprint_keeps_the_official_format():
+    from video_transcript_api.downloaders.bilibili import _generate_buvid3
+
+    buvid3 = _generate_buvid3()
+    assert re.fullmatch(r"[0-9A-F]{8}(?:-[0-9A-F]{4}){3}-[0-9A-F]{12}infoc", buvid3)
+    assert _generate_buvid3() != buvid3
+    logged_in = bilibili_wbi.bilibili_headers(BV_ID, "session-value", buvid3)
+    fingerprint = "buvid3=" + buvid3
+    assert logged_in["Cookie"] == "SESSDATA=session-value; " + fingerprint
+    anonymous = bilibili_wbi.bilibili_headers(BV_ID, None, buvid3)
+    assert anonymous["Cookie"] == fingerprint
+    assert anonymous["Referer"] == f"https://www.bilibili.com/video/{BV_ID}"
+    assert anonymous["User-Agent"] == bilibili_wbi.USER_AGENT
+
+
+def test_subtitle_requests_carry_the_downloader_fingerprint(monkeypatch):
+    captured = {}
+    original = bilibili_wbi.bilibili_headers
+
+    def recording(bvid, sessdata, buvid3):
+        headers = original(bvid, sessdata, buvid3)
+        captured[buvid3] = headers["Cookie"]
+        return headers
+
+    monkeypatch.setattr("video_transcript_api.downloaders.bilibili_subtitle.bilibili_headers", recording)
+    with patch(
+        "video_transcript_api.downloaders.bilibili_wbi.requests.get",
+        side_effect=[_nav_response(), _player_response()],
+    ), patch(
+        "video_transcript_api.downloaders.bilibili_subtitle.managed_request",
+        return_value=_cdn_response(),
+    ):
+        assert _client().get_subtitle_result(URL) is not None
+    assert captured == {_TEST_BUVID3: f"buvid3={_TEST_BUVID3}"}
+
+
+def test_wbi_key_fetch_does_not_hold_the_cache_lock_across_the_network():
+    entered = threading.Event()
+    release = threading.Event()
+
+    def fetch(*args, **kwargs):
+        entered.set()
+        assert release.wait(timeout=5)
+        return _nav_response()
+
+    with patch(
+        "video_transcript_api.downloaders.bilibili_wbi.requests.get",
+        side_effect=fetch,
+    ), ThreadPoolExecutor(max_workers=1) as pool:
+        refresher = pool.submit(bilibili_wbi.fetch_wbi_keys, {})
+        assert entered.wait(timeout=5)
+        # Another caller can take the cache lock while the fetch is in flight.
+        assert bilibili_wbi._WBI_LOCK.acquire(timeout=5)
+        bilibili_wbi._WBI_LOCK.release()
+        release.set()
+        keys = refresher.result(timeout=5)
+    assert keys == ("a" * 32, "b" * 32)
+
+
+def test_budget_bound_json_read_tightens_the_socket_timeout_to_the_deadline():
+    policy = _policy()
+    clock = [0.0]
+    body = json.dumps({"code": 0}).encode()
+    response = _DripResponse([body[:2], body[:2]], clock, step=1.0)
+    response.raw = SimpleNamespace(
+        _connection=SimpleNamespace(sock=SimpleNamespace(settimeout=Mock()))
+    )
+    sock = response.raw._connection.sock
+    with patch(
+        "video_transcript_api.utils.outbound_request_policy.time.monotonic",
+        side_effect=lambda: clock[0],
+    ), patch(
+        "video_transcript_api.downloaders.bilibili_wbi.requests.get",
+        return_value=response,
+    ):
+        budget = policy.DownloadBudget(seconds=5.0)
+        with pytest.raises(json.JSONDecodeError):
+            # Both chunks arrive inside the budget; the truncated body only fails
+            # to parse afterwards, which proves the read itself was not cut.
+            fetch_json_within_budget(NAV_URL, {}, budget, max_bytes=1024)
+    # Before each chunk the read timeout shrinks to the remaining budget.
+    assert [entry.args[0] for entry in sock.settimeout.call_args_list] == [4.0, 3.0]
+    response.close.assert_called_once()
 
 
 def test_subtitle_hit_emits_no_diagnostic():
