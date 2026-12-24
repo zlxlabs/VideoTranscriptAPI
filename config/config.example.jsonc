@@ -89,10 +89,13 @@
         "secret": ""                        // 签名密钥（可选，机器人启用签名校验时填写） / Signing secret (optional; required when the bot verifies signatures)
     },
 
-    // ---- Bilibili 下载器（纯 Python WBI playurl + 有界 Range 分块下载） / Bilibili downloader (pure-Python WBI playurl + bounded Range download) ----
-    // 段名沿用历史 key `bbdown`；遗留的 executable/audio_only/timeout 等键会被兼容忽略
-    // The section keeps the historical `bbdown` key; legacy keys such as executable/audio_only/timeout are ignored
+    // ---- BBDown 下载器（B 站视频统一使用 BBDown） / BBDown downloader (Bilibili videos always use BBDown) ----
     "bbdown": {
+        "executable": "BBDown/BBDown.exe",        // Windows 可执行文件路径 / Executable path on Windows
+        "executable_linux": "BBDown/BBDown",      // Linux 可执行文件路径 / Executable path on Linux
+        "executable_mac": "BBDown/BBDown_Mac",    // macOS 可执行文件路径 / Executable path on macOS
+        "audio_only": true,                 // 是否只下载音频 / Whether to download audio only
+        "timeout": 300,                     // 下载超时（秒） / Download timeout in seconds
         "subtitle_enabled": true,           // 优先复用官方 WBI 字幕，未命中/不合格时回退 ASR / Prefer official WBI subtitles, with ASR fallback
         // 可选：字幕 WBI 接口的静态 Cookie；仅提取 SESSDATA，元数据探测仍沿用原有 Cookie 行为
         // Optional static cookie for subtitle WBI calls; only SESSDATA is extracted (metadata probing is unchanged)

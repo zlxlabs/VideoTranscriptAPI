@@ -4,17 +4,20 @@ import json
 import math
 import time
 import uuid
+import subprocess
+import platform
+import shutil
+import signal
+import threading
+from collections import deque
 import requests
 from .base import BaseDownloader
-from .bilibili_cookie import extract_sessdata, get_cookiecloud_client
-from .bilibili_playurl import (
-    BilibiliPlayurlError,
-    download_audio,
-    is_shorter_than_expected,
-)
 from .models import VideoMetadata, DownloadInfo
 from ..utils.logging import setup_logger
-from ..utils.outbound_request_policy import DownloadBudget
+from ..utils.outbound_request_policy import (
+    DownloadSizeLimitExceeded,
+    check_written_bytes,
+)
 
 logger = setup_logger("bilibili_downloader")
 
@@ -24,12 +27,20 @@ _RETRYABLE_CODES = {-412, -799, -509}
 _OFFICIAL_API_MAX_RETRIES = 3      # 官方 API 最大尝试次数
 _OFFICIAL_API_BACKOFF_BASE = 0.5   # 指数退避基数（秒）
 
+_BBDOWN_MAX_ATTEMPTS = 3
+_BBDOWN_PREFLIGHT_IDLE_SECONDS = 20.0
+_BBDOWN_DOWNLOAD_IDLE_SECONDS = 60.0
+_BBDOWN_POLL_SECONDS = 1.0
+_BBDOWN_RETRY_BACKOFF_SECONDS = 0.5
+_BBDOWN_OUTPUT_TAIL_LINES = 8
+_BBDOWN_OUTPUT_TAIL_LINE_CHARS = 512
+
 
 def _generate_buvid3() -> str:
     """生成随机 buvid3 指纹 cookie。
 
     B 站对「完全无 cookie」的服务器 IP 风控最严，附带一个随机指纹即可显著降低
-    被 -412/-799 拦截的概率，且无需真实账号、零维护。
+    被 -412/-799 拦截的概率，且无需真实账号、零维护（区别于 BBDown 登录态 cookie）。
     格式近似官方：<大写 UUID>infoc
     """
     return f"{str(uuid.uuid4()).upper()}infoc"
@@ -241,19 +252,9 @@ class BilibiliDownloader(BaseDownloader):
 
         raise RuntimeError("Bilibili metadata retry loop ended without a result")
 
-    def _resolve_playurl_sessdata(self):
-        """Optional SESSDATA for playurl; public videos work without it."""
-        bbdown_config = self.config.get("bbdown", {})
-        cookiecloud = bbdown_config.get("cookiecloud") or {}
-        if cookiecloud.get("enabled"):
-            sessdata = get_cookiecloud_client(cookiecloud).get_sessdata()
-            if sessdata:
-                return sessdata
-        return extract_sessdata(bbdown_config.get("bilibili_cookie"))
-
-    def _get_video_info_playurl(self, url):
+    def _get_video_info_bbdown(self, url):
         """
-        通过纯 Python WBI playurl + 受管有界 Range 下载纯音频。
+        使用BBDown获取视频信息并下载
 
         参数:
             url: 视频URL
@@ -263,84 +264,317 @@ class BilibiliDownloader(BaseDownloader):
         """
         video_id = self._extract_video_id(url)
         bv_id = re.sub(r"_p\d+$", "", video_id)
-        page_num = self._extract_page_number(url)
-        metadata = self._fetch_bilibili_official_metadata(bv_id)
-        aid = metadata.get("aid")
-        pages = metadata.get("pages") or []
-        page = next(
-            (
-                item for item in pages
-                if isinstance(item, dict) and item.get("page") == page_num
-            ),
-            None,
-        )
-        cid = page.get("cid") if page is not None else None
-        expected_duration_sec = None
-        if page is not None:
-            raw_duration = page.get("duration")
-            if (
-                isinstance(raw_duration, (int, float))
-                and not isinstance(raw_duration, bool)
-                and math.isfinite(raw_duration)
-                and raw_duration > 0
-            ):
-                expected_duration_sec = float(raw_duration)
-        if (
-            not isinstance(aid, int) or isinstance(aid, bool) or aid <= 0
-            or not isinstance(cid, int) or isinstance(cid, bool) or cid <= 0
-        ):
-            logger.warning(
-                "bilibili-playurl-failed stage=metadata "
-                f"bvid={bv_id} page={page_num}"
-            )
-            raise BilibiliPlayurlError(
-                f"bilibili-playurl-failed: metadata missing for {video_id}"
-            )
+        canonical_url = f"https://www.bilibili.com/video/{bv_id}"
+        logger.info(f"使用BBDown下载Bilibili视频: video_id={video_id}, url={canonical_url}")
 
-        target_path = self.temp_manager.create_temp_file(suffix=".m4a")
-        logger.info(
-            f"使用WBI playurl下载Bilibili纯音频: video_id={video_id} "
-            f"aid={aid} cid={cid}"
+        bbdown_config = self.config.get("bbdown", {})
+        system_platform = platform.system().lower()
+        executable_key = (
+            "executable" if system_platform == "windows"
+            else "executable_mac" if system_platform == "darwin"
+            else "executable_linux"
         )
-        download_audio(
-            bvid=bv_id,
-            aid=aid,
-            cid=cid,
-            sessdata=self._resolve_playurl_sessdata(),
-            buvid3=self._buvid3,
-            dest_path=target_path,
-            max_bytes=self.max_download_bytes,
-            budget=DownloadBudget(),
-            expected_duration_sec=expected_duration_sec,
+        executable_default = (
+            "BBDown/BBDown.exe" if system_platform == "windows"
+            else "BBDown/BBDown_Mac" if system_platform == "darwin"
+            else "BBDown/BBDown"
         )
-        if not self._validate_media_file(target_path):
-            self._discard_temp(target_path)
-            logger.warning(
-                "bilibili-playurl-failed stage=media_invalid "
-                f"bvid={bv_id} page={page_num}"
-            )
-            raise BilibiliPlayurlError(
-                f"bilibili-playurl-failed: invalid media for {video_id}"
-            )
-        # 落盘物理兜底：_validate_media_file 已经用同一次 ffprobe 解析出实际时长，
-        # 这里不再探测，直接核对，防止试看/残缺音频流入 ASR。
-        if is_shorter_than_expected(
-            self.last_media_duration, expected_duration_sec
-        ):
-            self._discard_temp(target_path)
-            logger.warning(
-                "bilibili-playurl-failed stage=media_duration "
-                f"bvid={bv_id} page={page_num} reason=preview_only "
-                f"actual_duration_sec={self.last_media_duration:.3f} "
-                f"expected_duration_sec={expected_duration_sec:.3f}"
-            )
-            raise BilibiliPlayurlError(
-                f"bilibili-playurl-failed: reason=preview_only for {video_id}"
-            )
+        bbdown_path = bbdown_config.get(executable_key, executable_default)
+        if not os.path.isabs(bbdown_path):
+            bbdown_path = os.path.join(os.path.abspath(os.getcwd()), bbdown_path)
+        if not os.path.exists(bbdown_path):
+            raise FileNotFoundError(f"BBDown可执行文件不存在: {bbdown_path}")
+
+        timeout = float(bbdown_config.get("timeout", 300))
+        if timeout <= 0:
+            raise ValueError("BBDown超时预算必须大于0秒")
+        page_num = self._extract_page_number(url)
+        download_args = [
+            bbdown_path,
+            canonical_url,
+            "-p", str(page_num),
+            "--skip-subtitle",
+            "--skip-cover",
+            "--skip-ai",
+        ]
+        if bbdown_config.get("audio_only", True):
+            download_args.append("--audio-only")
+
+        deadline = time.monotonic() + timeout
+        last_stage = "not_started"
+        last_output = ""
+        attempts_started = 0
+
+        for attempt in range(1, _BBDOWN_MAX_ATTEMPTS + 1):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                last_stage = "total_budget_exhausted"
+                break
+
+            attempts_started = attempt
+            temp_dir = str(self.temp_manager.create_temp_dir(prefix=f"bbdown_{bv_id}_"))
+            output_tail = deque(maxlen=_BBDOWN_OUTPUT_TAIL_LINES)
+            activity = [time.monotonic()]
+            process = None
+            reader_threads = []
+            stage = "launch"
+            attempt_succeeded = False
+
+            try:
+                popen_kwargs = {
+                    "cwd": temp_dir,
+                    "shell": False,
+                    "stdin": subprocess.DEVNULL,
+                    "stdout": subprocess.PIPE,
+                    "stderr": subprocess.PIPE,
+                }
+                if system_platform == "windows":
+                    popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+                else:
+                    popen_kwargs["start_new_session"] = True
+
+                logger.info(
+                    f"执行BBDown命令 (尝试 {attempt}/{_BBDOWN_MAX_ATTEMPTS}): "
+                    f"{' '.join(download_args)}"
+                )
+                process = subprocess.Popen(download_args, **popen_kwargs)
+                for stream in (process.stdout, process.stderr):
+                    thread = threading.Thread(
+                        target=self._collect_bbdown_output,
+                        args=(stream, output_tail, activity),
+                        daemon=True,
+                    )
+                    thread.start()
+                    reader_threads.append(thread)
+
+                previous_files = self._bbdown_file_signature(temp_dir)
+                while True:
+                    now = time.monotonic()
+                    returncode = process.poll()
+                    current_files = self._bbdown_file_signature(temp_dir)
+                    if current_files != previous_files:
+                        previous_files = current_files
+                        activity[0] = now
+
+                    # 子进程的真实写入边界：BBDown 落盘文件按同一字节上限判定
+                    try:
+                        for size, _mtime in current_files.values():
+                            check_written_bytes(
+                                "bbdown", size, self.max_download_bytes
+                            )
+                    except DownloadSizeLimitExceeded:
+                        stage = "size_limit_exceeded"
+                        break
+
+                    has_download_progress = any(size > 0 for size, _ in current_files.values())
+                    idle_limit = (
+                        _BBDOWN_DOWNLOAD_IDLE_SECONDS if has_download_progress
+                        else _BBDOWN_PREFLIGHT_IDLE_SECONDS
+                    )
+                    if returncode is not None:
+                        break
+                    if now >= deadline:
+                        stage = "total_budget_exhausted"
+                        break
+                    if now - activity[0] >= idle_limit:
+                        stage = (
+                            "download_stalled" if has_download_progress
+                            else "preflight_stalled"
+                        )
+                        break
+                    time.sleep(min(_BBDOWN_POLL_SECONDS, deadline - now))
+
+                returncode = process.poll()
+                if stage in {
+                    "preflight_stalled",
+                    "download_stalled",
+                    "total_budget_exhausted",
+                    "size_limit_exceeded",
+                }:
+                    pass
+                elif returncode != 0:
+                    stage = f"process_exit_{returncode}"
+                else:
+                    media_files = self._bbdown_media_files(temp_dir)
+                    if not media_files:
+                        stage = "media_missing"
+                    else:
+                        latest_file = max(media_files, key=os.path.getmtime)
+                        final_size = os.path.getsize(latest_file)
+                        try:
+                            # 进程退出后的最终发布可能晚于监视快照，成功前再查一次。
+                            check_written_bytes(
+                                "bbdown", final_size, self.max_download_bytes
+                            )
+                        except DownloadSizeLimitExceeded:
+                            stage = "size_limit_exceeded"
+                        else:
+                            if final_size <= 0:
+                                stage = "media_empty"
+                            elif not self._validate_media_file(latest_file):
+                                stage = "media_invalid"
+                            else:
+                                result = self._build_bbdown_result(latest_file, video_id)
+                                attempt_succeeded = True
+                                shutil.rmtree(temp_dir, ignore_errors=True)
+                                self._untrack_bbdown_temp_dir(temp_dir)
+                                logger.info(
+                                    f"成功使用BBDown下载Bilibili视频: ID={bv_id}, "
+                                    f"标题={result['video_title']}"
+                                )
+                                return result
+            except Exception as exc:
+                stage = f"launch_or_monitor_error:{type(exc).__name__}"
+                output_tail.append(str(exc)[-_BBDOWN_OUTPUT_TAIL_LINE_CHARS:])
+            finally:
+                if process is not None and not attempt_succeeded:
+                    self._terminate_bbdown_process(process)
+                for thread in reader_threads:
+                    thread.join(timeout=0.1)
+                last_stage = stage
+                last_output = "".join(output_tail).strip()
+                shutil.rmtree(temp_dir, ignore_errors=True)
+                self._untrack_bbdown_temp_dir(temp_dir)
+
+            if stage == "size_limit_exceeded":
+                # 体积上限是永久性终止条件：再下几次只会重复超限
+                break
+            if attempt < _BBDOWN_MAX_ATTEMPTS and deadline - time.monotonic() > 0:
+                time.sleep(min(_BBDOWN_RETRY_BACKOFF_SECONDS, deadline - time.monotonic()))
+
+        output_hint = f", output={last_output!r}" if last_output else ""
+        raise ValueError(
+            f"BBDown下载失败: attempt={attempts_started}, stage={last_stage}{output_hint}"
+        )
+
+    @staticmethod
+    def _bbdown_file_signature(temp_dir):
+        """返回尝试目录文件的大小与 mtime，用于检测下载进展。"""
+        signature = {}
+        for root, _, files in os.walk(temp_dir):
+            for filename in files:
+                path = os.path.join(root, filename)
+                try:
+                    stat = os.stat(path)
+                    signature[path] = (stat.st_size, stat.st_mtime_ns)
+                except OSError:
+                    continue
+        return signature
+
+    @staticmethod
+    def _bbdown_media_files(temp_dir):
+        """查找 BBDown 已生成的候选媒体文件。"""
+        files = []
+        for root, _, filenames in os.walk(temp_dir):
+            for filename in filenames:
+                if filename.lower().endswith((".mp3", ".m4a", ".mp4")):
+                    files.append(os.path.join(root, filename))
+        return files
+
+    @staticmethod
+    def _collect_bbdown_output(stream, output_tail, activity):
+        """读取有限输出尾部，同时把输出视为进程活动。"""
+        if stream is None:
+            return
+        try:
+            for line in iter(stream.readline, b""):
+                text = line.decode("utf-8", errors="replace")
+                output_tail.append(text[-_BBDOWN_OUTPUT_TAIL_LINE_CHARS:])
+                activity[0] = time.monotonic()
+        except (OSError, ValueError):
+            return
+
+    @staticmethod
+    def _terminate_bbdown_process(process, grace_seconds=2.0):
+        """停止当前 BBDown 及其子进程组，避免失败尝试遗留下载任务。"""
+        grace_timeout = min(2.0, max(0.0, grace_seconds))
+        try:
+            parent_exited = process.poll() is not None
+        except (AttributeError, OSError):
+            parent_exited = False
+
+        if os.name != "nt" and parent_exited:
+            if not BilibiliDownloader._bbdown_process_group_exists(process.pid):
+                return
+        elif os.name == "nt" and parent_exited:
+            return
+
+        try:
+            if os.name == "nt":
+                subprocess.run(
+                    ["taskkill", "/PID", str(process.pid), "/T"],
+                    check=False,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=grace_timeout,
+                )
+            else:
+                os.killpg(process.pid, signal.SIGTERM)
+        except (AttributeError, OSError, subprocess.TimeoutExpired):
+            pass
+
+        parent_reaped = parent_exited
+        try:
+            process.wait(timeout=grace_timeout)
+            parent_reaped = True
+        except (AttributeError, OSError, subprocess.TimeoutExpired):
+            pass
+
+        if os.name == "nt":
+            if parent_reaped:
+                return
+            try:
+                subprocess.run(
+                    ["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                    check=False,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            except (AttributeError, OSError, subprocess.TimeoutExpired):
+                pass
+        elif BilibiliDownloader._bbdown_process_group_exists(process.pid):
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except (AttributeError, OSError, subprocess.TimeoutExpired):
+                pass
+
+        if not parent_reaped:
+            try:
+                process.wait(timeout=grace_timeout)
+            except (AttributeError, OSError, subprocess.TimeoutExpired):
+                pass
+
+    @staticmethod
+    def _bbdown_process_group_exists(process_group_id):
+        """判断 POSIX BBDown 原进程组是否仍存在，避免向已消失的组发终止信号。"""
+        try:
+            os.killpg(process_group_id, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        except (AttributeError, OSError):
+            return False
+
+    def _build_bbdown_result(self, latest_file, bv_id):
+        """将已验证媒体移动到统一临时文件并构造兼容旧接口的结果。"""
+        file_ext = os.path.splitext(latest_file)[1][1:]
+        file_basename = os.path.basename(latest_file)
+        video_title_match = re.search(r"\[(BV\w+)\](.*)\." + file_ext, file_basename)
+        video_title = (
+            video_title_match.group(2).strip() if video_title_match
+            else os.path.splitext(file_basename)[0].strip()
+        ) or f"bilibili_{bv_id}"
+        ext = os.path.splitext(latest_file)[1] or ".tmp"
+        target_path = self.temp_manager.create_temp_file(suffix=ext)
+        shutil.move(latest_file, target_path)
         return {
-            "video_id": video_id,
-            "video_title": metadata.get("title") or f"bilibili_{bv_id}",
-            "author": metadata.get("author", ""),
+            "video_id": bv_id,
+            "video_title": video_title,
+            "author": "",
             "download_url": None,
             "filename": os.path.basename(target_path),
             "local_file": str(target_path),
@@ -348,9 +582,18 @@ class BilibiliDownloader(BaseDownloader):
             "downloaded": True,
         }
 
+    def _untrack_bbdown_temp_dir(self, temp_dir):
+        """目录被主动清理后，避免临时管理器保留失效跟踪项。"""
+        untrack = getattr(self.temp_manager, "untrack_file", None)
+        if untrack is not None:
+            try:
+                untrack(temp_dir)
+            except (OSError, TypeError):
+                logger.warning(f"取消跟踪BBDown临时目录失败: {temp_dir}")
+
     def get_video_info(self, url):
         """
-        获取视频信息并通过 WBI playurl 下载纯音频
+        获取视频信息并通过 BBDown 下载媒体
 
         参数:
             url: 视频URL
@@ -363,8 +606,8 @@ class BilibiliDownloader(BaseDownloader):
             logger.debug(f"[实例缓存命中] 使用缓存的视频信息: {video_id}")
             return self._cached_video_info[video_id]
 
-        logger.info("使用WBI playurl下载Bilibili纯音频")
-        result = self._get_video_info_playurl(url)
+        logger.info("使用BBDown下载Bilibili视频")
+        result = self._get_video_info_bbdown(url)
 
         self._cached_video_info[video_id] = result
         return result
@@ -417,8 +660,8 @@ class BilibiliDownloader(BaseDownloader):
         以 B 站官方 API 为标题/作者/简介的唯一数据源（廉价、无下载）。
 
         关键设计（L1 解耦）：
-            get_video_info() 会触发 playurl 整段音频「下载」，绝不能放进
-            元数据阶段——否则下载抖动/超时抛出的异常会连累已经成功拿到的官方
+            get_video_info() 会触发 BBDown 整段音频「下载」，绝不能放进
+            元数据阶段——否则 BBDown 抖动/超时抛出的异常会连累已经成功拿到的官方
             元数据，导致标题/作者退化成短链码 / "Unknown"（历史 bug）。
             因此元数据阶段零下载，实际下载统一由 _fetch_download_info 负责。
 
