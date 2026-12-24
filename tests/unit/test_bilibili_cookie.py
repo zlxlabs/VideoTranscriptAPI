@@ -240,3 +240,151 @@ def test_failed_forced_refresh_does_not_set_300s_cooldown():
         clock[0] = 1362.0
         assert client.get_sessdata(force_refresh=True) == "session-3"
     assert len(calls) == 3
+
+
+def test_transient_transport_error_retries_outside_the_lock():
+    client = CookieCloudClient(_config())
+    lock_states = []
+    pauses = []
+
+    def fetch(*args, **kwargs):
+        # The condition must be released for the whole network call and retry pause.
+        lock_states.append(client._condition.acquire(blocking=False))
+        if lock_states[-1]:
+            client._condition.release()
+        if len(lock_states) == 1:
+            raise requests.ConnectionError("blip")
+        return _response()
+
+    with patch(
+        "video_transcript_api.downloaders.bilibili_cookie.requests.get",
+        side_effect=fetch,
+    ) as get, patch(
+        "video_transcript_api.downloaders.bilibili_cookie._sleep",
+        side_effect=pauses.append,
+    ):
+        assert client.get_sessdata() == "session-value"
+    assert get.call_count == 2
+    assert pauses == [0.1]
+    assert lock_states == [True, True]
+
+
+def test_non_transport_error_is_not_retried():
+    client = CookieCloudClient(_config())
+    with patch(
+        "video_transcript_api.downloaders.bilibili_cookie.requests.get",
+        side_effect=ValueError("bad payload"),
+    ) as get, patch(
+        "video_transcript_api.downloaders.bilibili_cookie._sleep"
+    ) as sleep:
+        assert client.get_sessdata() is None
+    assert get.call_count == 1
+    sleep.assert_not_called()
+
+
+def test_regular_refresh_failure_keeps_cached_sessdata_during_backoff():
+    client = CookieCloudClient(_config())
+    clock = [0.0]
+    plan = [_response()] + [requests.ConnectionError("down")] * 3 + [_response()]
+
+    def fetch(*args, **kwargs):
+        item = plan.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    with patch(
+        "video_transcript_api.downloaders.bilibili_cookie.requests.get",
+        side_effect=fetch,
+    ) as get, patch(
+        "video_transcript_api.downloaders.bilibili_cookie.time.monotonic",
+        side_effect=lambda: clock[0],
+    ), patch("video_transcript_api.downloaders.bilibili_cookie._sleep"):
+        assert client.get_sessdata() == "session-value"
+        clock[0] = 61.0
+        # A transient failure during a TTL refresh must not drop the working value.
+        assert client.get_sessdata() == "session-value"
+        assert get.call_count == 4
+        clock[0] = 100.0
+        assert client.get_sessdata() == "session-value"
+        assert get.call_count == 4
+        clock[0] = 122.0
+        assert client.get_sessdata() == "session-value"
+        assert get.call_count == 5
+    assert not plan
+
+
+def test_valid_cache_is_served_while_another_caller_syncs():
+    client = CookieCloudClient(_config())
+    entered = threading.Event()
+    release = threading.Event()
+
+    def fetch(*args, **kwargs):
+        entered.set()
+        assert release.wait(timeout=2)
+        return _response(_encrypted_for("refreshed"))
+
+    with patch(
+        "video_transcript_api.downloaders.bilibili_cookie.requests.get",
+        side_effect=fetch,
+    ) as get, patch(
+        "video_transcript_api.downloaders.bilibili_cookie.time.monotonic",
+        side_effect=lambda: 61.0,
+    ), ThreadPoolExecutor(max_workers=1) as pool:
+        assert client._sessdata is None
+        refresher = pool.submit(client.get_sessdata)
+        assert entered.wait(timeout=2)
+        client._sessdata = "cached-session"
+        client._expires_at = 62.0
+        # The cache hit must not wait for the in-flight network call to finish.
+        assert client.get_sessdata() == "cached-session"
+        release.set()
+        assert refresher.result(timeout=2) == "refreshed"
+        assert get.call_count == 1
+
+
+def test_forced_refresh_during_sync_never_returns_the_older_value():
+    client = CookieCloudClient(_config())
+    entered = threading.Event()
+    release = threading.Event()
+
+    calls = []
+
+    def fetch(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 1:
+            entered.set()
+            assert release.wait(timeout=2)
+            return _response()
+        return _response(_encrypted_for("fresh-session"))
+
+    with patch(
+        "video_transcript_api.downloaders.bilibili_cookie.requests.get",
+        side_effect=fetch,
+    ) as get, ThreadPoolExecutor(max_workers=2) as pool:
+        regular = pool.submit(client.get_sessdata)
+        assert entered.wait(timeout=2)
+        forced = pool.submit(client.get_sessdata, force_refresh=True)
+        release.set()
+        # The forced request rides the same sync, so neither caller sees the
+        # value fetched before it.
+        assert regular.result(timeout=2) == "fresh-session"
+        assert forced.result(timeout=2) == "fresh-session"
+        assert get.call_count == 2
+
+
+def test_failed_forced_refresh_clears_cached_sessdata():
+    client = CookieCloudClient(_config())
+    clock = [0.0]
+    with patch(
+        "video_transcript_api.downloaders.bilibili_cookie.requests.get",
+        side_effect=[_response()] + [requests.ConnectionError("down")] * 3,
+    ) as get, patch(
+        "video_transcript_api.downloaders.bilibili_cookie.time.monotonic",
+        side_effect=lambda: clock[0],
+    ), patch("video_transcript_api.downloaders.bilibili_cookie._sleep"):
+        assert client.get_sessdata() == "session-value"
+        assert client.get_sessdata(force_refresh=True) is None
+        clock[0] = 30.0
+        assert client.get_sessdata() is None
+    assert get.call_count == 4

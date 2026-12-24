@@ -26,6 +26,10 @@ from video_transcript_api.downloaders.bilibili_subtitle import (
     subtitle_quality_rejection,
     validated_subtitle_url,
 )
+from video_transcript_api.downloaders.bilibili_wbi import (
+    NAV_URL,
+    fetch_json_within_budget,
+)
 from video_transcript_api.llm.segmenters.text_segmenter import TextSegmenter
 
 
@@ -316,7 +320,7 @@ def test_multi_page_fetch_uses_selected_cid_duration_and_minimum_cookie():
         "bilibili_cookie": "SESSDATA=session-value; other=must-not-leak",
     })
     with patch(
-        "video_transcript_api.downloaders.bilibili_subtitle.requests.get",
+        "video_transcript_api.downloaders.bilibili_wbi.requests.get",
         side_effect=[_nav_response(), _player_response()],
     ) as get, patch(
         "video_transcript_api.downloaders.bilibili_subtitle.managed_request",
@@ -374,7 +378,7 @@ def test_two_downloaders_share_cookiecloud_ttl_and_wbi_key_caches():
         return next(api_responses)
 
     with patch(
-        "video_transcript_api.downloaders.bilibili_subtitle.requests.get",
+        "video_transcript_api.downloaders.bilibili_wbi.requests.get",
         side_effect=request_get,
     ) as request, patch(
         "video_transcript_api.downloaders.bilibili_subtitle.managed_request",
@@ -406,7 +410,7 @@ def test_quality_rejection_returns_none_and_emits_locked_log_code():
     sink = loguru_logger.add(lambda message: lines.append(str(message)), level="WARNING")
     try:
         with patch(
-            "video_transcript_api.downloaders.bilibili_subtitle.requests.get",
+            "video_transcript_api.downloaders.bilibili_wbi.requests.get",
             side_effect=[_nav_response(), _player_response()],
         ), patch(
             "video_transcript_api.downloaders.bilibili_subtitle.managed_request",
@@ -438,7 +442,7 @@ def test_expired_sessdata_forces_one_refresh_and_retries_without_leaking_cookie(
     sink = loguru_logger.add(lambda message: lines.append(str(message)), level="WARNING")
     try:
         with patch(
-            "video_transcript_api.downloaders.bilibili_subtitle.requests.get",
+            "video_transcript_api.downloaders.bilibili_wbi.requests.get",
             side_effect=[_nav_response(), _player_response(code=-101), _player_response()],
         ) as get, patch(
             "video_transcript_api.downloaders.bilibili_subtitle.managed_request",
@@ -548,7 +552,7 @@ def test_first_track_fetch_error_falls_back_to_second_candidate_track():
     sink = loguru_logger.add(lambda message: lines.append(str(message)), level="WARNING")
     try:
         with patch(
-            "video_transcript_api.downloaders.bilibili_subtitle.requests.get",
+            "video_transcript_api.downloaders.bilibili_wbi.requests.get",
             side_effect=[_nav_response(), _api_response(payload)],
         ), patch(
             "video_transcript_api.downloaders.bilibili_subtitle.managed_request",
@@ -583,7 +587,7 @@ def test_first_track_quality_rejection_falls_back_to_second_track():
     }
     client = _client()
     with patch(
-        "video_transcript_api.downloaders.bilibili_subtitle.requests.get",
+        "video_transcript_api.downloaders.bilibili_wbi.requests.get",
         side_effect=[_nav_response(), _api_response(payload)],
     ), patch(
         "video_transcript_api.downloaders.bilibili_subtitle.managed_request",
@@ -815,3 +819,186 @@ def test_process_transcription_asr_only_routes_never_probe_subtitles(
 
     assert result["status"] == "failed"
     assert downloader.subtitle_calls == []
+
+
+@pytest.mark.parametrize(
+    ("code", "reason"), [(-352, "risk_control"), (-101, "credential_expired")]
+)
+def test_no_subtitle_diagnostic_separates_risk_control_from_expired_credentials(
+    code, reason
+):
+    client = _client({"subtitle_enabled": True, "bilibili_cookie": "SESSDATA=diagnostic-secret"})
+    lines = []
+    sink = loguru_logger.add(lambda message: lines.append(str(message)), level="WARNING")
+    try:
+        with patch(
+            "video_transcript_api.downloaders.bilibili_wbi.requests.get",
+            side_effect=[_nav_response(), _player_response(code=code)],
+        ):
+            assert client.get_subtitle_result(URL) is None
+    finally:
+        loguru_logger.remove(sink)
+    diagnostics = [line for line in lines if "bilibili-subtitle-diagnostic" in line]
+    assert len(diagnostics) == 1
+    line = diagnostics[0]
+    assert f"code={code}" in line
+    assert f"reason={reason}" in line
+    assert "login_mid_present=False" in line
+    assert "need_login_subtitle=False" in line
+    assert "raw_tracks=0 eligible_tracks=0" in line
+    assert f"bvid={BV_ID}" in line
+    assert "diagnostic-secret" not in "".join(lines)
+    assert "SESSDATA" not in "".join(lines)
+
+
+def test_no_subtitle_diagnostic_reports_track_counts_without_signed_urls():
+    tracks = [
+        {"lan": "ja", "type": 0, "ai_type": 0, "subtitle_url": "//aisubtitle.hdslb.com/ja.json"},
+    ]
+    lines = []
+    sink = loguru_logger.add(lambda message: lines.append(str(message)), level="WARNING")
+    try:
+        with patch(
+            "video_transcript_api.downloaders.bilibili_wbi.requests.get",
+            side_effect=[
+                _nav_response(),
+                _api_response({"code": 0, "data": {"login_mid": 123, "subtitle": {"subtitles": tracks}}}),
+                _player_response(),
+            ],
+        ), patch(
+            "video_transcript_api.downloaders.bilibili_subtitle.managed_request",
+            side_effect=[
+                _cdn_response(cues=[{"start_time": 0, "end_time": 1, "text": "too short"}]),
+                _cdn_response(cues=[{"start_time": 0, "end_time": 1, "text": "too short"}]),
+            ],
+        ):
+            assert _client().get_subtitle_result(URL) is None
+            assert _client().get_subtitle_result(URL) is None
+    finally:
+        loguru_logger.remove(sink)
+    diagnostics = [line for line in lines if "bilibili-subtitle-diagnostic" in line]
+    assert len(diagnostics) == 2
+    assert "raw_tracks=1 eligible_tracks=0 reason=no_eligible_track" in diagnostics[0]
+    assert "raw_tracks=2 eligible_tracks=1 reason=all_tracks_rejected" in diagnostics[1]
+    assert "hdslb.com" not in "".join(lines)
+
+
+def test_subtitle_hit_emits_no_diagnostic():
+    client = _client()
+    lines = []
+    sink = loguru_logger.add(lambda message: lines.append(str(message)), level="WARNING")
+    try:
+        with patch(
+            "video_transcript_api.downloaders.bilibili_wbi.requests.get",
+            side_effect=[_nav_response(), _player_response()],
+        ), patch(
+            "video_transcript_api.downloaders.bilibili_subtitle.managed_request",
+            return_value=_cdn_response(),
+        ):
+            assert client.get_subtitle_result(URL) is not None
+    finally:
+        loguru_logger.remove(sink)
+    assert not any("bilibili-subtitle-diagnostic" in line for line in lines)
+
+
+class _DripResponse:
+    """Stream that keeps delivering small chunks past the deadline."""
+
+    def __init__(self, chunks, clock, step):
+        self.status_code = 200
+        self.headers = {"Content-Length": str(sum(len(chunk) for chunk in chunks))}
+        self._chunks = chunks
+        self._clock = clock
+        self._step = step
+        self.served = 0
+        self.close = Mock()
+
+    def raise_for_status(self):
+        return None
+
+    def iter_content(self, chunk_size):
+        for chunk in self._chunks:
+            self._clock[0] += self._step
+            self.served += 1
+            yield chunk
+
+
+def _policy():
+    import video_transcript_api.utils.outbound_request_policy as module
+
+    return module
+
+
+def test_budget_bound_json_read_cuts_a_slow_drip_at_the_deadline():
+    policy = _policy()
+    clock = [0.0]
+    body = json.dumps({"code": 0}).encode()
+    response = _DripResponse([body[:2]] * 20, clock, step=2.0)
+    with patch(
+        "video_transcript_api.utils.outbound_request_policy.time.monotonic",
+        side_effect=lambda: clock[0],
+    ), patch(
+        "video_transcript_api.downloaders.bilibili_wbi.requests.get",
+        return_value=response,
+    ) as get:
+        budget = policy.DownloadBudget(seconds=5.0)
+        with pytest.raises(policy.DownloadDeadlineExceeded):
+            fetch_json_within_budget(NAV_URL, {}, budget, max_bytes=1024)
+    # Both timeouts come from the remaining budget at request time.
+    assert get.call_args.kwargs["timeout"] == (5.0, 5.0)
+    # Every chunk arrived before the socket timeout; only the chunk-boundary
+    # deadline check could stop the read, and it did so deterministically.
+    assert response.served == 3
+    assert clock[0] == 6.0
+    response.close.assert_called_once()
+
+
+def test_budget_bound_json_read_timeouts_follow_the_remaining_budget():
+    policy = _policy()
+    body = json.dumps({"code": 0}).encode()
+    with patch(
+        "video_transcript_api.utils.outbound_request_policy.time.monotonic",
+        return_value=0.0,
+    ), patch(
+        "video_transcript_api.downloaders.bilibili_wbi.requests.get",
+        return_value=_DripResponse([body], [0.0], step=0.0),
+    ) as get:
+        payload = fetch_json_within_budget(
+            NAV_URL, {}, policy.DownloadBudget(seconds=100.0), max_bytes=1024
+        )
+    assert payload == {"code": 0}
+    # Connect stays on the shared cap; the read waits at most the remaining budget.
+    assert get.call_args.kwargs["timeout"] == (30.0, 100.0)
+
+
+def test_budget_bound_json_read_enforces_the_size_limit():
+    policy = _policy()
+    body = json.dumps({"code": 0}).encode()
+    response = _DripResponse([body, body], [0.0], step=0.0)
+    with patch(
+        "video_transcript_api.utils.outbound_request_policy.time.monotonic",
+        return_value=0.0,
+    ), patch(
+        "video_transcript_api.downloaders.bilibili_wbi.requests.get",
+        return_value=response,
+    ):
+        with pytest.raises(ValueError, match="size limit"):
+            fetch_json_within_budget(
+                NAV_URL, {}, policy.DownloadBudget(seconds=100.0),
+                max_bytes=len(body) + 1,
+            )
+    # The declared Content-Length already exceeds the limit: no body is read.
+    assert response.served == 0
+    response.close.assert_called_once()
+
+
+def test_expired_budget_rejects_before_any_request():
+    policy = _policy()
+    with patch(
+        "video_transcript_api.utils.outbound_request_policy.time.monotonic",
+        side_effect=[0.0, 10.0, 10.0],
+    ), patch("video_transcript_api.downloaders.bilibili_wbi.requests.get") as get:
+        budget = policy.DownloadBudget(seconds=5.0)
+        with pytest.raises(policy.DownloadDeadlineExceeded):
+            fetch_json_within_budget(NAV_URL, {}, budget, max_bytes=1024)
+    get.assert_not_called()

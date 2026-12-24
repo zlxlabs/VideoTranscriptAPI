@@ -269,6 +269,50 @@ def test_cookiecloud_url_requires_https_except_on_loopback(tmp_path):
     assert validate_config(with_url("http://127.0.0.1:8088"))
 
 
+def test_cookiecloud_plain_http_allows_same_host_and_private_targets(tmp_path):
+    config = _minimal_config(tmp_path)
+    cookiecloud = {
+        "enabled": True,
+        "url": "",
+        "uuid": "uuid",
+        "password": FIXTURE_TEXT,
+        "ttl_seconds": 300,
+    }
+    config["bbdown"] = {"cookiecloud": cookiecloud}
+    # The ULA covers the ipaddress private-range branch without a private literal.
+    for url in (
+        "http://localhost:8088/get/uuid",
+        "http://host.docker.internal:8088/get/uuid",
+        "http://cookiecloud-app/get/uuid",
+        "http://[fc00::1]:8088/get/uuid",
+    ):
+        cookiecloud["url"] = url
+        assert validate_config(config)["bbdown"]["cookiecloud"]["url"] == url
+
+
+def test_cookiecloud_plain_http_still_rejects_public_and_non_private_targets(tmp_path):
+    config = _minimal_config(tmp_path)
+    cookiecloud = {
+        "enabled": True,
+        "url": "",
+        "uuid": "uuid",
+        "password": FIXTURE_TEXT,
+        "ttl_seconds": 300,
+    }
+    config["bbdown"] = {"cookiecloud": cookiecloud}
+    for url in (
+        "http://cookiecloud.example/get/uuid",
+        "http://cookiecloud-app.example.com/get/uuid",
+        "http://[2606:4700:4700::1111]/get/uuid",
+        "http://cookiecloud_app/get/uuid",
+    ):
+        cookiecloud["url"] = url
+        with pytest.raises(ConfigError, match=r"bbdown\.cookiecloud\.url"):
+            validate_config(config)
+    cookiecloud["url"] = "https://cookiecloud.example/get/uuid"
+    assert validate_config(config)["bbdown"]["cookiecloud"]["enabled"] is True
+
+
 @pytest.mark.parametrize(
     ("field", "value", "message"),
     [
