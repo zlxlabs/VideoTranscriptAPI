@@ -82,9 +82,8 @@ def _run_standard_download_and_asr(
         _facade.logger.info("已提供 download_url，使用解析的元数据，跳过传统下载器的 get_video_info")
         is_from_generic = is_from_generic or (platform == 'generic')
 
-    # 根据 use_speaker_recognition 参数决定处理优先级
-    # YouTube 平台字幕走 get_subtitle_result 保留 timeline segments；
-    # 其它路径仍用纯文本 subtitle（兼容非 YouTube 下载器）。
+    # 根据 use_speaker_recognition 参数决定处理优先级。平台字幕统一走
+    # get_subtitle_result，保留 timeline segments 与轻量来源元数据。
     subtitle = None
     subtitle_extra_json = None
 
@@ -101,38 +100,39 @@ def _run_standard_download_and_asr(
         _facade.logger.info(f"需要说话人识别，跳过平台字幕获取，强制下载转录: {url}")
         subtitle = None
     else:
-        # 只有在不需要说话人识别时，才尝试获取平台字幕
-        yt_downloader = None
-        if metadata_downloader and metadata_downloader.__class__.__name__ == "YoutubeDownloader":
-            yt_downloader = metadata_downloader
-        elif not download_url and original_downloader:
-            if original_downloader.__class__.__name__ == "YoutubeDownloader":
-                yt_downloader = original_downloader
-
-        if yt_downloader is not None:
-            _facade.logger.info(f"不需要说话人识别，尝试获取YouTube平台字幕: {url}")
-            # 权威入口：保留 segments 时间戳；无字幕时返回 None
-            subtitle_result = yt_downloader.get_subtitle_result(parse_url)
+        # 只有在不需要说话人识别时，才尝试获取平台字幕。BaseDownloader
+        # 为无字幕路径的平台提供默认 None，因此无需按具体类名分派。
+        subtitle_downloader = metadata_downloader or original_downloader
+        get_subtitle_result = getattr(
+            subtitle_downloader, "get_subtitle_result", None
+        )
+        if get_subtitle_result is not None:
+            _facade.logger.info(f"不需要说话人识别，尝试获取平台字幕: {url}")
+            subtitle_result = get_subtitle_result(parse_url)
+            subtitle_text = getattr(subtitle_result, "text", None)
+            subtitle_segments = getattr(subtitle_result, "segments", None)
             if subtitle_result and (
-                subtitle_result.text.strip() or subtitle_result.segments
+                (isinstance(subtitle_text, str) and subtitle_text.strip())
+                or (isinstance(subtitle_segments, list) and subtitle_segments)
             ):
-                subtitle = subtitle_result.text
+                subtitle = subtitle_text or ""
                 # 空 text + 非空 segments 兜底（同 [youtube-api]
                 # 快速路径）：纯数字字幕正文被文本提取逻辑跳过而
                 # segments 保留时，从 segments 重建非空正文。
-                if not subtitle.strip() and subtitle_result.segments:
-                    subtitle = _rebuild_text_from_segments(
-                        subtitle_result.segments
-                    )
-                if subtitle_result.segments:
-                    # FunASR 兼容形态：{"segments": [...]}
-                    subtitle_extra_json = {
-                        "segments": subtitle_result.segments
-                    }
+                if not subtitle.strip() and subtitle_segments:
+                    subtitle = _rebuild_text_from_segments(subtitle_segments)
+                if subtitle_segments:
+                    subtitle_extra_json = {"segments": subtitle_segments}
+                source_metadata = getattr(subtitle_result, "metadata", None) or {}
+                for key in ("source", "subtitle_lan", "subtitle_is_ai"):
+                    if key in source_metadata:
+                        if subtitle_extra_json is None:
+                            subtitle_extra_json = {}
+                        subtitle_extra_json[key] = source_metadata[key]
                 _facade.logger.info(
-                    f"YouTube subtitle result: "
+                    f"Platform subtitle result: "
                     f"text_len={len(subtitle)}, "
-                    f"segments={len(subtitle_result.segments) if subtitle_result.segments else 0}"
+                    f"segments={len(subtitle_segments) if subtitle_segments else 0}"
                 )
 
     if subtitle is not None and (

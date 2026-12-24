@@ -81,10 +81,44 @@ def _official_response(code: int = 0, title: str = "Real Title",
             "desc": "a description",
             "owner": {"name": author, "mid": 123},
             "duration": 100,
+            "pages": [{"page": 2, "cid": 22, "duration": 100}],
             "pubdate": 1700000000,
         } if code == 0 else None,
     }
     return resp
+
+
+def test_official_metadata_preserves_pages_and_selects_page_duration():
+    downloader = _make_downloader()
+    response = _official_response()
+    pages = [
+        {"page": 1, "cid": 11, "duration": 30},
+        {"page": 2, "cid": 22, "duration": 70},
+    ]
+    response.json.return_value["data"].update(aid=1234, pages=pages)
+    with patch("video_transcript_api.downloaders.bilibili.requests.get", return_value=response):
+        official = downloader._fetch_bilibili_official_metadata(BV_ID)
+        metadata = downloader.get_metadata(URL + "?p=2")
+    assert official["aid"] == 1234
+    assert official["pages"] == pages
+    assert metadata.duration == 70
+
+
+@pytest.mark.parametrize("value", [None, 0, -1, "70", True, float("nan"), float("inf")])
+def test_page_duration_invalid_never_uses_total(value):
+    downloader = _make_downloader()
+    response = _official_response()
+    response.json.return_value["data"]["pages"] = [None, {}, {"page": 2, "duration": value}]
+    with patch("video_transcript_api.downloaders.bilibili.requests.get", return_value=response):
+        assert downloader.get_metadata(URL + "?p=2").duration is None
+
+
+def test_missing_page_never_uses_total():
+    downloader = _make_downloader()
+    response = _official_response()
+    response.json.return_value["data"]["pages"] = [None, {}, {"page": 1, "duration": 10}]
+    with patch("video_transcript_api.downloaders.bilibili.requests.get", return_value=response):
+        assert downloader.get_metadata(URL + "?p=2").duration is None
 
 
 def _tikhub_stub() -> Mock:

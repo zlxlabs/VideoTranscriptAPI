@@ -48,3 +48,6 @@ class SubtitleResult:
 
     text: str
     segments: Optional[List[dict]] = None
+    # Optional lightweight source information for the platform-subtitle sidecar.
+    # Existing text/segments constructors remain positionally compatible.
+    metadata: Optional[dict] = None

@@ -9,6 +9,7 @@ import math
 import os
 import re
 from typing import Any
+from urllib.parse import urlparse
 
 from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse, Response
@@ -132,6 +133,56 @@ def _reject_unknown(section: dict, allowed: set[str], path: str) -> None:
     unknown = sorted(set(section) - allowed)
     if unknown:
         raise ConfigError(f"{path}.{unknown[0]} is not a supported field")
+
+
+def _validate_bilibili_config(config: dict) -> None:
+    """Validate opt-in Bilibili subtitle and CookieCloud settings."""
+    bbdown = config.get("bbdown")
+    if bbdown is None:
+        return
+    if not isinstance(bbdown, dict):
+        raise ConfigError("bbdown must be an object")
+    if "subtitle_enabled" in bbdown and not isinstance(
+        bbdown["subtitle_enabled"], bool
+    ):
+        raise ConfigError("bbdown.subtitle_enabled must be a boolean")
+    bbdown.setdefault("subtitle_enabled", True)
+
+    if "cookiecloud" not in bbdown:
+        return
+    cookiecloud = bbdown["cookiecloud"]
+    if not isinstance(cookiecloud, dict):
+        raise ConfigError("bbdown.cookiecloud must be an object")
+    _reject_unknown(
+        cookiecloud,
+        {"enabled", "url", "uuid", "password", "ttl_seconds"},
+        "bbdown.cookiecloud",
+    )
+    if "enabled" in cookiecloud and not isinstance(cookiecloud["enabled"], bool):
+        raise ConfigError("bbdown.cookiecloud.enabled must be a boolean")
+    if "ttl_seconds" in cookiecloud:
+        ttl = cookiecloud["ttl_seconds"]
+        if (
+            not isinstance(ttl, (int, float))
+            or isinstance(ttl, bool)
+            or not math.isfinite(ttl)
+            or ttl <= 0
+        ):
+            raise ConfigError("bbdown.cookiecloud.ttl_seconds must be positive")
+    if cookiecloud.get("enabled") is not True:
+        return
+    url = _require_non_empty(cookiecloud, "url", "bbdown.cookiecloud.url")
+    parsed = urlparse(url)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+        raise ConfigError("bbdown.cookiecloud.url must be an http(s) URL")
+    if parsed.scheme.lower() == "http" and parsed.hostname.lower() not in (
+        "localhost", "127.0.0.1", "::1"
+    ):
+        raise ConfigError("bbdown.cookiecloud.url requires HTTPS except on loopback")
+    _require_non_empty(cookiecloud, "uuid", "bbdown.cookiecloud.uuid")
+    _require_non_empty(cookiecloud, "password", "bbdown.cookiecloud.password")
+    if "ttl_seconds" not in cookiecloud:
+        raise ConfigError("bbdown.cookiecloud.ttl_seconds must be positive")
 
 
 def validate_config(config: Any) -> dict:
@@ -372,6 +423,8 @@ def validate_config(config: Any) -> dict:
                 )
             except ValueError as exc:
                 raise ConfigError(str(exc)) from exc
+
+    _validate_bilibili_config(config)
 
     risk_control = config.get("risk_control")
     if risk_control is not None and not isinstance(risk_control, dict):

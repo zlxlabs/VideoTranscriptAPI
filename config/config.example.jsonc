@@ -96,9 +96,19 @@
         "executable_mac": "BBDown/BBDown_Mac",    // macOS 可执行文件路径 / Executable path on macOS
         "audio_only": true,                 // 是否只下载音频 / Whether to download audio only
         "timeout": 300,                     // 下载超时（秒） / Download timeout in seconds
-        // 可选：B 站官方元数据 API 的 Cookie 字符串；留空时自动使用随机 buvid3 指纹（零维护，推荐）
-        // Optional: cookie string for the official Bilibili metadata API; when empty a random buvid3 fingerprint is used (zero maintenance, recommended)
-        "bilibili_cookie": ""
+        "subtitle_enabled": true,           // 优先复用官方 WBI 字幕，未命中/不合格时回退 ASR / Prefer official WBI subtitles, with ASR fallback
+        // 可选：字幕 WBI 接口的静态 Cookie；仅提取 SESSDATA，元数据探测仍沿用原有 Cookie 行为
+        // Optional static cookie for subtitle WBI calls; only SESSDATA is extracted (metadata probing is unchanged)
+        "bilibili_cookie": "",
+        // 可选 CookieCloud 刷新（默认关闭）；缓存仅存内存，不写明文 cookie_cache.json
+        // Optional CookieCloud refresh (disabled by default); the cache is memory-only, never cookie_cache.json
+        "cookiecloud": {
+            "enabled": false,
+            "url": "https://cookiecloud.example.com", // 服务根地址；也接受完整 /get/<uuid> 端点 / Server root, or a full /get/<uuid> endpoint
+            "uuid": "",
+            "password": "",
+            "ttl_seconds": 3600
+        }
     },
 
     // ---- 日志 / Logging ----

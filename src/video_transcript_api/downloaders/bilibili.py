@@ -1,6 +1,7 @@
 import os
 import re
 import json
+import math
 import time
 import uuid
 import subprocess
@@ -55,6 +56,7 @@ class BilibiliDownloader(BaseDownloader):
         self._cached_metadata: dict[str, dict] = {}  # 缓存官方API的元数据
         # 实例级 buvid3 指纹，整个任务生命周期复用一个，避免每次请求都换指纹
         self._buvid3 = _generate_buvid3()
+        self._subtitle_client = None
 
     def can_handle(self, url):
         """
@@ -213,6 +215,8 @@ class BilibiliDownloader(BaseDownloader):
                     "author": video_data.get("owner", {}).get("name", ""),
                     "author_id": video_data.get("owner", {}).get("mid", ""),
                     "duration": video_data.get("duration", 0),
+                    "aid": video_data.get("aid"),
+                    "pages": video_data.get("pages", []),
                     "pubdate": video_data.get("pubdate", 0),
                 }
 
@@ -628,17 +632,26 @@ class BilibiliDownloader(BaseDownloader):
         return super().download_file(url, filename)
 
     def get_subtitle(self, url):
-        """
-        获取字幕，B站API目前不支持直接获取字幕，返回None
+        """Backward-compatible text-only view of the WBI subtitle result."""
+        result = self.get_subtitle_result(url)
+        return result.text if result else None
 
-        参数:
-            url: 视频URL
+    def get_subtitle_result(self, url: str):
+        """Try the official WBI subtitle path; ``None`` selects audio + ASR."""
+        bbdown_config = self.config.get("bbdown", {})
+        if bbdown_config.get("subtitle_enabled", True) is False:
+            return None
+        if self._subtitle_client is None:
+            # Lazy construction observes the effective instance config and avoids
+            # any CookieCloud work during metadata probing or ASR-only routes.
+            from .bilibili_subtitle import BilibiliSubtitleClient
 
-        返回:
-            str: 字幕文本，B站API目前返回None
-        """
-        # 直接返回None，跳过尝试获取字幕步骤
-        return None
+            self._subtitle_client = BilibiliSubtitleClient(
+                bbdown_config,
+                self._fetch_bilibili_official_metadata,
+                self._buvid3,
+            )
+        return self._subtitle_client.get_subtitle_result(url)
 
     def _fetch_metadata(self, url: str, video_id: str) -> VideoMetadata:
         """
@@ -668,6 +681,18 @@ class BilibiliDownloader(BaseDownloader):
         author = official_metadata.get("author") or ""
         description = official_metadata.get("description", "")
         duration = official_metadata.get("duration")
+        pages = official_metadata.get("pages") or []
+        page_num = self._extract_page_number(url)
+        page = next(
+            (item for item in pages if isinstance(item, dict) and item.get("page") == page_num),
+            None,
+        )
+        if page is not None or page_num > 1:
+            value = page.get("duration") if page is not None else None
+            duration = (
+                value if isinstance(value, (int, float)) and not isinstance(value, bool)
+                and math.isfinite(value) and value > 0 else None
+            )
 
         extra = {}
         if official_metadata.get("author_id"):
