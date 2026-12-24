@@ -509,9 +509,10 @@ def test_forced_refresh_cooldown_is_shared_across_clients():
         assert first_a.get_sessdata() == "session-one"
         clock[0] = 1010.0
         assert second_a.get_sessdata(force_refresh=True) == "session-two"
-        # (a) Within 300s, another client sharing the config reuses SESSDATA.
+        # (a) Within 300s, another client sharing the config does not hit
+        # CookieCloud and clears the rejected SESSDATA instead of replaying it.
         clock[0] = 1020.0
-        assert first_a.get_sessdata(force_refresh=True) == "session-two"
+        assert first_a.get_sessdata(force_refresh=True) is None
         assert get.call_count == 2
 
         # (b) After 300s a new forced refresh is attempted; failure must NOT
@@ -967,9 +968,101 @@ def test_budget_bound_json_read_tightens_the_socket_timeout_to_the_deadline():
             # Both chunks arrive inside the budget; the truncated body only fails
             # to parse afterwards, which proves the read itself was not cut.
             fetch_json_within_budget(NAV_URL, {}, budget, max_bytes=1024)
-    # Before each chunk the read timeout shrinks to the remaining budget.
-    assert [entry.args[0] for entry in sock.settimeout.call_args_list] == [4.0, 3.0]
+    # Before reading and before each chunk the read timeout shrinks to the remaining budget.
+    assert [entry.args[0] for entry in sock.settimeout.call_args_list] == [5.0, 4.0, 3.0]
     response.close.assert_called_once()
+
+
+def test_budget_bound_json_read_prefers_raw_read_with_small_chunks():
+    policy = _policy()
+    clock = [0.0]
+    body = json.dumps({"code": 0}).encode()
+    read_calls = []
+    timeouts = []
+    chunks = [body[:2], body[2:4], body[4:]]
+
+    def raw_read(size, decode_content=None):
+        read_calls.append((size, decode_content))
+        clock[0] += 2.0
+        return chunks.pop(0) if chunks else b""
+
+    response = Mock()
+    response.status_code = 200
+    response.headers = {"Content-Length": str(len(body))}
+    response.raise_for_status.return_value = None
+    response.raw = SimpleNamespace(
+        read=raw_read,
+        _connection=SimpleNamespace(
+            sock=SimpleNamespace(settimeout=lambda value: timeouts.append(value))
+        ),
+    )
+    response.iter_content = Mock(side_effect=AssertionError("iter_content must not be called"))
+    with patch(
+        "video_transcript_api.utils.outbound_request_policy.time.monotonic",
+        side_effect=lambda: clock[0],
+    ), patch(
+        "video_transcript_api.downloaders.bilibili_wbi.requests.get",
+        return_value=response,
+    ):
+        budget = policy.DownloadBudget(seconds=5.0)
+        with pytest.raises(policy.DownloadDeadlineExceeded):
+            fetch_json_within_budget(NAV_URL, {}, budget, max_bytes=1024)
+    assert read_calls == [(4096, True), (4096, True), (4096, True)]
+    assert timeouts == [5.0, 3.0, 1.0]
+    response.iter_content.assert_not_called()
+    response.close.assert_called_once()
+
+
+def test_concurrent_slow_wbi_fetch_does_not_overwrite_newer_keys():
+    def nav_with(img_char, sub_char):
+        return _api_response({
+            "code": 0,
+            "data": {
+                "wbi_img": {
+                    "img_url": f"https://i0.hdslb.com/bfs/wbi/{img_char * 32}.png",
+                    "sub_url": f"https://i0.hdslb.com/bfs/wbi/{sub_char * 32}.png",
+                }
+            },
+        })
+
+    slow_entered = threading.Event()
+    release_slow = threading.Event()
+    clock_lock = threading.Lock()
+    ticks = iter([10.0, 11.0, 11.5, 12.0])
+
+    def fake_monotonic():
+        with clock_lock:
+            return next(ticks)
+
+    call_index = 0
+    index_lock = threading.Lock()
+
+    def fake_get(*args, **kwargs):
+        nonlocal call_index
+        with index_lock:
+            call_index += 1
+            mine = call_index
+        if mine == 1:
+            slow_entered.set()
+            assert release_slow.wait(timeout=5)
+            return nav_with("o", "p")
+        return nav_with("n", "m")
+
+    with patch(
+        "video_transcript_api.downloaders.bilibili_wbi.requests.get",
+        side_effect=fake_get,
+    ), patch(
+        "video_transcript_api.downloaders.bilibili_wbi.time.monotonic",
+        side_effect=fake_monotonic,
+    ), ThreadPoolExecutor(max_workers=2) as pool:
+        slow = pool.submit(bilibili_wbi.fetch_wbi_keys, {})
+        assert slow_entered.wait(timeout=5)
+        fast = pool.submit(bilibili_wbi.fetch_wbi_keys, {})
+        assert fast.result(timeout=5) == ("n" * 32, "m" * 32)
+        release_slow.set()
+        assert slow.result(timeout=5) == ("n" * 32, "m" * 32)
+    assert bilibili_wbi._WBI_KEYS == ("n" * 32, "m" * 32)
+    assert bilibili_wbi._WBI_KEYS_FETCHED_AT == 11.0
 
 
 def test_subtitle_hit_emits_no_diagnostic():

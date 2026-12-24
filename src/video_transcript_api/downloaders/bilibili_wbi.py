@@ -1,8 +1,4 @@
-"""Shared Bilibili WBI signing, request headers and budget-bound JSON reads.
-
-The subtitle fast path and the pure-Python playurl path both need the same WBI
-key cache and signature, so they live here instead of in either caller.
-"""
+"""Shared Bilibili WBI signing, key cache, request headers and budget-bound JSON reads."""
 
 from __future__ import annotations
 
@@ -14,6 +10,7 @@ from typing import Optional
 from urllib.parse import urlencode
 
 import requests
+from urllib3.exceptions import TimeoutError as Urllib3TimeoutError
 
 from ..utils.logging import setup_logger
 from ..utils.outbound_request_policy import DownloadBudget
@@ -27,7 +24,7 @@ USER_AGENT = (
     "AppleWebKit/537.36 (KHTML, like Gecko) "
     "Chrome/120.0.0.0 Safari/537.36"
 )
-JSON_CHUNK_SIZE = 65536
+JSON_CHUNK_SIZE = 4096
 _MIXIN_KEY_ORDER = (
     46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35,
     27, 43, 5, 49, 33, 9, 42, 19, 29, 28, 14, 39, 12, 38, 41, 13,
@@ -36,15 +33,17 @@ _MIXIN_KEY_ORDER = (
 )
 _WBI_KEYS: Optional[tuple[str, str]] = None
 _WBI_KEYS_EXPIRES_AT = 0.0
+_WBI_KEYS_FETCHED_AT = float("-inf")
 _WBI_LOCK = threading.Lock()
 
 
 def reset_wbi_shared_state() -> None:
     """Drop the process-wide WBI key cache."""
-    global _WBI_KEYS, _WBI_KEYS_EXPIRES_AT
+    global _WBI_KEYS, _WBI_KEYS_EXPIRES_AT, _WBI_KEYS_FETCHED_AT
     with _WBI_LOCK:
         _WBI_KEYS = None
         _WBI_KEYS_EXPIRES_AT = 0.0
+        _WBI_KEYS_FETCHED_AT = float("-inf")
 
 
 def signed_wbi_params(params: dict, img_key: str, sub_key: str, *, wts: int) -> dict:
@@ -93,12 +92,11 @@ def fetch_json_within_budget(
 ) -> dict:
     """Stream a JSON object under an absolute ``DownloadBudget`` deadline.
 
-    The deadline is enforced on requests' chunk boundaries: before asking for
-    each ``iter_content`` chunk the budget is checked, and when the response
-    exposes its socket the read timeout is tightened to the remaining budget,
-    so a stalled read cannot outlive the deadline. A single chunk whose bytes
-    keep trickling in without a pause is only cut off once it has been yielded,
-    which can land shortly after the deadline.
+    The remaining budget is checked before the request and before each small
+    read (4096 bytes), and when the response exposes its socket the read timeout
+    is tightened to ``max(budget.remaining(), 0.001)`` before every read. When
+    ``response.raw.read`` is available it is used directly instead of
+    ``requests.iter_content`` so reads are not buffered into large chunks.
     """
     budget.ensure(source)
     response = requests.get(
@@ -115,18 +113,36 @@ def fetch_json_within_budget(
         chunks = []
         received = 0
         sock = _response_socket(response)
+        raw = getattr(response, "raw", None)
+        raw_read = getattr(raw, "read", None)
         try:
-            for chunk in response.iter_content(chunk_size=JSON_CHUNK_SIZE):
+            if callable(raw_read):
+                while True:
+                    budget.ensure(source)
+                    if sock is not None:
+                        sock.settimeout(max(budget.remaining(), 0.001))
+                    chunk = raw_read(JSON_CHUNK_SIZE, decode_content=True)
+                    if not chunk:
+                        break
+                    received += len(chunk)
+                    if received > max_bytes:
+                        raise ValueError("bilibili JSON response exceeds size limit")
+                    chunks.append(chunk)
+            else:
                 budget.ensure(source)
                 if sock is not None:
-                    sock.settimeout(max(budget.remaining(), 0.0))
-                if not chunk:
-                    continue
-                received += len(chunk)
-                if received > max_bytes:
-                    raise ValueError("bilibili JSON response exceeds size limit")
-                chunks.append(chunk)
-        except requests.exceptions.Timeout:
+                    sock.settimeout(max(budget.remaining(), 0.001))
+                for chunk in response.iter_content(chunk_size=JSON_CHUNK_SIZE):
+                    budget.ensure(source)
+                    if sock is not None:
+                        sock.settimeout(max(budget.remaining(), 0.001))
+                    if not chunk:
+                        continue
+                    received += len(chunk)
+                    if received > max_bytes:
+                        raise ValueError("bilibili JSON response exceeds size limit")
+                    chunks.append(chunk)
+        except (requests.exceptions.Timeout, TimeoutError, Urllib3TimeoutError):
             # A read timeout capped by the remaining budget means the deadline passed.
             if budget.expired():
                 budget.ensure(source)
@@ -147,12 +163,15 @@ def fetch_wbi_keys(
 
     Callers that run under a download deadline pass ``budget`` so the key fetch is
     cut by the same absolute deadline as the request it signs. The network call
-    runs outside the cache lock, so concurrent callers may each fetch the keys.
+    runs outside the cache lock; an older in-flight fetch never overwrites keys
+    written by a newer fetch.
     """
-    global _WBI_KEYS, _WBI_KEYS_EXPIRES_AT
+    global _WBI_KEYS, _WBI_KEYS_EXPIRES_AT, _WBI_KEYS_FETCHED_AT
     with _WBI_LOCK:
-        if _WBI_KEYS is not None and time.monotonic() < _WBI_KEYS_EXPIRES_AT:
+        now = time.monotonic()
+        if _WBI_KEYS is not None and now < _WBI_KEYS_EXPIRES_AT:
             return _WBI_KEYS
+        started_at = now
     if budget is None:
         response = requests.get(NAV_URL, headers=headers, timeout=10.0)
         response.raise_for_status()
@@ -172,6 +191,10 @@ def fetch_wbi_keys(
         raise ValueError("WBI keys empty")
     keys = (img_key, sub_key)
     with _WBI_LOCK:
-        _WBI_KEYS = keys
-        _WBI_KEYS_EXPIRES_AT = time.monotonic() + WBI_CACHE_SECONDS
+        if _WBI_KEYS is None or started_at >= _WBI_KEYS_FETCHED_AT:
+            _WBI_KEYS = keys
+            _WBI_KEYS_FETCHED_AT = started_at
+            _WBI_KEYS_EXPIRES_AT = time.monotonic() + WBI_CACHE_SECONDS
+        else:
+            keys = _WBI_KEYS
     return keys

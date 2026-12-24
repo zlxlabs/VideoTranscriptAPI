@@ -165,12 +165,11 @@ class CookieCloudClient:
         with self._condition:
             while True:
                 if self._syncing:
-                    if (
-                        force_refresh
-                        and time.monotonic() - self._last_forced_refresh >= 300
-                    ):
+                    if force_refresh:
                         self._sessdata = None
                         self._expires_at = 0.0
+                        if time.monotonic() - self._last_forced_refresh < 300:
+                            return None
                         self._sync_generation += 1
                         observed = self._sync_generation
                     elif self._sessdata is not None:
@@ -183,7 +182,11 @@ class CookieCloudClient:
                 now = time.monotonic()
                 if force_refresh:
                     if now - self._last_forced_refresh < 300:
-                        return self._sessdata
+                        # Server rejected the current value: never replay it even
+                        # inside the 300s forced-refresh cooldown.
+                        self._sessdata = None
+                        self._expires_at = 0.0
+                        return None
                     if now < self._retry_after:
                         # Confirmed stale by the server: never hand it back, even
                         # inside the failure backoff.
@@ -201,6 +204,7 @@ class CookieCloudClient:
                 self._sync_generation += 1
                 generation = self._sync_generation
                 break
+        is_forced = force_refresh
         while True:
             failure = None
             sessdata = None
@@ -215,16 +219,17 @@ class CookieCloudClient:
                     # A forced refresh arrived meanwhile: discard this older result
                     # and run the fresh sync the forced caller is waiting for.
                     generation = self._sync_generation
+                    is_forced = True
                     continue
                 self._completed_generation = generation
                 if failure is None:
                     self._sessdata = sessdata
                     self._expires_at = time.monotonic() + self._ttl_seconds
                     self._retry_after = 0.0
-                    if force_refresh:
+                    if is_forced:
                         self._last_forced_refresh = time.monotonic()
                 else:
-                    if force_refresh:
+                    if is_forced:
                         self._sessdata = None
                         self._expires_at = 0.0
                     self._retry_after = time.monotonic() + _FAILURE_BACKOFF_SECONDS

@@ -232,8 +232,8 @@ def test_failed_forced_refresh_does_not_set_300s_cooldown():
     ):
         assert client.get_sessdata(force_refresh=True) == "session-1"
         clock[0] = 1005.0
-        # Inside the 300s cooldown: cached result reused, no HTTP.
-        assert client.get_sessdata(force_refresh=True) == "session-1"
+        # Inside the 300s cooldown: clear rejected cache and return None, no HTTP.
+        assert client.get_sessdata(force_refresh=True) is None
         clock[0] = 1301.0
         assert client.get_sessdata(force_refresh=True) is None
         clock[0] = 1330.0
@@ -439,7 +439,7 @@ def test_forced_refresh_during_sync_discards_the_older_failure():
     assert client._sessdata == "fresh-session"
 
 
-def test_forced_refresh_inside_cooldown_reuses_the_last_forced_result():
+def test_forced_refresh_inside_cooldown_clears_cache_and_returns_none():
     client = CookieCloudClient(_config())
     clock = [1000.0]
     with patch(
@@ -451,8 +451,78 @@ def test_forced_refresh_inside_cooldown_reuses_the_last_forced_result():
     ):
         assert client.get_sessdata(force_refresh=True) == "fresh-session"
         clock[0] = 1005.0
-        assert client.get_sessdata(force_refresh=True) == "fresh-session"
+        # The server rejected the current value: clear it instead of replaying it.
+        assert client.get_sessdata(force_refresh=True) is None
+        assert client._sessdata is None
+        assert client._expires_at == 0.0
     assert get.call_count == 1
+
+
+def test_forced_refresh_during_sync_triggers_300s_cooldown_on_success():
+    client = CookieCloudClient(_config())
+    first_sync_entered = threading.Event()
+    release_first = threading.Event()
+    clock = [1000.0]
+    calls = []
+
+    def fetch(*args, **kwargs):
+        calls.append(len(calls) + 1)
+        if len(calls) == 1:
+            first_sync_entered.set()
+            assert release_first.wait(timeout=5)
+            return _response()
+        return _response(_encrypted_for("fresh-session"))
+
+    with patch(
+        "video_transcript_api.downloaders.bilibili_cookie.requests.get",
+        side_effect=fetch,
+    ) as get, patch(
+        "video_transcript_api.downloaders.bilibili_cookie.time.monotonic",
+        side_effect=lambda: clock[0],
+    ), ThreadPoolExecutor(max_workers=2) as pool:
+        regular = pool.submit(client.get_sessdata)
+        assert first_sync_entered.wait(timeout=5)
+        forced = pool.submit(client.get_sessdata, force_refresh=True)
+        _wait_until(lambda: client._sync_generation == 2)
+        release_first.set()
+        assert forced.result(timeout=5) == "fresh-session"
+        assert regular.result(timeout=5) == "fresh-session"
+        assert get.call_count == 2
+        clock[0] = 1010.0
+        # The merged forced sync recorded the 300s cooldown: no 3rd HTTP call.
+        assert client.get_sessdata(force_refresh=True) is None
+        assert client._sessdata is None
+        assert get.call_count == 2
+
+
+def test_forced_refresh_during_sync_clears_cache_on_failure():
+    client = CookieCloudClient(_config())
+    first_sync_entered = threading.Event()
+    release_first = threading.Event()
+    calls = []
+
+    def fetch(*args, **kwargs):
+        calls.append(len(calls) + 1)
+        if len(calls) == 1:
+            first_sync_entered.set()
+            assert release_first.wait(timeout=5)
+            return _response()
+        raise ValueError("bad payload")
+
+    with patch(
+        "video_transcript_api.downloaders.bilibili_cookie.requests.get",
+        side_effect=fetch,
+    ) as get, ThreadPoolExecutor(max_workers=2) as pool:
+        regular = pool.submit(client.get_sessdata)
+        assert first_sync_entered.wait(timeout=5)
+        forced = pool.submit(client.get_sessdata, force_refresh=True)
+        _wait_until(lambda: client._sync_generation == 2)
+        release_first.set()
+        assert forced.result(timeout=5) is None
+        assert regular.result(timeout=5) is None
+        assert get.call_count == 2
+    assert client._sessdata is None
+    assert client._expires_at == 0.0
 
 
 def test_forced_refresh_inside_backoff_clears_the_retained_value():
