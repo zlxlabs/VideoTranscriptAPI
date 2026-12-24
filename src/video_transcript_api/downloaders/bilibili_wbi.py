@@ -85,7 +85,7 @@ def fetch_wbi_keys(
     *,
     sessdata: Optional[str] = None,
     buvid3: Optional[str] = None,
-    timeout: float = 10.0,
+    timeout: float | tuple[float, float] = 10.0,
 ) -> tuple[str, str]:
     """Return cached WBI (img_key, sub_key), refreshing them when expired."""
     global _WBI_KEYS, _WBI_KEYS_EXPIRES_AT

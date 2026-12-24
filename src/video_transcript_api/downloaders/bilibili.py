@@ -271,6 +271,16 @@ class BilibiliDownloader(BaseDownloader):
             None,
         )
         cid = page.get("cid") if page is not None else None
+        expected_duration_sec = None
+        if page is not None:
+            raw_duration = page.get("duration")
+            if (
+                isinstance(raw_duration, (int, float))
+                and not isinstance(raw_duration, bool)
+                and math.isfinite(raw_duration)
+                and raw_duration > 0
+            ):
+                expected_duration_sec = float(raw_duration)
         if (
             not isinstance(aid, int) or isinstance(aid, bool) or aid <= 0
             or not isinstance(cid, int) or isinstance(cid, bool) or cid <= 0
@@ -297,6 +307,7 @@ class BilibiliDownloader(BaseDownloader):
             dest_path=target_path,
             max_bytes=self.max_download_bytes,
             budget=DownloadBudget(),
+            expected_duration_sec=expected_duration_sec,
         )
         if not self._validate_media_file(target_path):
             self._discard_temp(target_path)

@@ -119,6 +119,9 @@ def test_same_downloader_passes_each_requested_page_to_playurl(tmp_path):
         replay = downloader.get_video_info(P2_URL)
 
     assert [call.kwargs["cid"] for call in download.call_args_list] == [11, 22]
+    assert [
+        call.kwargs["expected_duration_sec"] for call in download.call_args_list
+    ] == [30.0, 70.0]
     assert {call.kwargs["aid"] for call in download.call_args_list} == {1234}
     assert {call.kwargs["bvid"] for call in download.call_args_list} == {BV_ID}
     assert first_page["video_id"] == BV_ID
