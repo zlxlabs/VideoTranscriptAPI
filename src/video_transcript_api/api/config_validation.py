@@ -5,6 +5,7 @@ Split verbatim out of api/context.py; re-exported there for backward
 compatibility.
 """
 
+import ipaddress
 import math
 import os
 import re
@@ -135,6 +136,25 @@ def _reject_unknown(section: dict, allowed: set[str], path: str) -> None:
         raise ConfigError(f"{path}.{unknown[0]} is not a supported field")
 
 
+def _allows_cookiecloud_http(hostname: str) -> bool:
+    """Allow plain HTTP only for same-host/private CookieCloud destinations."""
+    host = (hostname or "").lower().rstrip(".")
+    if not host:
+        return False
+    if host in {"localhost", "host.docker.internal"}:
+        return True
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        address = None
+    if address is not None:
+        if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
+            address = address.ipv4_mapped
+        return address.is_private or address.is_loopback
+    # Single-label container service names such as ``cookiecloud-app``.
+    return bool(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", host))
+
+
 def _validate_bilibili_config(config: dict) -> None:
     """Validate opt-in Bilibili subtitle and CookieCloud settings."""
     bbdown = config.get("bbdown")
@@ -175,10 +195,12 @@ def _validate_bilibili_config(config: dict) -> None:
     parsed = urlparse(url)
     if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
         raise ConfigError("bbdown.cookiecloud.url must be an http(s) URL")
-    if parsed.scheme.lower() == "http" and parsed.hostname.lower() not in (
-        "localhost", "127.0.0.1", "::1"
+    if parsed.scheme.lower() == "http" and not _allows_cookiecloud_http(
+        parsed.hostname
     ):
-        raise ConfigError("bbdown.cookiecloud.url requires HTTPS except on loopback")
+        raise ConfigError(
+            "bbdown.cookiecloud.url requires HTTPS except on loopback or internal hosts"
+        )
     _require_non_empty(cookiecloud, "uuid", "bbdown.cookiecloud.uuid")
     _require_non_empty(cookiecloud, "password", "bbdown.cookiecloud.password")
     if "ttl_seconds" not in cookiecloud:

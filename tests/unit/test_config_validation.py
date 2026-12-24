@@ -5,7 +5,7 @@ once at startup into the single canonical URL the clients and the monitor both
 consume; unsupported spellings are rejected here, not at connect time.
 #457: removed dead keys must surface a migration diagnostic instead of silently
 doing nothing.
-#459: Bilibili has a single download path (BBDown); the shipped example config
+#459: Bilibili has a single download path; the shipped example config
 must not advertise the retired ``bbdown.use_bbdown`` switch any more.
 
 Console output is ASCII English only.
@@ -30,11 +30,6 @@ REMOVED_KEY_MARKER = "asr-config-key-removed"
 FIXTURE_TEXT = "s" + "ecret"
 _EXAMPLE_CONFIG = Path(__file__).resolve().parents[2] / "config" / "config.example.jsonc"
 _BBDOWN_KEYS = {
-    "executable",
-    "executable_linux",
-    "executable_mac",
-    "audio_only",
-    "timeout",
     "bilibili_cookie",
     "subtitle_enabled",
     "cookiecloud",
@@ -237,13 +232,19 @@ def test_bilibili_subtitle_defaults_enabled_and_rejects_non_bool(tmp_path):
 def test_enabled_cookiecloud_accepts_complete_config(tmp_path):
     config = _minimal_config(tmp_path)
     config["bbdown"] = {
+        "executable": "BBDown/BBDown.exe",
+        "executable_linux": "BBDown/BBDown",
+        "executable_mac": "BBDown/BBDown_Mac",
+        "audio_only": True,
+        "timeout": 300,
+        "use_bbdown": True,
         "cookiecloud": {
             "enabled": True,
             "url": "https://cookiecloud.example/get/uuid",
             "uuid": "uuid",
             "password": FIXTURE_TEXT,
             "ttl_seconds": 300,
-        }
+        },
     }
     assert validate_config(config)["bbdown"]["cookiecloud"]["enabled"] is True
 
@@ -263,10 +264,22 @@ def test_cookiecloud_url_requires_https_except_on_loopback(tmp_path):
         }
         return config
 
-    with pytest.raises(ConfigError, match=r"bbdown\.cookiecloud\.url"):
-        validate_config(with_url("http://cookiecloud.example/get/uuid"))
-    assert validate_config(with_url("https://cookiecloud.example/get/uuid"))
-    assert validate_config(with_url("http://127.0.0.1:8088"))
+    for url in (
+        "http://cookiecloud.example/get/uuid",
+        "http://cookiecloud-app.example.com:8088",
+        "http://8.8.8.8:8088",
+    ):
+        with pytest.raises(ConfigError, match=r"bbdown\.cookiecloud\.url"):
+            validate_config(with_url(url))
+    for url in (
+        "https://cookiecloud.example/get/uuid",
+        "http://127.0.0.1:8088",
+        "http://localhost:8088",
+        "http://cookiecloud-app:8088",
+        "http://host.docker.internal:8088",
+        "http://[fd00::1]:8088",
+    ):
+        assert validate_config(with_url(url))["bbdown"]["cookiecloud"]["enabled"] is True
 
 
 @pytest.mark.parametrize(
@@ -302,9 +315,9 @@ def test_enabled_cookiecloud_rejects_missing_or_invalid_required_fields(
 
 
 def test_shipped_example_config_retired_bbdown_switch_is_gone():
-    """``bbdown.use_bbdown`` selects nothing since Bilibili always uses BBDown.
-    The shipped example must stop advertising it while keeping every BBDown
-    setting and the shared ``tikhub`` section the other platforms still use."""
+    """The shipped example must stop advertising removed BBDown binaries
+    while keeping the ``bbdown`` section key and the shared ``tikhub``
+    section the other platforms still use."""
     example = commentjson.loads(_EXAMPLE_CONFIG.read_text(encoding="utf-8"))
 
     assert set(example["bbdown"]) == _BBDOWN_KEYS

@@ -1,19 +1,20 @@
 """Regression tests for Bilibili page-aware video identities.
 
-Bilibili has a single download path (BBDown): the requested page must reach
-the BBDown subprocess as ``-p <N>`` under the page-aware identity, and a page
-BBDown cannot deliver must surface as the BBDown failure instead of silently
+The audio path resolves the requested page through the official metadata
+``pages[].cid`` and asks WBI ``playurl`` + bounded Range download for exactly
+that cid; a page the official metadata cannot resolve fails loudly instead of
 falling back to another page or to the retired TikHub path.
 """
 
-import io
-from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 import pytest
 
 from video_transcript_api.downloaders.bilibili import BilibiliDownloader
+from video_transcript_api.downloaders.bilibili_playurl import (
+    BilibiliPlayurlError,
+)
 
 
 BV_ID = "BV1AoEg6SEW4"
@@ -31,86 +32,44 @@ BBDOWN_SECTIONS = {
     "legacy_switch_false": {"use_bbdown": False},
 }
 
-
-class _Clock:
-    """Monotonic clock that only advances through sleep(), so nothing waits."""
-
-    def __init__(self):
-        self.now = 0.0
-
-    def monotonic(self):
-        return self.now
-
-    def sleep(self, seconds):
-        self.now += seconds
+PAGES = [
+    {"page": 1, "cid": 11, "duration": 30},
+    {"page": 2, "cid": 22, "duration": 70},
+]
 
 
 class _TempManager:
-    """Keeps every BBDown attempt directory and the final file under tmp_path."""
+    """Keeps every download destination under tmp_path."""
 
     def __init__(self, root):
         self.root = root
-        self.attempts = 0
-        self.current = None
         self.final_files = 0
-
-    def create_temp_dir(self, prefix="tmp_"):
-        self.attempts += 1
-        self.current = self.root / f"attempt_{self.attempts}"
-        self.current.mkdir()
-        return str(self.current)
 
     def create_temp_file(self, suffix=""):
         self.final_files += 1
         return str(self.root / f"final_{self.final_files}{suffix}")
 
-
-class _BbdownProcess:
-    """One BBDown run: publishes ``media_name`` into the current attempt
-    directory (when given) before its first poll, then reports ``exit_code``."""
-
-    def __init__(self, exit_code, temp_manager, media_name=None):
-        self.exit_code = exit_code
-        self.temp_manager = temp_manager
-        self.media_name = media_name
-        self.published = False
-        self.pid = 4321
-        self.stdout = io.BytesIO(b"")
-        self.stderr = io.BytesIO(b"")
-
-    def poll(self):
-        if not self.published:
-            self.published = True
-            if self.media_name is not None:
-                (self.temp_manager.current / self.media_name).write_bytes(b"media")
-        return self.exit_code
-
-    def wait(self, timeout=None):
-        return self.exit_code
+    def untrack_file(self, path):
+        return None
 
 
-@contextmanager
-def _bbdown_harness(processes):
-    """Make ``get_video_info`` drive ``processes`` as the real BBDown runs:
-    the executable check passes, time only advances through sleep(), and the
-    finished process group is reported as gone. Yields the Popen mock."""
-    clock = _Clock()
-    with patch(
-        "video_transcript_api.downloaders.bilibili.os.path.exists", return_value=True
-    ), patch(
-        "video_transcript_api.downloaders.bilibili.subprocess.Popen",
-        side_effect=processes,
-    ) as popen, patch(
-        "video_transcript_api.downloaders.bilibili.time.monotonic",
-        side_effect=clock.monotonic,
-    ), patch(
-        "video_transcript_api.downloaders.bilibili.time.sleep",
-        side_effect=clock.sleep,
-    ), patch(
-        "video_transcript_api.downloaders.bilibili.os.killpg",
-        side_effect=ProcessLookupError,
-    ):
-        yield popen
+def _official_response(pages=None):
+    response = Mock()
+    response.raise_for_status.return_value = None
+    response.json.return_value = {
+        "code": 0,
+        "message": "0",
+        "data": {
+            "title": "Page title",
+            "desc": "page description",
+            "owner": {"name": "Author", "mid": 123},
+            "duration": 100,
+            "aid": 1234,
+            "pages": PAGES if pages is None else pages,
+            "pubdate": 1700000000,
+        },
+    }
+    return response
 
 
 def _make_downloader(tmp_path, bbdown=_MISSING):
@@ -134,33 +93,34 @@ def _forbid_tikhub(downloader):
     return tikhub
 
 
-def _selected_pages(popen):
-    """The ``-p`` value of every BBDown argv Popen received."""
-    pages = []
-    for entry in popen.call_args_list:
-        args = entry.args[0]
-        assert args[1] == CANONICAL_URL
-        pages.append(args[args.index("-p") + 1])
-    return pages
+def _write_audio(payload=b"audio"):
+    def fake_download_audio(*, dest_path, **kwargs):
+        Path(dest_path).write_bytes(payload)
+        return len(payload)
+
+    return fake_download_audio
 
 
-def test_same_downloader_passes_each_requested_page_to_bbdown(tmp_path):
-    """One downloader asked for P1 then P2 runs BBDown once per page with that
-    page in ``-p`` and keeps both results apart under the page-aware identity;
-    repeating a URL is served from the page-scoped cache, not re-downloaded."""
+def test_same_downloader_passes_each_requested_page_to_playurl(tmp_path):
+    """One downloader asked for P1 then P2 resolves each page's cid once and
+    keeps both results apart under the page-aware identity; repeating a URL is
+    served from the page-scoped cache, not re-downloaded."""
     downloader = _make_downloader(tmp_path)
     tikhub = _forbid_tikhub(downloader)
-    runs = [
-        _BbdownProcess(0, downloader.temp_manager, f"[{BV_ID}]title.m4a")
-        for _ in range(2)
-    ]
-
-    with _bbdown_harness(runs) as popen:
+    with patch(
+        "video_transcript_api.downloaders.bilibili.requests.get",
+        return_value=_official_response(),
+    ), patch(
+        "video_transcript_api.downloaders.bilibili.download_audio",
+        side_effect=_write_audio(),
+    ) as download:
         first_page = downloader.get_video_info(P1_URL)
         second_page = downloader.get_video_info(P2_URL)
         replay = downloader.get_video_info(P2_URL)
 
-    assert _selected_pages(popen) == ["1", "2"]
+    assert [call.kwargs["cid"] for call in download.call_args_list] == [11, 22]
+    assert {call.kwargs["aid"] for call in download.call_args_list} == {1234}
+    assert {call.kwargs["bvid"] for call in download.call_args_list} == {BV_ID}
     assert first_page["video_id"] == BV_ID
     assert second_page["video_id"] == f"{BV_ID}_p2"
     assert "cid" not in first_page
@@ -168,55 +128,74 @@ def test_same_downloader_passes_each_requested_page_to_bbdown(tmp_path):
     assert replay is second_page
     for page in (first_page, second_page):
         assert page["downloaded"] is True
-        assert Path(page["local_file"]).read_bytes() == b"media"
+        assert Path(page["local_file"]).read_bytes() == b"audio"
     tikhub.assert_not_called()
 
 
-def test_new_downloader_passes_requested_page_to_bbdown(tmp_path):
+def test_new_downloader_passes_requested_page_to_playurl(tmp_path):
     """A fresh downloader resolves the requested page itself, and an unexpanded
-    b23 input fails locally (issue #463) without starting BBDown or calling
-    TikHub."""
+    b23 input fails locally (issue #463) without downloading or calling TikHub."""
     downloader = _make_downloader(tmp_path)
     tikhub = _forbid_tikhub(downloader)
-    run = _BbdownProcess(0, downloader.temp_manager, f"[{BV_ID}]p2.m4a")
 
-    with _bbdown_harness([run]) as popen:
+    with patch(
+        "video_transcript_api.downloaders.bilibili.requests.get",
+        return_value=_official_response(),
+    ), patch(
+        "video_transcript_api.downloaders.bilibili.download_audio",
+        side_effect=_write_audio(),
+    ) as download:
         result = downloader.get_video_info(P2_URL)
         with pytest.raises(ValueError, match="Bilibili"):
             downloader.get_video_info("https://b23.tv/short")
 
     assert result["video_id"] == f"{BV_ID}_p2"
-    assert _selected_pages(popen) == ["2"]
+    assert [call.kwargs["cid"] for call in download.call_args_list] == [22]
     tikhub.assert_not_called()
 
 
 @pytest.mark.parametrize("bbdown", BBDOWN_SECTIONS.values(), ids=BBDOWN_SECTIONS.keys())
-@pytest.mark.parametrize(
-    ("url", "exit_code", "stage"),
-    [
-        (P2_URL, 1, "process_exit_1"),
-        (f"{CANONICAL_URL}?p=3", 0, "media_missing"),
-    ],
-    ids=["later_page_exits_nonzero", "out_of_range_page_yields_no_media"],
-)
-def test_undeliverable_page_fails_as_bbdown_error_without_page_fallback(
-    tmp_path, bbdown, url, exit_code, stage
+def test_undeliverable_page_fails_as_playurl_error_without_page_fallback(
+    tmp_path, bbdown
 ):
-    """A page BBDown cannot deliver fails loudly: every attempt asks BBDown for
-    exactly that page (never page 1), the error is the BBDown supervisor
-    failure carrying attempt/stage, and TikHub is never consulted."""
+    """A page the official metadata cannot resolve fails loudly for exactly
+    that page (never page 1) and TikHub is never consulted."""
     downloader = _make_downloader(tmp_path, bbdown)
     tikhub = _forbid_tikhub(downloader)
-    runs = [_BbdownProcess(exit_code, downloader.temp_manager) for _ in range(3)]
-    expected_page = url.rsplit("?p=", 1)[1]
+    pages = [{"page": 1, "cid": 11, "duration": 30}]
 
-    with _bbdown_harness(runs) as popen, pytest.raises(
-        ValueError, match=rf"BBDown下载失败: attempt=3, stage={stage}"
+    with patch(
+        "video_transcript_api.downloaders.bilibili.requests.get",
+        return_value=_official_response(pages),
+    ), patch(
+        "video_transcript_api.downloaders.bilibili.download_audio",
+        side_effect=_write_audio(),
+    ) as download, pytest.raises(
+        BilibiliPlayurlError, match="bilibili-playurl-failed"
     ):
-        downloader.get_video_info(url)
+        downloader.get_video_info(f"{CANONICAL_URL}?p=3")
 
-    assert _selected_pages(popen) == [expected_page] * 3
-    assert not list(tmp_path.glob("attempt_*"))
+    download.assert_not_called()
+    tikhub.assert_not_called()
+
+
+@pytest.mark.parametrize("bbdown", BBDOWN_SECTIONS.values(), ids=BBDOWN_SECTIONS.keys())
+def test_download_failure_propagates_as_playurl_error(tmp_path, bbdown):
+    """A failed audio download surfaces the playurl failure instead of a
+    fabricated local file or a page-1 fallback."""
+    downloader = _make_downloader(tmp_path, bbdown)
+    tikhub = _forbid_tikhub(downloader)
+
+    with patch(
+        "video_transcript_api.downloaders.bilibili.requests.get",
+        return_value=_official_response(),
+    ), patch(
+        "video_transcript_api.downloaders.bilibili.download_audio",
+        side_effect=BilibiliPlayurlError("bilibili-playurl-failed: reason=status_403"),
+    ):
+        with pytest.raises(BilibiliPlayurlError, match="bilibili-playurl-failed"):
+            downloader.get_video_info(P2_URL)
+
     tikhub.assert_not_called()
 
 

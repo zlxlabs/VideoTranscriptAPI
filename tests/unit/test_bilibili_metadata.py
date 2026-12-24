@@ -3,15 +3,15 @@
 Background (the bug this guards against)
 ----------------------------------------
 ``_fetch_metadata`` used to call ``get_video_info`` after fetching the
-official Bilibili ``x/web-interface/view`` metadata. With BBDown that call is
-a full audio download, so a BBDown timeout propagated and discarded the
+official Bilibili ``x/web-interface/view`` metadata. That call triggers a
+full audio download, so a download timeout propagated and discarded the
 title/author already fetched from the official API, leaving the task with a
 garbage title (the short-link code) and ``author="Unknown"``.
 
 The fix (L1 + L2):
 - L1: the metadata phase relies only on the official API. It never starts a
   download and never sends a TikHub request: Bilibili has a single download
-  path (BBDown), so the retired ``bbdown.use_bbdown`` switch selects nothing,
+  path, so the retired ``bbdown.use_bbdown`` switch selects nothing,
   whatever value a legacy config still carries.
 - L2: the official API is hardened with a buvid3 cookie + retry/backoff so
   risk-control responses (code -412 / -799 / -509) and transient timeouts
@@ -155,15 +155,17 @@ def _tikhub_stub() -> Mock:
 def _metadata_phase(dl):
     """Observe both download paths while a metadata fetch runs.
 
-    ``make_api_request`` is the TikHub client and ``_get_video_info_bbdown``
-    the BBDown download. Yields ``(tikhub, bbdown_download)`` so each test can
+    ``make_api_request`` is the TikHub client and ``_get_video_info_playurl``
+    the audio download. Yields ``(tikhub, audio_download)`` so each test can
     assert that the metadata phase used neither.
     """
     dl.make_api_request = _tikhub_stub()
     bbdown_download = Mock(
-        side_effect=AssertionError("the metadata phase must not start a BBDown download")
+        side_effect=AssertionError(
+            "the metadata phase must not start an audio download"
+        )
     )
-    with patch.object(dl, "_get_video_info_bbdown", bbdown_download):
+    with patch.object(dl, "_get_video_info_playurl", bbdown_download):
         yield dl.make_api_request, bbdown_download
 
 

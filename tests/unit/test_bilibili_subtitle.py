@@ -418,6 +418,11 @@ def test_quality_rejection_returns_none_and_emits_locked_log_code():
     finally:
         loguru_logger.remove(sink)
     assert any("bilibili-subtitle-rejected" in line for line in lines)
+    assert any(
+        "bilibili-subtitle-diagnostic" in line
+        and "reason=all_tracks_rejected" in line
+        for line in lines
+    )
 
 
 def test_expired_sessdata_forces_one_refresh_and_retries_without_leaking_cookie():
@@ -815,3 +820,138 @@ def test_process_transcription_asr_only_routes_never_probe_subtitles(
 
     assert result["status"] == "failed"
     assert downloader.subtitle_calls == []
+
+
+@pytest.mark.parametrize(
+    ("code", "reason"),
+    [(-352, "risk_control"), (-101, "credential_expired")],
+)
+def test_subtitle_diagnostic_distinguishes_risk_control_from_expiry(code, reason):
+    client = _client()
+    lines = []
+    sink = loguru_logger.add(
+        lambda message: lines.append(str(message)), level="WARNING"
+    )
+    try:
+        with patch(
+            "video_transcript_api.downloaders.bilibili_subtitle.requests.get",
+            side_effect=[_nav_response(), _api_response({"code": code, "data": {}})],
+        ):
+            assert client.get_subtitle_result(URL) is None
+    finally:
+        loguru_logger.remove(sink)
+    diagnostic = [line for line in lines if "bilibili-subtitle-diagnostic" in line]
+    assert len(diagnostic) == 1
+    line = diagnostic[0]
+    assert f"code={code}" in line
+    assert "login_mid_present=False" in line
+    assert "need_login_subtitle=False" in line
+    assert "raw_tracks=0" in line
+    assert "eligible_tracks=0" in line
+    assert f"reason={reason}" in line
+    assert "http" not in line
+
+
+@pytest.mark.parametrize(
+    ("code", "reason"),
+    [(-352, "risk_control"), (-101, "credential_expired")],
+)
+def test_expired_sessdata_failed_refresh_emits_distinguishing_diagnostic(code, reason):
+    client = _client({
+        "subtitle_enabled": True,
+        "bilibili_cookie": "SESSDATA=session-value",
+    })
+    lines = []
+    sink = loguru_logger.add(
+        lambda message: lines.append(str(message)), level="WARNING"
+    )
+    try:
+        with patch(
+            "video_transcript_api.downloaders.bilibili_subtitle.requests.get",
+            side_effect=[
+                _nav_response(),
+                _api_response({"code": code, "data": {"login_mid": 0}}),
+            ],
+        ):
+            assert client.get_subtitle_result(URL) is None
+    finally:
+        loguru_logger.remove(sink)
+    logs = "".join(lines)
+    assert "bilibili-sessdata-expired" in logs
+    assert f"reason={reason}" in logs
+    assert "bilibili-subtitle-diagnostic" in logs
+    assert f"code={code}" in logs
+    assert "session-value" not in logs
+
+
+@pytest.mark.parametrize(
+    ("payload", "reason", "raw_tracks", "eligible_tracks"),
+    [
+        (
+            {
+                "code": 0,
+                "data": {"login_mid": 123, "subtitle": {"subtitles": []}},
+            },
+            "no_tracks",
+            0,
+            0,
+        ),
+        (
+            {
+                "code": 0,
+                "data": {
+                    "login_mid": 123,
+                    "subtitle": {
+                        "subtitles": [
+                            {
+                                "lan": "ai-en",
+                                "type": 1,
+                                "ai_type": 1,
+                                "subtitle_url": "https://aisubtitle.hdslb.com/secret.json?sign=abc",
+                            }
+                        ]
+                    },
+                },
+            },
+            "no_eligible_tracks",
+            1,
+            0,
+        ),
+        (
+            {
+                "code": 0,
+                "data": {"need_login_subtitle": True, "subtitle": {"subtitles": []}},
+            },
+            "login_required",
+            0,
+            0,
+        ),
+    ],
+    ids=["no_tracks", "no_eligible_tracks", "login_required"],
+)
+def test_subtitle_diagnostic_fields_never_leak_urls_or_credentials(
+    payload, reason, raw_tracks, eligible_tracks
+):
+    client = _client()
+    lines = []
+    sink = loguru_logger.add(
+        lambda message: lines.append(str(message)), level="WARNING"
+    )
+    try:
+        with patch(
+            "video_transcript_api.downloaders.bilibili_subtitle.requests.get",
+            side_effect=[_nav_response(), _api_response(payload)],
+        ):
+            assert client.get_subtitle_result(URL) is None
+    finally:
+        loguru_logger.remove(sink)
+    diagnostic = [line for line in lines if "bilibili-subtitle-diagnostic" in line]
+    assert len(diagnostic) == 1
+    line = diagnostic[0]
+    assert f"raw_tracks={raw_tracks}" in line
+    assert f"eligible_tracks={eligible_tracks}" in line
+    assert f"reason={reason}" in line
+    assert "secret.json" not in line
+    assert "sign=abc" not in line
+    assert "aisubtitle" not in line
+    assert "http" not in line

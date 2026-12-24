@@ -2,16 +2,14 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import math
 import re
-import threading
 import time
 import unicodedata
 from collections import Counter
 from typing import Optional
-from urllib.parse import urlencode, urlparse
+from urllib.parse import urlparse
 
 import requests
 
@@ -23,57 +21,64 @@ from .bilibili_cookie import (
     get_cookiecloud_client,
     reset_cookiecloud_clients,
 )
+from .bilibili_wbi import (
+    USER_AGENT,
+    bilibili_headers,
+    fetch_wbi_keys,
+    reset_wbi_key_cache,
+    signed_wbi_params,
+)
 from .subtitle_types import SubtitleResult, sanitize_time_pair
 
 logger = setup_logger("bilibili_subtitle")
 
-_NAV_URL = "https://api.bilibili.com/x/web-interface/nav"
 _PLAYER_URL = "https://api.bilibili.com/x/player/wbi/v2"
-_WBI_CACHE_SECONDS = 3600.0
 _SUBTITLE_MAX_BYTES = 10 * 1024 * 1024
-_USER_AGENT = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) "
-    "Chrome/120.0.0.0 Safari/537.36"
-)
-_MIXIN_KEY_ORDER = (
-    46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35,
-    27, 43, 5, 49, 33, 9, 42, 19, 29, 28, 14, 39, 12, 38, 41, 13,
-    37, 48, 7, 16, 24, 55, 40, 61, 26, 17, 0, 1, 60, 51, 30, 4,
-    22, 25, 54, 21, 56, 59, 6, 63, 57, 62, 11, 36, 20, 34, 44, 52,
-)
 _CJK_PATTERN = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
 _WORD_PATTERN = re.compile(r"[A-Za-z0-9]+(?:['\u2019-][A-Za-z0-9]+)*")
 _MUSIC_MARK_PATTERN = re.compile(r"[\(【\[]\s*(?:music|音乐)\s*[\)】\]]|[♪♫♬♩♭♯]", re.IGNORECASE)
 _CHINESE_LANGUAGES = {"zh-cn", "zh-hans", "zh-hant", "zh", "ai-zh"}
 _ENGLISH_LANGUAGES = {"en", "en-us", "ai-en"}
-_WBI_KEYS: Optional[tuple[str, str]] = None
-_WBI_KEYS_EXPIRES_AT = 0.0
-_WBI_LOCK = threading.Lock()
 
 
 def reset_bilibili_subtitle_shared_state() -> None:
     """Reset process-wide subtitle state between isolated unit tests."""
-    global _WBI_KEYS, _WBI_KEYS_EXPIRES_AT
-    with _WBI_LOCK:
-        _WBI_KEYS = None
-        _WBI_KEYS_EXPIRES_AT = 0.0
+    reset_wbi_key_cache()
     reset_cookiecloud_clients()
 
 
-def signed_wbi_params(params: dict, img_key: str, sub_key: str, *, wts: int) -> dict:
-    """Return WBI parameters with the standard ``wts`` and ``w_rid`` fields."""
-    mixin_source = img_key + sub_key
-    mixin_key = "".join(mixin_source[index] for index in _MIXIN_KEY_ORDER)[:32]
-    signed = dict(params)
-    signed["wts"] = wts
-    signed = {
-        key: "".join(char for char in str(value) if char not in "!'()*")
-        for key, value in signed.items()
-    }
-    query = urlencode(sorted(signed.items()))
-    signed["w_rid"] = hashlib.md5((query + mixin_key).encode("utf-8")).hexdigest()
-    return signed
+def _subtitle_failure_reason(code, need_login: bool, login_mid) -> str:
+    """Name the diagnostic reason, separating risk control from expiry."""
+    if code == -352:
+        return "risk_control"
+    if code == -101:
+        return "credential_expired"
+    if code != 0:
+        return "api_error"
+    if need_login or login_mid == 0:
+        return "login_required"
+    return "no_tracks"
+
+
+def _log_subtitle_diagnostic(
+    *,
+    bvid: str,
+    code,
+    login_mid,
+    need_login_subtitle: bool,
+    raw_tracks: object,
+    eligible_tracks: list,
+    reason: str,
+) -> None:
+    """Emit a structured no-subtitle diagnostic without credentials or URLs."""
+    logger.warning(
+        "bilibili-subtitle-diagnostic "
+        f"bvid={bvid} code={code} "
+        f"login_mid_present={bool(login_mid)} "
+        f"need_login_subtitle={need_login_subtitle} "
+        f"raw_tracks={len(raw_tracks) if isinstance(raw_tracks, list) else 0} "
+        f"eligible_tracks={len(eligible_tracks)} reason={reason}"
+    )
 
 
 def _is_ai_track(track: dict) -> bool:
@@ -306,32 +311,57 @@ class BilibiliSubtitleClient:
                 if not isinstance(subtitle_data, dict):
                     subtitle_data = {}
                 code = payload.get("code")
+                login_mid = data.get("login_mid")
+                raw_tracks = subtitle_data.get("subtitles")
                 need_login = bool(
                     data.get("need_login_subtitle")
                     or subtitle_data.get("need_login_subtitle")
                 )
+                tracks = rank_subtitle_tracks(
+                    raw_tracks, str(metadata.get("title", ""))
+                )
+
+                def diagnose(reason: str) -> None:
+                    _log_subtitle_diagnostic(
+                        bvid=bvid,
+                        code=code,
+                        login_mid=login_mid,
+                        need_login_subtitle=need_login,
+                        raw_tracks=raw_tracks,
+                        eligible_tracks=tracks,
+                        reason=reason,
+                    )
+
                 expired = bool(sessdata) and (
-                    code in (-101, -352) or data.get("login_mid") == 0 or need_login
+                    code in (-101, -352) or login_mid == 0 or need_login
                 )
                 if expired:
+                    reason = _subtitle_failure_reason(code, need_login, login_mid)
                     logger.warning(
                         "bilibili-sessdata-expired "
-                        f"bvid={bvid} code={code} need_login_subtitle={need_login}"
+                        f"bvid={bvid} code={code} "
+                        f"need_login_subtitle={need_login} reason={reason}"
                     )
                     if attempt == 1:
+                        diagnose(reason)
                         return None
                     sessdata = self._force_refresh()
                     if sessdata is None:
+                        diagnose(reason)
                         return None
                     continue
                 if code != 0:
                     logger.warning(
                         f"bilibili-subtitle-fetch-failed bvid={bvid} code={code}"
                     )
+                    diagnose(_subtitle_failure_reason(code, need_login, login_mid))
                     return None
-                tracks = rank_subtitle_tracks(
-                    subtitle_data.get("subtitles"), str(metadata.get("title", ""))
-                )
+                if not isinstance(raw_tracks, list) or not raw_tracks:
+                    diagnose(_subtitle_failure_reason(code, need_login, login_mid))
+                    return None
+                if not tracks:
+                    diagnose("no_eligible_tracks")
+                    return None
                 for track in tracks:
                     language = str(track["lan"])
                     try:
@@ -360,6 +390,7 @@ class BilibiliSubtitleClient:
                             "subtitle_is_ai": _is_ai_track(track),
                         },
                     )
+                diagnose("all_tracks_rejected")
                 return None
             return None
         except Exception as exc:
@@ -383,46 +414,14 @@ class BilibiliSubtitleClient:
         return self._cookiecloud.get_sessdata(force_refresh=True)
 
     def _headers(self, bvid: str, sessdata: Optional[str]) -> dict:
-        headers = {
-            "User-Agent": _USER_AGENT,
-            "Referer": f"https://www.bilibili.com/video/{bvid}",
-            "Accept": "application/json, text/plain, */*",
-        }
-        headers["Cookie"] = (
-            f"SESSDATA={sessdata}; buvid3={self._buvid3}"
-            if sessdata
-            else f"buvid3={self._buvid3}"
-        )
-        return headers
-
-    def _fetch_wbi_keys(self, bvid: str, sessdata: Optional[str]) -> tuple[str, str]:
-        global _WBI_KEYS, _WBI_KEYS_EXPIRES_AT
-        with _WBI_LOCK:
-            now = time.monotonic()
-            if _WBI_KEYS is not None and now < _WBI_KEYS_EXPIRES_AT:
-                return _WBI_KEYS
-            response = requests.get(
-                _NAV_URL, headers=self._headers(bvid, sessdata), timeout=10.0
-            )
-            response.raise_for_status()
-            payload = response.json()
-            wbi_img = (payload.get("data") or {}).get("wbi_img") or {}
-            img_url = wbi_img.get("img_url")
-            sub_url = wbi_img.get("sub_url")
-            if not isinstance(img_url, str) or not isinstance(sub_url, str):
-                raise ValueError("WBI keys missing")
-            img_key = img_url.rsplit("/", 1)[-1].split(".", 1)[0]
-            sub_key = sub_url.rsplit("/", 1)[-1].split(".", 1)[0]
-            if not img_key or not sub_key:
-                raise ValueError("WBI keys empty")
-            _WBI_KEYS = (img_key, sub_key)
-            _WBI_KEYS_EXPIRES_AT = time.monotonic() + _WBI_CACHE_SECONDS
-            return _WBI_KEYS
+        return bilibili_headers(bvid, sessdata=sessdata, buvid3=self._buvid3)
 
     def _fetch_player(
         self, bvid: str, aid: int, cid: int, sessdata: Optional[str]
     ) -> Optional[dict]:
-        img_key, sub_key = self._fetch_wbi_keys(bvid, sessdata)
+        img_key, sub_key = fetch_wbi_keys(
+            bvid, sessdata=sessdata, buvid3=self._buvid3
+        )
         params = signed_wbi_params(
             {"aid": aid, "bvid": bvid, "cid": cid},
             img_key,
@@ -447,7 +446,7 @@ class BilibiliSubtitleClient:
         response = managed_request(
             "GET",
             url,
-            headers={"User-Agent": _USER_AGENT, "Accept": "application/json"},
+            headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
             stream=True,
             timeout=(10.0, 30.0),
             allow_redirects=False,
