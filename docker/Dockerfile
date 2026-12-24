@@ -1,4 +1,4 @@
-# syntax=docker/dockerfile:1
+# syntax=docker/dockerfile:1@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
 # 外部镜像均显式锁定 digest（#289）；升级依赖时须显式改 digest。
 # BBDown 二进制来自项目私有镜像的已知好版本副本（ACR bbdown-base tag）。
 # 开源用户如需自建须提供含 BBDown 的等效镜像（存量限制，非本卡引入）。

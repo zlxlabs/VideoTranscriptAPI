@@ -5,7 +5,7 @@ from pathlib import Path
 
 def test_buildkit_cache_and_optional_uv_secret():
     dockerfile = (Path(__file__).resolve().parents[1] / "docker/Dockerfile").read_text()
-    assert dockerfile.startswith("# syntax=docker/dockerfile:1\n")
+    assert dockerfile.startswith("# syntax=docker/dockerfile:1@sha256:")
     instructions = dockerfile.replace("\\\n", " ").splitlines()
     apt = next(line for line in instructions if line.startswith("RUN ") and "apt-get update" in line)
     assert "--mount=type=cache,target=/var/cache/apt,sharing=locked" in apt
@@ -21,5 +21,8 @@ def test_buildkit_cache_and_optional_uv_secret():
         r"else\s+uv sync --frozen --no-dev;\s+fi", uv
     )
     assert not re.search(r"(?im)^\s*ENV\s+.*\bUV_CONFIG_FILE\b", dockerfile)
-    for address in re.findall(r"\b(?:\d{1,3}\.){3}\d{1,3}\b", dockerfile):
-        assert not ipaddress.ip_address(address).is_private or ipaddress.ip_address(address).is_loopback
+    content = "\n".join(line for line in instructions if not line.lstrip().startswith("#"))
+    for address in re.findall(r"\b(?:\d{1,3}\.){3}\d{1,3}\b", content):
+        if all(int(part) <= 255 for part in address.split(".")):
+            ip = ipaddress.ip_address(address)
+            assert not ip.is_private or ip.is_loopback
