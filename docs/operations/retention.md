@@ -7,7 +7,7 @@
 - `temp_dir` 存放下载的视频和提取的音频等临时媒体，任务结束后清理；`temp_retention_hours` 为超龄孤儿文件的兜底清理时间（缺省 24 小时）。这与文本缓存保留期独立，长期保留文本不意味着保留原始媒体。
 - 本地上传分享链接与缓存清理的交互（见 `src/video_transcript_api/cache/cleanup.py` 与 `src/video_transcript_api/cache/local_upload_store.py`）：
   - `30d` 仅控制分享链接有效期（`expires_at`），不会在 30 天后强制删除纯文本；链接过期或被撤销后，文本和终态任务记录按常规保留期清理。
-  - 只要本地上传分享链接仍处于**有效状态**（`state = 'accepted'` 且未撤销 `revoked_at IS NULL`），定期清理会跳过对应的转录缓存（`_has_active_local_upload_for_media`）与根 `task_status` 记录（`_has_active_local_upload_for_task`）。即使关闭了本地上传功能开关，该保护依然生效（关闭访问不等于删除数据）。
+  - 只要本地上传分享链接仍处于**有效状态**（`state = 'accepted'`、`revoked_at IS NULL`，且满足 `retention = 'never' AND expires_at IS NULL` 或 `retention = '30d' AND expires_at > now`），定期清理会跳过对应的转录缓存（`_has_active_local_upload_for_media`）与根 `task_status` 记录（`_has_active_local_upload_for_task`）。即使关闭了本地上传功能开关，该保护依然生效（关闭访问不等于删除数据）。
   - 因此：未过期的 `30d` 分享链接会把对应缓存和任务记录的保留期至少延长到链接到期；而未撤销的永久分享链接（`retention = 'never'` 且 `expires_at IS NULL`）会**静默跳过**过期清理，即使配置了有限的 `cache_retention_days`，对应纯文本也会被无限期保留（缓存清理记 info 日志，`task_status` 清理直接跳过且不报错）。如需按保留期回收，须先撤销对应分享链接。另一方面，永久分享链接只保护该上传记录本身，不替代其他媒体的全局 `cache_retention_days` 配置。
 
 ## 示例模板默认与运行时缺键值差异
