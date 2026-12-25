@@ -375,6 +375,32 @@ def _view_urls(token):
     ]
 
 
+@pytest.mark.parametrize("language", ["zh", "en"])
+def test_upload_summary_missing_primary_requests_reupload(persisted_view, monkeypatch, language):
+    from video_transcript_api.api.routes import audit
+
+    cache, _, task, directory, client = persisted_view
+    monkeypatch.setattr(audit, "get_ui_language", lambda: language)
+    monkeypatch.setattr(
+        audit.ViewTokenResolver, "_local_upload_task_info", lambda self, token: task,
+    )
+    transcript = directory / "transcript_funasr.json"
+    transcript.rename(directory / "hidden-transcript.json")
+    response = client.get("/api/audit/summary?view_token=upload_test")
+    assert response.status_code == 503
+    detail = response.json()["detail"]
+    assert str(cache.cache_dir) not in detail
+    assert str(directory) not in detail
+    assert "重建缓存" not in detail and "rebuild the cache" not in detail
+    if language == "zh":
+        assert detail == "主转录产物缺失。请重新上传文件以创建新的转写任务。等待或重试本次读取不会恢复。"
+    else:
+        assert detail == (
+            "Primary transcript artifact is missing. Re-upload the file to create a new "
+            "transcription task. Waiting or retrying this read will not recover it."
+        )
+
+
 @pytest.mark.parametrize(("fault", "expected"), [
     ("task-sql", 503), ("artifact-sql", 503), ("audit", 503), ("directory", 503),
     ("transcript_funasr.json", 503), ("llm_notes.txt", 503),

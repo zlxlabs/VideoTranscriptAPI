@@ -953,11 +953,22 @@ async def get_task_summary(
                 exc.reason,
             )
             error = ApiError(503, "service_unavailable")
-            if get_ui_language() == "en":
+            if get_ui_language() == "en" and is_upload:
+                error.detail = (
+                    "Primary transcript artifact is missing. "
+                    "Re-upload the file to create a new transcription task. "
+                    "Waiting or retrying this read will not recover it."
+                )
+            elif get_ui_language() == "en":
                 error.detail = (
                     "Primary transcript artifact is missing. "
                     "Resubmit the task to rebuild the cache. "
                     "Waiting or retrying this read will not recover it."
+                )
+            elif is_upload:
+                error.detail = (
+                    "主转录产物缺失。请重新上传文件以创建新的转写任务。"
+                    "等待或重试本次读取不会恢复。"
                 )
             else:
                 error.detail = (
