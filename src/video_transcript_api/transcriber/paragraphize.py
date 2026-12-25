@@ -6,8 +6,8 @@
 
 规格来源：docs/sessions/260719-0513-chapters/TASKS.md T8
 「确定性段落化算法规格（v1）」。核心语义——**长度只是预算不是闸刀**：
-累计长度达到 target 后开始寻找授权断点，授权点才真的断；一路无授权
-点时由 hard_max 逗号级兜底、2*hard_max 终端硬断保证收敛。
+累计长度达到 target 后寻找句末或停顿授权；接近 hard_max 时优先回溯
+已有授权点，其次选择至少 0.3 秒的最大次级停顿，否则在成员边界硬断。
 """
 
 import math
@@ -154,12 +154,10 @@ def paragraphize_segments(
         2. 停顿授权：cur_len >= target 且两侧时间均可用、gap >=
            pause_threshold → 断（无需句末标点）；
         3. target 之前任何授权点都不提前断；
-        4. 硬上限兜底：cur_len >= hard_max 且组内尚无断点 → 逗号级也获得
-           授权，断点取 hard_max 之前最后一个授权点（句末/停顿/逗号均可，
-           回溯不再受 target 下限约束——宁可短也不腰斩语义），取不到则取
-           hard_max 之后第一个授权点；
-        5. 终端规则：到 2*hard_max 仍无任何授权点 → 在保持组长度
-           <= 2*hard_max 的最后一个成员边界硬断并记 warning（保证收敛）；
+        4. 达到 hard_max 或加入下一成员将超限时，优先回溯最后一个已有
+           句末/停顿/逗号授权点，或使用当前逗号边界；
+        5. 无授权点时，在 [target, hard_max] 内选择最大时间间隙且
+           gap >= 0.3 秒的成员边界；否则在当前成员边界硬断并记 warning；
         6. 病理兜底：单成员 len(text) > hard_max → 自成一段并记 warning，
            不影响相邻段；
         7. 时间缺失：任一侧时间为 None → 该边界停顿信号不可用，仅用标点。
@@ -233,7 +231,7 @@ def paragraphize_segments(
                         # 规则 4 前半：回溯到 hard_max 之前最后一个授权点。
                         brk = boundaries[-1][0]
                     elif level == 1:
-                        # 规则 4 后半：hard_max 之后第一个逗号级授权点。
+                        # 当前成员边界的逗号级授权。
                         brk = i
                     elif cur_len + text_len > hard_max_chars or cur_len >= hard_max_chars:
                         candidates = []

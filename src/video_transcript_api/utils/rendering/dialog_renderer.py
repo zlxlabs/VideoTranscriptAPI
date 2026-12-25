@@ -187,7 +187,11 @@ class DialogRenderer:
                     sentences.append(current_sentence.strip())
                     current_sentence = ""
             # 对于很长的句子，在逗号等处强制断句
-            elif char in pause_marks and len(current_sentence) > 80:
+            elif (
+                char in pause_marks
+                and len(current_sentence) > 80
+                and not (char == ";" and re.search(r"&(?:#[xX][0-9a-fA-F]+|#\d+|[A-Za-z][A-Za-z0-9]+);$", current_sentence))
+            ):
                 sentences.append(current_sentence.strip())
                 current_sentence = ""
 

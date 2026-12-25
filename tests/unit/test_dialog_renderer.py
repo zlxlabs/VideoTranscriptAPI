@@ -386,3 +386,37 @@ def test_chapter_timestamps_override_in_range_raw_index_and_shared_boundary(tmp_
     html = DialogRenderer()._render_from_structured_data(str(tmp_path), chapters=chapters)
     assert -1 < html.find('id="chapter-anchor-0"') < html.find('id="dlg-0"')
     assert html.find('id="dlg-0"') < html.find('id="chapter-anchor-1"') < html.find('id="dlg-1"')
+
+
+def test_long_raw_text_escaping_in_both_dialog_paths():
+    r = DialogRenderer()
+    text = "Long English text " * 8 + "It's O'Reilly \"quoted\" &quot; <script>alert(1)</script>"
+    outputs = [
+        r.render_dialog_html(f"Alice: {text}\nBob: response"),
+        r._render_from_structured_data("", structured_data={"mode": "funasr", "dialogs": [{"speaker": "Alice", "text": text}]}),
+    ]
+    for output in outputs:
+        assert "It&#x27;s" in output
+        assert "O&#x27;Reilly" in output
+        assert "&quot;quoted&quot;" in output
+        assert "&amp;quot;" in output
+        assert "&lt;script&gt;alert(1)&lt;/script&gt;" in output
+        assert "<script>" not in output
+
+
+def test_plain_structured_preserves_newlines_without_resplitting(monkeypatch):
+    r = DialogRenderer()
+    def forbidden(_text):
+        raise AssertionError("unexpected split")
+    monkeypatch.setattr(r, "smart_paragraph_split", forbidden)
+    output = r._render_from_structured_data("", structured_data={"mode": "plain_structured", "dialogs": [{"text": "one\ntwo\n\nthree"}]})
+    assert 'one<br>two</p><p class="paragraph-break">three' in output
+
+
+def test_smart_split_protects_tokens_and_cjk_spacing():
+    r = DialogRenderer()
+    text = "这是一句中文。" * 20 + "0.9 v2.0 https://sum.zlxlabs.com/view/abc e.g. ..."
+    out = r.smart_paragraph_split(text)
+    for token in ("0.9", "v2.0", "https://sum.zlxlabs.com/view/abc", "e.g.", "..."):
+        assert token in out
+    assert "。 这" not in out
