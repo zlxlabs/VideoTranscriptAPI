@@ -11,7 +11,7 @@ import sqlite3
 from pathlib import Path
 from typing import Annotated, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pydantic import AfterValidator
 
 from ..context import (
@@ -28,6 +28,7 @@ from ..services.summary_ratio_stats import compute_summary_ratio_stats
 from ..services.transcription import TranscribeResponse, verify_token
 from ...llm.core.summary_budget import SummaryBudgetConfig
 from ..services.view_token_resolver import ViewTokenResolver
+from ...errors import StorageReadError
 from ...utils.llm_status import SummaryStatus
 from ...utils.timeutil.timezone_helper import (
     format_datetime_with_timezone,
@@ -908,6 +909,7 @@ def check_view_token_ownership(
 
 @router.get("/summary")
 async def get_task_summary(
+    response: Response,
     view_token: str = Query(..., description="任务的 view_token"),
     user_info: dict = Depends(verify_token),
 ):
@@ -918,17 +920,18 @@ async def get_task_summary(
     user_id = user_info.get("user_id")
     cache_manager = get_cache_manager()
 
-    # upload_ capability 只从分享记录读取，绝不走旧 task_status.view_token 别名。
-    if view_token.startswith("upload_"):
-        task_info = await asyncio.to_thread(
-            ViewTokenResolver(cache_manager)._local_upload_task_info, view_token
-        )
-        if not task_info:
-            raise ApiError(404, "task_not_found_or_share_closed")
-    else:
-        task_info = await asyncio.to_thread(cache_manager.get_task_by_view_token, view_token)
-        if not task_info:
-            raise ApiError(404, "task_not_found")
+    resolver = ViewTokenResolver(cache_manager)
+    try:
+        if view_token.startswith("upload_"):
+            task_info = await asyncio.to_thread(resolver._local_upload_task_info, view_token)
+        else:
+            task_info = await asyncio.to_thread(cache_manager.get_task_by_view_token, view_token)
+    except StorageReadError as exc:
+        raise ApiError(exc.status_code, "service_unavailable") from exc
+    if not task_info:
+        error = ApiError(404, "task_not_found_or_share_closed" if view_token.startswith("upload_") else "task_not_found")
+        error.headers = {"X-VTA-Error-Code": "view_token_not_found"}
+        raise error
 
     # 校验归属：task_info 中暂无 user_id，通过 audit_log 反查（租户边界用
     # user_id，不用可能碰撞的 api_key_masked，见云端 CI codex gate）。
@@ -966,6 +969,7 @@ async def get_task_summary(
     # ViewTokenResolver 会给出 interrupted，摘要端点按产物存在性放行。
     task_status = task_info.get("status", "")
     if task_status not in ("success", "failed"):
+        response.status_code = 202
         return TranscribeResponse(
             code=202,
             message="任务处理中",
@@ -974,10 +978,17 @@ async def get_task_summary(
 
     # 获取摘要：复用 ViewTokenResolver 的视图数据逻辑
     try:
-        view_data = await asyncio.to_thread(
-            ViewTokenResolver(cache_manager).get_view_data_by_token, view_token
-        )
-        if not view_data or view_data.get("status") not in ("success", "interrupted"):
+        view_data = await asyncio.to_thread(resolver.get_view_data_by_token, view_token)
+        if not view_data:
+            error = ApiError(404, "task_not_found")
+            error.headers = {"X-VTA-Error-Code": "view_token_not_found"}
+            raise error
+        if view_data.get("status") == "file_cleaned":
+            response.status_code = 410
+            return TranscribeResponse(
+                code=410, message="摘要不可用", data={"summary": None, "status": "file_cleaned"},
+            )
+        if view_data.get("status") not in ("success", "interrupted"):
             if task_status == "failed":
                 return TranscribeResponse(
                     code=202,
@@ -987,7 +998,7 @@ async def get_task_summary(
             return TranscribeResponse(
                 code=200,
                 message="摘要不可用",
-                data={"summary": None, "status": view_data.get("status") if view_data else "unknown"},
+                data={"summary": None, "status": view_data.get("status")},
             )
 
         # 诚实状态模型：不再把"总结处理中..."之类的占位字符串当真实摘要返回。
@@ -1024,6 +1035,10 @@ async def get_task_summary(
                 "task_status": task_status,
             },
         )
+    except StorageReadError as exc:
+        raise ApiError(exc.status_code, "service_unavailable") from exc
+    except ApiError:
+        raise
     except Exception as exc:
         logger.exception("get summary failed for view_token={}: {}", view_token, exc)
-        raise ApiError(500, "summary_fetch_failed", error=str(exc))
+        raise ApiError(500, "summary_fetch_failed", error="") from exc

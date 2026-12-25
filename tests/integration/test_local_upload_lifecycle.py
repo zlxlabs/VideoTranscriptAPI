@@ -645,7 +645,7 @@ def test_public_read_summary_exports_and_owner_history_close_without_content_byp
         assert denied_export.status_code == 404
         assert content not in denied_export.text
     closed_default = client.get(f"/view/{token}")
-    assert closed_default.status_code == 200
+    assert closed_default.status_code == 404
     assert "A calibrated public body." not in closed_default.text
     assert client.get(f"/api/audit/summary?view_token={token}").status_code == 404
     for endpoint in ("/api/recalibrate", "/api/resummarize", "/api/generate_notes"):

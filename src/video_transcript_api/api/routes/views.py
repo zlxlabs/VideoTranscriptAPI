@@ -22,6 +22,7 @@ from ..context import (
     get_templates,
 )
 from ..services.view_token_resolver import ViewTokenResolver
+from ...errors import StorageReadError
 from ...utils.rendering import (
     get_base_url,
     render_calibrated_content_smart,
@@ -193,7 +194,9 @@ async def home():
     return HTMLResponse(content=_render_home_html())
 
 
-def resolve_export_file_path(cache_dir: str, export_type: str) -> Optional[Path]:
+def resolve_export_file_path(
+    cache_dir: str, export_type: str, transcript_type: Optional[str] = None,
+) -> Optional[Path]:
     """根据导出类型解析缓存文件路径.
 
     统一三个导出入口(raw / page / export)的文件定位逻辑,避免重复。
@@ -217,6 +220,8 @@ def resolve_export_file_path(cache_dir: str, export_type: str) -> Optional[Path]
     if export_type == "transcript":
         funasr_file = base / "transcript_funasr.json"
         capswriter_file = base / "transcript_capswriter.txt"
+        if transcript_type is not None:
+            return funasr_file if transcript_type == "funasr" else capswriter_file
         return funasr_file if funasr_file.exists() else capswriter_file
     return None
 
@@ -252,6 +257,12 @@ def _read_export_content(
     if not file_path:
         return None
     path = Path(file_path)
+    snapshot = view_data.get("artifact_snapshot")
+    if snapshot is not None:
+        # Do not replace a missing observed file with a different variant,
+        # and do not serve a sidecar created after this snapshot.
+        key = "transcript_data" if export_type == "transcript" else path.stem
+        return path.read_text(encoding="utf-8") if key in snapshot else None
     if not path.is_file():
         return None
     return path.read_text(encoding="utf-8")
@@ -565,14 +576,16 @@ def handle_page_export(
 
     # 2. 获取缓存目录
     cache_dir = view_data.get("cache_dir")
-    if not cache_dir or not os.path.exists(cache_dir):
+    if not cache_dir or ("artifact_snapshot" not in view_data and not os.path.exists(cache_dir)):
         return HTMLResponse(
             content=f"<html><body><p>{t('web.export.page_cache_missing')}</p></body></html>",
             status_code=404,
         )
 
     # 3. 根据导出类型确定文件路径
-    file_path = resolve_export_file_path(cache_dir, export_type)
+    file_path = resolve_export_file_path(
+        cache_dir, export_type, (view_data.get("artifact_snapshot") or {}).get("transcript_type"),
+    )
     if file_path is None:
         return HTMLResponse(
             content=f"<html><body><p>{t('web.export.page_unsupported')}</p></body></html>",
@@ -583,10 +596,11 @@ def handle_page_export(
     try:
         content = _read_export_content(view_data, file_path, export_type)
     except Exception as exc:
-        logger.error("读取文件失败: {}, 错误: {}", file_path, exc)
+        logger.error("STORAGE_READ_FAILED: export file {}: {}", file_path, exc)
         return HTMLResponse(
             content=f"<html><body><p>{t('web.export.page_read_failed')}</p></body></html>",
-            status_code=500,
+            status_code=503 if isinstance(exc, OSError) else 500,
+            headers={"X-VTA-Error-Code": "export_read_failed"},
         )
     if content is None:
         content_type_cn = _export_type_label(export_type)
@@ -728,7 +742,7 @@ def handle_raw_export(
 
     # 2. 获取缓存目录
     cache_dir = view_data.get("cache_dir")
-    if not cache_dir or not os.path.exists(cache_dir):
+    if not cache_dir or ("artifact_snapshot" not in view_data and not os.path.exists(cache_dir)):
         return Response(
             content=t("web.export.raw_cache_missing"),
             media_type="text/plain; charset=utf-8",
@@ -737,7 +751,9 @@ def handle_raw_export(
         )
 
     # 3. 根据导出类型确定文件路径（优先 FunASR JSON，降级 CapsWriter TXT）
-    file_path = resolve_export_file_path(cache_dir, export_type)
+    file_path = resolve_export_file_path(
+        cache_dir, export_type, (view_data.get("artifact_snapshot") or {}).get("transcript_type"),
+    )
     if file_path is None:
         return Response(
             content=t("web.export.raw_unsupported", export_type=export_type),
@@ -750,11 +766,11 @@ def handle_raw_export(
     try:
         content = _read_export_content(view_data, file_path, export_type)
     except Exception as exc:
-        logger.error("读取文件失败: {}, 错误: {}", file_path, exc)
+        logger.error("STORAGE_READ_FAILED: export file {}: {}", file_path, exc)
         return Response(
             content=t("web.export.raw_read_failed"),
             media_type="text/plain; charset=utf-8",
-            status_code=500,
+            status_code=503 if isinstance(exc, OSError) else 500,
             headers={"X-VTA-Error-Code": "export_read_failed"},
         )
     if content is None:
@@ -840,6 +856,8 @@ async def export_content(view_token: str, export_type: str, request: Request):
                 status_code=404,
                 headers={"X-VTA-Error-Code": "view_token_not_found"},
             )
+        if view_data.get("status") in {"queued", "processing", "file_cleaned", "failed"}:
+            return handle_raw_export(view_data, export_type, view_token)
         if not is_notes_export_generated(view_data, export_type):
             return Response(
                 content=t("web.export.raw_notes_missing"),
@@ -849,7 +867,7 @@ async def export_content(view_token: str, export_type: str, request: Request):
             )
 
         cache_dir = view_data.get("cache_dir")
-        if not cache_dir or not os.path.exists(cache_dir):
+        if not cache_dir or ("artifact_snapshot" not in view_data and not os.path.exists(cache_dir)):
             return Response(
                 content=t("web.export.raw_cache_missing"),
                 media_type="text/plain; charset=utf-8",
@@ -857,7 +875,9 @@ async def export_content(view_token: str, export_type: str, request: Request):
                 headers={"X-VTA-Error-Code": "cache_missing"},
             )
 
-        file_path = resolve_export_file_path(cache_dir, export_type)
+        file_path = resolve_export_file_path(
+            cache_dir, export_type, (view_data.get("artifact_snapshot") or {}).get("transcript_type"),
+        )
         if file_path is None:
             return Response(
                 content=t("web.export.raw_unsupported", export_type=export_type),
@@ -871,11 +891,11 @@ async def export_content(view_token: str, export_type: str, request: Request):
                 _read_export_content, view_data, file_path, export_type
             )
         except Exception as exc:
-            logger.error("读取文件失败: {}, 错误: {}", file_path, exc)
+            logger.error("STORAGE_READ_FAILED: export file {}: {}", file_path, exc)
             return Response(
                 content=t("web.export.raw_read_failed"),
                 media_type="text/plain; charset=utf-8",
-                status_code=500,
+                status_code=503 if isinstance(exc, OSError) else 500,
                 headers={"X-VTA-Error-Code": "export_read_failed"},
             )
         if content is None:
@@ -922,6 +942,13 @@ async def export_content(view_token: str, export_type: str, request: Request):
             headers=headers,
         )
 
+    except StorageReadError as exc:
+        return Response(
+            content=t("web.export.raw_read_failed"),
+            media_type="text/plain; charset=utf-8",
+            status_code=exc.status_code,
+            headers={"X-VTA-Error-Code": "storage_read_failed"},
+        )
     except Exception as exc:
         logger.exception("导出文件异常: {}", exc)
         return Response(
@@ -987,7 +1014,9 @@ def _page_has_dialog_anchors(
         return False
 
 
-def _load_chapters_anchor_source(cache_dir_path: Path) -> list:
+def _load_chapters_anchor_source(
+    cache_dir_path: Path, snapshot: Optional[Dict[str, Any]] = None,
+) -> list:
     """Load the current chapters anchor source for fingerprint re-check.
 
     Priority mirrors generation (coordinator / llm_ops input gradient):
@@ -997,6 +1026,12 @@ def _load_chapters_anchor_source(cache_dir_path: Path) -> list:
     Returns an empty list when nothing usable is found.
     """
     import json
+
+    if snapshot is not None:
+        dialogs = (snapshot.get("llm_processed") or {}).get("dialogs")
+        if isinstance(dialogs, list) and dialogs:
+            return dialogs
+        return snapshot.get("segments") or []
 
     processed_file = cache_dir_path / "llm_processed.json"
     if processed_file.exists():
@@ -1053,7 +1088,7 @@ def _compute_anchor_fingerprint(segments: list) -> Optional[str]:
 
 
 def load_notes_anchor_chapters(
-    cache_dir_path: Optional[Path],
+    cache_dir_path: Optional[Path], snapshot: Optional[Dict[str, Any]] = None,
 ) -> Optional[list[Dict[str, Any]]]:
     """Load detailed-notes chapter anchors independently from jump gates.
 
@@ -1063,13 +1098,16 @@ def load_notes_anchor_chapters(
     """
     import json
 
-    if cache_dir_path is None:
-        return None
-    try:
-        with open(cache_dir_path / "llm_chapters.json", "r", encoding="utf-8") as file:
-            payload = json.load(file)
-    except Exception:
-        return None
+    if snapshot is not None:
+        payload = snapshot.get("llm_chapters")
+    else:
+        if cache_dir_path is None:
+            return None
+        try:
+            with open(cache_dir_path / "llm_chapters.json", "r", encoding="utf-8") as file:
+                payload = json.load(file)
+        except (OSError, ValueError):
+            return None
 
     chapters = payload.get("chapters") if isinstance(payload, dict) else None
     if not isinstance(chapters, list) or not chapters:
@@ -1196,12 +1234,27 @@ def _prepare_success_view(view_data: Dict[str, Any]) -> Dict[str, Any]:
 
     cache_dir = view_data.get("cache_dir")
     cache_dir_path = Path(cache_dir) if cache_dir else None
+    snapshot = view_data.get("artifact_snapshot")
+
+    def read_artifact(name: str):
+        if snapshot is not None:
+            if name.startswith("transcript_"):
+                return snapshot["transcript_data"] if name.startswith(
+                    f"transcript_{snapshot['transcript_type']}."
+                ) else None
+            return snapshot.get(Path(name).stem)
+        # Standalone rendering callers can supply a directory without a token.
+        path = cache_dir_path / name
+        if not path.exists():
+            return None
+        text = path.read_text(encoding="utf-8")
+        return json.loads(text) if path.suffix == ".json" else text
 
     if view_data.get("summary"):
         view_data["summary_html"] = render_markdown_to_html(view_data["summary"])
     if view_data.get("notes") and view_data.get("notes_state") == NotesStatus.GENERATED:
         rendered_notes = render_markdown_to_html(view_data["notes"])
-        notes_anchor_chapters = load_notes_anchor_chapters(cache_dir_path)
+        notes_anchor_chapters = load_notes_anchor_chapters(cache_dir_path, snapshot)
         view_data["notes_html"] = _add_notes_chapter_anchors(
             rendered_notes, notes_anchor_chapters
         )
@@ -1237,100 +1290,38 @@ def _prepare_success_view(view_data: Dict[str, Any]) -> Dict[str, Any]:
         plain_structured_enabled = False
 
     chapters_status: Optional[str] = None
-    if cache_dir_path and cache_dir_path.exists():
+    if snapshot is not None or (cache_dir_path and cache_dir_path.exists()):
         # 1. 计算原始转录字数
-        funasr_file = cache_dir_path / "transcript_funasr.json"
-        capswriter_file = cache_dir_path / "transcript_capswriter.txt"
+        funasr_data = read_artifact("transcript_funasr.json")
+        if funasr_data is not None:
+            from ...transcriber import FunASRSpeakerClient
 
-        if funasr_file.exists():
-            # FunASR JSON 格式：提取 text 字段
-            try:
-                with open(funasr_file, "r", encoding="utf-8") as f:
-                    funasr_data = json.load(f)
-                # 复用现有的格式化方法
-                from ...transcriber import FunASRSpeakerClient
-
-                funasr_client = FunASRSpeakerClient()
-                transcript_text = funasr_client.format_transcript_with_speakers(funasr_data)
-                stats["original_length"] = len(transcript_text)
-                logger.debug(f"原始转录字数(FunASR): {stats['original_length']}")
-            except Exception as exc:
-                logger.error(f"计算FunASR转录字数失败: {exc}")
-        elif capswriter_file.exists():
-            # CapsWriter 纯文本格式
-            try:
-                with open(capswriter_file, "r", encoding="utf-8") as f:
-                    stats["original_length"] = len(f.read())
-                logger.debug(f"原始转录字数(CapsWriter): {stats['original_length']}")
-            except Exception as exc:
-                logger.error(f"计算CapsWriter转录字数失败: {exc}")
-
-        # 2. 计算校对文本字数
-        calibrated_file = cache_dir_path / "llm_calibrated.txt"
-        if calibrated_file.exists():
-            try:
-                with open(calibrated_file, "r", encoding="utf-8") as f:
-                    stats["calibrated_length"] = len(f.read())
-                logger.debug(f"校对文本字数: {stats['calibrated_length']}")
-            except Exception as exc:
-                logger.error(f"计算校对文本字数失败: {exc}")
-
-        # 3. 计算总结文本字数
-        summary_file = cache_dir_path / "llm_summary.txt"
-        if summary_file.exists():
-            try:
-                with open(summary_file, "r", encoding="utf-8") as f:
-                    stats["summary_length"] = len(f.read())
-                logger.debug(f"总结文本字数: {stats['summary_length']}")
-            except Exception as exc:
-                logger.error(f"计算总结文本字数失败: {exc}")
-
-        notes_file = cache_dir_path / "llm_notes.txt"
-        if notes_file.exists():
-            try:
-                with open(notes_file, "r", encoding="utf-8") as f:
-                    stats["notes_length"] = len(f.read())
-                logger.debug(f"详细笔记字数: {stats['notes_length']}")
-            except Exception as exc:
-                logger.error(f"计算详细笔记字数失败: {exc}")
-
-        # 4. 读取校准质量统计（诚实状态模型）
-        # 优先读 llm_status.json：两条校对路径（纯文本/结构化）都会写这份文件，
-        # 统一提供 calibration_status + calibration_stats，模板据此渲染警告条。
-        # 旧任务（早于本功能上线，没有 llm_status.json）回退读 llm_processed.json——
-        # 但那只有结构化路径才有，且没有 calibration_status 字段，需要按同样的
-        # full/partial/none 口径现算一次，保证旧缓存的警告条不会突然消失。
-        status_file = cache_dir_path / "llm_status.json"
-        if status_file.exists():
-            try:
-                with open(status_file, "r", encoding="utf-8") as f:
-                    status_data = json.load(f)
-                stats["calibration_status"] = status_data.get("calibration_status")
-                cal_stats = status_data.get("calibration_stats")
-                if cal_stats:
-                    stats["calibration_stats"] = cal_stats
-                chapters_status = status_data.get("chapters_status")
-                if chapters_status is not None:
-                    stats["chapters_status"] = chapters_status
-                notes_status = status_data.get("notes_status")
-                if notes_status is not None:
-                    stats["notes_status"] = notes_status
-            except Exception as exc:
-                logger.error(f"读取 llm_status.json 失败: {exc}")
+            funasr_client = FunASRSpeakerClient()
+            transcript_text = funasr_client.format_transcript_with_speakers(funasr_data)
+            stats["original_length"] = len(transcript_text)
         else:
-            processed_file = cache_dir_path / "llm_processed.json"
-            if processed_file.exists():
-                try:
-                    with open(processed_file, "r", encoding="utf-8") as f:
-                        processed_data = json.load(f)
-                    cal_stats = processed_data.get("calibration_stats")
-                    if cal_stats:
-                        stats["calibration_stats"] = cal_stats
-                        stats["calibration_status"] = cal_stats.get(
-                            "calibration_status"
-                        ) or _derive_legacy_calibration_status(cal_stats)
-                except Exception as exc:
-                    logger.error(f"读取校准统计失败: {exc}")
+            stats["original_length"] = len(read_artifact("transcript_capswriter.txt") or "")
+        for layer in ("calibrated", "summary", "notes"):
+            stats[f"{layer}_length"] = len(read_artifact(f"llm_{layer}.txt") or "")
+
+        # Prefer the explicit status sidecar over legacy structured statistics.
+        status_data = read_artifact("llm_status.json")
+        if status_data is not None:
+            stats["calibration_status"] = status_data.get("calibration_status")
+            if cal_stats := status_data.get("calibration_stats"):
+                stats["calibration_stats"] = cal_stats
+            chapters_status = status_data.get("chapters_status")
+            if chapters_status is not None:
+                stats["chapters_status"] = chapters_status
+            if (notes_status := status_data.get("notes_status")) is not None:
+                stats["notes_status"] = notes_status
+        else:
+            processed_data = read_artifact("llm_processed.json") or {}
+            if cal_stats := processed_data.get("calibration_stats"):
+                stats["calibration_stats"] = cal_stats
+                stats["calibration_status"] = cal_stats.get(
+                    "calibration_status"
+                ) or _derive_legacy_calibration_status(cal_stats)
 
         # 5. Chapters data island (T11): only when status is GENERATED and
         # llm_chapters.json exists. Fingerprint mismatch keeps the data island
@@ -1338,17 +1329,15 @@ def _prepare_success_view(view_data: Dict[str, Any]) -> Dict[str, Any]:
         # a stale #dlg-{start_seg} jump. jump_ok chapters also get inline
         # .chapter-anchor headers in the transcript rendering below.
         if chapters_status == ChaptersStatus.GENERATED or chapters_status == "generated":
-            chapters_file = cache_dir_path / "llm_chapters.json"
-            if chapters_file.exists():
+            chapters_payload = read_artifact("llm_chapters.json")
+            if chapters_payload is not None:
                 try:
-                    with open(chapters_file, "r", encoding="utf-8") as f:
-                        chapters_payload = json.load(f)
                     stored_fp = None
                     if isinstance(chapters_payload, dict):
                         source = chapters_payload.get("source") or {}
                         if isinstance(source, dict):
                             stored_fp = source.get("fingerprint")
-                    current_segments = _load_chapters_anchor_source(cache_dir_path)
+                    current_segments = _load_chapters_anchor_source(cache_dir_path, snapshot)
                     current_fp = _compute_anchor_fingerprint(current_segments)
                     fingerprint_match = bool(
                         stored_fp and current_fp and stored_fp == current_fp
@@ -1542,6 +1531,7 @@ async def _render_view_transcript(
                 return HTMLResponse(
                     content=f"<html><body><p>{t('web.export.page_missing')}</p></body></html>",
                     status_code=404,
+                    headers={"X-VTA-Error-Code": "view_token_not_found"},
                 )
             else:
                 return templates.TemplateResponse(
@@ -1552,6 +1542,8 @@ async def _render_view_transcript(
                         "view_token": view_token,
                         **_public_language_context(request, ui_language),
                     },
+                    status_code=404,
+                    headers={"X-VTA-Error-Code": "view_token_not_found"},
                 )
 
         # 如果请求导出原始文件（GitHub Raw 模式）
@@ -1587,6 +1579,7 @@ async def _render_view_transcript(
                         title=view_data.get("title") or t("web.processing.default_title"),
                     ),
                 },
+                status_code=202,
             )
         if view_data["status"] == "failed":
             return templates.TemplateResponse(
@@ -1597,6 +1590,7 @@ async def _render_view_transcript(
                     **view_data,
                     **_public_language_context(request, ui_language),
                 },
+                status_code=500,
             )
         if view_data["status"] == "file_cleaned":
             return templates.TemplateResponse(
@@ -1606,10 +1600,12 @@ async def _render_view_transcript(
                     **view_data,
                     **_public_language_context(request, ui_language),
                 },
+                status_code=410,
             )
         stats: Dict[str, Any] = {"original_length": 0, "calibrated_length": 0, "summary_length": 0}
         if view_data["status"] in _CONTENT_VIEW_STATUSES:
             stats = await asyncio.to_thread(_prepare_success_view, view_data)
+            view_data.pop("artifact_snapshot", None)
 
         def _read_share_card_for_view() -> tuple[Optional[Dict[str, Any]], Optional[str]]:
             """Load a contract-valid share card for the transcript page.
@@ -1661,6 +1657,14 @@ async def _render_view_transcript(
 
     except Exception as exc:
         logger.exception("查看转录页面异常: {}", exc)
+        storage_failure = isinstance(exc, StorageReadError)
+        status = exc.status_code if storage_failure else 500
+        headers = {"X-VTA-Error-Code": "storage_read_failed"} if storage_failure else None
+        if raw:
+            return Response(
+                t("web.export.raw_read_failed"), status_code=status,
+                headers=headers, media_type="text/plain",
+            )
         return templates.TemplateResponse(
             "error.html",
             {
@@ -1669,6 +1673,8 @@ async def _render_view_transcript(
                 "view_token": view_token,
                 **_public_language_context(request, ui_language),
             },
+            status_code=status,
+            headers=headers,
         )
 
 
@@ -1709,9 +1715,12 @@ async def og_share_card(view_token: str, lang: Optional[str] = None):
 
 
 async def _render_og_share_card(view_token: str, ui_language: str) -> Response:
-    cache_data = await asyncio.to_thread(
-        ViewTokenResolver(cache_manager).get_cache_by_view_token, view_token
-    )
+    try:
+        cache_data = await asyncio.to_thread(
+            ViewTokenResolver(cache_manager).get_cache_by_view_token, view_token
+        )
+    except StorageReadError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=t("web.error.message_view")) from exc
     if not cache_data or not cache_data.get("file_path"):
         raise HTTPException(status_code=404, detail="share card not found")
 

@@ -31,6 +31,7 @@ from ..services.transcription import (
     verify_token,
 )
 from ..services.view_token_resolver import ViewTokenResolver
+from ...errors import StorageReadError
 from ...utils.llm_status import (
     CALIBRATION_PENDING_TASK_ID_KEY,
     CalibrationStatus,
@@ -481,6 +482,15 @@ async def get_webhook_status_info(
     )
 
 
+async def _load_reprocessing_snapshot(view_token: str):
+    try:
+        return await asyncio.to_thread(
+            ViewTokenResolver(cache_manager).get_cache_by_view_token, view_token
+        )
+    except StorageReadError as exc:
+        raise ApiError(exc.status_code, "service_unavailable") from exc
+
+
 @router.post("/recalibrate", response_model=TranscribeResponse)
 async def recalibrate(
     request_body: RecalibrateRequest,
@@ -513,10 +523,12 @@ async def recalibrate(
         logger.warning(f"用户 {user_id} 无 recalibrate 权限")
         raise ApiError(403, "recalibration_permission_denied")
 
-    cache_data = ViewTokenResolver(cache_manager).get_cache_by_view_token(view_token)
+    cache_data = await _load_reprocessing_snapshot(view_token)
     if not (expected_files_loc := generation_from_exact_snapshot(cache_data)):
         logger.warning(f"view_token 对应的缓存不存在: {view_token}")
-        raise ApiError(404, "transcript_not_found")
+        error = ApiError(404, "transcript_not_found")
+        error.headers = {"X-VTA-Error-Code": "view_token_not_found"}
+        raise error
 
     # 验证有转录数据
     transcript_data = cache_data.get("transcript_data")
@@ -804,10 +816,12 @@ async def resummarize(
         logger.warning(f"用户 {user_id} 无 recalibrate 权限")
         raise ApiError(403, "resummary_permission_denied")
 
-    cache_data = ViewTokenResolver(cache_manager).get_cache_by_view_token(view_token)
+    cache_data = await _load_reprocessing_snapshot(view_token)
     if not (expected_files_loc := generation_from_exact_snapshot(cache_data)):
         logger.warning(f"view_token 对应的缓存不存在: {view_token}")
-        raise ApiError(404, "transcript_not_found")
+        error = ApiError(404, "transcript_not_found")
+        error.headers = {"X-VTA-Error-Code": "view_token_not_found"}
+        raise error
 
     # 验证有转录数据（llm_calibrated 取不到时要回退到原始转录）
     transcript_data = cache_data.get("transcript_data")
@@ -1054,10 +1068,12 @@ async def generate_notes(
         logger.warning(f"用户 {user_id} 无 recalibrate 权限，拒绝生成详细笔记")
         raise ApiError(403, "notes_permission_denied")
 
-    cache_data = ViewTokenResolver(cache_manager).get_cache_by_view_token(view_token)
+    cache_data = await _load_reprocessing_snapshot(view_token)
     if not (expected_files_loc := generation_from_exact_snapshot(cache_data)):
         logger.warning(f"view_token 对应的缓存不存在，无法生成详细笔记: {view_token}")
-        raise ApiError(404, "transcript_not_found")
+        error = ApiError(404, "transcript_not_found")
+        error.headers = {"X-VTA-Error-Code": "view_token_not_found"}
+        raise error
 
     transcript_data = cache_data.get("transcript_data")
     if not transcript_data:
