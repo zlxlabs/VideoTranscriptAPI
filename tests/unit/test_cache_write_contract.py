@@ -1030,6 +1030,11 @@ def test_save_llm_results_default_path_fails_closed_on_unreadable_status(
 
         monkeypatch.setattr(llm_ops, "cache_manager", cm)
 
+        def reject_cache_probe(*args, **kwargs):
+            pytest.fail("default publication must not probe cache")
+
+        monkeypatch.setattr(cm, "get_cache_strict", reject_cache_probe)
+
         with pytest.raises(StorageReadError) as exc_info:
             llm_ops._save_llm_results(
                 task_id=f"t-default-status-fail-{failure_kind}",

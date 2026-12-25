@@ -414,6 +414,9 @@ def _save_llm_results(
             )
             and chapters_status == ChaptersStatus.GENERATED
         )
+        # Every publication validates status fail-closed during invalidation below.
+        # A full strict snapshot is needed only for provenance/layer preservation,
+        # keeping the default write path free of cache probes.
         need_prewrite_snapshot = (
             (calibrated_saved and _validated_artifact_source("calibration") is not None)
             or (summary_will_save and _validated_artifact_source("summary") is not None)

@@ -487,6 +487,8 @@ def process_transcription(
                         exact_variant=True,
                         include_optional_card=False,
                     )
+                # Only a generation directory missing at entry can be healed by
+                # save_cache; other read errors fail fast to protect intact data.
                 except CacheGenerationMissingError as exc:
                     logger.warning(
                         f"CACHE-GENERATION-DIR-MISSING-DEGRADED-TO-MISS "
