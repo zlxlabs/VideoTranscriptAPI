@@ -14,6 +14,9 @@ import re
 from typing import List, Tuple
 
 _WHITESPACE_RUN = re.compile(r"\s+")
+# A URL/domain token cannot span these; without them a space-free CJK run would
+# swallow every later period into one "token".
+_TOKEN_BREAKS = "。！？…!?<>\"'“”()（）[]【】《》"
 
 
 def is_sentence_boundary(text: str, index: int) -> bool:
@@ -26,15 +29,31 @@ def is_sentence_boundary(text: str, index: int) -> bool:
         return True
     if index + 1 < len(text) and text[index + 1] == ".":
         return False
+    tok_start = index
+    while tok_start > 0 and not text[tok_start - 1].isspace() and text[tok_start - 1] not in _TOKEN_BREAKS:
+        tok_start -= 1
+    token_head = text[tok_start:index]
+    if "://" in token_head or token_head.lower().startswith("www."):
+        return False
     if index + 1 < len(text):
         nxt = text[index + 1]
-        is_cjk_lead = _is_cjk_char(nxt) and not (0xFF00 <= ord(nxt) <= 0xFFEF)
-        if nxt.isalnum() and not is_cjk_lead:
+        if nxt.isalnum() and not _is_cjk_lead(nxt):
+            return False
+        if index > tok_start and _is_cjk_lead(text[index - 1]) and _is_cjk_lead(nxt):
             return False
     prefix = text[:index + 1]
     if re.search(r"(?i)(?:\b(?:mr|dr|e\.g|i\.e|etc))\.$", prefix):
         return False
     return True
+
+
+def _is_fullwidth_alnum(ch: str) -> bool:
+    cp = ord(ch)
+    return 0xFF10 <= cp <= 0xFF19 or 0xFF21 <= cp <= 0xFF3A or 0xFF41 <= cp <= 0xFF5A
+
+
+def _is_cjk_lead(ch: str) -> bool:
+    return _is_cjk_char(ch) and not _is_fullwidth_alnum(ch)
 
 
 def ends_with_sentence_boundary(text: str) -> bool:

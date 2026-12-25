@@ -425,17 +425,23 @@ def test_smart_split_protects_tokens_and_cjk_spacing():
 
 
 def test_render_preserves_nonascii_tokens_without_splitting_or_spacing():
+    from src.video_transcript_api.utils.text_split import is_sentence_boundary
+
     r = DialogRenderer()
-    tokens = ("1.١", "1.１", "Ａ.Ｂ", "café.öff")
+    tokens = ("1.١", "1.１", "Ａ.Ｂ", "café.öff", "https://example.中国", "例え.日本", "예시.한국")
     text = (
         "这是一段长度超过一百个字符的中文测试文本用于触发真实渲染分段回归。" * 3
         + "数值为1.١以及1.１还有Ａ.Ｂ和café.öff。"
+        + "参见https://example.中国以及例え.日本和예시.한국。Hello.ｶﾀｶﾅ"
     )
     assert len(text) >= 100
     split_out = r.smart_paragraph_split(text)
     rendered = r._render_from_structured_data(
         "", structured_data={"dialogs": [{"speaker": "A", "text": text}]}
     )
+    # The ASCII period before halfwidth katakana stays a boundary, yet no ASCII space is inserted around it.
+    assert is_sentence_boundary(text, text.index("Hello.") + 5)
+    assert "Hello.ｶﾀｶﾅ" in split_out and "Hello.ｶﾀｶﾅ" in rendered
     for token in tokens:
         assert token in split_out
         assert token in rendered

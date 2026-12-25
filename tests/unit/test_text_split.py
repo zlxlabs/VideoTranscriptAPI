@@ -79,3 +79,8 @@ def test_nonascii_token_periods_stay_protected():
     for token in ("1.١", "1.１", "Ａ.Ｂ", "café.öff"):
         assert not any(is_sentence_boundary(token, i) for i in range(len(token)))
     assert is_sentence_boundary("Hello.你好", 5)
+    assert is_sentence_boundary("Hello.ｶﾀｶﾅ", 5)
+    assert is_sentence_boundary("Hello.こんにちは", 5)
+    for token in ("https://example.中国", "www.example.한국", "例え.日本", "예시.한국", "测试.中国",
+                  "http://例え.日本/a", "1.١", "1.１", "Ａ.Ｂ", "café.öff"):
+        assert not any(is_sentence_boundary(token, i) for i in range(len(token))), token
