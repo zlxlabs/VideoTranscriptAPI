@@ -34,8 +34,8 @@ class CacheGenerationMissingError(StorageReadError):
 class CacheGenerationCorruptError(StorageReadError):
     """Deterministic corruption in a cache generation (bad UTF-8/JSON/schema or missing primary transcript)."""
 
-    def __init__(self, reason: str = "", *, retryable: bool = False):
-        super().__init__(retryable=retryable)
+    def __init__(self, reason: str = ""):
+        super().__init__(retryable=False)
         self.reason = reason
 
     def __str__(self) -> str:
@@ -434,7 +434,7 @@ class _ArtifactStoreMixin:
         )
         if "transcript_data" not in artifacts:
             raise CacheGenerationCorruptError(
-                f"Missing primary transcript in {directory}", retryable=True
+                f"Missing primary transcript in {directory}"
             )
         return {**dict(row), **artifacts, "file_path": str(directory)}
 
