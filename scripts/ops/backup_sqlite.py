@@ -2,13 +2,12 @@
 """Create consistent, verified SQLite backups without stopping the application."""
 
 import argparse
-import errno
+import fcntl
 from contextlib import closing
 import hashlib
 import os
 from pathlib import Path
 import re
-import shutil
 import sqlite3
 import sys
 import tempfile
@@ -33,8 +32,6 @@ def open_readonly(path):
 
 
 def backup(source, output, keep, prefix):
-    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-    destination = output / f"{prefix}{timestamp}.sqlite3"
     fd, temporary = tempfile.mkstemp(prefix=f".{prefix}", suffix=".tmp", dir=output)
     os.close(fd)
     try:
@@ -42,42 +39,26 @@ def backup(source, output, keep, prefix):
             src.backup(dst)
         with closing(open_readonly(Path(temporary))) as check:
             verify(check, Path(temporary))
-        try:
-            os.link(temporary, destination)
-        except OSError as exc:
-            if exc.errno not in (errno.EPERM, errno.EOPNOTSUPP, errno.ENOSYS, errno.EXDEV):
-                raise
-            dest_fd = os.open(
-                destination,
-                os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0),
-                0o600,
-            )
-            try:
-                with os.fdopen(dest_fd, "wb") as dst, open(temporary, "rb") as src_file:
-                    shutil.copyfileobj(src_file, dst)
-                    dst.flush()
-                    os.fsync(dst.fileno())
-            except BaseException:
-                try:
-                    os.unlink(destination)
-                except OSError:
-                    pass
-                raise
+        pattern = re.compile(re.escape(prefix) + r"(\d{8,})-\d{8}T\d{12}Z\.sqlite3\Z")
+        with open(output / f".{prefix}.lock", "a+b") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            existing = [(int(match.group(1)), p) for p in output.iterdir()
+                        if (match := pattern.fullmatch(p.name)) and p.is_file()]
+            seq = max((number for number, _ in existing), default=0) + 1
+            timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+            destination = output / f"{prefix}{seq:08d}-{timestamp}.sqlite3"
+            if destination.exists():
+                raise FileExistsError(f"Backup already exists: {destination}")
+            os.replace(temporary, destination)
+            print(f"Backup created: {ascii(str(destination))}")
+            if keep is not None:
+                existing.sort(key=lambda item: item[0], reverse=True)
+                for _, old in existing[keep - 1:]:
+                    old.unlink()
+                    print(f"Removed: {ascii(str(old))}")
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
-    print(f"Backup created: {ascii(str(destination))}")
-    if keep is not None:
-        pattern = re.compile(re.escape(prefix) + r"\d{8}T\d{12}Z\.sqlite3\Z")
-        existing = [
-            p
-            for p in output.iterdir()
-            if pattern.fullmatch(p.name) and p.is_file() and p.name != destination.name
-        ]
-        existing.sort(key=lambda p: (p.stat().st_mtime_ns, p.name), reverse=True)
-        for old in existing[keep - 1:]:
-            old.unlink()
-            print(f"Removed: {ascii(str(old))}")
 
 
 def main():

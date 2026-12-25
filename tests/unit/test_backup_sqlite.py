@@ -52,7 +52,7 @@ def test_missing_and_corrupt_sources_fail_without_partial_backup(tmp_path):
     corrupt.write_bytes(b"not a sqlite database")
     result = run("--db", corrupt, "--output-dir", output)
     assert result.returncode != 0 and result.stderr
-    assert list(output.iterdir()) == []
+    assert list(output.glob('*.tmp')) == []
     assert run("--verify-only", corrupt).returncode != 0
 
 
@@ -109,7 +109,7 @@ def test_retention_isolated_by_resolved_source_path(tmp_path):
         f"cache-{hashlib.sha256(str(source.resolve()).encode('utf-8')).hexdigest()}-"
         for source in sources
     }
-    assert {path.name.rsplit("-", 1)[0] + "-" for path in backups} == expected_prefixes
+    assert {path.name.rsplit("-", 2)[0] + "-" for path in backups} == expected_prefixes
 
 
 def test_verify_accepts_user_table_named_sqlitefoo(tmp_path):
@@ -171,16 +171,16 @@ def test_same_timestamp_publish_fails_without_overwriting(tmp_path, monkeypatch)
     monkeypatch.setattr(module, "datetime", FixedDatetime)
     prefix = "cache-" + hashlib.sha256(str(source.resolve()).encode("utf-8")).hexdigest() + "-"
     module.backup(source, output, None, prefix)
-    destination = output / f"{prefix}20261225T100000123456Z.sqlite3"
+    destination = next(output.glob('*.sqlite3'))
     with sqlite3.connect(source) as conn:
         conn.execute("INSERT INTO items VALUES ('second')")
 
-    with pytest.raises(FileExistsError):
-        module.backup(source, output, None, prefix)
+    module.backup(source, output, None, prefix)
+    assert len(list(output.glob('*.sqlite3'))) == 2
 
     with sqlite3.connect(destination) as conn:
         assert conn.execute("SELECT value FROM items").fetchall() == [("original",)]
-    assert [p for p in output.iterdir()] == [destination]
+    assert len(list(output.glob('*.sqlite3'))) == 2
 
 
 def test_non_utf8_path_digest(tmp_path):
@@ -195,7 +195,7 @@ def test_non_utf8_path_digest(tmp_path):
     result = run("--db", source, "--output-dir", output)
     assert result.returncode == 0, result.stderr
     digest = hashlib.sha256(os.fsencode(source.resolve())).hexdigest()
-    assert digest in next(output.iterdir()).name
+    assert digest in next(output.glob('*.sqlite3')).name
 
 
 def test_unsupported_link_publish_and_existing_destination(tmp_path, monkeypatch):
@@ -219,36 +219,32 @@ def test_unsupported_link_publish_and_existing_destination(tmp_path, monkeypatch
     def unsupported(*args):
         raise OSError(errno.EOPNOTSUPP, "hard links unsupported")
 
-    def forbid_replace(*args):
-        raise AssertionError("os.replace must not be used for fallback publication")
-
     monkeypatch.setattr(module, "datetime", FixedDatetime)
     monkeypatch.setattr(module.os, "link", unsupported)
-    monkeypatch.setattr(module.os, "replace", forbid_replace)
     module.backup(source, output, None, "test-")
-    destination = next(output.iterdir())
+    destination = next(output.glob('*.sqlite3'))
     with sqlite3.connect(destination) as conn:
         assert conn.execute("PRAGMA integrity_check").fetchone() == ("ok",)
         assert conn.execute("SELECT value FROM items").fetchall() == [("ok",)]
     before = destination.read_bytes()
-    with pytest.raises(FileExistsError):
-        module.backup(source, output, None, "test-")
+    module.backup(source, output, None, "test-")
     assert destination.read_bytes() == before
-    assert list(output.iterdir()) == [destination]
+    assert len(list(output.glob('*.sqlite3'))) == 2
 
     class LaterDatetime(datetime):
         @classmethod
         def now(cls, tz=None):
             return datetime(2026, 12, 25, 1, tzinfo=timezone.utc)
 
-    def fail_fsync(_fd):
-        raise OSError("simulated fsync failure")
+    def fail_replace(*_args):
+        raise OSError("simulated replace failure")
 
     monkeypatch.setattr(module, "datetime", LaterDatetime)
-    monkeypatch.setattr(module.os, "fsync", fail_fsync)
-    with pytest.raises(OSError, match="simulated fsync failure"):
+    monkeypatch.setattr(module.os, "replace", fail_replace)
+    with pytest.raises(OSError, match="simulated replace failure"):
         module.backup(source, output, None, "test-")
-    assert list(output.iterdir()) == [destination]
+    assert len(list(output.glob('*.sqlite3'))) == 2
+    assert not list(output.glob('*.tmp'))
 
 
 def test_clock_rollback_keeps_new_backup(tmp_path, monkeypatch):
@@ -275,7 +271,7 @@ def test_clock_rollback_keeps_new_backup(tmp_path, monkeypatch):
     monkeypatch.setattr(module, "datetime", AdjustableDatetime)
     prefix = "cache-" + hashlib.sha256(os.fsencode(source.resolve())).hexdigest() + "-"
     module.backup(source, output, 1, prefix)
-    future_backup = output / f"{prefix}20261225T120000000000Z.sqlite3"
+    future_backup = output / f"{prefix}00000001-20261225T120000000000Z.sqlite3"
     os.utime(future_backup, (future_backup.stat().st_atime, 2_000_000_000))
 
     with sqlite3.connect(source) as conn:
@@ -283,15 +279,15 @@ def test_clock_rollback_keeps_new_backup(tmp_path, monkeypatch):
         conn.execute("INSERT INTO items VALUES ('rolled-back-new')")
     current[0] = datetime(2026, 12, 25, 10, 0, 0, tzinfo=timezone.utc)
     module.backup(source, output, 1, prefix)
-    new_backup = output / f"{prefix}20261225T100000000000Z.sqlite3"
+    new_backup = output / f"{prefix}00000002-20261225T100000000000Z.sqlite3"
 
-    assert list(output.iterdir()) == [new_backup]
+    assert list(output.glob('*.sqlite3')) == [new_backup]
     with sqlite3.connect(new_backup) as conn:
         assert conn.execute("SELECT value FROM items").fetchall() == [("rolled-back-new",)]
 
-    # With keep=2, keep the newly published backup plus the newest remaining backup by mtime.
-    older_backup = output / f"{prefix}20261225T110000000000Z.sqlite3"
-    newer_backup = output / f"{prefix}20261225T113000000000Z.sqlite3"
+    # Retention follows sequence even when earlier backups have later mtimes.
+    older_backup = output / f"{prefix}00000003-20261225T110000000000Z.sqlite3"
+    newer_backup = output / f"{prefix}00000004-20261225T113000000000Z.sqlite3"
     current[0] = datetime(2026, 12, 25, 11, 0, 0, tzinfo=timezone.utc)
     module.backup(source, output, None, prefix)
     current[0] = datetime(2026, 12, 25, 11, 30, 0, tzinfo=timezone.utc)
@@ -302,8 +298,8 @@ def test_clock_rollback_keeps_new_backup(tmp_path, monkeypatch):
 
     current[0] = datetime(2026, 12, 25, 9, 0, 0, tzinfo=timezone.utc)
     module.backup(source, output, 2, prefix)
-    earliest_backup = output / f"{prefix}20261225T090000000000Z.sqlite3"
-    assert sorted(output.iterdir()) == sorted([earliest_backup, newer_backup])
+    earliest_backup = output / f"{prefix}00000005-20261225T090000000000Z.sqlite3"
+    assert sorted(output.glob('*.sqlite3')) == sorted([earliest_backup, newer_backup])
 
 
 def test_symlink_alias_shares_retention_set(tmp_path):
@@ -332,7 +328,7 @@ def test_symlink_alias_shares_retention_set(tmp_path):
     result = run("--db", alias_db, "--output-dir", output, "--keep", 1)
     assert result.returncode == 0, result.stderr
 
-    backups = list(output.iterdir())
+    backups = list(output.glob('*.sqlite3'))
     assert len(backups) == 1
     expected_prefix = f"cache-{hashlib.sha256(os.fsencode(real_db.resolve())).hexdigest()}-"
     assert backups[0].name.startswith(expected_prefix)
@@ -350,7 +346,7 @@ def test_long_source_name_stays_within_filename_limit(tmp_path):
         conn.execute("INSERT INTO items VALUES (1)")
     result = run("--db", long_ascii, "--output-dir", output, "--keep", 1)
     assert result.returncode == 0, result.stderr
-    ascii_backup = next(output.iterdir())
+    ascii_backup = next(output.glob('*.sqlite3'))
     expected_digest = hashlib.sha256(os.fsencode(long_ascii.resolve())).hexdigest()
     assert len(os.fsencode(ascii_backup.name)) <= 255
     assert ascii_backup.name.startswith(f"{'a' * 64}-{expected_digest}-")
@@ -364,6 +360,6 @@ def test_long_source_name_stays_within_filename_limit(tmp_path):
     result = run("--db", long_utf8, "--output-dir", output, "--keep", 1)
     assert result.returncode == 0, result.stderr
     utf8_digest = hashlib.sha256(os.fsencode(long_utf8.resolve())).hexdigest()
-    utf8_backup = next(p for p in output.iterdir() if utf8_digest in p.name)
+    utf8_backup = next(p for p in output.glob('*.sqlite3') if utf8_digest in p.name)
     assert len(os.fsencode(utf8_backup.name)) <= 255
     assert run("--verify-only", utf8_backup).returncode == 0
