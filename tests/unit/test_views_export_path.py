@@ -505,6 +505,9 @@ def test_absent_cleaned_and_processing_are_distinct_http_states(live_view):
         cursor.execute("DELETE FROM video_cache WHERE media_id = ?", ("readonly",))
     for url in _read_urls(task["view_token"]):
         assert client.get(url).status_code == 410, url
-    cache.update_task_status(task["task_id"], "processing")
-    for url in _read_urls(task["view_token"]):
+    pending = cache.create_task(
+        "https://www.youtube.com/watch?v=pending", platform="youtube",
+        media_id="pending", submitted_by="owner",
+    )
+    for url in _read_urls(pending["view_token"]):
         assert client.get(url).status_code == 202, url
