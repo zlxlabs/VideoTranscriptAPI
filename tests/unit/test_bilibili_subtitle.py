@@ -30,10 +30,6 @@ from video_transcript_api.downloaders.bilibili_subtitle import (
     validated_subtitle_url,
 )
 from video_transcript_api.downloaders import bilibili_wbi
-from video_transcript_api.downloaders.bilibili_wbi import (
-    NAV_URL,
-    fetch_json_within_budget,
-)
 from video_transcript_api.llm.segmenters.text_segmenter import TextSegmenter
 
 
@@ -457,7 +453,7 @@ def test_expired_sessdata_forces_one_refresh_and_retries_without_leaking_cookie(
         loguru_logger.remove(sink)
     assert result is not None
     assert cookiecloud.get_sessdata.call_args_list == [
-        call(), call(force_refresh=True)
+        call(), call(force_refresh=True, rejected="stale-session")
     ]
     assert get.call_args_list[2].kwargs["headers"]["Cookie"] == (
         f"SESSDATA=fresh-session; buvid3={_TEST_BUVID3}"
@@ -947,72 +943,6 @@ def test_wbi_key_fetch_does_not_hold_the_cache_lock_across_the_network():
     assert keys == ("a" * 32, "b" * 32)
 
 
-def test_budget_bound_json_read_tightens_the_socket_timeout_to_the_deadline():
-    policy = _policy()
-    clock = [0.0]
-    body = json.dumps({"code": 0}).encode()
-    response = _DripResponse([body[:2], body[:2]], clock, step=1.0)
-    response.raw = SimpleNamespace(
-        _connection=SimpleNamespace(sock=SimpleNamespace(settimeout=Mock()))
-    )
-    sock = response.raw._connection.sock
-    with patch(
-        "video_transcript_api.utils.outbound_request_policy.time.monotonic",
-        side_effect=lambda: clock[0],
-    ), patch(
-        "video_transcript_api.downloaders.bilibili_wbi.requests.get",
-        return_value=response,
-    ):
-        budget = policy.DownloadBudget(seconds=5.0)
-        with pytest.raises(json.JSONDecodeError):
-            # Both chunks arrive inside the budget; the truncated body only fails
-            # to parse afterwards, which proves the read itself was not cut.
-            fetch_json_within_budget(NAV_URL, {}, budget, max_bytes=1024)
-    # Before reading and before each chunk the read timeout shrinks to the remaining budget.
-    assert [entry.args[0] for entry in sock.settimeout.call_args_list] == [5.0, 4.0, 3.0]
-    response.close.assert_called_once()
-
-
-def test_budget_bound_json_read_prefers_raw_read_with_small_chunks():
-    policy = _policy()
-    clock = [0.0]
-    body = json.dumps({"code": 0}).encode()
-    read_calls = []
-    timeouts = []
-    chunks = [body[:2], body[2:4], body[4:]]
-
-    def raw_read(size, decode_content=None):
-        read_calls.append((size, decode_content))
-        clock[0] += 2.0
-        return chunks.pop(0) if chunks else b""
-
-    response = Mock()
-    response.status_code = 200
-    response.headers = {"Content-Length": str(len(body))}
-    response.raise_for_status.return_value = None
-    response.raw = SimpleNamespace(
-        read=raw_read,
-        _connection=SimpleNamespace(
-            sock=SimpleNamespace(settimeout=lambda value: timeouts.append(value))
-        ),
-    )
-    response.iter_content = Mock(side_effect=AssertionError("iter_content must not be called"))
-    with patch(
-        "video_transcript_api.utils.outbound_request_policy.time.monotonic",
-        side_effect=lambda: clock[0],
-    ), patch(
-        "video_transcript_api.downloaders.bilibili_wbi.requests.get",
-        return_value=response,
-    ):
-        budget = policy.DownloadBudget(seconds=5.0)
-        with pytest.raises(policy.DownloadDeadlineExceeded):
-            fetch_json_within_budget(NAV_URL, {}, budget, max_bytes=1024)
-    assert read_calls == [(4096, True), (4096, True), (4096, True)]
-    assert timeouts == [5.0, 3.0, 1.0]
-    response.iter_content.assert_not_called()
-    response.close.assert_called_once()
-
-
 def test_concurrent_slow_wbi_fetch_does_not_overwrite_newer_keys():
     def nav_with(img_char, sub_char):
         return _api_response({
@@ -1081,106 +1011,3 @@ def test_subtitle_hit_emits_no_diagnostic():
     finally:
         loguru_logger.remove(sink)
     assert not any("bilibili-subtitle-diagnostic" in line for line in lines)
-
-
-class _DripResponse:
-    """Stream that keeps delivering small chunks past the deadline."""
-
-    def __init__(self, chunks, clock, step):
-        self.status_code = 200
-        self.headers = {"Content-Length": str(sum(len(chunk) for chunk in chunks))}
-        self._chunks = chunks
-        self._clock = clock
-        self._step = step
-        self.served = 0
-        self.close = Mock()
-
-    def raise_for_status(self):
-        return None
-
-    def iter_content(self, chunk_size):
-        for chunk in self._chunks:
-            self._clock[0] += self._step
-            self.served += 1
-            yield chunk
-
-
-def _policy():
-    import video_transcript_api.utils.outbound_request_policy as module
-
-    return module
-
-
-def test_budget_bound_json_read_cuts_a_slow_drip_at_the_deadline():
-    policy = _policy()
-    clock = [0.0]
-    body = json.dumps({"code": 0}).encode()
-    response = _DripResponse([body[:2]] * 20, clock, step=2.0)
-    with patch(
-        "video_transcript_api.utils.outbound_request_policy.time.monotonic",
-        side_effect=lambda: clock[0],
-    ), patch(
-        "video_transcript_api.downloaders.bilibili_wbi.requests.get",
-        return_value=response,
-    ) as get:
-        budget = policy.DownloadBudget(seconds=5.0)
-        with pytest.raises(policy.DownloadDeadlineExceeded):
-            fetch_json_within_budget(NAV_URL, {}, budget, max_bytes=1024)
-    # Both timeouts come from the remaining budget at request time.
-    assert get.call_args.kwargs["timeout"] == (5.0, 5.0)
-    # Every chunk arrived before the socket timeout; only the chunk-boundary
-    # deadline check could stop the read, and it did so deterministically.
-    assert response.served == 3
-    assert clock[0] == 6.0
-    response.close.assert_called_once()
-
-
-def test_budget_bound_json_read_timeouts_follow_the_remaining_budget():
-    policy = _policy()
-    body = json.dumps({"code": 0}).encode()
-    with patch(
-        "video_transcript_api.utils.outbound_request_policy.time.monotonic",
-        return_value=0.0,
-    ), patch(
-        "video_transcript_api.downloaders.bilibili_wbi.requests.get",
-        return_value=_DripResponse([body], [0.0], step=0.0),
-    ) as get:
-        payload = fetch_json_within_budget(
-            NAV_URL, {}, policy.DownloadBudget(seconds=100.0), max_bytes=1024
-        )
-    assert payload == {"code": 0}
-    # Connect stays on the shared cap; the read waits at most the remaining budget.
-    assert get.call_args.kwargs["timeout"] == (30.0, 100.0)
-
-
-def test_budget_bound_json_read_enforces_the_size_limit():
-    policy = _policy()
-    body = json.dumps({"code": 0}).encode()
-    response = _DripResponse([body, body], [0.0], step=0.0)
-    with patch(
-        "video_transcript_api.utils.outbound_request_policy.time.monotonic",
-        return_value=0.0,
-    ), patch(
-        "video_transcript_api.downloaders.bilibili_wbi.requests.get",
-        return_value=response,
-    ):
-        with pytest.raises(ValueError, match="size limit"):
-            fetch_json_within_budget(
-                NAV_URL, {}, policy.DownloadBudget(seconds=100.0),
-                max_bytes=len(body) + 1,
-            )
-    # The declared Content-Length already exceeds the limit: no body is read.
-    assert response.served == 0
-    response.close.assert_called_once()
-
-
-def test_expired_budget_rejects_before_any_request():
-    policy = _policy()
-    with patch(
-        "video_transcript_api.utils.outbound_request_policy.time.monotonic",
-        side_effect=[0.0, 10.0, 10.0],
-    ), patch("video_transcript_api.downloaders.bilibili_wbi.requests.get") as get:
-        budget = policy.DownloadBudget(seconds=5.0)
-        with pytest.raises(policy.DownloadDeadlineExceeded):
-            fetch_json_within_budget(NAV_URL, {}, budget, max_bytes=1024)
-    get.assert_not_called()

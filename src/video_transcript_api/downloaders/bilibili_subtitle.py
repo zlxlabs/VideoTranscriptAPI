@@ -300,7 +300,7 @@ class BilibiliSubtitleClient:
                     if attempt == 1:
                         self._log_diagnostic(bvid, diagnostic, 0, 0, code)
                         return None
-                    sessdata = self._force_refresh()
+                    sessdata = self._force_refresh(sessdata)
                     if sessdata is None:
                         self._log_diagnostic(bvid, diagnostic, 0, 0, code)
                         return None
@@ -394,10 +394,10 @@ class BilibiliSubtitleClient:
                 return sessdata
         return extract_sessdata(self._config.get("bilibili_cookie"))
 
-    def _force_refresh(self) -> Optional[str]:
+    def _force_refresh(self, rejected: Optional[str] = None) -> Optional[str]:
         if self._cookiecloud is None:
             return None
-        return self._cookiecloud.get_sessdata(force_refresh=True)
+        return self._cookiecloud.get_sessdata(force_refresh=True, rejected=rejected)
 
     def _headers(self, bvid: str, sessdata: Optional[str]) -> dict:
         return bilibili_headers(bvid, sessdata, self._buvid3)

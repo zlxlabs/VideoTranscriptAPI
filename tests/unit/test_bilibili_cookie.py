@@ -374,69 +374,126 @@ def test_headers_and_sync_do_not_hold_the_condition():
     assert states == [True, True, True]
 
 
-def test_forced_refresh_during_sync_discards_the_older_success():
+def test_forced_refresh_rejects_stale_value_returned_by_inflight_sync():
     client = CookieCloudClient(_config())
-    first_sync_entered = threading.Event()
-    release_first = threading.Event()
-    second_sync_started = threading.Event()
-    calls = []
+    client._sessdata = "stale-session"
+    client._expires_at = time.monotonic() + 60.0
+    sync_entered = threading.Event()
+    release_sync = threading.Event()
+    lines = []
+    sink = loguru_logger.add(lambda message: lines.append(str(message)), level="ERROR")
 
     def fetch(*args, **kwargs):
-        calls.append(len(calls) + 1)
-        if len(calls) == 1:
-            first_sync_entered.set()
-            assert release_first.wait(timeout=5)
-            return _response()
-        second_sync_started.set()
+        sync_entered.set()
+        assert release_sync.wait(timeout=5)
+        return _response(_encrypted_for("stale-session"))
+
+    try:
+        with patch(
+            "video_transcript_api.downloaders.bilibili_cookie.requests.get",
+            side_effect=fetch,
+        ) as get, ThreadPoolExecutor(max_workers=2) as pool:
+            regular = pool.submit(client.get_sessdata)
+            assert regular.result(timeout=5) == "stale-session"
+            client._expires_at = 0.0
+            refresher = pool.submit(client.get_sessdata)
+            assert sync_entered.wait(timeout=5)
+            forced = pool.submit(
+                client.get_sessdata, force_refresh=True, rejected="stale-session"
+            )
+            _wait_until(lambda: client._rejected == "stale-session")
+            assert client._sessdata is None
+            release_sync.set()
+            assert forced.result(timeout=5) is None
+            assert refresher.result(timeout=5) is None
+            assert get.call_count == 1
+    finally:
+        loguru_logger.remove(sink)
+    assert client._sessdata is None
+    assert client._retry_after > 0.0
+    assert any("cookiecloud-still-serves-rejected-sessdata" in line for line in lines)
+
+
+def test_forced_refresh_accepts_newer_value_returned_by_inflight_sync():
+    client = CookieCloudClient(_config())
+    sync_entered = threading.Event()
+    release_sync = threading.Event()
+
+    def fetch(*args, **kwargs):
+        sync_entered.set()
+        assert release_sync.wait(timeout=5)
         return _response(_encrypted_for("fresh-session"))
 
     with patch(
         "video_transcript_api.downloaders.bilibili_cookie.requests.get",
         side_effect=fetch,
     ) as get, ThreadPoolExecutor(max_workers=2) as pool:
-        regular = pool.submit(client.get_sessdata)
-        assert first_sync_entered.wait(timeout=5)
-        forced = pool.submit(client.get_sessdata, force_refresh=True)
-        _wait_until(lambda: client._sync_generation == 2)
-        # The confirmed-stale value is gone before any new sync has run.
-        assert client._sessdata is None
-        release_first.set()
+        refresher = pool.submit(client.get_sessdata)
+        assert sync_entered.wait(timeout=5)
+        forced = pool.submit(
+            client.get_sessdata, force_refresh=True, rejected="stale-session"
+        )
+        _wait_until(lambda: client._rejected == "stale-session")
+        release_sync.set()
         assert forced.result(timeout=5) == "fresh-session"
-        assert regular.result(timeout=5) == "fresh-session"
-        assert second_sync_started.is_set()
-        assert get.call_count == 2
+        assert refresher.result(timeout=5) == "fresh-session"
+        assert get.call_count == 1
     assert client._sessdata == "fresh-session"
+    assert client._rejected is None
 
 
-def test_forced_refresh_during_sync_discards_the_older_failure():
+def test_forced_refresh_rejects_when_cookiecloud_still_serves_rejected_value():
     client = CookieCloudClient(_config())
-    first_sync_entered = threading.Event()
-    release_first = threading.Event()
-    calls = []
+    clock = [1000.0]
+    lines = []
+    sink = loguru_logger.add(lambda message: lines.append(str(message)), level="ERROR")
+    plan = [
+        _response(_encrypted_for("rejected-R")),
+        _response(_encrypted_for("rejected-R")),
+        _response(_encrypted_for("fresh-B")),
+    ]
+    try:
+        with patch(
+            "video_transcript_api.downloaders.bilibili_cookie.requests.get",
+            side_effect=plan,
+        ) as get, patch(
+            "video_transcript_api.downloaders.bilibili_cookie.time.monotonic",
+            side_effect=lambda: clock[0],
+        ):
+            assert client.get_sessdata() == "rejected-R"
+            clock[0] = 1005.0
+            assert (
+                client.get_sessdata(force_refresh=True, rejected="rejected-R") is None
+            )
+            assert client._sessdata is None
+            assert client._retry_after == 1065.0
+            assert get.call_count == 2
+            clock[0] = 1066.0
+            assert client.get_sessdata() == "fresh-B"
+            assert client._rejected is None
+            assert get.call_count == 3
+    finally:
+        loguru_logger.remove(sink)
+    assert any("cookiecloud-still-serves-rejected-sessdata" in line for line in lines)
 
-    def fetch(*args, **kwargs):
-        calls.append(len(calls) + 1)
-        if len(calls) <= 3:
-            first_sync_entered.set()
-            assert release_first.wait(timeout=5)
-            raise requests.ConnectionError("down")
-        return _response(_encrypted_for("fresh-session"))
 
+def test_late_forced_refresh_with_rejected_old_value_keeps_newer_cache():
+    client = CookieCloudClient(_config())
+    clock = [1000.0]
     with patch(
         "video_transcript_api.downloaders.bilibili_cookie.requests.get",
-        side_effect=fetch,
-    ) as get, ThreadPoolExecutor(max_workers=2) as pool:
-        regular = pool.submit(client.get_sessdata)
-        assert first_sync_entered.wait(timeout=5)
-        forced = pool.submit(client.get_sessdata, force_refresh=True)
-        _wait_until(lambda: client._sync_generation == 2)
-        release_first.set()
-        assert forced.result(timeout=5) == "fresh-session"
-        assert regular.result(timeout=5) == "fresh-session"
-        assert get.call_count == 4
-    # The stale failure set no backoff: the forced caller's fresh sync ran at once.
-    assert client._retry_after == 0.0
-    assert client._sessdata == "fresh-session"
+        side_effect=[_response(_encrypted_for("fresh-B"))],
+    ) as get, patch(
+        "video_transcript_api.downloaders.bilibili_cookie.time.monotonic",
+        side_effect=lambda: clock[0],
+    ):
+        assert client.get_sessdata() == "fresh-B"
+        clock[0] = 1005.0
+        # A late rejection for R must not evict the newer cached value B.
+        assert client.get_sessdata(force_refresh=True, rejected="stale-R") == "fresh-B"
+        assert client._sessdata == "fresh-B"
+        assert client._rejected is None
+        assert get.call_count == 1
 
 
 def test_forced_refresh_inside_cooldown_clears_cache_and_returns_none():
@@ -456,73 +513,6 @@ def test_forced_refresh_inside_cooldown_clears_cache_and_returns_none():
         assert client._sessdata is None
         assert client._expires_at == 0.0
     assert get.call_count == 1
-
-
-def test_forced_refresh_during_sync_triggers_300s_cooldown_on_success():
-    client = CookieCloudClient(_config())
-    first_sync_entered = threading.Event()
-    release_first = threading.Event()
-    clock = [1000.0]
-    calls = []
-
-    def fetch(*args, **kwargs):
-        calls.append(len(calls) + 1)
-        if len(calls) == 1:
-            first_sync_entered.set()
-            assert release_first.wait(timeout=5)
-            return _response()
-        return _response(_encrypted_for("fresh-session"))
-
-    with patch(
-        "video_transcript_api.downloaders.bilibili_cookie.requests.get",
-        side_effect=fetch,
-    ) as get, patch(
-        "video_transcript_api.downloaders.bilibili_cookie.time.monotonic",
-        side_effect=lambda: clock[0],
-    ), ThreadPoolExecutor(max_workers=2) as pool:
-        regular = pool.submit(client.get_sessdata)
-        assert first_sync_entered.wait(timeout=5)
-        forced = pool.submit(client.get_sessdata, force_refresh=True)
-        _wait_until(lambda: client._sync_generation == 2)
-        release_first.set()
-        assert forced.result(timeout=5) == "fresh-session"
-        assert regular.result(timeout=5) == "fresh-session"
-        assert get.call_count == 2
-        clock[0] = 1010.0
-        # The merged forced sync recorded the 300s cooldown: no 3rd HTTP call.
-        assert client.get_sessdata(force_refresh=True) is None
-        assert client._sessdata is None
-        assert get.call_count == 2
-
-
-def test_forced_refresh_during_sync_clears_cache_on_failure():
-    client = CookieCloudClient(_config())
-    first_sync_entered = threading.Event()
-    release_first = threading.Event()
-    calls = []
-
-    def fetch(*args, **kwargs):
-        calls.append(len(calls) + 1)
-        if len(calls) == 1:
-            first_sync_entered.set()
-            assert release_first.wait(timeout=5)
-            return _response()
-        raise ValueError("bad payload")
-
-    with patch(
-        "video_transcript_api.downloaders.bilibili_cookie.requests.get",
-        side_effect=fetch,
-    ) as get, ThreadPoolExecutor(max_workers=2) as pool:
-        regular = pool.submit(client.get_sessdata)
-        assert first_sync_entered.wait(timeout=5)
-        forced = pool.submit(client.get_sessdata, force_refresh=True)
-        _wait_until(lambda: client._sync_generation == 2)
-        release_first.set()
-        assert forced.result(timeout=5) is None
-        assert regular.result(timeout=5) is None
-        assert get.call_count == 2
-    assert client._sessdata is None
-    assert client._expires_at == 0.0
 
 
 def test_forced_refresh_inside_backoff_clears_the_retained_value():

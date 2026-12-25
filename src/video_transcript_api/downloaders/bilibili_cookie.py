@@ -144,104 +144,95 @@ class CookieCloudClient:
         self._ttl_seconds = float(config["ttl_seconds"])
         self._condition = threading.Condition()
         self._syncing = False
-        # Bumped by every sync and by every forced refresh, including one that
-        # lands while another sync is running; a result older than the current
-        # generation is never written back, because the server rejected it.
-        self._sync_generation = 0
-        self._completed_generation = 0
+        self._rejected: Optional[str] = None
         self._sessdata: Optional[str] = None
         self._expires_at = 0.0
         self._retry_after = 0.0
         self._last_forced_refresh = float("-inf")
 
-    def get_sessdata(self, *, force_refresh: bool = False) -> Optional[str]:
+    def get_sessdata(
+        self, *, force_refresh: bool = False, rejected: Optional[str] = None
+    ) -> Optional[str]:
         """Return cached SESSDATA, or synchronise once across concurrent callers.
 
         The condition variable keeps a single sync in flight; every network call
-        and retry pause happens with the condition released, so concurrent callers
-        only wait for the result and never for the lock itself.
+        and retry pause happens with the condition released. A forced refresh
+        invalidates by value when ``rejected`` is supplied so a stale rejection
+        never evicts a newer session value.
         """
-        observed: Optional[int] = None
+        waited = False
         with self._condition:
-            while True:
-                if self._syncing:
-                    if force_refresh:
-                        self._sessdata = None
-                        self._expires_at = 0.0
-                        if time.monotonic() - self._last_forced_refresh < 300:
-                            return None
-                        self._sync_generation += 1
-                        observed = self._sync_generation
-                    elif self._sessdata is not None:
+            if force_refresh:
+                if rejected is not None:
+                    if self._sessdata is not None and self._sessdata != rejected:
                         return self._sessdata
-                    self._condition.wait()
-                    continue
-                if observed is not None and self._completed_generation >= observed:
-                    # A sync started after this forced refresh has finished.
-                    return self._sessdata
-                now = time.monotonic()
-                if force_refresh:
-                    if now - self._last_forced_refresh < 300:
-                        # Server rejected the current value: never replay it even
-                        # inside the 300s forced-refresh cooldown.
+                    self._rejected = rejected
+                    if self._sessdata == rejected:
                         self._sessdata = None
                         self._expires_at = 0.0
-                        return None
-                    if now < self._retry_after:
-                        # Confirmed stale by the server: never hand it back, even
-                        # inside the failure backoff.
-                        self._sessdata = None
-                        self._expires_at = 0.0
-                        return None
+                else:
                     self._sessdata = None
                     self._expires_at = 0.0
-                elif self._sessdata is not None and now < self._expires_at:
+            while self._syncing:
+                if not force_refresh and self._sessdata is not None:
                     return self._sessdata
-                elif now < self._retry_after:
-                    # Inside the failure backoff: keep serving what the cache holds.
-                    return self._sessdata
-                self._syncing = True
-                self._sync_generation += 1
-                generation = self._sync_generation
-                break
-        is_forced = force_refresh
-        while True:
-            failure = None
-            sessdata = None
-            try:
-                sessdata = self._sync_with_retry()
-                if sessdata is None:
-                    raise ValueError("SESSDATA missing from CookieCloud payload")
-            except Exception as exc:
-                failure = exc
-            with self._condition:
-                if generation != self._sync_generation:
-                    # A forced refresh arrived meanwhile: discard this older result
-                    # and run the fresh sync the forced caller is waiting for.
-                    generation = self._sync_generation
-                    is_forced = True
-                    continue
-                self._completed_generation = generation
-                if failure is None:
-                    self._sessdata = sessdata
-                    self._expires_at = time.monotonic() + self._ttl_seconds
-                    self._retry_after = 0.0
-                    if is_forced:
-                        self._last_forced_refresh = time.monotonic()
-                else:
-                    if is_forced:
-                        self._sessdata = None
-                        self._expires_at = 0.0
-                    self._retry_after = time.monotonic() + _FAILURE_BACKOFF_SECONDS
-                    # Log only the exception class: request errors carry credential URLs.
-                    logger.error(
-                        "bilibili-cookiecloud-sync-failed "
-                        f"error={type(failure).__name__} backoff_seconds=60 "
-                        f"retained_cached_sessdata={self._sessdata is not None}"
-                    )
-                self._syncing = False
-                self._condition.notify_all()
+                waited = True
+                self._condition.wait()
+            if waited:
                 return self._sessdata
+            now = time.monotonic()
+            if force_refresh:
+                # 300s forced-refresh cooldown rate-limits CookieCloud calls only:
+                # return current cache (None if cleared above, newer value otherwise).
+                if now - self._last_forced_refresh < 300:
+                    return self._sessdata
+                if now < self._retry_after:
+                    return None
+            elif self._sessdata is not None and now < self._expires_at:
+                return self._sessdata
+            elif now < self._retry_after:
+                # Inside the failure backoff: keep serving what the cache holds.
+                return self._sessdata
+            self._syncing = True
+        failure = None
+        sessdata = None
+        try:
+            sessdata = self._sync_with_retry()
+            if sessdata is None:
+                raise ValueError("SESSDATA missing from CookieCloud payload")
+        except Exception as exc:
+            failure = exc
+        with self._condition:
+            if (
+                failure is None
+                and self._rejected is not None
+                and sessdata == self._rejected
+            ):
+                self._retry_after = time.monotonic() + _FAILURE_BACKOFF_SECONDS
+                logger.error(
+                    "cookiecloud-still-serves-rejected-sessdata backoff_seconds=60"
+                )
+            elif failure is None:
+                self._sessdata = sessdata
+                self._expires_at = time.monotonic() + self._ttl_seconds
+                self._retry_after = 0.0
+                self._rejected = None
+                if force_refresh:
+                    self._last_forced_refresh = time.monotonic()
+            else:
+                if force_refresh:
+                    self._sessdata = None
+                    self._expires_at = 0.0
+                self._retry_after = time.monotonic() + _FAILURE_BACKOFF_SECONDS
+                # Log only the exception class: request errors carry credential URLs.
+                logger.error(
+                    "bilibili-cookiecloud-sync-failed "
+                    f"error={type(failure).__name__} backoff_seconds=60 "
+                    f"retained_cached_sessdata={self._sessdata is not None}"
+                )
+            self._syncing = False
+            self._condition.notify_all()
+            return self._sessdata
 
     def _sync_with_retry(self) -> Optional[str]:
         """Sync once, retrying at most twice and only for transient transport errors."""
