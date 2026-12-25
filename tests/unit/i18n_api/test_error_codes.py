@@ -69,6 +69,8 @@ _STATIC_BASE_DETAILS = [
     ("title/author 至少提供一项，且不能为空白", "metadata_invalid"),
     ("无权访问全局总结比例统计", "summary_ratio_permission_denied"),
     ("无法确定调用方身份", "caller_identity_missing"),
+    ("搜索词不能为空", "invalid_search_query"),
+    ("正文搜索暂时不可用", "search_unavailable"),
     ("source 仅支持 upload 或 url", "invalid_history_source"),
     ("status must be one of: success, failed, all", "invalid_history_status"),
     ("上传历史查询失败", "upload_history_unavailable"),

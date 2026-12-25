@@ -33,7 +33,8 @@ token 可能是 `config.jsonc` 中 `api.auth_token`（单用户），或 `config
 | `/api/recalibrate` | POST | ✓（需权限） | 触发重新校对 |
 | `/api/audit/stats` | GET | ✓ | 调用统计（默认近 30 天） |
 | `/api/audit/calls` | GET | ✓ | 最近调用记录 |
-| `/api/audit/history` | GET | ✓ | 历史任务过滤查询 |
+| `/api/audit/history` | GET | ✓ | 历史任务过滤查询（`q` 只匹配标题/作者/URL） |
+| `/api/search` | POST | ✓ | 只读正文搜索，JSON 体传搜索词，片段窗口最多 160 字 |
 | `/api/audit/summary` | GET | ✓ | 任务摘要预览（前 300 字） |
 | `/api/audit/filter-options` | GET | ✓ | 获取可选的过滤值 |
 | `/api/users/profile` | GET | ✓ | 当前用户信息 |
@@ -157,7 +158,7 @@ token 可能是 `config.jsonc` 中 `api.auth_token`（单用户），或 `config
 | `author` | 频道/作者名（支持逗号分隔多选） |
 | `status` | `all` / `success` / `failed`（默认 `success`，终态历史不含 `processing`） |
 | `webhook` | webhook URL |
-| `q` | 关键词（命中标题/作者/内容） |
+| `q` | 关键词（只命中标题/作者/URL，不搜 summary/校对正文；正文用 `/api/search`） |
 | `limit` | 默认 20，上限 10000 |
 | `offset` | 分页偏移 |
 
@@ -188,7 +189,69 @@ token 可能是 `config.jsonc` 中 `api.auth_token`（单用户），或 `config
 }
 ```
 
-注意：字段名是 `items`（不是 `tasks`），时间字段是 `request_time` 且为本地时间字符串。
+注意：字段名是 `items`（不是 `tasks`），时间字段是 `request_time` 且为本地时间字符串。`q` 不检索 summary / calibrated 正文。
+
+## POST /api/search
+
+只读搜索调用方自己已完成的 URL 任务。先按租户归属筛候选，再在有界窗口内对 `summary` / `calibrated` 做大小写不敏感子串匹配（含中文 2 字短词）。本地上传任务不在结果里。请求体是 JSON，**不接受 URL query string `q`**，避免搜索词进入访问日志。`snippet` 是围绕命中的有界上下文窗口，上限 160 原始字符；超过窗口的长正文不整篇返回，短于窗口的正文在窗口内原样作为片段展示。查看完整正文仍走 `GET /view/{view_token}?raw=summary|calibrated`。
+
+**JSON body**
+
+| 字段 | 说明 |
+|------|------|
+| `q` | 必填，1–200 字符。去掉首尾空白后为空返回 `invalid_search_query` |
+| `scope` | `meta` / `summary` / `calibrated` / `all`，默认 `all` |
+| `platform` | 平台精确匹配 |
+| `author` | 频道/作者，逗号分隔多选 |
+| `start_date` / `end_date` | 配置时区 `YYYY-MM-DD` |
+| `limit` | 默认 20，1–100 |
+| `offset` | 默认 0 |
+
+缺 `user_id` 返回 401 `caller_identity_missing`。`audit.db` 查询失败返回 503 `search_unavailable`，不会伪装成空列表。
+
+**Response（HTTP 200）**
+
+```json
+{
+  "code": 200,
+  "message": "搜索成功",
+  "data": {
+    "items": [
+      {
+        "task_id": "...",
+        "view_token": "...",
+        "title": "...",
+        "author": "...",
+        "platform": "bilibili",
+        "created_at": "...",
+        "request_time_display": "...",
+        "status": "success",
+        "summary_status": "...",
+        "calibration_status": "...",
+        "matched_in": ["summary"],
+        "snippet": "...命中片段..."
+      }
+    ],
+    "total": 1,
+    "limit": 20,
+    "offset": 0,
+    "has_more": false,
+    "query": "算力",
+    "coverage": {
+      "scope": "all",
+      "scanned_tasks": 1,
+      "total_candidates": 1,
+      "truncated": false,
+      "unreadable_tasks": 0,
+      "missing_content_tasks": 0,
+      "excluded_sources": ["local_upload"],
+      "timezone": "UTC+8"
+    }
+  }
+}
+```
+
+`total` 是本次扫描窗口内的命中数。`coverage.truncated=true` 表示候选超过扫描上限，更早的任务没有被检索。
 
 ## GET /api/audit/filter-options
 

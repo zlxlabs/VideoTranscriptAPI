@@ -19,6 +19,7 @@
 !src/video_transcript_api/api/routes/audit.py
 !src/video_transcript_api/api/routes/health.py
 !src/video_transcript_api/api/routes/metadata.py
+!src/video_transcript_api/api/routes/search.py
 !src/video_transcript_api/api/routes/task_convergence.py
 !src/video_transcript_api/api/routes/task_status_view.py
 !src/video_transcript_api/api/routes/tasks.py
@@ -39,6 +40,7 @@
 !src/video_transcript_api/api/services/media_metadata.py
 !src/video_transcript_api/api/services/metadata_editor.py
 !src/video_transcript_api/api/services/request_models.py
+!src/video_transcript_api/api/services/search.py
 !src/video_transcript_api/api/services/speaker_refresh.py
 !src/video_transcript_api/api/services/summary_ratio_stats.py
 !src/video_transcript_api/api/services/task_dedup.py
