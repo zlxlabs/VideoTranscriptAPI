@@ -790,9 +790,11 @@ class TestRealLLMCompatUsageParsing:
             "usage_missing_count": 1,
         }
 
-    def test_set_default_config_ignores_legacy_collector_keys_with_v0_13_client(self):
+    def test_set_default_config_ignores_legacy_collector_keys_with_v0_13_client(self, monkeypatch):
         from video_transcript_api.llm import llm as llm_module
 
+        warnings = []
+        monkeypatch.setattr(llm_module.logger, "warning", warnings.append)
         prev_config = llm_module._default_config
         prev_client = llm_module._sync_client
         try:
@@ -808,6 +810,7 @@ class TestRealLLMCompatUsageParsing:
                 }
             )
             assert isinstance(llm_module.get_sync_client(), SyncLLMClient)
+            assert any("collector_*" in message and "ignored" in message for message in warnings)
         finally:
             if llm_module._sync_client is not None and llm_module._sync_client is not prev_client:
                 llm_module._sync_client.close()

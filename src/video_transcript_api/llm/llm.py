@@ -176,6 +176,8 @@ def set_default_config(config: Optional[Dict[str, Any]]) -> None:
         return
 
     llm_cfg = config.get("llm", {})
+    if any(llm_cfg.get(key) for key in ("collector_url", "collector_project", "collector_api_key")):
+        logger.warning("[LLM] collector_* reporting was retired in llm-compat v0.13.0 and is ignored")
     api_key = llm_cfg.get("api_key", "")
     base_url = llm_cfg.get("base_url", "")
 

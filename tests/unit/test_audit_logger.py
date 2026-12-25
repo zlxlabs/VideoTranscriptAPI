@@ -13,6 +13,34 @@ All console output must be in English only (no emoji, no Chinese).
 import os
 import sys
 import sqlite3
+
+
+def test_nullable_migration_preserves_generated_constraints_trigger_and_sequence():
+    conn = sqlite3.connect(":memory:")
+    conn.executescript("""
+        CREATE TABLE llm_usage (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            task_id TEXT, created_at TEXT,
+            prompt_tokens INTEGER NOT NULL DEFAULT 0,
+            completion_tokens INTEGER NOT NULL DEFAULT 0,
+            total_tokens INTEGER NOT NULL DEFAULT 0,
+            doubled INTEGER GENERATED ALWAYS AS (total_tokens * 2) STORED,
+            CONSTRAINT nonnegative CHECK (total_tokens >= 0)
+        );
+        CREATE TABLE events (usage_id INTEGER);
+        CREATE TRIGGER usage_insert AFTER INSERT ON llm_usage BEGIN
+            INSERT INTO events VALUES (NEW.id);
+        END;
+        INSERT INTO llm_usage(id, total_tokens) VALUES (100, 2);
+        DELETE FROM llm_usage WHERE id = 100;
+    """)
+    AuditLogger.__new__(AuditLogger)._ensure_llm_usage_nullable_tokens(conn.cursor())
+    conn.execute("INSERT INTO llm_usage(total_tokens) VALUES (3)")
+    assert conn.execute("SELECT id, doubled FROM llm_usage").fetchone() == (101, 6)
+    assert conn.execute("SELECT usage_id FROM events ORDER BY usage_id").fetchall() == [(100,), (101,)]
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.execute("INSERT INTO llm_usage(total_tokens) VALUES (-1)")
+    conn.close()
 import tempfile
 import threading
 

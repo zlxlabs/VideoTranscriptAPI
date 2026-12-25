@@ -6,6 +6,7 @@ API调用审计日志模块
 """
 
 import sqlite3
+import re
 import threading
 import json
 import math
@@ -284,7 +285,7 @@ class AuditLogger:
         databases store NULL for missing usage instead of folding it into 0.
         """
         token_columns = {"prompt_tokens", "completion_tokens", "total_tokens"}
-        cursor.execute("PRAGMA table_info(llm_usage)")
+        cursor.execute("PRAGMA table_xinfo(llm_usage)")
         columns = cursor.fetchall()
         if not any(col[1] in token_columns and col[3] != 0 for col in columns):
             return
@@ -293,40 +294,37 @@ class AuditLogger:
             "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'llm_usage'"
         )
         table_sql_row = cursor.fetchone()
-        has_autoincrement = bool(
-            table_sql_row and table_sql_row[0] and "AUTOINCREMENT" in table_sql_row[0].upper()
+        table_sql = table_sql_row[0]
+        create_sql, count = re.subn(
+            r'^(CREATE\s+TABLE\s+)(?:"llm_usage"|`llm_usage`|\[llm_usage\]|llm_usage)',
+            r'\1llm_usage_new', table_sql, count=1, flags=re.IGNORECASE,
         )
+        if count != 1:
+            raise ValueError("Unsupported llm_usage CREATE TABLE statement")
+        for col in columns:
+            if col[1] in token_columns and col[3]:
+                pattern = rf'((?:"{col[1]}"|`{col[1]}`|\[{col[1]}\]|\b{col[1]}\b)\s+INTEGER\s+)NOT\s+NULL\b'
+                create_sql, count = re.subn(pattern, r'\1', create_sql, count=1, flags=re.IGNORECASE)
+                if count != 1:
+                    raise ValueError(f"Unsupported token column definition: {col[1]}")
         cursor.execute(
             "SELECT sql FROM sqlite_master "
             "WHERE type = 'index' AND tbl_name = 'llm_usage' AND sql IS NOT NULL"
         )
         existing_index_sqls = [row[0] for row in cursor.fetchall()]
 
-        def _quote_ident(name: str) -> str:
-            return '"' + name.replace('"', '""') + '"'
-
-        col_defs = []
-        col_names = []
-        for _, col_name, col_type, notnull, dflt_value, pk in columns:
-            quoted = _quote_ident(col_name)
-            col_names.append(quoted)
-            if pk == 1 and (col_type or "").upper() == "INTEGER" and has_autoincrement:
-                col_defs.append(f"{quoted} INTEGER PRIMARY KEY AUTOINCREMENT")
-                continue
-            parts = [quoted]
-            if col_type:
-                parts.append(col_type)
-            if pk:
-                parts.append("PRIMARY KEY")
-            if col_name not in token_columns:
-                if notnull:
-                    parts.append("NOT NULL")
-                if dflt_value is not None:
-                    parts.append(f"DEFAULT {dflt_value}")
-            col_defs.append(" ".join(parts))
-
-        col_list = ", ".join(col_names)
-        create_sql = f"CREATE TABLE llm_usage_new ({', '.join(col_defs)})"
+        cursor.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'trigger' "
+            "AND tbl_name = 'llm_usage' AND sql IS NOT NULL"
+        )
+        trigger_sqls = [row[0] for row in cursor.fetchall()]
+        cursor.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sqlite_sequence'")
+        old_seq = None
+        if cursor.fetchone():
+            cursor.execute("SELECT seq FROM sqlite_sequence WHERE name='llm_usage'")
+            row = cursor.fetchone()
+            old_seq = row[0] if row else None
+        col_list = ", ".join('"' + col[1].replace('"', '""') + '"' for col in columns if col[6] == 0)
         copy_sql = f"INSERT INTO llm_usage_new ({col_list}) SELECT {col_list} FROM llm_usage"
 
         logger.info("执行 llm_usage 原地迁移: 将 token 列改为允许 NULL")
@@ -338,6 +336,12 @@ class AuditLogger:
             cursor.execute(copy_sql)
             cursor.execute("DROP TABLE llm_usage")
             cursor.execute("ALTER TABLE llm_usage_new RENAME TO llm_usage")
+            if old_seq is not None:
+                cursor.execute("UPDATE sqlite_sequence SET seq = MAX(seq, ?) WHERE name = 'llm_usage'", (old_seq,))
+                if cursor.rowcount == 0:
+                    cursor.execute("INSERT INTO sqlite_sequence(name, seq) VALUES ('llm_usage', ?)", (old_seq,))
+            for trigger_sql in trigger_sqls:
+                cursor.execute(trigger_sql)
             for index_sql in existing_index_sqls:
                 cursor.execute(index_sql)
             cursor.execute(
