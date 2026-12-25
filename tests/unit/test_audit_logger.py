@@ -856,3 +856,149 @@ class TestMigrateV3:
             inserted = cursor.fetchone()
             assert inserted[0] > 12
             assert inserted[1:] == (None, None, None, 1)
+
+    def test_v6_llm_usage_migration_clears_stale_staging_and_preserves_extras(self, tmp_db):
+        """Stale llm_usage_new, extra columns, and extra indexes must survive rebuild."""
+        conn = sqlite3.connect(tmp_db)
+        conn.execute("CREATE TABLE schema_version (version INTEGER NOT NULL)")
+        conn.execute("INSERT INTO schema_version (version) VALUES (6)")
+        conn.execute('''
+            CREATE TABLE api_audit_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                api_key_masked TEXT NOT NULL,
+                user_id TEXT,
+                endpoint TEXT NOT NULL,
+                video_url TEXT,
+                request_time DATETIME DEFAULT CURRENT_TIMESTAMP,
+                processing_time_ms INTEGER,
+                status_code INTEGER,
+                task_id TEXT,
+                user_agent TEXT,
+                remote_ip TEXT,
+                wechat_webhook TEXT
+            )
+        ''')
+        conn.execute('''
+            CREATE TABLE task_audit_snapshots (
+                task_id TEXT PRIMARY KEY,
+                view_token TEXT,
+                title TEXT,
+                author TEXT,
+                platform TEXT,
+                status TEXT NOT NULL,
+                calibration_status TEXT,
+                summary_status TEXT,
+                chapters_status TEXT,
+                submitted_by TEXT,
+                processing_options TEXT,
+                created_at TEXT,
+                completed_at TEXT,
+                observability_json TEXT,
+                content_expired INTEGER NOT NULL DEFAULT 0,
+                archived_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+        ''')
+        conn.execute('''
+            CREATE TABLE llm_usage (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                task_id TEXT NOT NULL,
+                stage TEXT NOT NULL,
+                model TEXT NOT NULL,
+                prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                completion_tokens INTEGER NOT NULL DEFAULT 0,
+                total_tokens INTEGER NOT NULL DEFAULT 0,
+                duration_ms INTEGER NOT NULL DEFAULT 0,
+                usage_missing INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                extra_note TEXT DEFAULT 'keep'
+            )
+        ''')
+        conn.execute("CREATE TABLE llm_usage_new (stale INTEGER)")
+        conn.execute("CREATE INDEX idx_llm_usage_task_id ON llm_usage(task_id)")
+        conn.execute("CREATE INDEX idx_llm_usage_created_at ON llm_usage(created_at)")
+        conn.execute("CREATE INDEX idx_llm_usage_model ON llm_usage(model)")
+        conn.execute(
+            """
+            INSERT INTO llm_usage
+            (id, task_id, stage, model, prompt_tokens, completion_tokens,
+             total_tokens, duration_ms, usage_missing, created_at, extra_note)
+            VALUES (5, 't-extra', 'summary', 'm-extra', 10, 5, 15, 200, 0, '2026-01-01 00:00:00', 'preserved')
+            """
+        )
+        conn.commit()
+        conn.close()
+
+        logger_instance = AuditLogger(db_path=tmp_db)
+        with logger_instance._get_cursor() as cursor:
+            cursor.execute("SELECT extra_note FROM llm_usage WHERE id = 5")
+            assert cursor.fetchone() == ("preserved",)
+            cursor.execute(
+                "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='llm_usage'"
+            )
+            indexes = {row[0] for row in cursor.fetchall()}
+            assert {
+                "idx_llm_usage_task_id",
+                "idx_llm_usage_created_at",
+                "idx_llm_usage_model",
+            }.issubset(indexes)
+            cursor.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='llm_usage_new'"
+            )
+            assert cursor.fetchone() is None
+
+    def test_v6_llm_usage_migration_rolls_back_atomically_on_failure(self, tmp_db):
+        """A failure during rebuild must leave original llm_usage rows untouched."""
+        conn = sqlite3.connect(tmp_db)
+        conn.execute("CREATE TABLE schema_version (version INTEGER NOT NULL)")
+        conn.execute("INSERT INTO schema_version (version) VALUES (6)")
+        conn.execute('''
+            CREATE TABLE llm_usage (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                task_id TEXT NOT NULL,
+                stage TEXT NOT NULL,
+                model TEXT NOT NULL,
+                prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                completion_tokens INTEGER NOT NULL DEFAULT 0,
+                total_tokens INTEGER NOT NULL DEFAULT 0,
+                duration_ms INTEGER NOT NULL DEFAULT 0,
+                usage_missing INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            )
+        ''')
+        conn.execute(
+            """
+            INSERT INTO llm_usage
+            (id, task_id, stage, model, prompt_tokens, completion_tokens,
+             total_tokens, duration_ms, usage_missing, created_at)
+            VALUES (1, 't-safe', 'summary', 'm1', 12, 8, 20, 100, 0, '2026-01-01 00:00:00')
+            """
+        )
+        conn.commit()
+        conn.close()
+
+        class _FailingCursor:
+            def __init__(self, real_cursor):
+                self._real = real_cursor
+
+            def execute(self, sql, *args):
+                if sql.startswith("ALTER TABLE llm_usage_new RENAME TO llm_usage"):
+                    raise sqlite3.OperationalError("simulated rename failure")
+                return self._real.execute(sql, *args)
+
+            def __getattr__(self, name):
+                return getattr(self._real, name)
+
+        conn = sqlite3.connect(tmp_db, isolation_level=None)
+        helper = AuditLogger.__new__(AuditLogger)
+        with pytest.raises(sqlite3.OperationalError, match="simulated rename failure"):
+            helper._ensure_llm_usage_nullable_tokens(_FailingCursor(conn.cursor()))
+
+        row = conn.execute(
+            "SELECT id, task_id, prompt_tokens, completion_tokens, total_tokens FROM llm_usage"
+        ).fetchone()
+        assert row == (1, "t-safe", 12, 8, 20)
+        staging = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='llm_usage_new'"
+        ).fetchone()
+        assert staging is None
+        conn.close()
