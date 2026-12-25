@@ -37,7 +37,19 @@ from ...errors import (
     InvalidURLError,
     ResolverResolveError,
     ResolverResponseError,
+    StorageReadError,
 )
+
+
+def _is_missing_generation_dir_error(exc: StorageReadError) -> bool:
+    """Return True only when StorageReadError wraps a missing generation dir."""
+    cause = exc.__cause__
+    if not isinstance(cause, FileNotFoundError):
+        return False
+    if cause.filename is None:
+        return not str(cause).startswith("Missing primary transcript in ")
+    target = Path(cause.filename)
+    return not target.parent.exists() or target.suffix not in (".json", ".txt")
 
 # P0-1：解析终态异常需直达用户提示，不能被 try/except 吞掉走默认失败路径。
 _TERMINAL_RESOLVER_ERRORS = (
@@ -46,7 +58,19 @@ _TERMINAL_RESOLVER_ERRORS = (
     InvalidURLError,
     ResolverResolveError,
     ResolverResponseError,
+    StorageReadError,
 )
+
+
+def _is_missing_generation_dir_error(exc: StorageReadError) -> bool:
+    """Return True only when StorageReadError wraps a missing generation dir."""
+    cause = exc.__cause__
+    if not isinstance(cause, FileNotFoundError):
+        return False
+    if cause.filename is None:
+        return not str(cause).startswith("Missing primary transcript in ")
+    target = Path(cause.filename)
+    return not target.parent.exists() or target.suffix not in (".json", ".txt")
 
 from ...cache.variant_isolation import resolve_media_storage_identity
 from ...utils.notifications import get_notification_router, slow_alert
@@ -475,12 +499,24 @@ def process_transcription(
                     f"[缓存检测] 检查缓存: platform={platform}, video_id={video_id}, "
                     f"use_speaker_recognition={use_speaker_recognition}"
                 )
-                cache_data = cache_manager.get_cache_strict(
-                    platform=platform,
-                    media_id=video_id,
-                    use_speaker_recognition=use_speaker_recognition,
-                    exact_variant=True,
-                )
+                try:
+                    cache_data = cache_manager.get_cache_strict(
+                        platform=platform,
+                        media_id=video_id,
+                        use_speaker_recognition=use_speaker_recognition,
+                        exact_variant=True,
+                    )
+                except StorageReadError as exc:
+                    if _is_missing_generation_dir_error(exc):
+                        logger.warning(
+                            f"CACHE-GENERATION-DIR-MISSING-DEGRADED-TO-MISS "
+                            f"task_id={task_id} platform={platform} media_id={video_id} "
+                            f"use_speaker_recognition={use_speaker_recognition} "
+                            f"error={exc.__cause__}"
+                        )
+                        cache_data = None
+                    else:
+                        raise
             else:
                 logger.info(
                     f"[缓存检测] 跳过缓存检查 (platform={platform}, is_generic={is_generic_downloader})"

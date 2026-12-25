@@ -217,7 +217,11 @@ def _save_llm_results(
         )
         if need_snapshot:
             existing_snapshot = cache_manager.get_cache_strict(
-                platform, media_id, use_speaker_recognition=use_speaker_recognition, exact_variant=True,
+                platform,
+                media_id,
+                use_speaker_recognition=use_speaker_recognition,
+                exact_variant=True,
+                include_optional_card=False,
             )
             publication_snapshot = existing_snapshot
             snapshot_loaded = True
@@ -269,7 +273,11 @@ def _save_llm_results(
         ):
             if not snapshot_loaded:
                 publication_snapshot = cache_manager.get_cache_strict(
-                    platform, media_id, use_speaker_recognition=use_speaker_recognition, exact_variant=True,
+                    platform,
+                    media_id,
+                    use_speaker_recognition=use_speaker_recognition,
+                    exact_variant=True,
+                    include_optional_card=False,
                 )
                 snapshot_loaded = True
             snapshot_for_names = publication_snapshot
@@ -327,8 +335,11 @@ def _save_llm_results(
         ):
             if not snapshot_loaded:
                 publication_snapshot = cache_manager.get_cache_strict(
-                    platform, media_id, use_speaker_recognition=use_speaker_recognition,
+                    platform,
+                    media_id,
+                    use_speaker_recognition=use_speaker_recognition,
                     exact_variant=True,
+                    include_optional_card=False,
                 )
                 snapshot_loaded = True
             snapshot = publication_snapshot
@@ -410,8 +421,11 @@ def _save_llm_results(
         )
         if need_prewrite_snapshot and not snapshot_loaded:
             publication_snapshot = cache_manager.get_cache_strict(
-                platform, media_id, use_speaker_recognition=use_speaker_recognition,
+                platform,
+                media_id,
+                use_speaker_recognition=use_speaker_recognition,
                 exact_variant=True,
+                include_optional_card=False,
             )
             snapshot_loaded = True
 
@@ -533,6 +547,7 @@ def _save_llm_results(
                         media_id,
                         use_speaker_recognition=use_speaker_recognition,
                         exact_variant=True,
+                        include_optional_card=False,
                     )
                 )
                 if artifact_cache_for_card and artifact_cache_for_card.get("file_path"):

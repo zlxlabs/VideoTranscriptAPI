@@ -24,7 +24,12 @@ from .variant_isolation import (
 logger = setup_logger("cache_manager")
 
 
-def _read_artifact_snapshot(directory: Path) -> Dict[str, Any]:
+_OPTIONAL_CARD_FILENAME = "llm_share_card.json"
+
+
+def _read_artifact_snapshot(
+    directory: Path, *, include_optional_card: bool = True
+) -> Dict[str, Any]:
     # Enumerate once: an optional artifact is absent only if it wasn't listed.
     # Reading a listed file must raise even if it disappears before open().
     entries = {path.name: path for path in directory.iterdir()}
@@ -32,9 +37,11 @@ def _read_artifact_snapshot(directory: Path) -> Dict[str, Any]:
     for name in (
         "transcript_funasr.json", "transcript_capswriter.txt", "transcript_capswriter.json",
         "llm_calibrated.txt", "llm_summary.txt", "llm_notes.txt", "llm_status.json",
-        "llm_processed.json", "llm_chapters.json", "llm_share_card.json",
+        "llm_processed.json", "llm_chapters.json", _OPTIONAL_CARD_FILENAME,
     ):
         if name not in entries:
+            continue
+        if name == _OPTIONAL_CARD_FILENAME and not include_optional_card:
             continue
         path = entries[name]
         key = path.stem
@@ -189,10 +196,19 @@ class _ArtifactStoreMixin:
                     else:
                         try:
                             shutil.copytree(old_file_path, file_path)
-                        except (OSError, shutil.Error):
+                        except (OSError, shutil.Error) as copy_exc:
                             source_generation_error = True
                             if file_path.exists():
-                                shutil.rmtree(file_path)
+                                try:
+                                    shutil.rmtree(file_path)
+                                except OSError as cleanup_exc:
+                                    logger.error(
+                                        "Failed to clean up staging dir after copytree error: "
+                                        "staging_dir={} cleanup_error={} original_error={}",
+                                        file_path,
+                                        cleanup_exc,
+                                        copy_exc,
+                                    )
                             raise
 
                 # Each generation is immutable after the database row points to it.
@@ -315,12 +331,16 @@ class _ArtifactStoreMixin:
         )
         return failed_filenames
 
-    def _read_cache_row(self, row: sqlite3.Row) -> Dict[str, Any]:
+    def _read_cache_row(
+        self, row: sqlite3.Row, *, include_optional_card: bool = True
+    ) -> Dict[str, Any]:
         location = Path(row["files_loc"])
         if not location.parts or location.anchor or ".." in location.parts:
             raise ValueError("Invalid video_cache.files_loc")
         directory = self.cache_dir / location
-        artifacts = _read_artifact_snapshot(directory)
+        artifacts = _read_artifact_snapshot(
+            directory, include_optional_card=include_optional_card
+        )
         if "transcript_data" not in artifacts:
             raise FileNotFoundError(f"Missing primary transcript in {directory}")
         return {**dict(row), **artifacts, "file_path": str(directory)}
@@ -386,7 +406,7 @@ class _ArtifactStoreMixin:
 
     def get_cache_strict(
         self, platform: str, media_id: str, *, use_speaker_recognition: bool,
-        exact_variant: bool = False,
+        exact_variant: bool = False, include_optional_card: bool = True,
     ) -> Optional[Dict[str, Any]]:
         """Read one row and its artifact generation under the media lock; never repair it."""
         try:
@@ -401,7 +421,9 @@ class _ArtifactStoreMixin:
                     row = cursor.fetchone()
                 if row is None:
                     return None
-                return self._read_cache_row(row)
+                return self._read_cache_row(
+                    row, include_optional_card=include_optional_card
+                )
         except Exception as exc:
             logger.error("STORAGE_READ_FAILED artifact {}/{}: {}", platform, media_id, exc)
             raise StorageReadError(retryable=isinstance(exc, (OSError, sqlite3.Error))) from exc

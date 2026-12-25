@@ -17,6 +17,7 @@ from typing import Optional
 
 from ...cache.cache_manager import language_mismatched_generation_layers
 from ...cache.variant_isolation import CacheGenerationMismatch
+from ...errors import StorageReadError
 from ...i18n import get_language
 from ...llm.core.usage_context import set_context
 from ...llm.processors.chapters_processor import has_usable_chapter_anchors
@@ -345,7 +346,7 @@ def _handle_notes_generation(
                 f"详细笔记任务 success CAS 被已有终态拒绝({current_status}): {task_id}"
             )
             return None
-    except CacheGenerationMismatch:
+    except (CacheGenerationMismatch, StorageReadError):
         raise
     except Exception:
         if notes_outcome.get("notes_status") != NotesStatus.GENERATED:
