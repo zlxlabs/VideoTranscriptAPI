@@ -117,7 +117,12 @@ def test_transcriber_accepts_explicit_output_dir_and_preserves_workspace_default
             tokens=["hello"],
             timestamps=[0.0],
             duration=1.0,
-            raw={"text_accu": "hello", "task_id": "t-explicit-dir"},
+            raw={
+                "text_accu": "hello",
+                "tokens": ["hello"],
+                "timestamps": [0.0],
+                "task_id": "t-explicit-dir",
+            },
         )
 
     monkeypatch.setattr(cc, "transcribe_file_sync", _fake_sdk)
