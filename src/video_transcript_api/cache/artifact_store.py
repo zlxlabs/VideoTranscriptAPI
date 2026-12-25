@@ -4,14 +4,11 @@ import datetime
 import json
 import os
 import shutil
-import sqlite3
-import stat
 import threading
 import uuid
 from pathlib import Path
 from typing import Any, Collection, Dict, Optional, Union
 
-from ..errors import StorageReadError
 from ..utils.logging import setup_logger
 from .variant_isolation import (
     DOWNLOAD_SOURCE_NAMESPACE,
@@ -379,81 +376,6 @@ class _ArtifactStoreMixin:
         except Exception as e:
             logger.error(f"获取缓存失败: {e}")
             return None
-
-    def get_cache_strict(
-        self, *, platform: str, media_id: str, use_speaker_recognition: bool,
-        exact_variant: bool = False,
-    ) -> Optional[Dict[str, Any]]:
-        """Read a view snapshot for an already resolved media identity; never repair it."""
-        try:
-            # Writers use the same identity lock, so the row and its files are
-            # selected together without the legacy reader's repair-on-miss.
-            with self.media_lock(platform, media_id):
-                params = [platform, media_id]
-                variant_filter = ""
-                if exact_variant or use_speaker_recognition:
-                    variant_filter = "AND use_speaker_recognition = ? "
-                    params.append(int(use_speaker_recognition))
-                with self._get_cursor() as cursor:
-                    cursor.execute(
-                        "SELECT * FROM video_cache WHERE platform = ? AND media_id = ? "
-                        f"{variant_filter}ORDER BY use_speaker_recognition DESC, updated_at DESC LIMIT 1",
-                        params,
-                    )
-                    row = cursor.fetchone()
-                if row is None:
-                    return None
-
-                data = dict(row)
-                directory = self.cache_dir / Path(data["files_loc"])
-                # Enumerate once: a listed artifact that then disappears is
-                # an I/O failure, not an absent (never produced) sidecar.
-                names = {path.name for path in directory.iterdir()}
-
-                def read_artifact(name: str):
-                    path = directory / name
-                    if not stat.S_ISREG(path.stat().st_mode):
-                        raise OSError(f"Not a regular cache file: {path}")
-                    text = path.read_text(encoding="utf-8")
-                    if not name.endswith(".json"):
-                        return text
-                    payload = json.loads(text)
-                    shapes = (dict, list) if name == "transcript_funasr.json" else (dict,)
-                    if not isinstance(payload, shapes):
-                        raise ValueError(f"Invalid JSON payload shape: {path}")
-                    if name == "transcript_funasr.json":
-                        # Raw export preserves the original JSON text, not a reserialization.
-                        data["transcript_raw_text"] = text
-                    return payload
-
-                if "transcript_funasr.json" in names:
-                    data["transcript_type"] = "funasr"
-                    data["transcript_data"] = read_artifact("transcript_funasr.json")
-                else:
-                    data["transcript_type"] = "capswriter"
-                    data["transcript_data"] = read_artifact("transcript_capswriter.txt")
-                for name in (
-                    "llm_calibrated.txt", "llm_summary.txt", "llm_notes.txt",
-                    "llm_status.json", "llm_processed.json", "llm_chapters.json",
-                ):
-                    if name in names:
-                        data[Path(name).stem] = read_artifact(name)
-
-                try:
-                    from video_transcript_api.transcriber.segments import load_segments
-
-                    segments = load_segments(directory)
-                    if segments is not None:
-                        data["segments"] = segments
-                except Exception as exc:
-                    logger.warning(f"读取 timeline segments 失败，忽略: {exc}")
-                data["file_path"] = str(directory)
-                return data
-        except (sqlite3.Error, OSError, ValueError, TypeError, RecursionError) as exc:
-            logger.error("STORAGE_READ_FAILED: artifact {}/{}: {}", platform, media_id, exc)
-            raise StorageReadError(
-                "Cache snapshot read failed", retryable=isinstance(exc, (sqlite3.Error, OSError))
-            ) from exc
 
     def _resolve_variant_artifact_dir(
         self, platform: str, media_id: str, use_speaker_recognition: bool, *,
