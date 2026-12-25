@@ -2,15 +2,23 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import threading
 import time
 from typing import Optional
 from urllib.parse import urlencode
 
+import httpx
 import requests
 
 from ..utils.logging import setup_logger
+from ..utils.outbound_request_policy import (
+    DOWNLOAD_CONNECT_TIMEOUT_SECONDS,
+    DownloadBudget,
+    DownloadDeadlineExceeded,
+    DEADLINE_LOG_CODE,
+)
 
 logger = setup_logger("bilibili_wbi")
 
@@ -71,11 +79,73 @@ def bilibili_headers(bvid: str, sessdata: Optional[str], buvid3: str) -> dict:
     return headers
 
 
-def fetch_wbi_keys(headers: dict) -> tuple[str, str]:
+async def _fetch_json_with_deadline_async(
+    url: str,
+    *,
+    headers: Optional[dict],
+    params: Optional[dict],
+    budget: DownloadBudget,
+    source: str,
+) -> tuple[int, object]:
+    """Fetch a JSON document under a hard absolute deadline.
+
+    ``httpx.AsyncClient.get`` consumes the complete response body; wrapping the
+    whole call in ``asyncio.timeout`` bounds connect, response headers and a
+    slow-dripping body together, so a stalled peer cannot outlive the shared
+    budget.
+    """
+    budget.ensure(source)
+    remaining = budget.remaining()
+    timeout = httpx.Timeout(
+        remaining, connect=min(remaining, DOWNLOAD_CONNECT_TIMEOUT_SECONDS)
+    )
+    try:
+        async with asyncio.timeout(remaining):
+            async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
+                response = await client.get(url, headers=headers, params=params)
+                content = response.content
+                budget.ensure(source)
+                try:
+                    payload = response.json() if content else None
+                except ValueError:
+                    payload = None
+                return response.status_code, payload
+    except (TimeoutError, httpx.TimeoutException) as exc:
+        if budget.expired():
+            budget.ensure(source)
+        logger.warning(
+            f"{DEADLINE_LOG_CODE} source={source} budget={budget.seconds:.0f}s"
+        )
+        raise DownloadDeadlineExceeded(
+            f"{DEADLINE_LOG_CODE}: source={source} budget={budget.seconds:.0f}s"
+        ) from exc
+
+
+def fetch_json_with_deadline(
+    url: str,
+    *,
+    headers: Optional[dict] = None,
+    params: Optional[dict] = None,
+    budget: DownloadBudget,
+    source: str = "bilibili-api",
+) -> tuple[int, object]:
+    """Sync bridge for :func:`_fetch_json_with_deadline_async`."""
+    budget.ensure(source)
+    return asyncio.run(
+        _fetch_json_with_deadline_async(
+            url, headers=headers, params=params, budget=budget, source=source
+        )
+    )
+
+
+def fetch_wbi_keys(
+    headers: dict, budget: Optional[DownloadBudget] = None
+) -> tuple[str, str]:
     """Return the cached WBI ``img_key``/``sub_key`` pair, refreshing once on expiry.
 
     The network call runs outside the cache lock; an older in-flight fetch never
-    overwrites keys written by a newer fetch.
+    overwrites keys written by a newer fetch. When a download budget is supplied
+    the refresh shares its hard absolute deadline.
     """
     global _WBI_KEYS, _WBI_KEYS_EXPIRES_AT, _WBI_KEYS_FETCHED_AT
     with _WBI_LOCK:
@@ -83,9 +153,21 @@ def fetch_wbi_keys(headers: dict) -> tuple[str, str]:
         if _WBI_KEYS is not None and now < _WBI_KEYS_EXPIRES_AT:
             return _WBI_KEYS
         started_at = now
-    response = requests.get(NAV_URL, headers=headers, timeout=10.0)
-    response.raise_for_status()
-    payload = response.json()
+    if budget is None:
+        response = requests.get(NAV_URL, headers=headers, timeout=10.0)
+        response.raise_for_status()
+        payload = response.json()
+    else:
+        status, payload = fetch_json_with_deadline(
+            NAV_URL,
+            headers=headers,
+            budget=budget,
+            source="bilibili-wbi-keys",
+        )
+        if status < 200 or status >= 300:
+            raise ValueError(f"WBI keys request failed with HTTP {status}")
+    if not isinstance(payload, dict):
+        raise ValueError("WBI keys missing")
     wbi_img = (payload.get("data") or {}).get("wbi_img") or {}
     img_url = wbi_img.get("img_url")
     sub_url = wbi_img.get("sub_url")
