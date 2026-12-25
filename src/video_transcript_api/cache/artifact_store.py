@@ -261,7 +261,8 @@ class _ArtifactStoreMixin:
                   url: str = None,
                   use_speaker_recognition: Optional[bool] = None,
                   exact_variant: bool = False,
-                  download_url: Optional[str] = None) -> Optional[Dict[str, Any]]:
+                  download_url: Optional[str] = None,
+                  strict: bool = False) -> Optional[Dict[str, Any]]:
         """
         获取缓存
         
@@ -272,12 +273,19 @@ class _ArtifactStoreMixin:
             use_speaker_recognition: 是否需要说话人识别的缓存
             exact_variant: 是否严格匹配说话人识别变体
             download_url: 独立下载地址（可选；提供时定位到 download_source 命名空间）
+            strict: 是否严格抛出读取故障；True 时向上抛出 StorageReadError（供
+                view-token/导出/归属等读取路径使用），False 时记录
+                STORAGE_READ_FAILED 日志后返回 None（仍不删除 video_cache 行，
+                供新任务缓存命中检查/重提交路径使用）。
             
         Returns:
-            Dict: 缓存数据，包含数据库记录和文件内容；无对应记录时返回 None。
+            Dict: 缓存数据，包含数据库记录和文件内容；无对应记录，或 strict=False
+                且读取失败时返回 None。
 
         Raises:
-            StorageReadError: 查询失败，或已有记录指向的转录产物无法读取。
+            StorageReadError: strict=True 时查询失败、已有记录指向的转录产物
+                无法读取，或已观察的 llm_processed.json / llm_chapters.json
+                损坏。
         """
         try:
             platform, media_id = resolve_media_storage_identity(
@@ -358,6 +366,8 @@ class _ArtifactStoreMixin:
                             with artifact.open("r", encoding="utf-8") as f:
                                 cache_data[key] = json.load(f)
                         except json.JSONDecodeError as read_exc:
+                            if strict and filename != "llm_status.json":
+                                raise
                             logger.warning(f"解析 {filename} 失败，忽略损坏的 JSON: {read_exc}")
                 try:
                     from video_transcript_api.transcriber.segments import load_segments
@@ -376,7 +386,9 @@ class _ArtifactStoreMixin:
                 return cache_data
         except Exception as exc:
             logger.error("STORAGE_READ_FAILED: get_cache: {}", exc)
-            raise StorageReadError("get_cache", exc) from exc
+            if strict:
+                raise StorageReadError("get_cache", exc) from exc
+            return None
 
     def _resolve_variant_artifact_dir(
         self, platform: str, media_id: str, use_speaker_recognition: bool, *,

@@ -1694,6 +1694,26 @@ class TestDownloadSourceViewTokenIsolation:
         assert resolver.get_view_data_by_token("view-strict")["transcript"] == "exact body"
         assert resolver.get_cache_by_view_token("view-strict")["transcript_data"] == "exact body"
 
+    def test_corrupted_processed_sidecar_fails_strict_view_read(self, cm, resolver):
+        task = _make_success_task(cm, "vid-corrupt-processed")
+        cm.save_llm_result(
+            platform="youtube",
+            media_id="vid-corrupt-processed",
+            use_speaker_recognition=False,
+            expected_files_loc=task["files_loc"],
+            llm_type="calibrated",
+            content="calibrated fallback body",
+        )
+        processed_file = cm.cache_dir / task["files_loc"] / "llm_processed.json"
+        processed_file.write_text("{corrupt", encoding="utf-8")
+
+        with pytest.raises(StorageReadError) as view_err:
+            resolver.get_view_data_by_token(task["view_token"])
+        assert view_err.value.retryable is False
+        with pytest.raises(StorageReadError) as cache_err:
+            resolver.get_cache_by_view_token(task["view_token"])
+        assert cache_err.value.retryable is False
+
     def test_legacy_generic_fallback_yields_to_new_download_source_cache(
         self, cm, resolver, monkeypatch
     ):

@@ -209,12 +209,14 @@ class ViewTokenResolver:
             media_id=media_id,
             use_speaker_recognition=variant,
             exact_variant=True,
+            strict=True,
         )
         if cache_data is None and not variant and not exact_only:
             return self._cache_manager.get_cache(
                 platform=platform,
                 media_id=media_id,
                 use_speaker_recognition=False,
+                strict=True,
             )
         return cache_data
 

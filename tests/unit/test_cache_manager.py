@@ -261,13 +261,37 @@ class TestGetCache:
         conn.set_trace_callback(statements.append)
         try:
             with pytest.raises(StorageReadError) as error:
-                cm.get_cache("youtube", "vid1")
+                cm.get_cache("youtube", "vid1", strict=True)
             assert error.value.retryable
         finally:
             conn.set_trace_callback(None)
             hidden.rename(artifact)
         assert not any("DELETE FROM VIDEO_CACHE" in sql.upper() for sql in statements)
-        assert cm.get_cache("youtube", "vid1")["files_loc"] == generation
+        assert cm.get_cache("youtube", "vid1", strict=True)["files_loc"] == generation
+
+    @pytest.mark.parametrize("missing", ["directory", "transcript"])
+    def test_non_strict_get_cache_returns_none_without_deleting_row(
+        self, cm, cache_dir, monkeypatch, missing
+    ):
+        from src.video_transcript_api.cache import artifact_store
+
+        generation = _save_sample_capswriter(cm)["files_loc"]
+        directory = cache_dir / generation
+        artifact = directory if missing == "directory" else directory / "transcript_capswriter.txt"
+        hidden = artifact.rename(artifact.with_name(artifact.name + ".offline"))
+        statements = []
+        logged = []
+        conn = cm._get_connection()
+        conn.set_trace_callback(statements.append)
+        monkeypatch.setattr(artifact_store.logger, "error", lambda msg, *args: logged.append(msg))
+        try:
+            assert cm.get_cache("youtube", "vid1", strict=False) is None
+        finally:
+            conn.set_trace_callback(None)
+            hidden.rename(artifact)
+        assert any(msg.startswith("STORAGE_READ_FAILED: get_cache:") for msg in logged)
+        assert not any("DELETE FROM VIDEO_CACHE" in sql.upper() for sql in statements)
+        assert cm.get_cache("youtube", "vid1", strict=True)["files_loc"] == generation
 
     @pytest.mark.parametrize("sidecar", ["llm_status", "llm_processed", "llm_chapters"])
     def test_observed_json_sidecar_io_failure_is_retryable(self, cm, cache_dir, monkeypatch, sidecar):
@@ -285,10 +309,26 @@ class TestGetCache:
         with monkeypatch.context() as patcher:
             patcher.setattr(Path, "open", open_with_fault)
             with pytest.raises(StorageReadError) as error:
-                cm.get_cache("youtube", "vid1")
+                cm.get_cache("youtube", "vid1", strict=True)
         assert error.value.retryable
         assert error.value.__cause__ is failure
-        assert cm.get_cache("youtube", "vid1")[sidecar] == {}
+        assert cm.get_cache("youtube", "vid1", strict=True)[sidecar] == {}
+
+    @pytest.mark.parametrize("sidecar", ["llm_processed", "llm_chapters"])
+    def test_strict_get_cache_raises_on_corrupted_json_sidecar(self, cm, cache_dir, sidecar):
+        generation = _save_sample_capswriter(cm)["files_loc"]
+        artifact = cache_dir / generation / f"{sidecar}.json"
+        artifact.write_text("{not valid json!!", encoding="utf-8")
+        with pytest.raises(StorageReadError) as error:
+            cm.get_cache("youtube", "vid1", strict=True)
+        assert error.value.retryable is False
+        assert isinstance(error.value.__cause__, json.JSONDecodeError)
+        # Default non-strict read keeps existing degraded behavior for resubmission/cache checks.
+        non_strict = cm.get_cache("youtube", "vid1")
+        assert non_strict is not None
+        assert sidecar not in non_strict
+        artifact.write_text("{}", encoding="utf-8")
+        assert cm.get_cache("youtube", "vid1", strict=True)[sidecar] == {}
 
     def test_returns_none_when_no_params(self, cm):
         result = cm.get_cache()
@@ -2019,7 +2059,8 @@ class TestSaveLLMStatus:
         data = json.loads(status_files[0].read_text(encoding="utf-8"))
         assert data["summary_status"] == "generated"
 
-    def test_corrupted_status_file_does_not_crash_get_cache(self, cm, cache_dir):
+    @pytest.mark.parametrize("strict", [False, True])
+    def test_corrupted_status_file_does_not_crash_get_cache(self, cm, cache_dir, strict):
         """A hand-corrupted llm_status.json must not raise from get_cache;
         downstream readers see no llm_status key and fall back to their
         legacy-compat inference instead of crashing."""
@@ -2031,7 +2072,7 @@ class TestSaveLLMStatus:
         status_files = list(cache_dir.rglob("llm_status.json"))
         status_files[0].write_text("{not valid json!!", encoding="utf-8")
 
-        result = cm.get_cache(platform="youtube", media_id="vid1")
+        result = cm.get_cache(platform="youtube", media_id="vid1", strict=strict)
         assert result is not None
         assert "llm_status" not in result
 
