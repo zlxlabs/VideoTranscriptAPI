@@ -475,7 +475,7 @@ def process_transcription(
                     f"[缓存检测] 检查缓存: platform={platform}, video_id={video_id}, "
                     f"use_speaker_recognition={use_speaker_recognition}"
                 )
-                cache_data = cache_manager.get_cache_strict(
+                cache_data = cache_manager.get_cache(
                     platform=platform,
                     media_id=video_id,
                     use_speaker_recognition=use_speaker_recognition,
