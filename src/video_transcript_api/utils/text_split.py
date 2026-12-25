@@ -26,8 +26,11 @@ def is_sentence_boundary(text: str, index: int) -> bool:
         return True
     if index + 1 < len(text) and text[index + 1] == ".":
         return False
-    if index + 1 < len(text) and text[index + 1].isascii() and text[index + 1].isalnum():
-        return False
+    if index + 1 < len(text):
+        nxt = text[index + 1]
+        is_cjk_lead = _is_cjk_char(nxt) and not (0xFF00 <= ord(nxt) <= 0xFFEF)
+        if nxt.isalnum() and not is_cjk_lead:
+            return False
     prefix = text[:index + 1]
     if re.search(r"(?i)(?:\b(?:mr|dr|e\.g|i\.e|etc))\.$", prefix):
         return False

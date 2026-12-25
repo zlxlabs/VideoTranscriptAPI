@@ -71,3 +71,11 @@ def test_ascii_period_before_cjk_is_sentence_boundary():
     for token in ("0.9", "v2.0", "example.com"):
         assert not any(is_sentence_boundary(token, i) for i in range(len(token)))
     assert not is_sentence_boundary("Dr.你好", 2)
+
+
+def test_nonascii_token_periods_stay_protected():
+    from src.video_transcript_api.utils.text_split import is_sentence_boundary
+
+    for token in ("1.١", "1.１", "Ａ.Ｂ", "café.öff"):
+        assert not any(is_sentence_boundary(token, i) for i in range(len(token)))
+    assert is_sentence_boundary("Hello.你好", 5)

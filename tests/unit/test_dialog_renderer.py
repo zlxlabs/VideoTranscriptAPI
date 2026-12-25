@@ -422,3 +422,24 @@ def test_smart_split_protects_tokens_and_cjk_spacing():
         assert token in out
         assert token in structured
     assert "。 这" not in out
+
+
+def test_render_preserves_nonascii_tokens_without_splitting_or_spacing():
+    r = DialogRenderer()
+    tokens = ("1.١", "1.１", "Ａ.Ｂ", "café.öff")
+    text = (
+        "这是一段长度超过一百个字符的中文测试文本用于触发真实渲染分段回归。" * 3
+        + "数值为1.١以及1.１还有Ａ.Ｂ和café.öff。"
+    )
+    assert len(text) >= 100
+    split_out = r.smart_paragraph_split(text)
+    rendered = r._render_from_structured_data(
+        "", structured_data={"dialogs": [{"speaker": "A", "text": text}]}
+    )
+    for token in tokens:
+        assert token in split_out
+        assert token in rendered
+        head, tail = token.split(".")
+        assert f"{head}. {tail}" not in split_out
+        assert f"{head}.\n\n{tail}" not in split_out
+        assert f"{head}.</p>" not in rendered
