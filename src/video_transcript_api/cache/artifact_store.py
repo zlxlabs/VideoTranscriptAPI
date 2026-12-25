@@ -435,7 +435,7 @@ class _ArtifactStoreMixin:
         )
         if "transcript_data" not in artifacts:
             raise CacheGenerationCorruptError(
-                f"Missing primary transcript in {directory}"
+                f"Missing primary transcript in {directory}", artifact_name="primary_transcript"
             )
         return {**dict(row), **artifacts, "file_path": str(directory)}
 

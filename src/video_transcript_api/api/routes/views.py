@@ -1323,7 +1323,7 @@ def _storage_read_response(exc: StorageReadError) -> Response:
         media_type="text/plain",
         status_code=(
             503 if isinstance(exc, CacheGenerationCorruptError)
-            and exc.artifact_name == "transcript_funasr.json"
+            and exc.artifact_name in {"transcript_funasr.json", "primary_transcript"}
             else exc.status_code
         ),
         headers={"X-VTA-Error-Code": "storage_read_failed", "Cache-Control": "no-store"},
