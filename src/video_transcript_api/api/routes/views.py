@@ -232,7 +232,27 @@ def _read_export_content(view_data: Dict[str, Any], export_type: str) -> Optiona
         return selected if isinstance(selected, str) and selected.strip() else None
     key = "transcript_raw_text" if export_type == "transcript" else f"llm_{export_type}"
     snapshot = view_data.get("artifact_snapshot")
-    return snapshot.get(key) if snapshot is not None else None
+    if snapshot is not None:
+        return snapshot.get(key)
+    cache_dir = view_data.get("cache_dir")
+    if not cache_dir:
+        return None
+    try:
+        file_path = resolve_export_file_path(cache_dir, export_type)
+        if not file_path:
+            return None
+        path = Path(file_path)
+        if not path.is_file():
+            return None
+        return path.read_bytes().decode("utf-8")
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        logger.error("STORAGE_READ_FAILED export file {}: {}", cache_dir, exc)
+        raise StorageReadError(retryable=True) from exc
+    except UnicodeDecodeError as exc:
+        logger.error("STORAGE_READ_FAILED export file decode {}: {}", cache_dir, exc)
+        raise StorageReadError(retryable=False) from exc
 
 
 def is_notes_export_generated(
