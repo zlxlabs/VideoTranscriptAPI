@@ -61,6 +61,8 @@ def _final_transcript(task_id=TASK_ID):
             "time_start": 10.0,
             "time_complete": 12.5,
             "text_accu": body,
+            "tokens": list(body),
+            "timestamps": [0.0, 0.5, 1.0, 1.5],
         },
     )
 

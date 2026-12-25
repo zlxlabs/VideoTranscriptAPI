@@ -63,7 +63,7 @@ def _successful_transcript():
         tokens=["hello"],
         timestamps=[0.0],
         duration=1.0,
-        raw={"task_id": "task-1"},
+        raw={"task_id": "task-1", "text_accu": "hello", "tokens": ["hello"], "timestamps": [0.0]},
     )
 
 

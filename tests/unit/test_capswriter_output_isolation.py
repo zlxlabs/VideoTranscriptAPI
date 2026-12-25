@@ -39,7 +39,8 @@ def _transcript(text: str, task_id: str) -> Transcript:
         tokens=tokens,
         timestamps=[round(i * 0.1, 2) for i in range(len(tokens))],
         duration=1.0,
-        raw={"text_accu": text, "task_id": task_id},
+        raw={"text_accu": text, "tokens": tokens,
+             "timestamps": [round(i * 0.1, 2) for i in range(len(tokens))], "task_id": task_id},
     )
 
 

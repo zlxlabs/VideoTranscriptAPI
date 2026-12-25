@@ -593,6 +593,8 @@ def test_sdk_transport_passes_config_and_writes_transcript_sidecars(
             "time_start": 10.0,
             "time_complete": 12.5,
             "text_accu": "hello!",
+            "tokens": list("hello!"),
+            "timestamps": [0.0, 0.1, 0.2, 0.3, 0.4, 0.5],
         },
     )
     with patch(
