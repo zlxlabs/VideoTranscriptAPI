@@ -3,8 +3,11 @@
 No test performs real network I/O. Console output is ASCII-only English.
 """
 
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
+import threading
+import re
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, call, patch
 from urllib.parse import urlencode
@@ -26,6 +29,7 @@ from video_transcript_api.downloaders.bilibili_subtitle import (
     subtitle_quality_rejection,
     validated_subtitle_url,
 )
+from video_transcript_api.downloaders import bilibili_wbi
 from video_transcript_api.llm.segmenters.text_segmenter import TextSegmenter
 
 
@@ -316,7 +320,7 @@ def test_multi_page_fetch_uses_selected_cid_duration_and_minimum_cookie():
         "bilibili_cookie": "SESSDATA=session-value; other=must-not-leak",
     })
     with patch(
-        "video_transcript_api.downloaders.bilibili_subtitle.requests.get",
+        "video_transcript_api.downloaders.bilibili_wbi.requests.get",
         side_effect=[_nav_response(), _player_response()],
     ) as get, patch(
         "video_transcript_api.downloaders.bilibili_subtitle.managed_request",
@@ -374,7 +378,7 @@ def test_two_downloaders_share_cookiecloud_ttl_and_wbi_key_caches():
         return next(api_responses)
 
     with patch(
-        "video_transcript_api.downloaders.bilibili_subtitle.requests.get",
+        "video_transcript_api.downloaders.bilibili_wbi.requests.get",
         side_effect=request_get,
     ) as request, patch(
         "video_transcript_api.downloaders.bilibili_subtitle.managed_request",
@@ -406,7 +410,7 @@ def test_quality_rejection_returns_none_and_emits_locked_log_code():
     sink = loguru_logger.add(lambda message: lines.append(str(message)), level="WARNING")
     try:
         with patch(
-            "video_transcript_api.downloaders.bilibili_subtitle.requests.get",
+            "video_transcript_api.downloaders.bilibili_wbi.requests.get",
             side_effect=[_nav_response(), _player_response()],
         ), patch(
             "video_transcript_api.downloaders.bilibili_subtitle.managed_request",
@@ -438,7 +442,7 @@ def test_expired_sessdata_forces_one_refresh_and_retries_without_leaking_cookie(
     sink = loguru_logger.add(lambda message: lines.append(str(message)), level="WARNING")
     try:
         with patch(
-            "video_transcript_api.downloaders.bilibili_subtitle.requests.get",
+            "video_transcript_api.downloaders.bilibili_wbi.requests.get",
             side_effect=[_nav_response(), _player_response(code=-101), _player_response()],
         ) as get, patch(
             "video_transcript_api.downloaders.bilibili_subtitle.managed_request",
@@ -449,7 +453,7 @@ def test_expired_sessdata_forces_one_refresh_and_retries_without_leaking_cookie(
         loguru_logger.remove(sink)
     assert result is not None
     assert cookiecloud.get_sessdata.call_args_list == [
-        call(), call(force_refresh=True)
+        call(), call(force_refresh=True, rejected="stale-session")
     ]
     assert get.call_args_list[2].kwargs["headers"]["Cookie"] == (
         f"SESSDATA=fresh-session; buvid3={_TEST_BUVID3}"
@@ -501,9 +505,10 @@ def test_forced_refresh_cooldown_is_shared_across_clients():
         assert first_a.get_sessdata() == "session-one"
         clock[0] = 1010.0
         assert second_a.get_sessdata(force_refresh=True) == "session-two"
-        # (a) Within 300s, another client sharing the config reuses SESSDATA.
+        # (a) Within 300s, another client sharing the config does not hit
+        # CookieCloud and clears the rejected SESSDATA instead of replaying it.
         clock[0] = 1020.0
-        assert first_a.get_sessdata(force_refresh=True) == "session-two"
+        assert first_a.get_sessdata(force_refresh=True) is None
         assert get.call_count == 2
 
         # (b) After 300s a new forced refresh is attempted; failure must NOT
@@ -548,7 +553,7 @@ def test_first_track_fetch_error_falls_back_to_second_candidate_track():
     sink = loguru_logger.add(lambda message: lines.append(str(message)), level="WARNING")
     try:
         with patch(
-            "video_transcript_api.downloaders.bilibili_subtitle.requests.get",
+            "video_transcript_api.downloaders.bilibili_wbi.requests.get",
             side_effect=[_nav_response(), _api_response(payload)],
         ), patch(
             "video_transcript_api.downloaders.bilibili_subtitle.managed_request",
@@ -583,7 +588,7 @@ def test_first_track_quality_rejection_falls_back_to_second_track():
     }
     client = _client()
     with patch(
-        "video_transcript_api.downloaders.bilibili_subtitle.requests.get",
+        "video_transcript_api.downloaders.bilibili_wbi.requests.get",
         side_effect=[_nav_response(), _api_response(payload)],
     ), patch(
         "video_transcript_api.downloaders.bilibili_subtitle.managed_request",
@@ -815,3 +820,194 @@ def test_process_transcription_asr_only_routes_never_probe_subtitles(
 
     assert result["status"] == "failed"
     assert downloader.subtitle_calls == []
+
+
+@pytest.mark.parametrize(
+    ("code", "reason"), [(-352, "risk_control"), (-101, "credential_expired")]
+)
+def test_no_subtitle_diagnostic_separates_risk_control_from_expired_credentials(
+    code, reason
+):
+    client = _client({"subtitle_enabled": True, "bilibili_cookie": "SESSDATA=diagnostic-secret"})
+    lines = []
+    sink = loguru_logger.add(lambda message: lines.append(str(message)), level="WARNING")
+    try:
+        with patch(
+            "video_transcript_api.downloaders.bilibili_wbi.requests.get",
+            side_effect=[_nav_response(), _player_response(code=code)],
+        ):
+            assert client.get_subtitle_result(URL) is None
+    finally:
+        loguru_logger.remove(sink)
+    diagnostics = [line for line in lines if "bilibili-subtitle-diagnostic" in line]
+    assert len(diagnostics) == 1
+    line = diagnostics[0]
+    assert f"code={code}" in line
+    assert f"reason={reason}" in line
+    assert "login_mid_present=False" in line
+    assert "need_login_subtitle=False" in line
+    assert "raw_tracks=0 eligible_tracks=0" in line
+    assert f"bvid={BV_ID}" in line
+    assert "diagnostic-secret" not in "".join(lines)
+    assert "SESSDATA" not in "".join(lines)
+
+
+def test_no_subtitle_diagnostic_reports_track_counts_without_signed_urls():
+    tracks = [
+        {"lan": "ja", "type": 0, "ai_type": 0, "subtitle_url": "//aisubtitle.hdslb.com/ja.json"},
+    ]
+    lines = []
+    sink = loguru_logger.add(lambda message: lines.append(str(message)), level="WARNING")
+    try:
+        with patch(
+            "video_transcript_api.downloaders.bilibili_wbi.requests.get",
+            side_effect=[
+                _nav_response(),
+                _api_response({"code": 0, "data": {"login_mid": 123, "subtitle": {"subtitles": tracks}}}),
+                _player_response(),
+            ],
+        ), patch(
+            "video_transcript_api.downloaders.bilibili_subtitle.managed_request",
+            side_effect=[
+                _cdn_response(cues=[{"start_time": 0, "end_time": 1, "text": "too short"}]),
+                _cdn_response(cues=[{"start_time": 0, "end_time": 1, "text": "too short"}]),
+            ],
+        ):
+            assert _client().get_subtitle_result(URL) is None
+            assert _client().get_subtitle_result(URL) is None
+    finally:
+        loguru_logger.remove(sink)
+    diagnostics = [line for line in lines if "bilibili-subtitle-diagnostic" in line]
+    assert len(diagnostics) == 2
+    assert "raw_tracks=1 eligible_tracks=0 reason=no_eligible_track" in diagnostics[0]
+    assert "raw_tracks=2 eligible_tracks=1 reason=all_tracks_rejected" in diagnostics[1]
+    assert "hdslb.com" not in "".join(lines)
+
+
+def test_anonymous_buvid3_fingerprint_keeps_the_official_format():
+    from video_transcript_api.downloaders.bilibili import _generate_buvid3
+
+    buvid3 = _generate_buvid3()
+    assert re.fullmatch(r"[0-9A-F]{8}(?:-[0-9A-F]{4}){3}-[0-9A-F]{12}infoc", buvid3)
+    assert _generate_buvid3() != buvid3
+    logged_in = bilibili_wbi.bilibili_headers(BV_ID, "session-value", buvid3)
+    fingerprint = "buvid3=" + buvid3
+    assert logged_in["Cookie"] == "SESSDATA=session-value; " + fingerprint
+    anonymous = bilibili_wbi.bilibili_headers(BV_ID, None, buvid3)
+    assert anonymous["Cookie"] == fingerprint
+    assert anonymous["Referer"] == f"https://www.bilibili.com/video/{BV_ID}"
+    assert anonymous["User-Agent"] == bilibili_wbi.USER_AGENT
+
+
+def test_subtitle_requests_carry_the_downloader_fingerprint(monkeypatch):
+    captured = {}
+    original = bilibili_wbi.bilibili_headers
+
+    def recording(bvid, sessdata, buvid3):
+        headers = original(bvid, sessdata, buvid3)
+        captured[buvid3] = headers["Cookie"]
+        return headers
+
+    monkeypatch.setattr("video_transcript_api.downloaders.bilibili_subtitle.bilibili_headers", recording)
+    with patch(
+        "video_transcript_api.downloaders.bilibili_wbi.requests.get",
+        side_effect=[_nav_response(), _player_response()],
+    ), patch(
+        "video_transcript_api.downloaders.bilibili_subtitle.managed_request",
+        return_value=_cdn_response(),
+    ):
+        assert _client().get_subtitle_result(URL) is not None
+    assert captured == {_TEST_BUVID3: f"buvid3={_TEST_BUVID3}"}
+
+
+def test_wbi_key_fetch_does_not_hold_the_cache_lock_across_the_network():
+    entered = threading.Event()
+    release = threading.Event()
+
+    def fetch(*args, **kwargs):
+        entered.set()
+        assert release.wait(timeout=5)
+        return _nav_response()
+
+    with patch(
+        "video_transcript_api.downloaders.bilibili_wbi.requests.get",
+        side_effect=fetch,
+    ), ThreadPoolExecutor(max_workers=1) as pool:
+        refresher = pool.submit(bilibili_wbi.fetch_wbi_keys, {})
+        assert entered.wait(timeout=5)
+        # Another caller can take the cache lock while the fetch is in flight.
+        assert bilibili_wbi._WBI_LOCK.acquire(timeout=5)
+        bilibili_wbi._WBI_LOCK.release()
+        release.set()
+        keys = refresher.result(timeout=5)
+    assert keys == ("a" * 32, "b" * 32)
+
+
+def test_concurrent_slow_wbi_fetch_does_not_overwrite_newer_keys():
+    def nav_with(img_char, sub_char):
+        return _api_response({
+            "code": 0,
+            "data": {
+                "wbi_img": {
+                    "img_url": f"https://i0.hdslb.com/bfs/wbi/{img_char * 32}.png",
+                    "sub_url": f"https://i0.hdslb.com/bfs/wbi/{sub_char * 32}.png",
+                }
+            },
+        })
+
+    slow_entered = threading.Event()
+    release_slow = threading.Event()
+    clock_lock = threading.Lock()
+    ticks = iter([10.0, 11.0, 11.5, 12.0])
+
+    def fake_monotonic():
+        with clock_lock:
+            return next(ticks)
+
+    call_index = 0
+    index_lock = threading.Lock()
+
+    def fake_get(*args, **kwargs):
+        nonlocal call_index
+        with index_lock:
+            call_index += 1
+            mine = call_index
+        if mine == 1:
+            slow_entered.set()
+            assert release_slow.wait(timeout=5)
+            return nav_with("o", "p")
+        return nav_with("n", "m")
+
+    with patch(
+        "video_transcript_api.downloaders.bilibili_wbi.requests.get",
+        side_effect=fake_get,
+    ), patch(
+        "video_transcript_api.downloaders.bilibili_wbi.time.monotonic",
+        side_effect=fake_monotonic,
+    ), ThreadPoolExecutor(max_workers=2) as pool:
+        slow = pool.submit(bilibili_wbi.fetch_wbi_keys, {})
+        assert slow_entered.wait(timeout=5)
+        fast = pool.submit(bilibili_wbi.fetch_wbi_keys, {})
+        assert fast.result(timeout=5) == ("n" * 32, "m" * 32)
+        release_slow.set()
+        assert slow.result(timeout=5) == ("n" * 32, "m" * 32)
+    assert bilibili_wbi._WBI_KEYS == ("n" * 32, "m" * 32)
+    assert bilibili_wbi._WBI_KEYS_FETCHED_AT == 11.0
+
+
+def test_subtitle_hit_emits_no_diagnostic():
+    client = _client()
+    lines = []
+    sink = loguru_logger.add(lambda message: lines.append(str(message)), level="WARNING")
+    try:
+        with patch(
+            "video_transcript_api.downloaders.bilibili_wbi.requests.get",
+            side_effect=[_nav_response(), _player_response()],
+        ), patch(
+            "video_transcript_api.downloaders.bilibili_subtitle.managed_request",
+            return_value=_cdn_response(),
+        ):
+            assert client.get_subtitle_result(URL) is not None
+    finally:
+        loguru_logger.remove(sink)
+    assert not any("bilibili-subtitle-diagnostic" in line for line in lines)
