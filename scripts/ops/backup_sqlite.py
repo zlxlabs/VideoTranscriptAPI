@@ -3,6 +3,7 @@
 
 import argparse
 from contextlib import closing
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -12,10 +13,17 @@ import tempfile
 from datetime import datetime, timezone
 
 
-def verify(connection):
+def verify(connection, path):
+    if path.stat().st_size == 0:
+        raise RuntimeError(f"Empty database: {path}")
     result = connection.execute("PRAGMA integrity_check").fetchall()
     if result != [("ok",)]:
         raise RuntimeError(f"integrity_check failed: {result}")
+    count = connection.execute(
+        "SELECT count(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+    ).fetchone()[0]
+    if not count:
+        raise RuntimeError(f"Database has no user tables: {path}")
 
 
 def open_readonly(path):
@@ -23,7 +31,8 @@ def open_readonly(path):
 
 
 def backup(source, output, keep):
-    prefix = f"{source.name}.backup-"
+    digest = hashlib.sha256(os.fsencode(source.resolve())).hexdigest()[:8]
+    prefix = f"{source.stem}-{digest}-"
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     destination = output / f"{prefix}{timestamp}.sqlite3"
     fd, temporary = tempfile.mkstemp(prefix=f".{prefix}", suffix=".tmp", dir=output)
@@ -31,7 +40,7 @@ def backup(source, output, keep):
     try:
         with closing(open_readonly(source)) as src, closing(sqlite3.connect(temporary)) as dst:
             src.backup(dst)
-            verify(dst)
+            verify(dst, Path(temporary))
         os.replace(temporary, destination)
     finally:
         if os.path.exists(temporary):
@@ -57,12 +66,12 @@ def main():
         parser.error("--keep must be at least 1")
     if args.verify_only:
         with closing(open_readonly(args.verify_only)) as conn:
-            verify(conn)
+            verify(conn, args.verify_only)
         print(f"Integrity check passed: {args.verify_only}")
         return
     if args.output_dir is None:
         parser.error("--output-dir is required for backups")
-    sources = args.db if args.db is not None else [args.data_dir / name for name in ("cache.db", "audit.db") if (args.data_dir / name).exists()]
+    sources = args.db if args.db is not None else [args.data_dir / "cache" / "cache.db", args.data_dir / "audit.db"]
     for source in sources:
         if not source.is_file():
             raise FileNotFoundError(f"Database not found: {source}")

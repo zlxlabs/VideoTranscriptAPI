@@ -9,14 +9,16 @@ From the repository root:
 
 ```sh
 python scripts/ops/backup_sqlite.py --data-dir ./data --output-dir /srv/vta-backups --keep 30
-python scripts/ops/backup_sqlite.py --db ./data/cache.db --db ./data/audit.db --output-dir /srv/vta-backups
-python scripts/ops/backup_sqlite.py --verify-only /srv/vta-backups/cache.db.backup-EXAMPLE.sqlite3
+python scripts/ops/backup_sqlite.py --db ./data/cache/cache.db --db ./data/audit.db --output-dir /srv/vta-backups
+python scripts/ops/backup_sqlite.py --verify-only /srv/vta-backups/cache-HASH-TIMESTAMP.sqlite3
 ```
 
-Without `--db`, missing default databases are skipped; explicit missing paths fail.
-Without `--keep`, no backups are deleted. Retention applies separately per source
-filename and only to matching script-generated names. Ensure sources have distinct
-filenames when sharing an output directory. Failures return a nonzero status.
+Without `--db`, both `data-dir/cache/cache.db` and `data-dir/audit.db` must exist;
+use explicit `--db` arguments to back up a single database. Verification rejects
+empty files and databases without user tables. Without `--keep`, no backups are
+deleted. Retention applies separately per resolved source path, identified by an
+eight-character SHA-256 path digest in the filename, and only to matching
+script-generated names. Failures return a nonzero status.
 
 Cron example (use absolute paths and an account with appropriate permissions):
 

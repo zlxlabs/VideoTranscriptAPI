@@ -31,10 +31,10 @@ def test_wal_backup_and_retention(tmp_path):
         unrelated.write_text("preserve")
         for _ in range(2):
             assert run("--db", source, "--output-dir", output, "--keep", 2).returncode == 0
-        assert len(list(output.glob("cache.db.backup-*.sqlite3"))) == 2
+        assert len(list(output.glob("cache-*.sqlite3"))) == 2
         assert not first.exists()
         assert unrelated.read_text() == "preserve"
-        assert run("--verify-only", next(output.glob("cache.db.backup-*.sqlite3"))).returncode == 0
+        assert run("--verify-only", next(output.glob("cache-*.sqlite3"))).returncode == 0
     finally:
         conn.close()
 
@@ -50,3 +50,54 @@ def test_missing_and_corrupt_sources_fail_without_partial_backup(tmp_path):
     assert result.returncode != 0 and result.stderr
     assert list(output.iterdir()) == []
     assert run("--verify-only", corrupt).returncode != 0
+
+
+def test_default_paths_and_missing_database(tmp_path):
+    data = tmp_path / "data"
+    (data / "cache").mkdir(parents=True)
+    cache = data / "cache" / "cache.db"
+    audit = data / "audit.db"
+    with sqlite3.connect(cache) as conn:
+        conn.execute("CREATE TABLE cache_data (value TEXT)")
+    output = tmp_path / "out"
+    result = run("--data-dir", data, "--output-dir", output)
+    assert result.returncode != 0 and "audit.db" in result.stderr
+    assert not output.exists()
+    with sqlite3.connect(audit) as conn:
+        conn.execute("CREATE TABLE audit_data (value TEXT)")
+    result = run("--data-dir", data, "--output-dir", output)
+    assert result.returncode == 0, result.stderr
+    assert len(list(output.glob("cache-*.sqlite3"))) == 1
+    assert len(list(output.glob("audit-*.sqlite3"))) == 1
+
+
+def test_verify_rejects_empty_databases(tmp_path):
+    empty = tmp_path / "empty.db"
+    empty.touch()
+    result = run("--verify-only", empty)
+    assert result.returncode != 0 and result.stderr
+    with sqlite3.connect(empty) as conn:
+        conn.execute("CREATE TABLE temporary_table (id INTEGER)")
+        conn.execute("DROP TABLE temporary_table")
+    assert empty.stat().st_size > 0
+    result = run("--verify-only", empty)
+    assert result.returncode != 0 and result.stderr
+
+
+def test_retention_isolated_by_resolved_source_path(tmp_path):
+    output = tmp_path / "out"
+    sources = [tmp_path / name / "cache.db" for name in ("a", "b")]
+    for index, source in enumerate(sources):
+        source.parent.mkdir()
+        with sqlite3.connect(source) as conn:
+            conn.execute("CREATE TABLE items (value INTEGER)")
+            conn.execute("INSERT INTO items VALUES (?)", (index,))
+        assert run("--db", source, "--output-dir", output, "--keep", 1).returncode == 0
+    assert run("--db", sources[0], "--output-dir", output, "--keep", 1).returncode == 0
+    backups = list(output.glob("*.sqlite3"))
+    assert len(backups) == 2
+    values = []
+    for path in backups:
+        with sqlite3.connect(path) as conn:
+            values.append(conn.execute("SELECT value FROM items").fetchone()[0])
+    assert sorted(values) == [0, 1]
