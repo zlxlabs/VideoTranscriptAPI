@@ -1,13 +1,17 @@
 # SQLite online backups
 
 The script uses SQLite's online backup API, including committed WAL data, and checks
-`PRAGMA integrity_check` before publishing each backup. A per-source advisory
-lock serializes publication and retention; an increasing sequence determines
-retention order, and `os.replace` publishes the verified temporary file atomically.
-All writers must cooperate with this lock on a filesystem supporting `flock`.
-Databases are backed up separately, not as a
-cross-database transaction. Store copies off-host
-with access controls: they contain tokens and potentially sensitive audit data.
+`PRAGMA integrity_check` before publishing each backup. A persistent per-source
+advisory lock (`.<prefix>.lock`, retained after unlock to avoid inode races)
+serializes the full single-database flow: snapshot, verify, sequence assignment,
+atomic `os.replace` publication, and retention pruning. All writers must cooperate
+with this lock in a local directory on a platform supporting POSIX `flock` and
+atomic rename; `--verify-only` has no `fcntl` dependency and works cross-platform.
+Running while the service is online guarantees internal consistency for each
+individual SQLite file at its backup moment only; it does not provide a
+cross-database transaction or point-in-time pairing with `storage.cache_dir`.
+Store copies off-host with access controls: they contain tokens and potentially
+sensitive audit data.
 
 > **Warning:** SQLite backups (`cache.db` and `audit.db`) cover database metadata
 > and indexes only. They do **not** include the plain-text transcript artifact
@@ -18,13 +22,22 @@ with access controls: they contain tokens and potentially sensitive audit data.
 From the repository root:
 
 ```sh
+# Default layout only (<data-dir>/cache/cache.db and <data-dir>/audit.db)
 python scripts/ops/backup_sqlite.py --data-dir ./data --output-dir /srv/vta-backups --keep 30
-python scripts/ops/backup_sqlite.py --db ./data/cache/cache.db --db ./data/audit.db --output-dir /srv/vta-backups
-python scripts/ops/backup_sqlite.py --verify-only /srv/vta-backups/cache-HASH-TIMESTAMP.sqlite3
+
+# Explicit --db paths (required if config.jsonc customizes storage.cache_dir or storage.audit_db)
+python scripts/ops/backup_sqlite.py --db /path/to/cache_dir/cache.db --db /path/to/audit.db --output-dir /srv/vta-backups --keep 30
+
+python scripts/ops/backup_sqlite.py --verify-only /srv/vta-backups/cache-HASH-SEQ-TIMESTAMP.sqlite3
 ```
 
-Without `--db`, both `data-dir/cache/cache.db` and `data-dir/audit.db` must exist;
-use explicit `--db` arguments to back up a single database. Verification rejects
+The script does **not** read `config.jsonc`. `--data-dir` only matches the default
+directory layout (`<data-dir>/cache/cache.db` and `<data-dir>/audit.db`), and both
+files must exist when `--db` is omitted. If `config.jsonc` customizes
+`storage.cache_dir` (`cache.db` is stored at `<storage.cache_dir>/cache.db`) or
+`storage.audit_db`, you must pass explicit
+`--db <storage.cache_dir>/cache.db --db <audit_db_path>` arguments. Use explicit
+`--db` arguments to back up a single database as well. Verification rejects
 empty files and databases without user tables. Without `--keep`, no backups are
 deleted. Both the filename stem (capped at 64 bytes to stay well below filesystem
 name-length limits) and the 64-character SHA-256 path digest are computed from the
@@ -34,13 +47,17 @@ always preserves the newest backups by sequence, independent of clock and mtime.
 Legacy timestamp-only backup names are not pruned. Failures
 return a nonzero status.
 
-Cron example (use absolute paths and an account with appropriate permissions):
+Cron example (use absolute paths and an account with appropriate permissions;
+replace `--data-dir` with explicit `--db <storage.cache_dir>/cache.db --db <audit_db_path>`
+if `config.jsonc` overrides either path):
 
 ```cron
 0 2 * * * cd /opt/VideoTranscriptAPI && /usr/bin/python3 scripts/ops/backup_sqlite.py --data-dir /opt/VideoTranscriptAPI/data --output-dir /srv/vta-backups --keep 30
 ```
 
-Systemd example `/etc/systemd/system/vta-sqlite-backup.service`:
+Systemd example `/etc/systemd/system/vta-sqlite-backup.service` (replace `--data-dir`
+with explicit `--db <storage.cache_dir>/cache.db --db <audit_db_path>` if
+`config.jsonc` overrides either path):
 
 ```ini
 [Unit]
@@ -68,12 +85,29 @@ Monitor service failures and test restores regularly.
 
 ## Pairing transcript files and databases
 
-For strict point-in-time consistency, stop the service or take a filesystem snapshot
-covering both the configured `storage.cache_dir` and `audit.db`. For an online
-backup, run the SQLite backup first (T0), then sync `storage.cache_dir` (T1 >= T0),
-outside the daily cleanup window. Ensure artifacts cannot be deleted or changed
-between T0 and completion of the sync; otherwise a matching generation may be lost.
-Keep each database backup and its corresponding artifact copy together.
+Running `backup_sqlite.py` online only guarantees internal consistency of each
+individual SQLite file at its backup moment (including committed WAL). It does
+**not** guarantee cross-database transaction consistency, nor does it guarantee
+that a separately copied `storage.cache_dir` directory matches the same generation:
+normal task reruns switch `files_loc` and immediately delete the old generation
+directory, and background cleanup runs on a 24-hour per-process cycle rather than
+a fixed calendar window.
+
+There are only two actionable ways to obtain a paired recovery point:
+
+1. **Stopped-service cold backup (recommended):** stop all application and worker
+   processes that write to the databases or cache directory, run `backup_sqlite.py`
+   and archive `storage.cache_dir` in the same batch, then restart the service.
+2. **Same-volume atomic snapshot:** when `cache.db`, `audit.db`, and
+   `storage.cache_dir` reside on the same volume supporting atomic snapshots
+   (for example LVM, ZFS, Btrfs, or a consistency-grouped cloud volume snapshot),
+   take a single snapshot that captures both database files, their `-wal` and
+   `-shm` sidecars, and the transcript directory together, then export and verify
+   backups from a writable temporary copy of that snapshot. Snapshots of an active
+   volume are crash-consistent; validate pairing through regular restore drills.
+
+Daily scheduled online database backups paired with an asynchronous directory sync
+are **best-effort** only, not a strict point-in-time paired recovery point.
 
 ## Cold restore
 

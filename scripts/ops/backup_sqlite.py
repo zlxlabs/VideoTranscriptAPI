@@ -2,8 +2,7 @@
 """Create consistent, verified SQLite backups without stopping the application."""
 
 import argparse
-import fcntl
-from contextlib import closing
+from contextlib import closing, contextmanager
 import hashlib
 import os
 from pathlib import Path
@@ -31,17 +30,29 @@ def open_readonly(path):
     return sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
 
 
-def backup(source, output, keep, prefix):
-    fd, temporary = tempfile.mkstemp(prefix=f".{prefix}", suffix=".tmp", dir=output)
-    os.close(fd)
+@contextmanager
+def acquire_publish_lock(lock_path):
     try:
-        with closing(open_readonly(source)) as src, closing(sqlite3.connect(temporary)) as dst:
-            src.backup(dst)
-        with closing(open_readonly(Path(temporary))) as check:
-            verify(check, Path(temporary))
-        pattern = re.compile(re.escape(prefix) + r"(\d{8,})-\d{8}T\d{12}Z\.sqlite3\Z")
-        with open(output / f".{prefix}.lock", "a+b") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+        import fcntl
+    except ImportError as exc:
+        raise RuntimeError(
+            "Backup publication requires POSIX flock (fcntl); --verify-only works cross-platform."
+        ) from exc
+    with open(lock_path, "a+b") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def backup(source, output, keep, prefix):
+    pattern = re.compile(re.escape(prefix) + r"(\d{8,})-\d{8}T\d{12}Z\.sqlite3\Z")
+    with acquire_publish_lock(output / f".{prefix}.lock"):
+        fd, temporary = tempfile.mkstemp(prefix=f".{prefix}", suffix=".tmp", dir=output)
+        os.close(fd)
+        try:
+            with closing(open_readonly(source)) as src, closing(sqlite3.connect(temporary)) as dst:
+                src.backup(dst)
+            with closing(open_readonly(Path(temporary))) as check:
+                verify(check, Path(temporary))
             existing = [(int(match.group(1)), p) for p in output.iterdir()
                         if (match := pattern.fullmatch(p.name)) and p.is_file()]
             seq = max((number for number, _ in existing), default=0) + 1
@@ -56,9 +67,9 @@ def backup(source, output, keep, prefix):
                 for _, old in existing[keep - 1:]:
                     old.unlink()
                     print(f"Removed: {ascii(str(old))}")
-    finally:
-        if os.path.exists(temporary):
-            os.unlink(temporary)
+        finally:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
 
 
 def main():

@@ -52,7 +52,9 @@ def test_missing_and_corrupt_sources_fail_without_partial_backup(tmp_path):
     corrupt.write_bytes(b"not a sqlite database")
     result = run("--db", corrupt, "--output-dir", output)
     assert result.returncode != 0 and result.stderr
-    assert list(output.glob('*.tmp')) == []
+    assert list(output.glob("*.sqlite3")) == []
+    assert list(output.glob("*.tmp")) == []
+    assert [p for p in output.iterdir() if not p.name.endswith(".lock")] == []
     assert run("--verify-only", corrupt).returncode != 0
 
 
@@ -363,3 +365,139 @@ def test_long_source_name_stays_within_filename_limit(tmp_path):
     utf8_backup = next(p for p in output.glob('*.sqlite3') if utf8_digest in p.name)
     assert len(os.fsencode(utf8_backup.name)) <= 255
     assert run("--verify-only", utf8_backup).returncode == 0
+
+
+def test_lock_serializes_snapshot_through_retention(tmp_path, monkeypatch):
+    import os
+    import threading
+
+    source = tmp_path / "cache.db"
+    output = tmp_path / "out"
+    output.mkdir()
+    with sqlite3.connect(source) as conn:
+        assert conn.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+        conn.execute("CREATE TABLE items (value TEXT)")
+        conn.execute("INSERT INTO items VALUES ('v1')")
+        conn.commit()
+
+    spec = importlib.util.spec_from_file_location("backup_lock_scope_test", SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    real_open_readonly = module.open_readonly
+    resolved_source = source.resolve()
+    prefix = "cache-" + hashlib.sha256(os.fsencode(resolved_source)).hexdigest() + "-"
+
+    t1_snapshotted = threading.Event()
+    allow_t1_publish = threading.Event()
+    t2_entered_open = threading.Event()
+    role = threading.local()
+    errors = []
+
+    class DelayedBackupConnection:
+        def __init__(self, conn):
+            self._conn = conn
+
+        def backup(self, dst):
+            self._conn.backup(dst)
+            t1_snapshotted.set()
+            if not allow_t1_publish.wait(timeout=5):
+                raise TimeoutError("timed out waiting to release first backup")
+
+        def close(self):
+            self._conn.close()
+
+    def wrapped_open_readonly(path):
+        conn = real_open_readonly(path)
+        if Path(path).resolve() == resolved_source:
+            current = getattr(role, "name", None)
+            if current == "t1":
+                return DelayedBackupConnection(conn)
+            if current == "t2":
+                t2_entered_open.set()
+        return conn
+
+    monkeypatch.setattr(module, "open_readonly", wrapped_open_readonly)
+
+    def run_backup(name):
+        role.name = name
+        try:
+            module.backup(resolved_source, output, 1, prefix)
+        except Exception as exc:
+            errors.append((name, exc))
+
+    t1 = threading.Thread(target=run_backup, args=("t1",))
+    t2 = threading.Thread(target=run_backup, args=("t2",))
+    t1.start()
+    assert t1_snapshotted.wait(timeout=5)
+
+    with sqlite3.connect(source) as conn:
+        conn.execute("DELETE FROM items")
+        conn.execute("INSERT INTO items VALUES ('v2')")
+        conn.commit()
+
+    t2.start()
+    t2_entered_before_release = t2_entered_open.wait(timeout=0.3)
+    allow_t1_publish.set()
+    t1.join(timeout=5)
+    t2.join(timeout=5)
+
+    assert not t1.is_alive()
+    assert not t2.is_alive()
+    assert errors == []
+    assert not t2_entered_before_release
+
+    backups = list(output.glob("*.sqlite3"))
+    assert len(backups) == 1
+    assert f"{prefix}00000002-" in backups[0].name
+    with sqlite3.connect(backups[0]) as conn:
+        assert conn.execute("SELECT value FROM items").fetchall() == [("v2",)]
+
+
+def test_verify_only_and_import_work_without_fcntl(tmp_path):
+    source = tmp_path / "cache.db"
+    output = tmp_path / "out"
+    with sqlite3.connect(source) as conn:
+        conn.execute("CREATE TABLE items (value TEXT)")
+        conn.execute("INSERT INTO items VALUES ('ok')")
+
+    verify_code = (
+        "import importlib.util, sys; "
+        "sys.modules['fcntl'] = None; "
+        f"spec = importlib.util.spec_from_file_location('backup_no_fcntl', {str(SCRIPT)!r}); "
+        "mod = importlib.util.module_from_spec(spec); "
+        "spec.loader.exec_module(mod); "
+        f"sys.argv = [{str(SCRIPT)!r}, '--verify-only', {str(source)!r}]; "
+        "mod.main()"
+    )
+    verify_result = subprocess.run([sys.executable, "-c", verify_code], capture_output=True, text=True)
+    assert verify_result.returncode == 0, verify_result.stderr
+    assert "Integrity check passed:" in verify_result.stdout
+
+    backup_code = (
+        "import runpy, sys; "
+        "sys.modules['fcntl'] = None; "
+        f"sys.argv = [{str(SCRIPT)!r}, '--db', {str(source)!r}, '--output-dir', {str(output)!r}]; "
+        f"runpy.run_path({str(SCRIPT)!r}, run_name='__main__')"
+    )
+    backup_result = subprocess.run([sys.executable, "-c", backup_code], capture_output=True, text=True)
+    assert backup_result.returncode != 0
+    assert "POSIX flock" in backup_result.stderr
+    assert "ModuleNotFoundError" not in backup_result.stderr
+    assert list(output.glob("*.sqlite3")) == []
+    assert list(output.glob("*.tmp")) == []
+    assert list(output.glob("*.lock")) == []
+
+    direct_code = (
+        "import importlib.util, sys; "
+        "from pathlib import Path; "
+        "sys.modules['fcntl'] = None; "
+        f"spec = importlib.util.spec_from_file_location('backup_no_fcntl_direct', {str(SCRIPT)!r}); "
+        "mod = importlib.util.module_from_spec(spec); "
+        "spec.loader.exec_module(mod); "
+        f"mod.backup(Path({str(source)!r}), Path({str(output)!r}), None, 'test-')"
+    )
+    direct_result = subprocess.run([sys.executable, "-c", direct_code], capture_output=True, text=True)
+    assert direct_result.returncode != 0
+    assert "RuntimeError" in direct_result.stderr
+    assert "POSIX flock" in direct_result.stderr
