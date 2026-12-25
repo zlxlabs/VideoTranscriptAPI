@@ -8,6 +8,7 @@ import hashlib
 import os
 from pathlib import Path
 import re
+import shutil
 import sqlite3
 import sys
 import tempfile
@@ -46,17 +47,35 @@ def backup(source, output, keep, prefix):
         except OSError as exc:
             if exc.errno not in (errno.EPERM, errno.EOPNOTSUPP, errno.ENOSYS, errno.EXDEV):
                 raise
-            if destination.exists():
-                raise FileExistsError(f"Backup already exists: {destination}") from exc
-            os.replace(temporary, destination)
+            dest_fd = os.open(
+                destination,
+                os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0),
+                0o600,
+            )
+            try:
+                with os.fdopen(dest_fd, "wb") as dst, open(temporary, "rb") as src_file:
+                    shutil.copyfileobj(src_file, dst)
+                    dst.flush()
+                    os.fsync(dst.fileno())
+            except BaseException:
+                try:
+                    os.unlink(destination)
+                except OSError:
+                    pass
+                raise
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
     print(f"Backup created: {ascii(str(destination))}")
     if keep is not None:
         pattern = re.compile(re.escape(prefix) + r"\d{8}T\d{12}Z\.sqlite3\Z")
-        files = sorted(p for p in output.iterdir() if pattern.fullmatch(p.name) and p.is_file())
-        for old in files[:-keep]:
+        existing = [
+            p
+            for p in output.iterdir()
+            if pattern.fullmatch(p.name) and p.is_file() and p.name != destination.name
+        ]
+        existing.sort(key=lambda p: (p.stat().st_mtime_ns, p.name), reverse=True)
+        for old in existing[keep - 1:]:
             old.unlink()
             print(f"Removed: {ascii(str(old))}")
 
@@ -86,8 +105,13 @@ def main():
     seen_prefixes = {}
     for source in sources:
         resolved = source.resolve()
+        stem_bytes = os.fsencode(resolved.stem)
+        if len(stem_bytes) > 64:
+            stem = stem_bytes[:64].decode("utf-8", "ignore") or "db"
+        else:
+            stem = resolved.stem
         digest = hashlib.sha256(os.fsencode(resolved)).hexdigest()
-        prefix = f"{source.stem}-{digest}-"
+        prefix = f"{stem}-{digest}-"
         existing = seen_prefixes.get(prefix)
         if existing is not None and existing != resolved:
             raise ValueError(

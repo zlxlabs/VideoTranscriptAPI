@@ -203,7 +203,8 @@ def test_unsupported_link_publish_and_existing_destination(tmp_path, monkeypatch
 
     source = tmp_path / "db.sqlite"
     with sqlite3.connect(source) as conn:
-        conn.execute("CREATE TABLE items (id INTEGER)")
+        conn.execute("CREATE TABLE items (value TEXT)")
+        conn.execute("INSERT INTO items VALUES ('ok')")
     output = tmp_path / "out"
     output.mkdir()
     spec = importlib.util.spec_from_file_location("backup_unsupported_test", SCRIPT)
@@ -218,12 +219,151 @@ def test_unsupported_link_publish_and_existing_destination(tmp_path, monkeypatch
     def unsupported(*args):
         raise OSError(errno.EOPNOTSUPP, "hard links unsupported")
 
+    def forbid_replace(*args):
+        raise AssertionError("os.replace must not be used for fallback publication")
+
     monkeypatch.setattr(module, "datetime", FixedDatetime)
     monkeypatch.setattr(module.os, "link", unsupported)
+    monkeypatch.setattr(module.os, "replace", forbid_replace)
     module.backup(source, output, None, "test-")
     destination = next(output.iterdir())
+    with sqlite3.connect(destination) as conn:
+        assert conn.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+        assert conn.execute("SELECT value FROM items").fetchall() == [("ok",)]
     before = destination.read_bytes()
     with pytest.raises(FileExistsError):
         module.backup(source, output, None, "test-")
     assert destination.read_bytes() == before
     assert list(output.iterdir()) == [destination]
+
+    class LaterDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 12, 25, 1, tzinfo=timezone.utc)
+
+    def fail_fsync(_fd):
+        raise OSError("simulated fsync failure")
+
+    monkeypatch.setattr(module, "datetime", LaterDatetime)
+    monkeypatch.setattr(module.os, "fsync", fail_fsync)
+    with pytest.raises(OSError, match="simulated fsync failure"):
+        module.backup(source, output, None, "test-")
+    assert list(output.iterdir()) == [destination]
+
+
+def test_clock_rollback_keeps_new_backup(tmp_path, monkeypatch):
+    import os
+
+    source = tmp_path / "cache.db"
+    output = tmp_path / "out"
+    output.mkdir()
+    with sqlite3.connect(source) as conn:
+        conn.execute("CREATE TABLE items (value TEXT)")
+        conn.execute("INSERT INTO items VALUES ('older-run')")
+
+    spec = importlib.util.spec_from_file_location("backup_clock_rollback_test", SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    current = [datetime(2026, 12, 25, 12, 0, 0, tzinfo=timezone.utc)]
+
+    class AdjustableDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return current[0]
+
+    monkeypatch.setattr(module, "datetime", AdjustableDatetime)
+    prefix = "cache-" + hashlib.sha256(os.fsencode(source.resolve())).hexdigest() + "-"
+    module.backup(source, output, 1, prefix)
+    future_backup = output / f"{prefix}20261225T120000000000Z.sqlite3"
+    os.utime(future_backup, (future_backup.stat().st_atime, 2_000_000_000))
+
+    with sqlite3.connect(source) as conn:
+        conn.execute("DELETE FROM items")
+        conn.execute("INSERT INTO items VALUES ('rolled-back-new')")
+    current[0] = datetime(2026, 12, 25, 10, 0, 0, tzinfo=timezone.utc)
+    module.backup(source, output, 1, prefix)
+    new_backup = output / f"{prefix}20261225T100000000000Z.sqlite3"
+
+    assert list(output.iterdir()) == [new_backup]
+    with sqlite3.connect(new_backup) as conn:
+        assert conn.execute("SELECT value FROM items").fetchall() == [("rolled-back-new",)]
+
+    # With keep=2, keep the newly published backup plus the newest remaining backup by mtime.
+    older_backup = output / f"{prefix}20261225T110000000000Z.sqlite3"
+    newer_backup = output / f"{prefix}20261225T113000000000Z.sqlite3"
+    current[0] = datetime(2026, 12, 25, 11, 0, 0, tzinfo=timezone.utc)
+    module.backup(source, output, None, prefix)
+    current[0] = datetime(2026, 12, 25, 11, 30, 0, tzinfo=timezone.utc)
+    module.backup(source, output, None, prefix)
+    os.utime(older_backup, (older_backup.stat().st_atime, 2_000_000_100))
+    os.utime(newer_backup, (newer_backup.stat().st_atime, 2_000_000_200))
+    os.utime(new_backup, (new_backup.stat().st_atime, 2_000_000_050))
+
+    current[0] = datetime(2026, 12, 25, 9, 0, 0, tzinfo=timezone.utc)
+    module.backup(source, output, 2, prefix)
+    earliest_backup = output / f"{prefix}20261225T090000000000Z.sqlite3"
+    assert sorted(output.iterdir()) == sorted([earliest_backup, newer_backup])
+
+
+def test_symlink_alias_shares_retention_set(tmp_path):
+    import os
+
+    real_dir = tmp_path / "real"
+    alias_dir = tmp_path / "alias"
+    real_dir.mkdir()
+    alias_dir.mkdir()
+    real_db = real_dir / "cache.db"
+    alias_db = alias_dir / "alias.db"
+    try:
+        alias_db.symlink_to(real_db)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks not supported in this environment")
+
+    with sqlite3.connect(real_db) as conn:
+        conn.execute("CREATE TABLE items (value TEXT)")
+        conn.execute("INSERT INTO items VALUES ('from-real')")
+
+    output = tmp_path / "out"
+    assert run("--db", real_db, "--output-dir", output, "--keep", 1).returncode == 0
+    with sqlite3.connect(real_db) as conn:
+        conn.execute("DELETE FROM items")
+        conn.execute("INSERT INTO items VALUES ('from-alias')")
+    result = run("--db", alias_db, "--output-dir", output, "--keep", 1)
+    assert result.returncode == 0, result.stderr
+
+    backups = list(output.iterdir())
+    assert len(backups) == 1
+    expected_prefix = f"cache-{hashlib.sha256(os.fsencode(real_db.resolve())).hexdigest()}-"
+    assert backups[0].name.startswith(expected_prefix)
+    with sqlite3.connect(backups[0]) as conn:
+        assert conn.execute("SELECT value FROM items").fetchall() == [("from-alias",)]
+
+
+def test_long_source_name_stays_within_filename_limit(tmp_path):
+    import os
+
+    output = tmp_path / "out"
+    long_ascii = tmp_path / ("a" * 200 + ".db")
+    with sqlite3.connect(long_ascii) as conn:
+        conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY)")
+        conn.execute("INSERT INTO items VALUES (1)")
+    result = run("--db", long_ascii, "--output-dir", output, "--keep", 1)
+    assert result.returncode == 0, result.stderr
+    ascii_backup = next(output.iterdir())
+    expected_digest = hashlib.sha256(os.fsencode(long_ascii.resolve())).hexdigest()
+    assert len(os.fsencode(ascii_backup.name)) <= 255
+    assert ascii_backup.name.startswith(f"{'a' * 64}-{expected_digest}-")
+    assert run("--verify-only", ascii_backup).returncode == 0
+
+    # Multi-byte UTF-8 name whose character count is under 255 but byte length exceeds 255.
+    long_utf8 = tmp_path / ("中" * 70 + ".db")
+    with sqlite3.connect(long_utf8) as conn:
+        conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY)")
+        conn.execute("INSERT INTO items VALUES (2)")
+    result = run("--db", long_utf8, "--output-dir", output, "--keep", 1)
+    assert result.returncode == 0, result.stderr
+    utf8_digest = hashlib.sha256(os.fsencode(long_utf8.resolve())).hexdigest()
+    utf8_backup = next(p for p in output.iterdir() if utf8_digest in p.name)
+    assert len(os.fsencode(utf8_backup.name)) <= 255
+    assert run("--verify-only", utf8_backup).returncode == 0
