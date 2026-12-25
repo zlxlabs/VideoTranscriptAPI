@@ -5,6 +5,7 @@ import os
 from typing import List, Dict, Optional, Any
 from ...transcriber.segments import parse_time_to_seconds
 from ..logging import setup_logger
+from ..text_split import is_sentence_boundary, smart_join_cjk
 from ...i18n import t
 from . import speaker_roster
 from .speaker_level_badge import render_speaker_tag
@@ -166,8 +167,6 @@ class DialogRenderer:
         if not text or len(text) < 100:  # 短文本无需分段
             return text
 
-        # 中英文句号、问号、感叹号等结束符号
-        sentence_endings = ["。", "！", "？", ".", "!", "?"]
         # 逗号、分号等暂停符号（用于较长句子的断点）
         pause_marks = ["，", "；", ",", ";"]
 
@@ -181,7 +180,7 @@ class DialogRenderer:
             current_sentence += char
 
             # 检查是否是句子结束符
-            if char in sentence_endings:
+            if is_sentence_boundary(text, i):
                 # 检查下一个字符是否是引号、括号等
                 next_chars = text[i + 1 : i + 3] if i + 1 < len(text) else ""
                 if not next_chars or not any(c in '"（）】"' for c in next_chars):
@@ -213,13 +212,13 @@ class DialogRenderer:
                 or (len(current_paragraph) >= 4)
                 or (len(sentence) > 150)
             ):  # 单个长句独立成段
-                paragraphs.append(" ".join(current_paragraph))
+                paragraphs.append(smart_join_cjk(current_paragraph))
                 current_paragraph = []
                 current_length = 0
 
         # 添加剩余的句子
         if current_paragraph:
-            paragraphs.append(" ".join(current_paragraph))
+            paragraphs.append(smart_join_cjk(current_paragraph))
 
         return "\n\n".join(paragraphs)
 
@@ -260,10 +259,7 @@ class DialogRenderer:
 
                 # 安全转义：防止 XSS
                 safe_speaker = html.escape(speaker)
-                safe_content = html.escape(content)
-
-                # 智能分段处理（在转义后的文本上操作）
-                smart_content = self.smart_paragraph_split(safe_content)
+                smart_content = html.escape(self.smart_paragraph_split(content))
 
                 # 处理内容中的换行，为段落间增加特殊样式类
                 content_html = smart_content.replace(
@@ -512,10 +508,7 @@ class DialogRenderer:
                 display_speaker, speaker_key, color, safe_key = contexts[dlg_index]
                 content = dialog.get("text", dialog.get("content", ""))
 
-                # 安全转义：防止 XSS
-                safe_content = html.escape(
-                    content if isinstance(content, str) else str(content or "")
-                )
+                safe_content = content if isinstance(content, str) else str(content or "")
 
                 time_estimated = bool(dialog.get("time_estimated"))
                 # 获取开始时间（展示用转义；属性同样转义）
@@ -540,8 +533,9 @@ class DialogRenderer:
                 else:
                     time_display = ""
 
-                # 智能分段处理（在转义后的文本上操作）
-                smart_content = self.smart_paragraph_split(safe_content)
+                if structured_data.get("mode") != "plain_structured":
+                    safe_content = self.smart_paragraph_split(safe_content)
+                smart_content = html.escape(safe_content)
 
                 # 处理内容中的换行，为段落间增加特殊样式类
                 content_html = smart_content.replace(

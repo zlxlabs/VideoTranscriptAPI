@@ -16,6 +16,43 @@ from typing import List, Tuple
 _WHITESPACE_RUN = re.compile(r"\s+")
 
 
+def is_sentence_boundary(text: str, index: int) -> bool:
+    """Identify punctuation ending a sentence, excluding dots inside tokens."""
+    if not 0 <= index < len(text) or text[index] not in "。！？…!?.":
+        return False
+    if text[index] != ".":
+        return True
+    if (index and text[index - 1] == ".") or (index + 1 < len(text) and text[index + 1] == "."):
+        return False
+    if index + 1 < len(text) and text[index + 1].isalnum():
+        return False
+    prefix = text[:index + 1]
+    if re.search(r"(?i)(?:\b(?:mr|dr|e\.g|i\.e|etc))\.$", prefix):
+        return False
+    return True
+
+
+def ends_with_sentence_boundary(text: str) -> bool:
+    text = text.rstrip().rstrip("\"'”’」』）)]}》").rstrip()
+    return bool(text) and is_sentence_boundary(text, len(text) - 1)
+
+
+def _is_cjk_char(ch: str) -> bool:
+    cp = ord(ch)
+    return (0x3400 <= cp <= 0x9FFF or 0xF900 <= cp <= 0xFAFF
+            or 0x3000 <= cp <= 0x30FF or 0xFF00 <= cp <= 0xFFEF
+            or 0xAC00 <= cp <= 0xD7AF or 0x20000 <= cp <= 0x2FA1F)
+
+
+def smart_join_cjk(parts: List[str]) -> str:
+    out = ""
+    for part in parts:
+        if out and part and not out[-1].isspace() and not part[0].isspace() and not _is_cjk_char(out[-1]) and not _is_cjk_char(part[0]):
+            out += " "
+        out += part
+    return out
+
+
 def split_oversized_text(text: str, max_len: int) -> Tuple[List[str], int, int]:
     """把仍超 max_len 的文本兜底切成每片 <= max_len：空白优先，无空白硬切。
 

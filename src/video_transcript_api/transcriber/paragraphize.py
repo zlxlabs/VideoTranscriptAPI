@@ -14,6 +14,9 @@ import math
 from typing import Any, Dict, List, Optional
 
 from ..utils.logging import setup_logger
+from ..utils.text_split import ends_with_sentence_boundary, smart_join_cjk
+
+_SECONDARY_PAUSE_THRESHOLD_SECONDS = 0.3
 
 logger = setup_logger("paragraphize")
 
@@ -62,16 +65,7 @@ def _smart_join(parts: List[str]) -> str:
     """CJK 感知拼接：左文本以 CJK 结尾或右文本以 CJK 开头时不加空格，
     否则加一个空格。成员原文逐字保留（不改文本），只在边界插入 0/1 个空格。
     """
-    if not parts:
-        return ""
-    out = parts[0]
-    for part in parts[1:]:
-        left = out.rstrip()
-        right = part.lstrip()
-        if left and right and not _is_cjk_char(left[-1]) and not _is_cjk_char(right[0]):
-            out += " "
-        out += part
-    return out
+    return smart_join_cjk(parts)
 
 
 def _coerce_seconds(value: Any) -> Optional[float]:
@@ -105,7 +99,7 @@ def _boundary_level(
         1 = 弱授权（左成员以逗号级标点收尾，仅 hard_max 兜底时生效）；
         0 = 无授权。
     """
-    if _ends_with_char_in(left["text"], _SENTENCE_END_CHARS):
+    if ends_with_sentence_boundary(left["text"]):
         return 2
     left_end = left["end_time"]
     right_start = right["start_time"]
@@ -234,17 +228,26 @@ def paragraphize_segments(
                 if cur_len >= target_chars and level == 2:
                     # 规则 1/2：句末/停顿授权（target 之后才生效）。
                     brk = i
-                elif cur_len >= hard_max_chars:
+                elif cur_len >= hard_max_chars or cur_len + text_len > hard_max_chars:
                     if boundaries:
                         # 规则 4 前半：回溯到 hard_max 之前最后一个授权点。
                         brk = boundaries[-1][0]
                     elif level == 1:
                         # 规则 4 后半：hard_max 之后第一个逗号级授权点。
                         brk = i
-                    elif cur_len + text_len > 2 * hard_max_chars:
-                        # 规则 5（终端）：无任何授权点且再加就超 2*hard_max。
-                        brk = i
-                        force_break = True
+                    elif cur_len + text_len > hard_max_chars or cur_len >= hard_max_chars:
+                        candidates = []
+                        length = 0
+                        for k in range(group_start, i):
+                            length += len(records[k]["text"])
+                            left_end = records[k]["end_time"]
+                            right_start = records[k + 1]["start_time"]
+                            if target_chars <= length <= hard_max_chars and left_end is not None and right_start is not None:
+                                gap = right_start - left_end
+                                if gap >= _SECONDARY_PAUSE_THRESHOLD_SECONDS:
+                                    candidates.append((gap, k + 1))
+                        brk = max(candidates)[1] if candidates else i
+                        force_break = not candidates
                 if brk is None:
                     # 不断：把当前边界授权级别登记进组内记录，供后续回溯。
                     if level:
@@ -253,7 +256,7 @@ def paragraphize_segments(
                 if force_break:
                     logger.warning(
                         f"paragraphize: no authorized breakpoint before "
-                        f"2x hard_max_chars ({2 * hard_max_chars}), force break "
+                        f"hard_max_chars ({hard_max_chars}), force break "
                         f"at segment boundary (group_chars={cur_len})"
                     )
                 paragraphs.append(_build_paragraph(records[group_start:brk]))
