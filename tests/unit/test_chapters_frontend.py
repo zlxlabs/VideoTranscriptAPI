@@ -720,7 +720,12 @@ class TestReadingPageLayout:
         assert style_block, "inline style block missing from transcript.html"
         css = style_block.group(1)
         assert "@media (min-width: 1280px)" not in css
-        assert "max(900px" not in css
+        assert re.search(
+            r"\.container\s*\{\s*max-width:\s*max\(900px,\s*min\(1200px,\s*"
+            r"calc\(100vw\s*-\s*2\s*\*\s*\(var\(--toc-width-expanded\)\s*\+\s*"
+            r"2\s*\*\s*var\(--toc-right-offset\)\)\)\)\);\s*\}",
+            css,
+        )
         assert re.search(
             r"body\.toc-wide-margin\s+\.container,\s*body\.toc-pinned-margin\s+\.container\s*\{\s*max-width:\s*1200px;\s*\}",
             css,

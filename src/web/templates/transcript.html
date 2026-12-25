@@ -40,7 +40,10 @@
 {% block extra_css %}
 <link rel="stylesheet" href="/static/css/floating-toc.css?v={{ asset_v }}">
 <style>
-/* 常驻目录让位时允许正文卡片放宽。 */
+/* 浮层保持既有宽屏正文宽度；常驻目录让位时放宽至 1200px。 */
+.container {
+    max-width: max(900px, min(1200px, calc(100vw - 2 * (var(--toc-width-expanded) + 2 * var(--toc-right-offset)))));
+}
 body.toc-wide-margin .container,
 body.toc-pinned-margin .container {
     max-width: 1200px;

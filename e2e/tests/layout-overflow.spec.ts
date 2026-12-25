@@ -275,6 +275,18 @@ for (const width of layoutViewports) {
   });
 }
 
+for (const [width, expected] of [[1280, 900], [1720, 1080], [2560, 1200]]) {
+  test(`chapterless unpinned card keeps its width at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 900 });
+    await page.goto('/view/browser-layout-overflow');
+    const metrics = await measureContainer(page);
+    const viewportWidth = await page.evaluate(() => document.documentElement.clientWidth);
+    expect(Math.abs(metrics.width - expected)).toBeLessThanOrEqual(1.5);
+    expect(Math.abs(metrics.left - (viewportWidth - metrics.right))).toBeLessThanOrEqual(2);
+    await expectNoHorizontalOverflow(page);
+  });
+}
+
 for (const width of [1279, 1280, 1366, 1440, 1535, 1536, 1720]) {
   test(`chapterless pinned TOC reserves space at ${width}px`, async ({ page }) => {
     await page.setViewportSize({ width, height: 900 });
@@ -282,25 +294,32 @@ for (const width of [1279, 1280, 1366, 1440, 1535, 1536, 1720]) {
     const toc = page.locator('#floating-toc');
     await expect(toc).toBeAttached();
     const initial = await measureContainer(page);
+    const assertPinnedLayout = async (viewportWidth: number) => {
+      await expect(toc).toHaveClass(/\bpinned\b/);
+      await toc.evaluate((el) => el.getAnimations().forEach((animation) => animation.finish()));
+      const box = await toc.boundingBox();
+      expect(box).not.toBeNull();
+      expect(box!.width).toBeGreaterThanOrEqual(280);
+      const card = await measureContainer(page);
+      if (viewportWidth >= 1280) {
+        expect(card.right).toBeLessThanOrEqual(box!.x + 0.5);
+      } else {
+        expect(Math.abs(card.left - (viewportWidth - card.right))).toBeLessThanOrEqual(2);
+      }
+      await expectNoHorizontalOverflow(page);
+    };
     await toc.hover();
     const hovered = await measureContainer(page);
     expect(Math.abs(hovered.left - initial.left)).toBeLessThanOrEqual(1);
     await page.locator('#toc-pin-btn').click();
-    await expect(toc).toHaveClass(/\bpinned\b/);
+    await assertPinnedLayout(width);
     await page.reload();
-    await expect(toc).toHaveClass(/\bpinned\b/);
-    await page.setViewportSize({ width: width >= 1280 ? 1279 : 1280, height: 900 });
+    await assertPinnedLayout(width);
+    const intermediateWidth = width >= 1280 ? 1279 : 1280;
+    await page.setViewportSize({ width: intermediateWidth, height: 900 });
+    await assertPinnedLayout(intermediateWidth);
     await page.setViewportSize({ width, height: 900 });
-    await toc.evaluate((el) => el.getAnimations().forEach((animation) => animation.finish()));
-    const pinned = await measureContainer(page);
-    const tocBox = await toc.boundingBox();
-    expect(tocBox).not.toBeNull();
-    if (width >= 1280) {
-      expect(pinned.right).toBeLessThanOrEqual(tocBox!.x + 0.5);
-    } else {
-      expect(Math.abs(pinned.left - initial.left)).toBeLessThanOrEqual(1);
-    }
-    await expectNoHorizontalOverflow(page);
+    await assertPinnedLayout(width);
     await page.locator('#toc-pin-btn').click();
     const unpinned = await measureContainer(page);
     expect(Math.abs(unpinned.left - initial.left)).toBeLessThanOrEqual(1);
