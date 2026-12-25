@@ -214,7 +214,7 @@ def _save_llm_results(
             or (not chapters_requested)
         )
         if need_snapshot:
-            existing_snapshot = cache_manager.get_cache_strict(
+            existing_snapshot = cache_manager.get_cache(
                 platform, media_id, use_speaker_recognition=use_speaker_recognition, exact_variant=True,
             )
             if existing_snapshot:
@@ -265,7 +265,7 @@ def _save_llm_results(
         ):
             snapshot_for_names = existing_snapshot
             if snapshot_for_names is None:
-                snapshot_for_names = cache_manager.get_cache_strict(
+                snapshot_for_names = cache_manager.get_cache(
                     platform, media_id, use_speaker_recognition=use_speaker_recognition, exact_variant=True,
                 )
             restored_structured, name_replacements = _restore_real_names_after_identity_fallback(
@@ -320,7 +320,7 @@ def _save_llm_results(
             CalibrationStatus.PARTIAL,
             CalibrationStatus.PENDING,
         ):
-            snapshot = cache_manager.get_cache_strict(
+            snapshot = cache_manager.get_cache(
                 platform, media_id, use_speaker_recognition=use_speaker_recognition,
                 exact_variant=True,
             )
@@ -474,7 +474,7 @@ def _save_llm_results(
             # error 痕迹（task_id + 异常类型 + 信息 + traceback，loguru 的
             # exc_info 等价写法是 opt(exception=True)）。
             try:
-                artifact_cache_for_card = cache_manager.get_cache_strict(
+                artifact_cache_for_card = cache_manager.get_cache(
                     platform, media_id,
                     use_speaker_recognition=use_speaker_recognition, exact_variant=True,
                 )
@@ -681,7 +681,7 @@ def _save_llm_results(
                 ):
                     return None
 
-                artifact_cache = cache_manager.get_cache_strict(
+                artifact_cache = cache_manager.get_cache(
                     platform, media_id,
                     use_speaker_recognition=use_speaker_recognition, exact_variant=True,
                 )
@@ -753,7 +753,7 @@ def _save_llm_results(
         if chapters_saved:
             notes_removed = False
             prev_notes_status = old_llm_status.get("notes_status")
-            artifact_cache_for_notes = cache_manager.get_cache_strict(
+            artifact_cache_for_notes = cache_manager.get_cache(
                 platform,
                 media_id,
                 use_speaker_recognition=use_speaker_recognition,

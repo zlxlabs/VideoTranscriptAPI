@@ -73,7 +73,7 @@ def _resolve_chapters_timeline_segments(
         return task_segments, llm_task.get("timeline_segments_kind") or "segments"
 
     if platform and media_id:
-        get_cache = getattr(cache_manager, "get_cache_strict", None)
+        get_cache = getattr(cache_manager, "get_cache", None)
         if callable(get_cache):
             try:
                 cache_snapshot = get_cache(
@@ -82,10 +82,7 @@ def _resolve_chapters_timeline_segments(
                     use_speaker_recognition=use_speaker_recognition, exact_variant=True,
                 )
             except Exception as exc:
-                logger.warning(
-                    f"CACHE-READ-DEGRADED-CHAPTERS-GRADIENT {platform}/{media_id}: "
-                    f"{type(exc).__name__}: {exc}"
-                )
+                logger.warning(f"get_cache failed for chapters gradient: {exc}")
                 cache_snapshot = None
             if cache_snapshot:
                 processed = cache_snapshot.get("llm_processed") or {}
@@ -189,7 +186,7 @@ def _handle_notes_generation(
             f"CACHE-GENERATION-MISMATCH: cache_dir outside cache root: {cache_dir!r}"
         )
 
-    notes_status_snapshot = cache_manager.get_cache_strict(
+    notes_status_snapshot = cache_manager.get_cache(
         platform,
         media_id,
         use_speaker_recognition=use_speaker_recognition, exact_variant=True,
@@ -273,7 +270,7 @@ def _handle_notes_generation(
             ):
                 raise OSError("Failed to persist detailed notes artifact")
 
-            notes_cache = cache_manager.get_cache_strict(
+            notes_cache = cache_manager.get_cache(
                 platform,
                 media_id,
                 use_speaker_recognition=use_speaker_recognition, exact_variant=True,

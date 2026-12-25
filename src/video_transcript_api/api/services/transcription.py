@@ -37,7 +37,6 @@ from ...errors import (
     InvalidURLError,
     ResolverResolveError,
     ResolverResponseError,
-    StorageReadError,
 )
 
 # P0-1：解析终态异常需直达用户提示，不能被 try/except 吞掉走默认失败路径。
@@ -476,21 +475,12 @@ def process_transcription(
                     f"[缓存检测] 检查缓存: platform={platform}, video_id={video_id}, "
                     f"use_speaker_recognition={use_speaker_recognition}"
                 )
-                try:
-                    cache_data = cache_manager.get_cache_strict(
-                        platform=platform,
-                        media_id=video_id,
-                        use_speaker_recognition=use_speaker_recognition,
-                        exact_variant=True,
-                    )
-                except StorageReadError as exc:
-                    logger.warning(
-                        f"CACHE-READ-DEGRADED-TO-MISS task_id={task_id} "
-                        f"platform={platform} media_id={video_id} "
-                        f"use_speaker_recognition={use_speaker_recognition} "
-                        f"retryable={exc.retryable} error={exc}"
-                    )
-                    cache_data = None
+                cache_data = cache_manager.get_cache(
+                    platform=platform,
+                    media_id=video_id,
+                    use_speaker_recognition=use_speaker_recognition,
+                    exact_variant=True,
+                )
             else:
                 logger.info(
                     f"[缓存检测] 跳过缓存检查 (platform={platform}, is_generic={is_generic_downloader})"
