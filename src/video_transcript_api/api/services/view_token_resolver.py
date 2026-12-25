@@ -598,6 +598,11 @@ class ViewTokenResolver:
             "summary_state": summary_state,
             "notes": notes,
             "notes_state": notes_state,
+            # Display states can hide existing text or outlive an absent file.
+            # Export needs the actual observation, including empty files.
+            "observed_text_exports": tuple(
+                kind for kind in ("summary", "notes") if f"llm_{kind}" in cache_data
+            ),
             "transcript": transcript,
             "transcript_source": transcript_source,
             "transcript_structured": transcript_structured,

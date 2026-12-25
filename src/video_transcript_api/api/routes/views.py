@@ -255,15 +255,14 @@ def _read_export_content(
         return selected if isinstance(selected, str) and selected.strip() else None
     if not file_path or file_path == Path("."):
         return None
-    # A missing optional artifact is a 404; a vanished published directory
-    # is a storage fault, including when it disappears after resolution.
-    file_path.parent.stat()
     try:
         file_path.stat()
     except FileNotFoundError:
-        file_path.parent.stat()
-        if export_type == "transcript":
+        if export_type == "transcript" or export_type in view_data.get("observed_text_exports", ()):
             raise
+        # An unobserved optional artifact can be absent, but the published
+        # directory must still be accessible.
+        file_path.parent.stat()
         return None
     return file_path.read_text(encoding="utf-8")
 

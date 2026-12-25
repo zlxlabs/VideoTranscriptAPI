@@ -3,6 +3,7 @@ import json
 import sqlite3
 import threading
 import time
+from pathlib import Path
 
 import pytest
 
@@ -267,6 +268,27 @@ class TestGetCache:
             hidden.rename(artifact)
         assert not any("DELETE FROM VIDEO_CACHE" in sql.upper() for sql in statements)
         assert cm.get_cache("youtube", "vid1")["files_loc"] == generation
+
+    @pytest.mark.parametrize("sidecar", ["llm_status", "llm_processed", "llm_chapters"])
+    def test_observed_json_sidecar_io_failure_is_retryable(self, cm, cache_dir, monkeypatch, sidecar):
+        generation = _save_sample_capswriter(cm)["files_loc"]
+        artifact = cache_dir / generation / f"{sidecar}.json"
+        artifact.write_text("{}", encoding="utf-8")
+        real_open = Path.open
+        failure = OSError("injected sidecar I/O error")
+
+        def open_with_fault(path, *args, **kwargs):
+            if path == artifact:
+                raise failure
+            return real_open(path, *args, **kwargs)
+
+        with monkeypatch.context() as patcher:
+            patcher.setattr(Path, "open", open_with_fault)
+            with pytest.raises(StorageReadError) as error:
+                cm.get_cache("youtube", "vid1")
+        assert error.value.retryable
+        assert error.value.__cause__ is failure
+        assert cm.get_cache("youtube", "vid1")[sidecar] == {}
 
     def test_returns_none_when_no_params(self, cm):
         result = cm.get_cache()

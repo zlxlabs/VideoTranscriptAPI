@@ -419,6 +419,42 @@ def test_read_fault_is_not_a_missing_token_and_recovers(strict_reads, fault):
         assert text in response.text, url
 
 
+@pytest.mark.parametrize("kind", ["summary", "notes"])
+def test_export_does_not_report_vanished_observed_body_as_missing(strict_reads, kind, monkeypatch):
+    client, _, _, token, directory = strict_reads
+    artifact = directory / f"llm_{kind}.txt"
+    artifact.write_text(f"published {kind}", encoding="utf-8")
+    if kind == "notes":
+        (directory / "llm_status.json").write_text('{"notes_status": "generated"}', encoding="utf-8")
+    hidden = artifact.with_suffix(".offline")
+    paths = (
+        f"/view/{token}?raw={kind}", f"/view/{token}?page={kind}", f"/export/{token}/{kind}",
+    )
+    resolve = views.ViewTokenResolver.get_view_data_by_token
+
+    def resolve_then_hide(resolver, view_token):
+        view_data = resolve(resolver, view_token)
+        artifact.rename(hidden)
+        return view_data
+
+    for url in paths:
+        with monkeypatch.context() as patcher:
+            patcher.setattr(views.ViewTokenResolver, "get_view_data_by_token", resolve_then_hide)
+            try:
+                response = client.get(url)
+                assert response.status_code == 503, url
+                assert response.headers["X-VTA-Error-Code"] == "export_read_failed"
+            finally:
+                hidden.rename(artifact)
+        recovered = client.get(url)
+        assert recovered.status_code == 200, url
+        assert f"published {kind}" in recovered.text
+
+    artifact.unlink()
+    for url in paths:
+        assert client.get(url).status_code == 404, url
+
+
 def test_summary_ownership_read_fault_does_not_use_legacy_evidence(strict_reads):
     client, cache, audit_db, token, _ = strict_reads
     task = cache.get_task_by_view_token(token)

@@ -344,6 +344,8 @@ class _ArtifactStoreMixin:
                 ):
                     artifact = file_path / filename
                     if filename in filenames:
+                        # Body artifacts were observed in this generation: any
+                        # read failure, including disappearance, must propagate.
                         cache_data[key] = artifact.read_text(encoding="utf-8")
                 for key, filename in (
                     ("llm_status", "llm_status.json"),
@@ -355,8 +357,8 @@ class _ArtifactStoreMixin:
                         try:
                             with artifact.open("r", encoding="utf-8") as f:
                                 cache_data[key] = json.load(f)
-                        except (OSError, json.JSONDecodeError) as read_exc:
-                            logger.warning(f"读取 {filename} 失败，忽略: {read_exc}")
+                        except json.JSONDecodeError as read_exc:
+                            logger.warning(f"解析 {filename} 失败，忽略损坏的 JSON: {read_exc}")
                 try:
                     from video_transcript_api.transcriber.segments import load_segments
 
