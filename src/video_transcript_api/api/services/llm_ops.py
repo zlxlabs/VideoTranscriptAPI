@@ -428,7 +428,7 @@ def _handle_llm_task(llm_task: dict):
                 force_chapters_recompute = False
                 cache_snapshot_for_flags = None
                 if calibrate_only and platform and media_id:
-                    cache_snapshot_for_flags = cache_manager.get_cache_strict(
+                    cache_snapshot_for_flags = cache_manager.get_cache(
                         platform, media_id,
                         use_speaker_recognition=use_speaker_recognition, exact_variant=True,
                     )
@@ -494,7 +494,7 @@ def _handle_llm_task(llm_task: dict):
 
                 lang_cache = cache_snapshot_for_flags
                 if lang_cache is None and platform and media_id:
-                    lang_cache = cache_manager.get_cache_strict(
+                    lang_cache = cache_manager.get_cache(
                         platform,
                         media_id,
                         use_speaker_recognition=use_speaker_recognition, exact_variant=True,
@@ -625,7 +625,7 @@ def _handle_llm_task(llm_task: dict):
                         )
                         and platform and media_id
                     ):
-                        merged_snapshot = cache_manager.get_cache_strict(
+                        merged_snapshot = cache_manager.get_cache(
                             platform, media_id,
                             use_speaker_recognition=use_speaker_recognition, exact_variant=True,
                         )
