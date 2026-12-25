@@ -16,3 +16,12 @@ def test_secondary_pause_before_limit():
     paragraphs = paragraphize_segments(segments, target_chars=20, hard_max_chars=50)
     assert len(paragraphs[0]["text"]) == 30
     assert "".join(p["text"] for p in paragraphs) == "甲" * 80
+
+
+def test_shared_boundaries_and_join():
+    from src.video_transcript_api.utils.text_split import is_sentence_boundary, ends_with_sentence_boundary, smart_join_cjk
+    for token in ("0.9", "v2.0", "example.com", "e.g.", "..."):
+        assert not any(is_sentence_boundary(token, i) for i in range(len(token)))
+    assert ends_with_sentence_boundary('中文。"')
+    assert not ends_with_sentence_boundary("Dr.")
+    assert smart_join_cjk(["第一句。", "第二句。", "English", "words"]) == "第一句。第二句。English words"

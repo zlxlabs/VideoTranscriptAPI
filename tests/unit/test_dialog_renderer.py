@@ -417,6 +417,8 @@ def test_smart_split_protects_tokens_and_cjk_spacing():
     r = DialogRenderer()
     text = "这是一句中文。" * 20 + "0.9 v2.0 https://sum.zlxlabs.com/view/abc e.g. ..."
     out = r.smart_paragraph_split(text)
+    structured = r._render_from_structured_data("", structured_data={"mode": "funasr", "dialogs": [{"text": text}]})
     for token in ("0.9", "v2.0", "https://sum.zlxlabs.com/view/abc", "e.g.", "..."):
         assert token in out
+        assert token in structured
     assert "。 这" not in out

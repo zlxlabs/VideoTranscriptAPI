@@ -398,6 +398,14 @@ class TestDeterminismAndEdges:
         kwargs = dict(target_chars=50, hard_max_chars=100, pause_threshold_seconds=2.0)
         assert paragraphize_segments(segs, **kwargs) == paragraphize_segments(segs, **kwargs)
 
+    def test_secondary_gap_picks_largest_and_keeps_missing_times(self):
+        segs = [_seg("文" * 10, i * 2, i * 2 + (1.2 if i == 3 else 1.6)) for i in range(8)]
+        segs[-1] = _seg("文" * 10, None, None)
+        result = paragraphize_segments(segs, target_chars=20, hard_max_chars=50)
+        assert len(result[0]["text"]) == 40
+        assert result[-1]["end_time"] is None
+        assert "".join(p["text"] for p in result) == "文" * 80
+
     def test_empty_input_returns_empty_list(self):
         assert paragraphize_segments([]) == []
 
