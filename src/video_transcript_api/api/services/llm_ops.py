@@ -428,9 +428,10 @@ def _handle_llm_task(llm_task: dict):
                 force_chapters_recompute = False
                 cache_snapshot_for_flags = None
                 if calibrate_only and platform and media_id:
-                    cache_snapshot_for_flags = cache_manager.get_cache(
+                    cache_snapshot_for_flags = cache_manager.get_cache_strict(
                         platform, media_id,
                         use_speaker_recognition=use_speaker_recognition, exact_variant=True,
+                        include_optional_card=False,
                     )
                     if cache_snapshot_for_flags is not None:
                         summary_validity = artifact_layer_validity(
@@ -494,10 +495,11 @@ def _handle_llm_task(llm_task: dict):
 
                 lang_cache = cache_snapshot_for_flags
                 if lang_cache is None and platform and media_id:
-                    lang_cache = cache_manager.get_cache(
+                    lang_cache = cache_manager.get_cache_strict(
                         platform,
                         media_id,
                         use_speaker_recognition=use_speaker_recognition, exact_variant=True,
+                        include_optional_card=False,
                     )
                 language_mismatches = language_mismatched_generation_layers(lang_cache)
                 if not calibrate_only:
@@ -625,9 +627,10 @@ def _handle_llm_task(llm_task: dict):
                         )
                         and platform and media_id
                     ):
-                        merged_snapshot = cache_manager.get_cache(
+                        merged_snapshot = cache_manager.get_cache_strict(
                             platform, media_id,
                             use_speaker_recognition=use_speaker_recognition, exact_variant=True,
+                            include_optional_card=False,
                         )
                         merged_llm_status = (merged_snapshot or {}).get("llm_status") or {}
                         if calibration_status is None:

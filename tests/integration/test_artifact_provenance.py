@@ -171,7 +171,7 @@ def test_only_a_valid_source_requires_readable_saved_bytes(
     )
     leaf = Path(cache.get_cache(PLATFORM, MEDIA_ID, use_speaker_recognition=False)["file_path"])
     proxy = Mock(wraps=cache)
-    proxy.get_cache.return_value = cache.get_cache(
+    proxy.get_cache_strict.return_value = cache.get_cache_strict(
         PLATFORM, MEDIA_ID, use_speaker_recognition=False,
     ) if has_source else None
     proxy.save_llm_result.side_effect = (
@@ -202,7 +202,7 @@ def test_only_a_valid_source_requires_readable_saved_bytes(
             llm_ops._save_llm_results(**save_args)
     else:
         llm_ops._save_llm_results(**save_args)
-    assert proxy.get_cache.call_count == int(has_source)
+    assert proxy.get_cache_strict.call_count == int(has_source)
     assert proxy.save_llm_status.called is (not (has_source and not file_exists))
     if not has_source:
         status = cache.get_cache(

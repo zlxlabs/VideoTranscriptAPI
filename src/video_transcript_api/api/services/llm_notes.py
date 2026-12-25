@@ -17,6 +17,7 @@ from typing import Optional
 
 from ...cache.cache_manager import language_mismatched_generation_layers
 from ...cache.variant_isolation import CacheGenerationMismatch
+from ...errors import StorageReadError
 from ...i18n import get_language
 from ...llm.core.usage_context import set_context
 from ...llm.processors.chapters_processor import has_usable_chapter_anchors
@@ -73,7 +74,7 @@ def _resolve_chapters_timeline_segments(
         return task_segments, llm_task.get("timeline_segments_kind") or "segments"
 
     if platform and media_id:
-        get_cache = getattr(cache_manager, "get_cache", None)
+        get_cache = getattr(cache_manager, "get_cache_strict", None)
         if callable(get_cache):
             try:
                 cache_snapshot = get_cache(
@@ -82,7 +83,10 @@ def _resolve_chapters_timeline_segments(
                     use_speaker_recognition=use_speaker_recognition, exact_variant=True,
                 )
             except Exception as exc:
-                logger.warning(f"get_cache failed for chapters gradient: {exc}")
+                logger.warning(
+                    f"CACHE-READ-DEGRADED-CHAPTERS-GRADIENT {platform}/{media_id}: "
+                    f"{type(exc).__name__}: {exc}"
+                )
                 cache_snapshot = None
             if cache_snapshot:
                 processed = cache_snapshot.get("llm_processed") or {}
@@ -186,10 +190,11 @@ def _handle_notes_generation(
             f"CACHE-GENERATION-MISMATCH: cache_dir outside cache root: {cache_dir!r}"
         )
 
-    notes_status_snapshot = cache_manager.get_cache(
+    notes_status_snapshot = cache_manager.get_cache_strict(
         platform,
         media_id,
         use_speaker_recognition=use_speaker_recognition, exact_variant=True,
+        include_optional_card=False,
     )
     for layer_name, old_language, new_language in language_mismatched_generation_layers(
         notes_status_snapshot,
@@ -261,6 +266,12 @@ def _handle_notes_generation(
                 cache_dir=cache_dir,
                 generated_fingerprint=notes_result.fingerprint,
             )
+            notes_cache = cache_manager.get_cache_strict(
+                platform,
+                media_id,
+                use_speaker_recognition=use_speaker_recognition, exact_variant=True,
+                include_optional_card=False,
+            )
             if not cache_manager.save_llm_result(
                 platform=platform,
                 media_id=media_id,
@@ -270,11 +281,6 @@ def _handle_notes_generation(
             ):
                 raise OSError("Failed to persist detailed notes artifact")
 
-            notes_cache = cache_manager.get_cache(
-                platform,
-                media_id,
-                use_speaker_recognition=use_speaker_recognition, exact_variant=True,
-            )
             notes_layers = dict(
                 _provenance_layers((notes_cache or {}).get("llm_status"))
             )
@@ -342,7 +348,7 @@ def _handle_notes_generation(
                 f"详细笔记任务 success CAS 被已有终态拒绝({current_status}): {task_id}"
             )
             return None
-    except CacheGenerationMismatch:
+    except (CacheGenerationMismatch, StorageReadError):
         raise
     except Exception:
         if notes_outcome.get("notes_status") != NotesStatus.GENERATED:

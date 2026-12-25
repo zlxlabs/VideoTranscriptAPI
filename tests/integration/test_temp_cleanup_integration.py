@@ -90,7 +90,7 @@ class FakeCache:
         self.tasks = {task_id: {"task_id": task_id, "notify_targets": {}} for task_id in task_ids}
         self._outbox = {}
 
-    def get_cache(self, *a, **k):
+    def get_cache_strict(self, *a, **k):
         return None
 
     def save_cache(self, *a, **k):
