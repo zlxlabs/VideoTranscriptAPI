@@ -37,9 +37,7 @@ from ...errors import (
     InvalidURLError,
     ResolverResolveError,
     ResolverResponseError,
-    StorageReadError,
 )
-
 
 # P0-1：解析终态异常需直达用户提示，不能被 try/except 吞掉走默认失败路径。
 _TERMINAL_RESOLVER_ERRORS = (
@@ -48,10 +46,8 @@ _TERMINAL_RESOLVER_ERRORS = (
     InvalidURLError,
     ResolverResolveError,
     ResolverResponseError,
-    StorageReadError,
 )
 
-from ...cache.artifact_store import CacheGenerationMissingError
 from ...cache.variant_isolation import resolve_media_storage_identity
 from ...utils.notifications import get_notification_router, slow_alert
 from ...utils.perf_tracker import PerfTracker
@@ -479,24 +475,12 @@ def process_transcription(
                     f"[缓存检测] 检查缓存: platform={platform}, video_id={video_id}, "
                     f"use_speaker_recognition={use_speaker_recognition}"
                 )
-                try:
-                    cache_data = cache_manager.get_cache_strict(
-                        platform=platform,
-                        media_id=video_id,
-                        use_speaker_recognition=use_speaker_recognition,
-                        exact_variant=True,
-                        include_optional_card=False,
-                    )
-                # Only a generation directory missing at entry can be healed by
-                # save_cache; other read errors fail fast to protect intact data.
-                except CacheGenerationMissingError as exc:
-                    logger.warning(
-                        f"CACHE-GENERATION-DIR-MISSING-DEGRADED-TO-MISS "
-                        f"task_id={task_id} platform={platform} media_id={video_id} "
-                        f"use_speaker_recognition={use_speaker_recognition} "
-                        f"error={exc}"
-                    )
-                    cache_data = None
+                cache_data = cache_manager.get_cache(
+                    platform=platform,
+                    media_id=video_id,
+                    use_speaker_recognition=use_speaker_recognition,
+                    exact_variant=True,
+                )
             else:
                 logger.info(
                     f"[缓存检测] 跳过缓存检查 (platform={platform}, is_generic={is_generic_downloader})"

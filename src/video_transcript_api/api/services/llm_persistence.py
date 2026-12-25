@@ -208,23 +208,15 @@ def _save_llm_results(
         summary_exists_before = False
         chapters_generated_before = False
         existing_snapshot = None
-        publication_snapshot = None
-        snapshot_loaded = False
         need_snapshot = (
             (not calibrate_requested)
             or (not summarize_requested)
             or (not chapters_requested)
         )
         if need_snapshot:
-            existing_snapshot = cache_manager.get_cache_strict(
-                platform,
-                media_id,
-                use_speaker_recognition=use_speaker_recognition,
-                exact_variant=True,
-                include_optional_card=False,
+            existing_snapshot = cache_manager.get_cache(
+                platform, media_id, use_speaker_recognition=use_speaker_recognition, exact_variant=True,
             )
-            publication_snapshot = existing_snapshot
-            snapshot_loaded = True
             if existing_snapshot:
                 calibrated_exists_before = "llm_calibrated" in existing_snapshot
                 summary_exists_before = "llm_summary" in existing_snapshot
@@ -271,16 +263,11 @@ def _save_llm_results(
             and isinstance(result_dict.get("structured_data"), dict)
             and stats.get("speaker_inference_source") == "identity_fallback"
         ):
-            if not snapshot_loaded:
-                publication_snapshot = cache_manager.get_cache_strict(
-                    platform,
-                    media_id,
-                    use_speaker_recognition=use_speaker_recognition,
-                    exact_variant=True,
-                    include_optional_card=False,
+            snapshot_for_names = existing_snapshot
+            if snapshot_for_names is None:
+                snapshot_for_names = cache_manager.get_cache(
+                    platform, media_id, use_speaker_recognition=use_speaker_recognition, exact_variant=True,
                 )
-                snapshot_loaded = True
-            snapshot_for_names = publication_snapshot
             restored_structured, name_replacements = _restore_real_names_after_identity_fallback(
                 platform=platform,
                 media_id=media_id,
@@ -333,16 +320,10 @@ def _save_llm_results(
             CalibrationStatus.PARTIAL,
             CalibrationStatus.PENDING,
         ):
-            if not snapshot_loaded:
-                publication_snapshot = cache_manager.get_cache_strict(
-                    platform,
-                    media_id,
-                    use_speaker_recognition=use_speaker_recognition,
-                    exact_variant=True,
-                    include_optional_card=False,
-                )
-                snapshot_loaded = True
-            snapshot = publication_snapshot
+            snapshot = cache_manager.get_cache(
+                platform, media_id, use_speaker_recognition=use_speaker_recognition,
+                exact_variant=True,
+            )
             if isinstance(snapshot, dict) and snapshot.get("files_loc") == expected_files_loc:
                 previous = (snapshot.get("llm_status") or {}).get("calibration_status")
                 incoming = stats.get("calibration_status")
@@ -384,54 +365,6 @@ def _save_llm_results(
         # 逻辑视为未确认完成、触发一次真实重算——是可接受的保守行为（多算
         # 一次，不会返回错误产物）。并发写入则被这把 media lock 完全阻塞，
         # 不会有两个写者同时撤销/重写同一份状态文件。
-        def _validated_artifact_source(layer: str) -> Optional[dict]:
-            source = artifact_sources.get(layer)
-            if not isinstance(source, dict):
-                return None
-            fingerprint = source.get("source_fingerprint")
-            recipe_version = source.get("recipe_version")
-            if (
-                not isinstance(fingerprint, str)
-                or re.fullmatch(r"[0-9a-f]{64}", fingerprint) is None
-                or not isinstance(recipe_version, str)
-                or not recipe_version
-            ):
-                return None
-            return source
-
-        calibrated_saved = not suppress_calibration
-        summary_will_save = (
-            not (calibrate_only and not summary_backfill)
-            and (
-                (summary_status == SummaryStatus.GENERATED and summary_text is not None)
-                or summary_status == SummaryStatus.SKIPPED_SHORT
-            )
-        )
-        chapters_will_save = (
-            not (
-                suppress_chapters_artifact
-                or (chapters_status is None and not chapters_requested)
-            )
-            and chapters_status == ChaptersStatus.GENERATED
-        )
-        # Every publication validates status fail-closed during invalidation below.
-        # A full strict snapshot is needed only for provenance/layer preservation,
-        # keeping the default write path free of cache probes.
-        need_prewrite_snapshot = (
-            (calibrated_saved and _validated_artifact_source("calibration") is not None)
-            or (summary_will_save and _validated_artifact_source("summary") is not None)
-            or chapters_will_save
-        )
-        if need_prewrite_snapshot and not snapshot_loaded:
-            publication_snapshot = cache_manager.get_cache_strict(
-                platform,
-                media_id,
-                use_speaker_recognition=use_speaker_recognition,
-                exact_variant=True,
-                include_optional_card=False,
-            )
-            snapshot_loaded = True
-
         old_llm_status = cache_manager.invalidate_llm_status(
             platform, media_id, use_speaker_recognition=use_speaker_recognition, expected_files_loc=expected_files_loc,
         )
@@ -448,6 +381,7 @@ def _save_llm_results(
         )
         final_artifact_layers = dict(old_artifact_layers)
 
+        calibrated_saved = not suppress_calibration
         calibration_generation = (
             mint_calibration_generation(task_id) if calibrated_saved else None
         )
@@ -540,18 +474,9 @@ def _save_llm_results(
             # error 痕迹（task_id + 异常类型 + 信息 + traceback，loguru 的
             # exc_info 等价写法是 opt(exception=True)）。
             try:
-                # 卡片是可选旁路产物，按设计不变式 2（F1）若此前未加载快照，
-                # 目录查询仍须隔离在 try/except 内，避免旁路读失败打断主产物落盘。
-                artifact_cache_for_card = (
-                    publication_snapshot
-                    if snapshot_loaded
-                    else cache_manager.get_cache_strict(
-                        platform,
-                        media_id,
-                        use_speaker_recognition=use_speaker_recognition,
-                        exact_variant=True,
-                        include_optional_card=False,
-                    )
+                artifact_cache_for_card = cache_manager.get_cache(
+                    platform, media_id,
+                    use_speaker_recognition=use_speaker_recognition, exact_variant=True,
                 )
                 if artifact_cache_for_card and artifact_cache_for_card.get("file_path"):
                     share_card_path = (
@@ -743,13 +668,23 @@ def _save_llm_results(
 
         if calibrated_saved or summary_saved:
             def record_saved_artifact(layer: str, filename: str) -> Optional[dict]:
-                source = _validated_artifact_source(layer)
-                if source is None:
+                source = artifact_sources.get(layer)
+                if not isinstance(source, dict):
                     return None
-                fingerprint = source["source_fingerprint"]
-                recipe_version = source["recipe_version"]
+                fingerprint = source.get("source_fingerprint")
+                recipe_version = source.get("recipe_version")
+                if (
+                    not isinstance(fingerprint, str)
+                    or re.fullmatch(r"[0-9a-f]{64}", fingerprint) is None
+                    or not isinstance(recipe_version, str)
+                    or not recipe_version
+                ):
+                    return None
 
-                artifact_cache = publication_snapshot
+                artifact_cache = cache_manager.get_cache(
+                    platform, media_id,
+                    use_speaker_recognition=use_speaker_recognition, exact_variant=True,
+                )
                 if not artifact_cache:
                     raise FileNotFoundError(
                         f"cache record not found while hashing artifacts for {platform}/{media_id}"
@@ -818,7 +753,12 @@ def _save_llm_results(
         if chapters_saved:
             notes_removed = False
             prev_notes_status = old_llm_status.get("notes_status")
-            artifact_cache_for_notes = publication_snapshot
+            artifact_cache_for_notes = cache_manager.get_cache(
+                platform,
+                media_id,
+                use_speaker_recognition=use_speaker_recognition,
+                exact_variant=True,
+            )
             if artifact_cache_for_notes and artifact_cache_for_notes.get("file_path"):
                 resolved_files_loc = artifact_cache_for_notes.get("files_loc")
                 if expected_files_loc and resolved_files_loc != expected_files_loc:
