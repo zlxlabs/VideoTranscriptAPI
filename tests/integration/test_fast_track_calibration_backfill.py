@@ -1372,6 +1372,4 @@ class TestSpeakerBackfillChaptersAndNotesConsistency:
         assert view_data["notes_state"] is None
         assert view_data["notes"] is None
         assert views_mod.is_notes_export_generated(view_data, "notes") is False
-        assert views_mod._read_export_content(
-            view_data, views_mod.resolve_export_file_path(str(cache_dir), "notes"), "notes"
-        ) is None
+        assert views_mod._read_export_content(view_data, "notes") is None

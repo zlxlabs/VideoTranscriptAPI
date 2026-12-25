@@ -1041,7 +1041,7 @@ class TestSummaryEndpoint:
         mock_cache.get_task_by_view_token.return_value = {"task_id": "task-proc", "status": "processing"}
 
         resp = client.get("/api/audit/summary?view_token=vt-proc")
-        assert resp.status_code == 200
+        assert resp.status_code == 202
         assert resp.json()["code"] == 202
         assert resp.json()["data"]["summary"] == ""
 

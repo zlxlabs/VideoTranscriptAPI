@@ -28,8 +28,15 @@ from video_transcript_api.api.routes.views import (
     _derive_legacy_calibration_status,
 )
 from video_transcript_api.api.routes import views as views_mod
+from video_transcript_api.cache.artifact_store import _read_artifact_snapshot
 from video_transcript_api.cache.cache_manager import CacheManager
 from video_transcript_api.utils.llm_status import CalibrationStatus
+
+
+def _prepare_fixture(tmp_path):
+    return _prepare_success_view({
+        "cache_dir": str(tmp_path), "artifact_snapshot": _read_artifact_snapshot(tmp_path),
+    })
 
 
 class TestPrepareSuccessViewCalibrationStatus:
@@ -49,7 +56,7 @@ class TestPrepareSuccessViewCalibrationStatus:
             encoding="utf-8",
         )
 
-        stats = _prepare_success_view({"cache_dir": str(tmp_path), "summary": None})
+        stats = _prepare_fixture(tmp_path)
 
         assert stats["calibration_status"] == "partial"
         assert stats["calibration_stats"]["total_segments"] == 3
@@ -71,7 +78,7 @@ class TestPrepareSuccessViewCalibrationStatus:
             encoding="utf-8",
         )
 
-        stats = _prepare_success_view({"cache_dir": str(tmp_path), "summary": None})
+        stats = _prepare_fixture(tmp_path)
 
         assert stats["calibration_status"] == "full"
         assert stats["calibration_stats"]["total_chunks"] == 2
@@ -96,7 +103,7 @@ class TestPrepareSuccessViewCalibrationStatus:
             encoding="utf-8",
         )
 
-        stats = _prepare_success_view({"cache_dir": str(tmp_path), "summary": None})
+        stats = _prepare_fixture(tmp_path)
 
         assert stats["calibration_stats"]["total_chunks"] == 4
         assert stats["calibration_status"] == CalibrationStatus.PARTIAL
@@ -120,7 +127,7 @@ class TestPrepareSuccessViewCalibrationStatus:
             encoding="utf-8",
         )
 
-        stats = _prepare_success_view({"cache_dir": str(tmp_path), "summary": None})
+        stats = _prepare_fixture(tmp_path)
 
         assert stats["calibration_status"] == CalibrationStatus.DISABLED
 
@@ -129,7 +136,7 @@ class TestPrepareSuccessViewCalibrationStatus:
         (tmp_path / "transcript_capswriter.txt").write_text("original text", encoding="utf-8")
         (tmp_path / "llm_calibrated.txt").write_text("calibrated text", encoding="utf-8")
 
-        stats = _prepare_success_view({"cache_dir": str(tmp_path), "summary": None})
+        stats = _prepare_fixture(tmp_path)
 
         assert "calibration_status" not in stats
         assert "calibration_stats" not in stats
@@ -180,6 +187,7 @@ def _funasr_view_data(tmp_path, transcript, transcript_source, status="success")
         "summary_state": None,
         "notes": None,
         "cache_dir": str(tmp_path),
+        "artifact_snapshot": _read_artifact_snapshot(tmp_path),
         "created_at": None,
         "platform": "youtube",
         "use_speaker_recognition": True,
@@ -870,22 +878,19 @@ def test_two_round_recalibrate_uses_new_calibrated_across_view_and_exports(
         cm.close()
 
 
-def test_missing_export_path_returns_404_and_preserves_selected_body(tmp_path):
-    """Missing/empty export path must stay 404 for files and still serve resolver body."""
+def test_missing_export_artifact_returns_404_and_preserves_selected_body(tmp_path):
+    """An absent optional artifact is 404 but never hides the selected body."""
     selected = "Resolver selected body without disk path"
     view_data = _funasr_view_data(tmp_path, selected, "calibrated")
 
-    assert views_mod._read_export_content(view_data, None, "summary") is None
-    assert views_mod._read_export_content(view_data, Path(""), "summary") is None
-    assert views_mod._read_export_content(view_data, None, "calibrated") == selected
+    assert views_mod._read_export_content(view_data, "summary") is None
+    assert views_mod._read_export_content(view_data, "calibrated") == selected
 
     resolver = MagicMock()
     resolver.get_view_data_by_token.return_value = view_data
     app = FastAPI()
     app.include_router(views_mod.router)
-    with patch.object(views_mod, "ViewTokenResolver", return_value=resolver), patch.object(
-        views_mod, "resolve_export_file_path", return_value=""
-    ), patch(
+    with patch.object(views_mod, "ViewTokenResolver", return_value=resolver), patch(
         "video_transcript_api.api.routes.views.get_config",
         return_value={"web": {}, "llm": {}},
     ):
@@ -927,6 +932,7 @@ def test_interrupted_view_route_prepares_success_view(tmp_path):
         "summary_state": None,
         "notes": None,
         "cache_dir": str(tmp_path),
+        "artifact_snapshot": _read_artifact_snapshot(tmp_path),
         "interrupted_reason": "orphan recovered after deploy restart",
         "interrupted_at": "2026-09-21 13:04:00",
         "created_at": None,

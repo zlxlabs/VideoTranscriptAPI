@@ -3,6 +3,7 @@
 from unittest.mock import patch
 
 from video_transcript_api.api.routes.views import _prepare_success_view
+from video_transcript_api.cache.artifact_store import _read_artifact_snapshot
 
 
 class TestPrepareSuccessViewDeepReadPrompts:
@@ -16,7 +17,7 @@ class TestPrepareSuccessViewDeepReadPrompts:
         configured_presets = [
             {"label": "Read deeply", "template": "Read the full text at {url}"}
         ]
-        view_data = {"cache_dir": str(tmp_path), "summary": None}
+        view_data = {"cache_dir": str(tmp_path), "artifact_snapshot": _read_artifact_snapshot(tmp_path)}
 
         with patch(
             "video_transcript_api.api.routes.views.get_config",

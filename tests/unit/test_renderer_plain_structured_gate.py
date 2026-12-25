@@ -24,6 +24,8 @@ from pathlib import Path
 
 import pytest
 
+from video_transcript_api.cache.artifact_store import _read_artifact_snapshot
+
 from video_transcript_api.llm.processors.chapters_processor import (
     _compute_fingerprint,
 )
@@ -251,9 +253,10 @@ class TestPageHasDialogAnchorsGating:
 
         _write_processed(tmp_path, _plain_dialogs(), mode="plain_structured")
 
-        assert _page_has_dialog_anchors(tmp_path) is False
+        processed = _read_artifact_snapshot(tmp_path)["llm_processed"]
+        assert _page_has_dialog_anchors(processed) is False
         assert (
-            _page_has_dialog_anchors(tmp_path, plain_structured_enabled=False) is False
+            _page_has_dialog_anchors(processed, plain_structured_enabled=False) is False
         )
 
     def test_plain_structured_on_returns_true(self, tmp_path: Path):
@@ -261,8 +264,9 @@ class TestPageHasDialogAnchorsGating:
 
         _write_processed(tmp_path, _plain_dialogs(), mode="plain_structured")
 
+        processed = _read_artifact_snapshot(tmp_path)["llm_processed"]
         assert (
-            _page_has_dialog_anchors(tmp_path, plain_structured_enabled=True) is True
+            _page_has_dialog_anchors(processed, plain_structured_enabled=True) is True
         )
 
     def test_funasr_artifact_unaffected_when_switch_off(self, tmp_path: Path):
@@ -270,9 +274,10 @@ class TestPageHasDialogAnchorsGating:
 
         _write_processed(tmp_path, _funasr_dialogs())
 
-        assert _page_has_dialog_anchors(tmp_path) is True
+        processed = _read_artifact_snapshot(tmp_path)["llm_processed"]
+        assert _page_has_dialog_anchors(processed) is True
         assert (
-            _page_has_dialog_anchors(tmp_path, plain_structured_enabled=False) is True
+            _page_has_dialog_anchors(processed, plain_structured_enabled=False) is True
         )
 
 
@@ -317,7 +322,7 @@ class TestPrepareSuccessViewGateIntegration:
         self._build_plain_task(tmp_path)
         self._patch_switch(monkeypatch, False)
 
-        view_data = {"cache_dir": str(tmp_path), "summary": None}
+        view_data = {"cache_dir": str(tmp_path), "artifact_snapshot": _read_artifact_snapshot(tmp_path)}
         _prepare_success_view(view_data)
 
         chapters_data = view_data.get("chapters_data")
@@ -338,7 +343,7 @@ class TestPrepareSuccessViewGateIntegration:
         self._build_plain_task(tmp_path)
         self._patch_switch(monkeypatch, True)
 
-        view_data = {"cache_dir": str(tmp_path), "summary": None}
+        view_data = {"cache_dir": str(tmp_path), "artifact_snapshot": _read_artifact_snapshot(tmp_path)}
         _prepare_success_view(view_data)
 
         chapters_data = view_data.get("chapters_data")

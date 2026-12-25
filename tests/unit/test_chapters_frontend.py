@@ -25,6 +25,7 @@ from pathlib import Path
 
 import pytest
 
+from video_transcript_api.cache.artifact_store import _read_artifact_snapshot
 from video_transcript_api.llm.processors.chapters_processor import (
     _compute_fingerprint,
 )
@@ -148,6 +149,7 @@ def _build_view_task(cache_dir: Path, payload: dict, status: str = ChaptersStatu
         json.dumps(payload, ensure_ascii=False), encoding="utf-8"
     )
     _write_status(cache_dir, status)
+    return {"cache_dir": str(cache_dir), "artifact_snapshot": _read_artifact_snapshot(cache_dir)}
     return dialogs
 
 
@@ -164,9 +166,7 @@ class TestChaptersDataIsland:
 
         dialogs = _sample_dialogs()
         fp = _fingerprint_for(dialogs)
-        _build_view_task(tmp_path, _chapters_payload(fp))
-
-        view_data = {"cache_dir": str(tmp_path), "summary": None}
+        view_data = _build_view_task(tmp_path, _chapters_payload(fp))
         _prepare_success_view(view_data)
 
         chapters_data = view_data.get("chapters_data")
@@ -205,9 +205,7 @@ class TestChaptersDataIsland:
             title='x</script><script>alert(1)</script>',
             gist='g</script><img src=x onerror=alert(1)>',
         )
-        _build_view_task(tmp_path, payload)
-
-        view_data = {"cache_dir": str(tmp_path), "summary": None}
+        view_data = _build_view_task(tmp_path, payload)
         _prepare_success_view(view_data)
 
         chapters_data = view_data.get("chapters_data")
@@ -234,9 +232,7 @@ class TestChaptersDataIsland:
             title='<!--<script>alert(1)</script>-->',
             gist='g<!--<script>',
         )
-        _build_view_task(tmp_path, payload)
-
-        view_data = {"cache_dir": str(tmp_path), "summary": None}
+        view_data = _build_view_task(tmp_path, payload)
         _prepare_success_view(view_data)
 
         chapters_data = view_data.get("chapters_data")
@@ -271,9 +267,7 @@ class TestChaptersDataIsland:
             {"index": 4, "title": "missing", "gist": "", "start_seg": 0,
              "start_time": None},
         ]
-        _build_view_task(tmp_path, payload)
-
-        view_data = {"cache_dir": str(tmp_path), "summary": None}
+        view_data = _build_view_task(tmp_path, payload)
         _prepare_success_view(view_data)
 
         chapters_data = view_data["chapters_data"]
@@ -292,9 +286,7 @@ class TestChaptersDataIsland:
     def test_mismatched_fingerprint_marks_jump_not_ok(self, tmp_path: Path):
         from video_transcript_api.api.routes.views import _prepare_success_view
 
-        _build_view_task(tmp_path, _chapters_payload("stale-fingerprint"))
-
-        view_data = {"cache_dir": str(tmp_path), "summary": None}
+        view_data = _build_view_task(tmp_path, _chapters_payload("stale-fingerprint"))
         _prepare_success_view(view_data)
 
         chapters = json.loads(view_data["chapters_data"])
@@ -311,9 +303,7 @@ class TestChaptersDataIsland:
 
         dialogs = _sample_dialogs()
         fp = _fingerprint_for(dialogs)
-        _build_view_task(tmp_path, _chapters_payload(fp), status=ChaptersStatus.FAILED)
-
-        view_data = {"cache_dir": str(tmp_path), "summary": None}
+        view_data = _build_view_task(tmp_path, _chapters_payload(fp), status=ChaptersStatus.FAILED)
         _prepare_success_view(view_data)
 
         assert view_data.get("chapters_data") is None
@@ -349,7 +339,7 @@ class TestChaptersDataIsland:
         )
         _write_status(tmp_path, ChaptersStatus.GENERATED)
 
-        view_data = {"cache_dir": str(tmp_path), "summary": None}
+        view_data = {"cache_dir": str(tmp_path), "artifact_snapshot": _read_artifact_snapshot(tmp_path)}
         _prepare_success_view(view_data)
 
         chapters = json.loads(view_data["chapters_data"])
@@ -368,9 +358,7 @@ class TestChaptersDataIsland:
             title='</a><script>alert(1)</script>',
             gist='<img src=x onerror=alert(1)>',
         )
-        _build_view_task(tmp_path, payload)
-
-        view_data = {"cache_dir": str(tmp_path), "summary": None}
+        view_data = _build_view_task(tmp_path, payload)
         _prepare_success_view(view_data)
 
         chapters_data = view_data["chapters_data"]
@@ -504,9 +492,7 @@ class TestPrepareSuccessViewChapters:
 
         dialogs = _sample_dialogs()
         fp = _fingerprint_for(dialogs)
-        _build_view_task(tmp_path, _chapters_payload(fp))
-
-        view_data = {"cache_dir": str(tmp_path), "summary": None}
+        view_data = _build_view_task(tmp_path, _chapters_payload(fp))
         _prepare_success_view(view_data)
 
         calibrated_html = view_data.get("calibrated_html") or ""

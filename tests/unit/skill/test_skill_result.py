@@ -79,6 +79,7 @@ def test_result_classifies_real_asgi_raw_export_responses(monkeypatch, tmp_path,
         },
         "vt-artifact-missing": {
             "status": "success",
+            "artifact_snapshot": {},
             "cache_dir": str(empty_cache),
             "title": "NoSummary",
         },
@@ -99,6 +100,7 @@ def test_result_classifies_real_asgi_raw_export_responses(monkeypatch, tmp_path,
         },
         "vt-ready": {
             "status": "success",
+            "artifact_snapshot": {"llm_summary": "Summary body text"},
             "cache_dir": str(ready_cache),
             "title": "Ready",
             "platform": "youtube",
@@ -163,10 +165,14 @@ def test_result_classifies_real_asgi_raw_export_responses(monkeypatch, tmp_path,
         assert "view_token 无效或已过期" not in err_artifact
         assert "summary" in err_artifact
 
-        # 5. Missing cache 404 -> exit 1, must NOT claim view_token is invalid
-        rc_cache = skill.main(["result", "vt-cache-missing", "--type", "summary"])
+        # 5. A dangling cache row is now a storage failure, not business 404.
+        from video_transcript_api.errors import StorageReadError
+
+        with patch.object(fake_resolver, "get_view_data_by_token", side_effect=StorageReadError(retryable=True)):
+            rc_cache = skill.main(["result", "vt-cache-missing", "--type", "summary"])
         err_cache = capsys.readouterr().err
-        assert rc_cache == 1
+        assert rc_cache == 2
+        assert "[transport]" in err_cache
         assert "view_token 无效或已过期" not in err_cache
 
         # 6. File cleaned 410 -> exit 1

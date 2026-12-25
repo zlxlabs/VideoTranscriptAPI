@@ -67,6 +67,7 @@ def og_client(tmp_path, monkeypatch):
         author="AI 前沿观察",
         description="demo description",
     )
+    cache.update_task_status(task_info["task_id"], "success", platform="youtube", media_id="abc123")
     cache_data = cache.get_cache(platform="youtube", media_id="abc123")
     cache_dir = Path(cache_data["file_path"])
 
@@ -182,19 +183,18 @@ class TestOgShareCardRoute:
         assert response.headers["cache-control"] == "public, max-age=300"
 
     def test_json_deleted_in_window_returns_404(self, og_client, monkeypatch):
-        """A resummarize deletes the card json between load_share_card and
-        the freshness stat: must 404, not leak FileNotFoundError as 500."""
+        """A resummarize can delete the card after the snapshot and before the freshness stat."""
         client, _cache, token, cache_dir = og_client
-        _write_card(cache_dir, SAMPLE_CARD)
+        card_path = _write_card(cache_dir, SAMPLE_CARD)
         assert client.get(f"/og/{token}.png").status_code == 200
-        real_load = og_card.load_share_card
+        original = views_routes.ViewTokenResolver.get_cache_by_view_token_strict
 
-        def load_then_delete(cache_dir_):
-            card = real_load(cache_dir_)
-            (Path(cache_dir_) / og_card.CARD_FILENAME).unlink()
-            return card
+        def snapshot_then_delete(resolver, token_):
+            snapshot = original(resolver, token_)
+            card_path.unlink()
+            return snapshot
 
-        monkeypatch.setattr(views_routes, "load_share_card", load_then_delete)
+        monkeypatch.setattr(views_routes.ViewTokenResolver, "get_cache_by_view_token_strict", snapshot_then_delete)
         strict_client = TestClient(client.app, raise_server_exceptions=False)
         response = strict_client.get(f"/og/{token}.png")
         assert response.status_code == 404
@@ -218,7 +218,8 @@ class TestOgShareCardRoute:
         real_read_bytes = Path.read_bytes
 
         def read_then_delete(self):
-            png_path.unlink()
+            if self == png_path:
+                png_path.unlink()
             return real_read_bytes(self)
 
         monkeypatch.setattr(Path, "read_bytes", read_then_delete)
