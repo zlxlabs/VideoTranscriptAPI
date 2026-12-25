@@ -52,13 +52,13 @@ def backup(source, output, keep, prefix):
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
-    print(f"Backup created: {destination}")
+    print(f"Backup created: {ascii(str(destination))}")
     if keep is not None:
         pattern = re.compile(re.escape(prefix) + r"\d{8}T\d{12}Z\.sqlite3\Z")
         files = sorted(p for p in output.iterdir() if pattern.fullmatch(p.name) and p.is_file())
         for old in files[:-keep]:
             old.unlink()
-            print(f"Removed: {old}")
+            print(f"Removed: {ascii(str(old))}")
 
 
 def main():
@@ -74,7 +74,7 @@ def main():
     if args.verify_only:
         with closing(open_readonly(args.verify_only)) as conn:
             verify(conn, args.verify_only)
-        print(f"Integrity check passed: {args.verify_only}")
+        print(f"Integrity check passed: {ascii(str(args.verify_only))}")
         return
     if args.output_dir is None:
         parser.error("--output-dir is required for backups")
@@ -104,5 +104,5 @@ if __name__ == "__main__":
     try:
         main()
     except (OSError, sqlite3.Error, RuntimeError, ValueError) as exc:
-        print(f"Error: {exc}", file=sys.stderr)
+        print(f"Error: {ascii(str(exc))}", file=sys.stderr)
         sys.exit(1)
