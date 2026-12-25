@@ -217,18 +217,11 @@ def _resolve_plain_structured_segments(llm_task: dict) -> Optional[list]:
     if not (platform and media_id):
         return None
     try:
-        cache_snapshot = cache_manager.get_cache_strict(
-            platform,
-            media_id,
-            use_speaker_recognition=False,
-            exact_variant=True,
-            include_optional_card=False,
+        cache_snapshot = cache_manager.get_cache(
+            platform, media_id, use_speaker_recognition=False, exact_variant=True
         )
     except Exception as exc:
-        logger.warning(
-            f"CACHE-READ-DEGRADED-PLAIN-SEGMENTS {platform}/{media_id}: "
-            f"{type(exc).__name__}: {exc}"
-        )
+        logger.warning(f"get_cache failed for plain structured segments: {exc}")
         return None
     if not cache_snapshot:
         return None
