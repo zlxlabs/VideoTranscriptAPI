@@ -1494,7 +1494,7 @@ async def _render_view_transcript(
                 "view_token": view_token,
                 **_public_language_context(request, ui_language),
             },
-            status_code=exc.status_code,
+            status_code=_storage_read_response(exc).status_code,
             headers={"X-VTA-Error-Code": "storage_read_failed", "Cache-Control": "no-store"},
         )
     except Exception as exc:
