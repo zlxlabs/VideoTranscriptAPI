@@ -28,6 +28,7 @@ from ..services.summary_ratio_stats import compute_summary_ratio_stats
 from ..services.transcription import TranscribeResponse, verify_token
 from ...llm.core.summary_budget import SummaryBudgetConfig
 from ..services.view_token_resolver import ViewTokenResolver
+from ...cache.artifact_store import CachePrimaryTranscriptMissingError
 from ...errors import StorageReadError
 from ...utils.llm_status import SummaryStatus
 from ...utils.timeutil.timezone_helper import (
@@ -941,7 +942,7 @@ async def get_task_summary(
         return error
 
     def summary_storage_error(exc: StorageReadError) -> ApiError:
-        if exc.retryable:
+        if exc.retryable or isinstance(exc, CachePrimaryTranscriptMissingError):
             return ApiError(503, "service_unavailable")
         return ApiError(500, "summary_fetch_failed", error=str(exc))
 

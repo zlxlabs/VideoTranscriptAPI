@@ -44,6 +44,10 @@ class CacheGenerationCorruptError(StorageReadError):
         return super().__str__()
 
 
+class CachePrimaryTranscriptMissingError(CacheGenerationCorruptError):
+    """A generation exists but its primary transcript is absent."""
+
+
 def _read_artifact_snapshot(
     directory: Path, *, include_optional_card: bool = True
 ) -> Dict[str, Any]:
@@ -433,7 +437,7 @@ class _ArtifactStoreMixin:
             directory, include_optional_card=include_optional_card
         )
         if "transcript_data" not in artifacts:
-            raise CacheGenerationCorruptError(
+            raise CachePrimaryTranscriptMissingError(
                 f"Missing primary transcript in {directory}"
             )
         return {**dict(row), **artifacts, "file_path": str(directory)}

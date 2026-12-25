@@ -21,6 +21,7 @@ from ..context import (
     get_templates,
 )
 from ..services.view_token_resolver import ViewTokenResolver
+from ...cache.artifact_store import CachePrimaryTranscriptMissingError
 from ...errors import StorageReadError
 from ...llm.processors.share_card_processor import _overview_or_reason, _validate_card
 from ...llm.prompts.schemas.share_card import SHARE_CARD_FORMAT_VERSION
@@ -1320,7 +1321,7 @@ def _storage_read_response(exc: StorageReadError) -> Response:
     return Response(
         content=t("web.export.raw_read_failed"),
         media_type="text/plain",
-        status_code=exc.status_code,
+        status_code=503 if isinstance(exc, CachePrimaryTranscriptMissingError) else exc.status_code,
         headers={"X-VTA-Error-Code": "storage_read_failed", "Cache-Control": "no-store"},
     )
 
@@ -1489,7 +1490,7 @@ async def _render_view_transcript(
                 "view_token": view_token,
                 **_public_language_context(request, ui_language),
             },
-            status_code=exc.status_code,
+            status_code=503 if isinstance(exc, CachePrimaryTranscriptMissingError) else exc.status_code,
             headers={"X-VTA-Error-Code": "storage_read_failed", "Cache-Control": "no-store"},
         )
     except Exception as exc:
