@@ -83,8 +83,39 @@ class TestRecordWriteReadback:
             )
             row = cursor.fetchone()
 
-        # provider did not report usage -> tokens recorded as 0, but flagged
-        assert row == (0, 0, 0, 1)
+        # provider did not report usage -> tokens recorded as NULL, and flagged
+        assert row == (None, None, None, 1)
+
+    def test_record_explicit_zero_usage_stored_as_zero_not_missing(
+        self, recorder, audit_logger
+    ):
+        ok = recorder.record(
+            task_id="task-zero",
+            stage="summary",
+            model="gpt-test",
+            prompt_tokens=0,
+            completion_tokens=0,
+            total_tokens=0,
+            duration_ms=250,
+            usage_missing=False,
+        )
+        assert ok is True
+
+        with audit_logger._get_cursor() as cursor:
+            cursor.execute(
+                "SELECT prompt_tokens, completion_tokens, total_tokens, usage_missing "
+                "FROM llm_usage WHERE task_id = ?",
+                ("task-zero",),
+            )
+            row = cursor.fetchone()
+
+        assert row == (0, 0, 0, 0)
+        stats = recorder.get_stats(days=30)
+        assert stats["total"]["call_count"] == 1
+        assert stats["total"]["prompt_tokens"] == 0
+        assert stats["total"]["completion_tokens"] == 0
+        assert stats["total"]["total_tokens"] == 0
+        assert stats["total"]["usage_missing_count"] == 0
 
     def test_record_missing_task_id_and_stage_default_to_unknown(self, recorder, audit_logger):
         recorder.record(
@@ -157,6 +188,40 @@ class TestGetStatsAggregation:
         assert stats["total"]["total_tokens"] == 470
         assert stats["total"]["usage_missing_count"] == 1
         assert stats["days"] == 30
+
+    def test_get_stats_handles_null_only_stage(self, recorder):
+        recorder.record(
+            task_id="t-null", stage="validation", model="m1",
+            prompt_tokens=None, completion_tokens=None, total_tokens=None,
+            duration_ms=40, usage_missing=True,
+        )
+        recorder.record(
+            task_id="t-zero", stage="summary", model="m1",
+            prompt_tokens=0, completion_tokens=0, total_tokens=0,
+            duration_ms=30, usage_missing=False,
+        )
+
+        stats = recorder.get_stats(days=30)
+        by_stage = {row["stage"]: row for row in stats["by_stage"]}
+
+        assert by_stage["validation"] == {
+            "stage": "validation",
+            "call_count": 1,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "total_tokens": 0,
+            "usage_missing_count": 1,
+        }
+        assert by_stage["summary"] == {
+            "stage": "summary",
+            "call_count": 1,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "total_tokens": 0,
+            "usage_missing_count": 0,
+        }
+        assert stats["total"]["usage_missing_count"] == 1
+        assert stats["total"]["call_count"] == 2
 
     def test_empty_db_returns_zeroed_total(self, recorder):
         stats = recorder.get_stats(days=30)

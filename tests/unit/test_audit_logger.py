@@ -628,6 +628,18 @@ class TestMigrateV3:
         }
         assert expected_columns == columns
 
+    def test_fresh_db_llm_usage_token_columns_nullable(self, tmp_db):
+        """Fresh DB token columns must accept NULL for missing usage."""
+        AuditLogger(db_path=tmp_db)
+        conn = sqlite3.connect(tmp_db)
+        cursor = conn.cursor()
+        cursor.execute("PRAGMA table_info(llm_usage)")
+        notnull_by_col = {col[1]: col[3] for col in cursor.fetchall()}
+        conn.close()
+
+        for col in ("prompt_tokens", "completion_tokens", "total_tokens"):
+            assert notnull_by_col[col] == 0
+
     def test_fresh_db_has_llm_usage_indexes(self, tmp_db):
         """A freshly created DB should have llm_usage indexes on task_id/created_at."""
         AuditLogger(db_path=tmp_db)
@@ -720,3 +732,127 @@ class TestMigrateV3:
         conn.close()
         assert "task_id" in columns
         assert "usage_missing" in columns
+
+    def test_v6_db_migrates_llm_usage_token_columns_to_nullable_in_place(self, tmp_db):
+        """Existing v6 DB with NOT NULL token columns keeps rows/indexes and accepts NULL."""
+        conn = sqlite3.connect(tmp_db)
+        conn.execute("CREATE TABLE schema_version (version INTEGER NOT NULL)")
+        conn.execute("INSERT INTO schema_version (version) VALUES (6)")
+        conn.execute('''
+            CREATE TABLE api_audit_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                api_key_masked TEXT NOT NULL,
+                user_id TEXT,
+                endpoint TEXT NOT NULL,
+                video_url TEXT,
+                request_time DATETIME DEFAULT CURRENT_TIMESTAMP,
+                processing_time_ms INTEGER,
+                status_code INTEGER,
+                task_id TEXT,
+                user_agent TEXT,
+                remote_ip TEXT,
+                wechat_webhook TEXT
+            )
+        ''')
+        conn.execute('''
+            CREATE TABLE task_audit_snapshots (
+                task_id TEXT PRIMARY KEY,
+                view_token TEXT,
+                title TEXT,
+                author TEXT,
+                platform TEXT,
+                status TEXT NOT NULL,
+                calibration_status TEXT,
+                summary_status TEXT,
+                chapters_status TEXT,
+                submitted_by TEXT,
+                processing_options TEXT,
+                created_at TEXT,
+                completed_at TEXT,
+                observability_json TEXT,
+                content_expired INTEGER NOT NULL DEFAULT 0,
+                archived_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+        ''')
+        conn.execute('''
+            CREATE TABLE llm_usage (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                task_id TEXT NOT NULL,
+                stage TEXT NOT NULL,
+                model TEXT NOT NULL,
+                prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                completion_tokens INTEGER NOT NULL DEFAULT 0,
+                total_tokens INTEGER NOT NULL DEFAULT 0,
+                duration_ms INTEGER NOT NULL DEFAULT 0,
+                usage_missing INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            )
+        ''')
+        conn.execute(
+            "CREATE INDEX idx_llm_usage_task_id ON llm_usage(task_id)"
+        )
+        conn.execute(
+            "CREATE INDEX idx_llm_usage_created_at ON llm_usage(created_at)"
+        )
+        conn.executemany(
+            """
+            INSERT INTO llm_usage
+            (id, task_id, stage, model, prompt_tokens, completion_tokens,
+             total_tokens, duration_ms, usage_missing, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                (10, "t-nonzero", "calibration", "m1", 100, 50, 150, 400, 0, "2026-01-01 00:00:00"),
+                (11, "t-zero", "summary", "m1", 0, 0, 0, 100, 0, "2026-01-01 00:01:00"),
+                (12, "t-legacy-missing", "summary", "m1", 0, 0, 0, 50, 1, "2026-01-01 00:02:00"),
+            ],
+        )
+        conn.commit()
+        conn.close()
+
+        logger_instance = AuditLogger(db_path=tmp_db)
+        # Re-running init must be an idempotent no-op.
+        logger_instance._init_database()
+
+        with logger_instance._get_cursor() as cursor:
+            assert logger_instance._get_schema_version(cursor) == CURRENT_SCHEMA_VERSION
+            cursor.execute("PRAGMA table_info(llm_usage)")
+            notnull_by_col = {col[1]: col[3] for col in cursor.fetchall()}
+            for col in ("prompt_tokens", "completion_tokens", "total_tokens"):
+                assert notnull_by_col[col] == 0
+
+            cursor.execute(
+                "SELECT name FROM sqlite_master WHERE type='index' AND name LIKE 'idx_llm_usage_%'"
+            )
+            indexes = {row[0] for row in cursor.fetchall()}
+            assert {"idx_llm_usage_task_id", "idx_llm_usage_created_at"}.issubset(indexes)
+
+            cursor.execute(
+                "SELECT id, task_id, stage, model, prompt_tokens, completion_tokens, "
+                "total_tokens, duration_ms, usage_missing, created_at "
+                "FROM llm_usage ORDER BY id"
+            )
+            rows = cursor.fetchall()
+            assert rows == [
+                (10, "t-nonzero", "calibration", "m1", 100, 50, 150, 400, 0, "2026-01-01 00:00:00"),
+                (11, "t-zero", "summary", "m1", 0, 0, 0, 100, 0, "2026-01-01 00:01:00"),
+                (12, "t-legacy-missing", "summary", "m1", 0, 0, 0, 50, 1, "2026-01-01 00:02:00"),
+            ]
+
+            cursor.execute(
+                """
+                INSERT INTO llm_usage
+                (task_id, stage, model, prompt_tokens, completion_tokens,
+                 total_tokens, duration_ms, usage_missing, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                ("t-new-null", "summary", "m2", None, None, None, 25, 1, "2026-01-02 00:00:00"),
+            )
+            cursor.execute(
+                "SELECT id, prompt_tokens, completion_tokens, total_tokens, usage_missing "
+                "FROM llm_usage WHERE task_id = ?",
+                ("t-new-null",),
+            )
+            inserted = cursor.fetchone()
+            assert inserted[0] > 12
+            assert inserted[1:] == (None, None, None, 1)

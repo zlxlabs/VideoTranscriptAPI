@@ -6,7 +6,7 @@ Covers:
   llm-compat ChatResult and records it via UsageRecorder, tagged with the
   current task_id/stage from usage_context.
 - usage=None (provider did not report usage) -> recorded with usage_missing=1
-  and zeroed token counts, never silently dropped.
+  and NULL token counts, never silently dropped or collapsed to zero.
 - Recording-layer exceptions never affect call()'s return value or raised
   exceptions (fail-open).
 
@@ -22,8 +22,9 @@ All console output must be in English only (no emoji, no Chinese).
 
 from unittest.mock import MagicMock, patch
 
+import httpx
 import pytest
-from llm_compat import ChatResult, TokenUsage
+from llm_compat import ChatResult, SyncLLMClient, TokenUsage
 
 from video_transcript_api.llm.core.llm_client import LLMClient, _usage_from_snapshots
 from video_transcript_api.llm.core import usage_context
@@ -177,7 +178,7 @@ class TestUsageMissing:
             )
             row = cursor.fetchone()
 
-        assert row == (0, 0, 0, 1)
+        assert row == (None, None, None, 1)
 
 
 class TestRecordingFailOpen:
@@ -295,8 +296,8 @@ class TestStaleUsageSlotNotMisattributed:
         # must be recorded as usage_missing with the requested model as
         # fallback, exactly like the "call_llm_api never made a real API
         # round-trip" case already covered elsewhere (None tokens are stored
-        # as 0 by UsageRecorder, matching test_usage_none_records_zeroed_row).
-        assert row == ("m", 0, 0, 0, 1)
+        # as NULL by UsageRecorder, matching test_usage_none_records_zeroed_row).
+        assert row == ("m", None, None, None, 1)
 
     def test_successful_call_still_pops_its_own_usage_normally(self, client, recorder):
         """Sanity check: the pre-call clear must not break the happy path --
@@ -479,3 +480,336 @@ class TestExplicitUsageRecorderInjection:
 
         assert custom_rows == [("task-coord", "calibration", 50)]
         assert default_count == 0
+
+
+class TestRealLLMCompatUsageParsing:
+    """Exercise the real llm-compat v0.13.0 HTTP JSON -> ChatResult path."""
+
+    @staticmethod
+    def _build_real_sync_client(responses, *, content_fallbacks=None):
+        iterator = iter(responses)
+
+        def _handler(request: httpx.Request) -> httpx.Response:
+            body = next(iterator)
+            return httpx.Response(200, json=body)
+
+        sync_client = SyncLLMClient(
+            base_url="https://api.test.invalid/v1",
+            api_key="test-key",
+            max_retries=0,
+            content_fallbacks=content_fallbacks,
+            on_all_refused="raise",
+        )
+        sync_client._http = httpx.Client(
+            base_url="https://api.test.invalid/v1",
+            headers={"Authorization": "Bearer test-key"},
+            transport=httpx.MockTransport(_handler),
+        )
+        return sync_client
+
+    @pytest.mark.parametrize(
+        "usage_field",
+        [
+            {"present": False},
+            {"present": True, "value": None},
+            {"present": True, "value": {}},
+            {"present": True, "value": {"prompt_tokens": "bad"}},
+        ],
+    )
+    def test_missing_or_invalid_usage_persists_null_and_increments_missing_count(
+        self, client, recorder, usage_field
+    ):
+        payload = {
+            "id": "chatcmpl-missing",
+            "model": "gpt-4o-mini",
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "hello"},
+                    "finish_reason": "stop",
+                }
+            ],
+        }
+        if usage_field["present"]:
+            payload["usage"] = usage_field["value"]
+
+        sync_client = self._build_real_sync_client([payload])
+        try:
+            with patch(
+                "video_transcript_api.llm.llm.get_sync_client",
+                return_value=sync_client,
+            ), usage_context.set_context(task_id="task-miss", stage="calibration"):
+                result = client.call(
+                    model="gpt-4o-mini",
+                    system_prompt="s",
+                    user_prompt="u",
+                )
+        finally:
+            sync_client.close()
+
+        assert result.text == "hello"
+        assert result.usage is not None
+        assert result.usage.usage_missing is True
+        assert result.usage.prompt_tokens is None
+        assert result.usage.completion_tokens is None
+        assert result.usage.total_tokens is None
+
+        with recorder._audit_logger._get_cursor() as cursor:
+            cursor.execute(
+                "SELECT model, prompt_tokens, completion_tokens, total_tokens, usage_missing "
+                "FROM llm_usage"
+            )
+            row = cursor.fetchone()
+        assert row == ("gpt-4o-mini", None, None, None, 1)
+
+        stats = recorder.get_stats(days=30)
+        assert stats["total"] == {
+            "call_count": 1,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "total_tokens": 0,
+            "usage_missing_count": 1,
+        }
+
+    def test_explicit_zero_usage_persists_zero_and_is_not_missing(
+        self, client, recorder
+    ):
+        payload = {
+            "id": "chatcmpl-zero",
+            "model": "gpt-4o-mini",
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "cached"},
+                    "finish_reason": "stop",
+                }
+            ],
+            "usage": {
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "total_tokens": 0,
+            },
+        }
+
+        sync_client = self._build_real_sync_client([payload])
+        try:
+            with patch(
+                "video_transcript_api.llm.llm.get_sync_client",
+                return_value=sync_client,
+            ), usage_context.set_context(task_id="task-zero", stage="summary"):
+                result = client.call(
+                    model="gpt-4o-mini",
+                    system_prompt="s",
+                    user_prompt="u",
+                )
+        finally:
+            sync_client.close()
+
+        assert result.text == "cached"
+        assert result.usage is not None
+        assert result.usage.usage_missing is False
+        assert (
+            result.usage.prompt_tokens,
+            result.usage.completion_tokens,
+            result.usage.total_tokens,
+        ) == (0, 0, 0)
+
+        with recorder._audit_logger._get_cursor() as cursor:
+            cursor.execute(
+                "SELECT model, prompt_tokens, completion_tokens, total_tokens, usage_missing "
+                "FROM llm_usage"
+            )
+            row = cursor.fetchone()
+        assert row == ("gpt-4o-mini", 0, 0, 0, 0)
+
+        stats = recorder.get_stats(days=30)
+        assert stats["total"] == {
+            "call_count": 1,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "total_tokens": 0,
+            "usage_missing_count": 0,
+        }
+
+    def test_nonzero_usage_persists_counts_and_model(self, client, recorder):
+        payload = {
+            "id": "chatcmpl-nonzero",
+            "model": "gpt-4o-mini",
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "answer"},
+                    "finish_reason": "stop",
+                }
+            ],
+            "usage": {
+                "prompt_tokens": 120,
+                "completion_tokens": 35,
+                "total_tokens": 155,
+            },
+        }
+
+        sync_client = self._build_real_sync_client([payload])
+        try:
+            with patch(
+                "video_transcript_api.llm.llm.get_sync_client",
+                return_value=sync_client,
+            ), usage_context.set_context(task_id="task-nz", stage="summary"):
+                result = client.call(
+                    model="gpt-4o-mini",
+                    system_prompt="s",
+                    user_prompt="u",
+                )
+        finally:
+            sync_client.close()
+
+        assert result.text == "answer"
+        assert result.usage is not None
+        assert result.usage.usage_missing is False
+        assert (
+            result.usage.prompt_tokens,
+            result.usage.completion_tokens,
+            result.usage.total_tokens,
+        ) == (120, 35, 155)
+
+        with recorder._audit_logger._get_cursor() as cursor:
+            cursor.execute(
+                "SELECT model, prompt_tokens, completion_tokens, total_tokens, usage_missing "
+                "FROM llm_usage"
+            )
+            row = cursor.fetchone()
+        assert row == ("gpt-4o-mini", 120, 35, 155, 0)
+
+        stats = recorder.get_stats(days=30)
+        assert stats["total"] == {
+            "call_count": 1,
+            "prompt_tokens": 120,
+            "completion_tokens": 35,
+            "total_tokens": 155,
+            "usage_missing_count": 0,
+        }
+
+    def test_mixed_snapshots_within_one_call_preserve_known_and_last_completion_invariant(
+        self, client, recorder
+    ):
+        responses = [
+            # Attempt 1: invalid JSON, omitted usage -> usage=None
+            {
+                "id": "chatcmpl-1",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "not json"},
+                        "finish_reason": "stop",
+                    }
+                ],
+            },
+            # Attempt 2: schema-invalid JSON, known usage
+            {
+                "id": "chatcmpl-2",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "{}"},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 10,
+                    "completion_tokens": 3,
+                    "total_tokens": 13,
+                },
+            },
+            # Attempt 3: valid JSON, known usage
+            {
+                "id": "chatcmpl-3",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": '{"answer": "ok"}',
+                        },
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 20,
+                    "completion_tokens": 7,
+                    "total_tokens": 27,
+                },
+            },
+        ]
+        schema = {
+            "type": "object",
+            "properties": {"answer": {"type": "string"}},
+            "required": ["answer"],
+        }
+
+        sync_client = self._build_real_sync_client(responses)
+        try:
+            with patch(
+                "video_transcript_api.llm.llm.get_sync_client",
+                return_value=sync_client,
+            ), usage_context.set_context(task_id="task-mix", stage="summary"):
+                result = client.call(
+                    model="gpt-4o-mini",
+                    system_prompt="s",
+                    user_prompt="u",
+                    response_schema=schema,
+                    force_json_mode="json_object",
+                )
+        finally:
+            sync_client.close()
+
+        assert result.structured_output == {"answer": "ok"}
+        assert result.usage is not None
+        # PR #562 invariant: LLMResponse.usage keeps last known completion_tokens (7).
+        assert (
+            result.usage.prompt_tokens,
+            result.usage.completion_tokens,
+            result.usage.total_tokens,
+        ) == (30, 7, 40)
+        assert result.usage.usage_missing is True
+
+        with recorder._audit_logger._get_cursor() as cursor:
+            cursor.execute(
+                "SELECT model, prompt_tokens, completion_tokens, total_tokens, usage_missing "
+                "FROM llm_usage"
+            )
+            row = cursor.fetchone()
+        # Audit table sums all known attempts (3 + 7 = 10 completion_tokens) and flags missing.
+        assert row == ("gpt-4o-mini", 30, 10, 40, 1)
+
+        stats = recorder.get_stats(days=30)
+        assert stats["total"] == {
+            "call_count": 1,
+            "prompt_tokens": 30,
+            "completion_tokens": 10,
+            "total_tokens": 40,
+            "usage_missing_count": 1,
+        }
+
+    def test_set_default_config_ignores_legacy_collector_keys_with_v0_13_client(self):
+        from video_transcript_api.llm import llm as llm_module
+
+        prev_config = llm_module._default_config
+        prev_client = llm_module._sync_client
+        try:
+            llm_module.set_default_config(
+                {
+                    "llm": {
+                        "api_key": "test-key",
+                        "base_url": "https://api.test.invalid/v1",
+                        "collector_url": "http://legacy-collector.invalid",
+                        "collector_project": "legacy-project",
+                        "collector_api_key": "legacy-key",
+                    }
+                }
+            )
+            assert isinstance(llm_module.get_sync_client(), SyncLLMClient)
+        finally:
+            if llm_module._sync_client is not None and llm_module._sync_client is not prev_client:
+                llm_module._sync_client.close()
+            llm_module._default_config = prev_config
+            llm_module._sync_client = prev_client
