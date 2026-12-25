@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING, Any, Dict, Optional
 
 from ..context import get_config
 from ...cache.variant_isolation import resolve_media_storage_identity
-from ...errors import StorageReadError
 from ...i18n import t
 from ...transcriber.segments import normalize_segments
 from ...utils.llm_status import (
@@ -583,8 +582,7 @@ class ViewTokenResolver:
         if transcript is None:
             transcript = "转录文本获取中..."
 
-        raw_llm_config = task_info.get("llm_config")
-        llm_config = json.loads(raw_llm_config) if raw_llm_config else None
+        llm_config = self._cache_manager.get_task_llm_config(task_info["task_id"])
         if not llm_config and task_info.get("platform") != "local_upload":
             llm_config = self._get_llm_config_by_view_token(task_info["view_token"])
 
@@ -677,7 +675,7 @@ class ViewTokenResolver:
         return normalize_share_url(row["issued_url"] or "", row["platform"] or "generic")
 
     def get_view_data_by_token(self, view_token: str) -> Optional[Dict[str, Any]]:
-        """Return view-page data, None for an unknown token, or raise StorageReadError."""
+        """Return the view-page data associated with a view token."""
         if not view_token:
             return None
         try:
@@ -743,14 +741,12 @@ class ViewTokenResolver:
                 "url": display_url,
                 "created_at": task_info["created_at"],
             }
-        except StorageReadError:
-            raise
         except Exception as exc:
-            logger.error("STORAGE_READ_FAILED: get_view_data_by_token: {}", exc)
-            raise StorageReadError("get_view_data_by_token", exc) from exc
+            logger.error(f"获取查看页面数据失败: {exc}")
+            return None
 
     def get_cache_by_view_token(self, view_token: str) -> Optional[Dict[str, Any]]:
-        """Return cache and task data, None for a miss, or raise StorageReadError."""
+        """Return complete cache data plus task information for a view token."""
         if not view_token:
             return None
         try:
@@ -771,11 +767,9 @@ class ViewTokenResolver:
                 cache_data["task_info"] = task_info
                 logger.info(f"通过 view_token 获取缓存成功: platform={platform}, media_id={media_id}")
             return cache_data
-        except StorageReadError:
-            raise
         except Exception as exc:
-            logger.error("STORAGE_READ_FAILED: get_cache_by_view_token: {}", exc)
-            raise StorageReadError("get_cache_by_view_token", exc) from exc
+            logger.error(f"通过 view_token 获取缓存失败: {exc}")
+            return None
 
     def _get_llm_config_by_view_token(
         self, view_token: str
@@ -783,15 +777,21 @@ class ViewTokenResolver:
         """Find the newest non-empty LLM config for tasks sharing a token."""
         if not view_token or view_token.startswith("upload_"):
             return None
-        with self._cache_manager._get_cursor() as cursor:
-            cursor.execute(
-                """SELECT llm_config FROM task_status
-                   WHERE view_token = ?
-                     AND llm_config IS NOT NULL
-                     AND llm_config != ''
-                   ORDER BY created_at DESC
-                   LIMIT 1""",
-                (view_token,),
-            )
-            row = cursor.fetchone()
-        return json.loads(row["llm_config"]) if row and row["llm_config"] else None
+        try:
+            with self._cache_manager._get_cursor() as cursor:
+                cursor.execute(
+                    """SELECT llm_config FROM task_status
+                       WHERE view_token = ?
+                         AND llm_config IS NOT NULL
+                         AND llm_config != ''
+                       ORDER BY created_at DESC
+                       LIMIT 1""",
+                    (view_token,),
+                )
+                row = cursor.fetchone()
+                if row and row["llm_config"]:
+                    return json.loads(row["llm_config"])
+                return None
+        except Exception as exc:
+            logger.error(f"回退查找LLM配置失败: {exc}")
+            return None
