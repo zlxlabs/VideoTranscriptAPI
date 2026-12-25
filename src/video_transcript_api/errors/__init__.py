@@ -5,6 +5,7 @@ LLM 相关错误保留在 llm/core/errors.py 中，此处不重复定义。
 """
 
 from .base import TranscriptAPIError
+from .storage import StorageReadError
 from .network import (
     NetworkError,
     DownloadTimeoutError,
@@ -24,6 +25,7 @@ from .download import (
 
 __all__ = [
     "TranscriptAPIError",
+    "StorageReadError",
     "NetworkError",
     "DownloadTimeoutError",
     "HTTPForbiddenError",

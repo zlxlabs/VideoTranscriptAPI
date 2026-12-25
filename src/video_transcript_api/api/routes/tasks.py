@@ -31,6 +31,7 @@ from ..services.transcription import (
     verify_token,
 )
 from ..services.view_token_resolver import ViewTokenResolver
+from ...errors import StorageReadError
 from ...utils.llm_status import (
     CALIBRATION_PENDING_TASK_ID_KEY,
     CalibrationStatus,
@@ -61,6 +62,15 @@ cache_manager = lazy_resource(get_cache_manager)
 user_manager = lazy_resource(get_user_manager)
 
 router = APIRouter(prefix="/api", tags=["tasks"])
+
+
+async def _read_reprocess_cache(view_token: str):
+    try:
+        return await asyncio.to_thread(
+            ViewTokenResolver(cache_manager).get_cache_by_view_token, view_token
+        )
+    except StorageReadError as exc:
+        raise ApiError(503 if exc.retryable else 500, "service_unavailable") from exc
 
 
 def _normalize_empty_string(value: str | None) -> str | None:
@@ -513,7 +523,7 @@ async def recalibrate(
         logger.warning(f"用户 {user_id} 无 recalibrate 权限")
         raise ApiError(403, "recalibration_permission_denied")
 
-    cache_data = ViewTokenResolver(cache_manager).get_cache_by_view_token(view_token)
+    cache_data = await _read_reprocess_cache(view_token)
     if not (expected_files_loc := generation_from_exact_snapshot(cache_data)):
         logger.warning(f"view_token 对应的缓存不存在: {view_token}")
         raise ApiError(404, "transcript_not_found")
@@ -804,7 +814,7 @@ async def resummarize(
         logger.warning(f"用户 {user_id} 无 recalibrate 权限")
         raise ApiError(403, "resummary_permission_denied")
 
-    cache_data = ViewTokenResolver(cache_manager).get_cache_by_view_token(view_token)
+    cache_data = await _read_reprocess_cache(view_token)
     if not (expected_files_loc := generation_from_exact_snapshot(cache_data)):
         logger.warning(f"view_token 对应的缓存不存在: {view_token}")
         raise ApiError(404, "transcript_not_found")
@@ -1054,7 +1064,7 @@ async def generate_notes(
         logger.warning(f"用户 {user_id} 无 recalibrate 权限，拒绝生成详细笔记")
         raise ApiError(403, "notes_permission_denied")
 
-    cache_data = ViewTokenResolver(cache_manager).get_cache_by_view_token(view_token)
+    cache_data = await _read_reprocess_cache(view_token)
     if not (expected_files_loc := generation_from_exact_snapshot(cache_data)):
         logger.warning(f"view_token 对应的缓存不存在，无法生成详细笔记: {view_token}")
         raise ApiError(404, "transcript_not_found")

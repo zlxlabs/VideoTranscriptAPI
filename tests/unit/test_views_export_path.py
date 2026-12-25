@@ -3,8 +3,12 @@
 All console output must be in English only (no emoji, no Chinese).
 """
 
+import sqlite3
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import MagicMock, patch
+
+import pytest
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -15,7 +19,12 @@ from video_transcript_api.api.routes.views import (
     handle_raw_export,
     resolve_export_file_path,
 )
+from video_transcript_api.api.config_validation import install_api_error_handlers
+from video_transcript_api.api.routes import audit, views
+from video_transcript_api.cache import task_store
+from video_transcript_api.cache.cache_manager import CacheManager
 from video_transcript_api.utils.llm_status import SummaryStatus
+from video_transcript_api.utils.logging.audit_logger import AuditLogger
 
 
 def _content_view_data(tmp_path, status):
@@ -244,7 +253,6 @@ def test_raw_export_emits_stable_error_code_headers(tmp_path):
 
     empty_cache = tmp_path / "empty_cache"
     empty_cache.mkdir()
-    missing_cache = tmp_path / "does_not_exist"
 
     scenarios = {
         "vt-failed": {
@@ -265,7 +273,6 @@ def test_raw_export_emits_stable_error_code_headers(tmp_path):
         },
         "vt-cache-missing": {
             "status": "success",
-            "cache_dir": str(missing_cache),
             "title": "NoCache",
         },
         "vt-artifact-missing": {
@@ -312,5 +319,140 @@ def test_raw_export_emits_stable_error_code_headers(tmp_path):
             views, "_read_export_content", side_effect=OSError("disk i/o failure")
         ):
             r_read_err = client.get("/view/vt-read-error?raw=summary")
-        assert r_read_err.status_code == 500
+        assert r_read_err.status_code == 503
         assert r_read_err.headers.get("X-VTA-Error-Code") == "export_read_failed"
+
+
+@pytest.fixture
+def strict_reads(tmp_path, monkeypatch):
+    manager = CacheManager(cache_dir=str(tmp_path / "cache"))
+    audit_db = AuditLogger(str(tmp_path / "audit.db"))
+    manager.audit_logger = audit_db
+    media = {"platform": "youtube", "media_id": "strict-read"}
+    url = "https://example.com/read"
+    task = manager.create_task(**media, url=url, submitted_by="owner")
+    saved = manager.save_cache(**media, url=url, use_speaker_recognition=False,
+                               transcript_type="capswriter", transcript_data="original body")
+    assert manager.update_task_status(task["task_id"], "success", **media)
+    directory = manager.cache_dir / saved["files_loc"]
+    (directory / "llm_calibrated.txt").write_text("calibrated body", encoding="utf-8")
+    (directory / "llm_summary.txt").write_text("summary body", encoding="utf-8")
+
+    app = FastAPI()
+    install_api_error_handlers(app)
+    app.include_router(views.router)
+    app.include_router(audit.router)
+    app.dependency_overrides[audit.verify_token] = lambda: {"user_id": "owner"}
+    monkeypatch.setattr(views, "cache_manager", manager)
+    monkeypatch.setattr(audit, "get_cache_manager", lambda: manager)
+    monkeypatch.setattr(audit, "audit_logger", audit_db)
+    with TestClient(app) as client:
+        yield client, manager, audit_db, task["view_token"], directory
+    manager.close()
+    audit_db.close()
+
+
+@contextmanager
+def fail_query(store, fragment):
+    real_cursor = store._get_cursor
+
+    @contextmanager
+    def cursor_with_fault():
+        with real_cursor() as cursor:
+            def execute(sql, params):
+                if fragment in sql:
+                    raise sqlite3.OperationalError("injected read failure")
+                return cursor.execute(sql, params)
+
+            yield MagicMock(wraps=cursor, **{"execute.side_effect": execute})
+
+    with patch.object(store, "_get_cursor", cursor_with_fault):
+        yield
+
+
+@pytest.mark.parametrize("fault", ["task", "snapshot", "cache", "disk", "decode"])
+def test_read_fault_is_not_a_missing_token_and_recovers(strict_reads, fault):
+    client, cache, audit_db, token, directory = strict_reads
+    summary_file = directory / "llm_summary.txt"
+    original_read = Path.read_text
+
+    def read_text(path, *args, **kwargs):
+        if path != summary_file:
+            return original_read(path, *args, **kwargs)
+        if fault == "decode":
+            return b"\xff".decode("utf-8")
+        raise OSError("injected disk failure")
+
+    if fault in ("disk", "decode"):
+        failure = patch.object(Path, "read_text", read_text)
+    else:
+        store, query = {
+            "task": (cache, "SELECT * FROM task_status"),
+            "snapshot": (audit_db, "SELECT * FROM task_audit_snapshots"),
+            "cache": (cache, "FROM video_cache WHERE id = ?"),
+        }[fault]
+        failure = fail_query(store, query)
+
+    endpoints = {
+        f"/view/{token}?raw=calibrated": "calibrated body",
+        f"/view/{token}?raw=summary": "summary body",
+        f"/view/{token}?page=summary": "summary body",
+        f"/view/{token}": "calibrated body",
+        f"/export/{token}/summary": "summary body",
+        f"/api/audit/summary?view_token={token}": "summary body",
+    }
+    with failure, patch.object(task_store, "logger", wraps=task_store.logger) as store_log:
+        for url in endpoints:
+            response = client.get(url)
+            assert response.status_code == (500 if fault == "decode" else 503), url
+            if url.startswith("/api/"):
+                assert response.json()["error_code"] == "service_unavailable"
+            else:
+                code = "view_read_failed" if url == f"/view/{token}" else "export_read_failed"
+                assert response.headers["X-VTA-Error-Code"] == code
+        if fault == "task":
+            assert any(call.args[0].startswith("STORAGE_READ_FAILED: get_task_by_view_token:")
+                       for call in store_log.error.call_args_list)
+    for url, text in endpoints.items():
+        response = client.get(url)
+        assert response.status_code == 200, url
+        assert text in response.text, url
+
+
+def test_summary_ownership_read_fault_does_not_use_legacy_evidence(strict_reads):
+    client, cache, audit_db, token, _ = strict_reads
+    task = cache.get_task_by_view_token(token)
+    with audit_db._get_cursor() as cursor:
+        cursor.execute("UPDATE task_audit_snapshots SET submitted_by = NULL WHERE task_id = ?", (task["task_id"],))
+    audit_db.log_api_call(api_key="legacy-key", user_id="former-owner",
+                          endpoint="/api/transcribe", task_id=task["task_id"])
+    client.app.dependency_overrides[audit.verify_token] = lambda: {"user_id": "former-owner"}
+    url = f"/api/audit/summary?view_token={token}"
+    with fail_query(cache, "SELECT task_id, submitted_by FROM task_status"):
+        response = client.get(url)
+    assert response.status_code == 503
+    assert response.json()["error_code"] == "ownership_check_unavailable"
+    assert client.get(url).status_code == 403
+
+
+def test_unknown_token_remains_404_for_view_and_summary(strict_reads):
+    client, _, _, _, _ = strict_reads
+    for path in ("/view/unknown", "/view/unknown?page=summary",
+                 "/view/unknown?raw=summary", "/export/unknown/summary"):
+        response = client.get(path)
+        assert response.status_code == 404
+        assert response.headers["X-VTA-Error-Code"] == "view_token_not_found"
+    response = client.get("/api/audit/summary?view_token=unknown")
+    assert response.status_code == 404
+    assert response.json()["error_code"] == "task_not_found"
+
+
+def test_export_and_summary_distinguish_processing_from_cleaned(strict_reads):
+    client, cache, _, token, _ = strict_reads
+    pending = cache.create_task(url="https://example.com/pending", submitted_by="owner")["view_token"]
+    assert client.get(f"/export/{pending}/summary").status_code == 202
+    assert client.get(f"/api/audit/summary?view_token={pending}").json()["code"] == 202
+    with cache._get_cursor() as cursor:
+        cursor.execute("DELETE FROM video_cache WHERE media_id = 'strict-read'")
+    assert client.get(f"/export/{token}/summary").status_code == 410
+    assert client.get(f"/api/audit/summary?view_token={token}").status_code == 410

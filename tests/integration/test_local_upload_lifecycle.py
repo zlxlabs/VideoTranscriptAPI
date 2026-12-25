@@ -645,7 +645,8 @@ def test_public_read_summary_exports_and_owner_history_close_without_content_byp
         assert denied_export.status_code == 404
         assert content not in denied_export.text
     closed_default = client.get(f"/view/{token}")
-    assert closed_default.status_code == 200
+    assert closed_default.status_code == 404
+    assert closed_default.headers["X-VTA-Error-Code"] == "view_token_not_found"
     assert "A calibrated public body." not in closed_default.text
     assert client.get(f"/api/audit/summary?view_token={token}").status_code == 404
     for endpoint in ("/api/recalibrate", "/api/resummarize", "/api/generate_notes"):
@@ -1380,11 +1381,11 @@ def test_public_status_pages_keep_language_switch(lifecycle_client, page_status)
     client, cache, _, _ = lifecycle_client
     upload = _make_upload(cache, include_summary=False, complete=False)
     if page_status != "processing":
-        transcript = Path(cache.get_cache(
-            platform="local_upload", media_id=upload["media_id"],
-            use_speaker_recognition=False,
-        )["file_path"]) / "transcript_capswriter.txt"
-        transcript.unlink()
+        # A failed task with no published cache, or a cleaned cache, has no
+        # row. Only unlinking the transcript simulates a storage fault.
+        with cache._get_cursor() as cursor:
+            cursor.execute("DELETE FROM video_cache WHERE platform = 'local_upload' AND media_id = ?",
+                           (upload["media_id"],))
     root_status = "success" if page_status == "file_cleaned" else page_status
     cache.update_task_status(
         upload["root_task_id"], root_status,

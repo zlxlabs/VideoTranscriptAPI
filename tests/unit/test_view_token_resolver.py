@@ -9,6 +9,7 @@ from src.video_transcript_api.api.services.view_token_resolver import (
     ViewTokenResolver,
 )
 from src.video_transcript_api.cache.cache_manager import CacheManager
+from src.video_transcript_api.errors import StorageReadError
 
 
 @pytest.fixture
@@ -1669,6 +1670,29 @@ class TestDownloadSourceViewTokenIsolation:
         assert view_data["interrupted_reason"] == "summary timeout"
         assert speaker_only_view["status"] == "failed"
         assert "transcript" not in speaker_only_view
+
+    def test_faulty_exact_generation_does_not_fall_back(self, cm, resolver):
+        media = {"platform": "generic", "media_id": "99aabbccddeeff00", "url": "https://example.com/view"}
+        download_url = "https://cdn.example.com/video.mp4"
+        self._insert_legacy_task_row(cm, **media, download_url=download_url, status="success",
+                                     task_id="task-strict", view_token="view-strict")
+        cm.save_cache(**media, use_speaker_recognition=False,
+                      transcript_data="legacy body", transcript_type="capswriter")
+        cm.save_cache(**media, download_url=download_url, use_speaker_recognition=True,
+                      transcript_data="speaker body", transcript_type="capswriter")
+        saved = cm.save_cache(**media, download_url=download_url, use_speaker_recognition=False,
+                              transcript_data="exact body", transcript_type="capswriter")
+        transcript = cm.cache_dir / saved["files_loc"] / "transcript_capswriter.txt"
+        hidden = transcript.rename(transcript.with_suffix(".offline"))
+        try:
+            with pytest.raises(StorageReadError):
+                resolver.get_view_data_by_token("view-strict")
+            with pytest.raises(StorageReadError):
+                resolver.get_cache_by_view_token("view-strict")
+        finally:
+            hidden.rename(transcript)
+        assert resolver.get_view_data_by_token("view-strict")["transcript"] == "exact body"
+        assert resolver.get_cache_by_view_token("view-strict")["transcript_data"] == "exact body"
 
     def test_legacy_generic_fallback_yields_to_new_download_source_cache(
         self, cm, resolver, monkeypatch

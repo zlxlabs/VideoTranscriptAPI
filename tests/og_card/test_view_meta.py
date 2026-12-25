@@ -170,12 +170,13 @@ class TestViewShareCardMeta:
             "DeepSeek-R2 深度实测 的转录校对结果"
         )
 
-    def test_missing_cache_dir_omits_share_tags(self, view_client):
+    def test_unavailable_cache_dir_reports_read_failure_without_share_tags(self, view_client):
         client, _cache, token, cache_dir = view_client
         _write_card(cache_dir, SAMPLE_CARD)
         shutil.rmtree(cache_dir)
         response = client.get(f"/view/{token}")
-        assert response.status_code == 200
+        assert response.status_code == 503
+        assert response.headers["X-VTA-Error-Code"] == "view_read_failed"
         soup = _soup(response)
         assert _image_metas(soup) == {}
         og_desc = _meta_content(soup, property="og:description")

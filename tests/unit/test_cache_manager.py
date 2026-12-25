@@ -8,6 +8,7 @@ import pytest
 
 import src.video_transcript_api.cache.cache_manager as cache_manager_module
 from src.video_transcript_api.cache.cache_manager import CacheManager
+from src.video_transcript_api.errors import StorageReadError
 from src.video_transcript_api.utils.task_status import TaskStatus
 
 
@@ -247,6 +248,25 @@ class TestGetCache:
     def test_returns_none_for_missing(self, cm):
         result = cm.get_cache(platform="youtube", media_id="nonexistent")
         assert result is None
+
+    @pytest.mark.parametrize("missing", ["directory", "transcript"])
+    def test_missing_published_artifacts_preserve_row_and_recover(self, cm, cache_dir, missing):
+        generation = _save_sample_capswriter(cm)["files_loc"]
+        directory = cache_dir / generation
+        artifact = directory if missing == "directory" else directory / "transcript_capswriter.txt"
+        hidden = artifact.rename(artifact.with_name(artifact.name + ".offline"))
+        statements = []
+        conn = cm._get_connection()
+        conn.set_trace_callback(statements.append)
+        try:
+            with pytest.raises(StorageReadError) as error:
+                cm.get_cache("youtube", "vid1")
+            assert error.value.retryable
+        finally:
+            conn.set_trace_callback(None)
+            hidden.rename(artifact)
+        assert not any("DELETE FROM VIDEO_CACHE" in sql.upper() for sql in statements)
+        assert cm.get_cache("youtube", "vid1")["files_loc"] == generation
 
     def test_returns_none_when_no_params(self, cm):
         result = cm.get_cache()
