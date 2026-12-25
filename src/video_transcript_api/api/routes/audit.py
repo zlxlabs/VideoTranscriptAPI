@@ -28,7 +28,6 @@ from ..services.summary_ratio_stats import compute_summary_ratio_stats
 from ..services.transcription import TranscribeResponse, verify_token
 from ...llm.core.summary_budget import SummaryBudgetConfig
 from ..services.view_token_resolver import ViewTokenResolver
-from ...cache.artifact_store import CachePrimaryTranscriptMissingError
 from ...errors import StorageReadError
 from ...utils.llm_status import SummaryStatus
 from ...utils.timeutil.timezone_helper import (
@@ -942,19 +941,6 @@ async def get_task_summary(
         return error
 
     def summary_storage_error(exc: StorageReadError) -> ApiError:
-        # 缺失主转录是确定性损坏（retryable=False），重读不会修复。
-        # #538 导出契约仍要求这里返回 HTTP 503 且 error_code 保持
-        # service_unavailable（绝不能变成 404）。原因留在响应 detail 和日志里，
-        # 调用方才能区分「需要重新提交恢复」与真正的瞬态不可用。
-        if isinstance(exc, CachePrimaryTranscriptMissingError):
-            logger.error(
-                "STORAGE_READ_FAILED summary missing primary transcript "
-                "(HTTP 503/service_unavailable per export contract, not transient): {}",
-                exc,
-            )
-            error = ApiError(503, "service_unavailable")
-            error.detail = f"{error.detail} ({exc.reason})"
-            return error
         if exc.retryable:
             return ApiError(503, "service_unavailable")
         return ApiError(500, "summary_fetch_failed", error=str(exc))
