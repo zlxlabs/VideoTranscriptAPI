@@ -298,6 +298,10 @@ def _validate_capswriter_contract(raw: Dict[str, Any]) -> Tuple[str, List[str], 
         raise CapsWriterContractError(COND_JOIN_MISMATCH, "tokens must contain strings")
     if text_accu == "" and tokens == [] and timestamps == []:
         raise EmptyTranscriptError()
+    if not text_accu:
+        raise CapsWriterContractError(
+            COND_TEXT_ACCU, f"type={type(text_accu).__name__} value={text_accu!r}"
+        )
     if len(tokens) != len(timestamps):
         raise CapsWriterContractError(
             COND_LENGTH_MISMATCH,

@@ -113,7 +113,7 @@ def test_contract_empty_text_accu_raises_and_writes_nothing(tmp_path, all_output
     with pytest.raises(CapsWriterContractError) as excinfo:
         asyncio.run(client._save_results(Path("audio.mp3"), raw, "audio"))
 
-    assert excinfo.value.condition == COND_JOIN_MISMATCH
+    assert excinfo.value.condition == COND_TEXT_ACCU
     _assert_nothing_on_disk(tmp_path)
 
 
@@ -161,6 +161,25 @@ def test_raw_invalid_even_when_sdk_supplies_defaults(tmp_path, raw):
     with patch("video_transcript_api.transcriber.capswriter_client.transcribe_file_sync", return_value=transcript) as sdk:
         with pytest.raises(CapsWriterContractError, match=CONTRACT_ERROR_LITERAL):
             client.transcribe_file(str(tmp_path / "audio.mp3"), output_base="audio")
+    assert sdk.call_count == 1
+    _assert_nothing_on_disk(tmp_path)
+
+
+@pytest.mark.parametrize("raw", [
+    {"text_accu": "", "tokens": [""], "timestamps": [0.1]},
+    {"text_accu": "", "tokens": ["a"], "timestamps": [0.1]},
+    {"text_accu": "", "tokens": [], "timestamps": [0.1]},
+])
+def test_raw_empty_text_accu_with_nonempty_arrays_raises_text_accu(tmp_path, raw):
+    from capswriter_asr.client import _transcript
+
+    client = _make_client(tmp_path)
+    client.max_retries = 3
+    transcript = _transcript({"text": "", **raw})
+    with patch("video_transcript_api.transcriber.capswriter_client.transcribe_file_sync", return_value=transcript) as sdk:
+        with pytest.raises(CapsWriterContractError) as excinfo:
+            client.transcribe_file(str(tmp_path / "audio.mp3"), output_base="audio")
+    assert excinfo.value.condition == COND_TEXT_ACCU
     assert sdk.call_count == 1
     _assert_nothing_on_disk(tmp_path)
 
