@@ -167,9 +167,7 @@ async def get_audit_stats(days: int = 30, user_info: dict = Depends(verify_token
         )
         llm_usage = None
         if can_view_global_llm_usage:
-            # LLM token 用量统计（按 stage 聚合 + 总计），查询失败时
-            # usage_recorder 内部已 fail-open 返回全零结构，不会导致整个
-            # /stats 接口 500
+            # LLM token 用量统计（按 stage 聚合 + 总计）
             llm_usage = await asyncio.to_thread(usage_recorder.get_stats, days)
 
         return TranscribeResponse(
