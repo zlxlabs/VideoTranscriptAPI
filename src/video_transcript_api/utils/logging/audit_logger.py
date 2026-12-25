@@ -6,6 +6,7 @@ API调用审计日志模块
 """
 
 import sqlite3
+import re
 import threading
 import json
 import math
@@ -151,6 +152,8 @@ class AuditLogger:
         if version < 6:
             self._migrate_v6(cursor)
 
+        self._ensure_llm_usage_nullable_tokens(cursor)
+
         if version < CURRENT_SCHEMA_VERSION:
             self._set_schema_version(cursor, CURRENT_SCHEMA_VERSION)
             logger.info(f"Schema 迁移完成: v{version} -> v{CURRENT_SCHEMA_VERSION}")
@@ -195,7 +198,8 @@ class AuditLogger:
 
         每行对应一次 LLMClient.call() 调用，记录 prompt/completion/total token
         用量、耗时、所属任务 task_id 与处理阶段 stage。provider 未回报 usage 时
-        仍写入一行（token 记 0），并通过 usage_missing 标记，避免静默丢弃。
+        仍写入一行（token 列记 NULL），并通过 usage_missing 标记，避免与确切
+        0 token 混淆或静默丢弃。
         """
         logger.info("执行 schema 迁移 v3: 创建 llm_usage 表")
         cursor.execute('''
@@ -204,9 +208,9 @@ class AuditLogger:
                 task_id TEXT NOT NULL,
                 stage TEXT NOT NULL,
                 model TEXT NOT NULL,
-                prompt_tokens INTEGER NOT NULL DEFAULT 0,
-                completion_tokens INTEGER NOT NULL DEFAULT 0,
-                total_tokens INTEGER NOT NULL DEFAULT 0,
+                prompt_tokens INTEGER,
+                completion_tokens INTEGER,
+                total_tokens INTEGER,
                 duration_ms INTEGER NOT NULL DEFAULT 0,
                 usage_missing INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL
@@ -271,6 +275,86 @@ class AuditLogger:
                 cursor.execute(
                     f"ALTER TABLE task_audit_snapshots ADD COLUMN {column} TEXT"
                 )
+
+    def _ensure_llm_usage_nullable_tokens(self, cursor):
+        """Relax NOT NULL on llm_usage token columns in place, keeping schema v6.
+
+        Keeping schema_version at 6 avoids breaking external read-only reporters
+        (scripts/task_observability_report.py accepts only versions 5 and 6 and
+        already wraps SUM() in COALESCE(..., 0)) while letting existing
+        databases store NULL for missing usage instead of folding it into 0.
+        """
+        token_columns = {"prompt_tokens", "completion_tokens", "total_tokens"}
+        cursor.execute("PRAGMA table_xinfo(llm_usage)")
+        columns = cursor.fetchall()
+        if not any(col[1] in token_columns and col[3] != 0 for col in columns):
+            return
+
+        cursor.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'llm_usage'"
+        )
+        table_sql_row = cursor.fetchone()
+        table_sql = table_sql_row[0]
+        create_sql, count = re.subn(
+            r'^(CREATE\s+TABLE\s+)(?:"llm_usage"|`llm_usage`|\[llm_usage\]|llm_usage)',
+            r'\1llm_usage_new', table_sql, count=1, flags=re.IGNORECASE,
+        )
+        if count != 1:
+            raise ValueError("Unsupported llm_usage CREATE TABLE statement")
+        for col in columns:
+            if col[1] in token_columns and col[3]:
+                pattern = rf'((?:"{col[1]}"|`{col[1]}`|\[{col[1]}\]|\b{col[1]}\b)\s+INTEGER\s+)NOT\s+NULL\b'
+                create_sql, count = re.subn(pattern, r'\1', create_sql, count=1, flags=re.IGNORECASE)
+                if count != 1:
+                    raise ValueError(f"Unsupported token column definition: {col[1]}")
+        cursor.execute(
+            "SELECT sql FROM sqlite_master "
+            "WHERE type = 'index' AND tbl_name = 'llm_usage' AND sql IS NOT NULL"
+        )
+        existing_index_sqls = [row[0] for row in cursor.fetchall()]
+
+        cursor.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'trigger' "
+            "AND tbl_name = 'llm_usage' AND sql IS NOT NULL"
+        )
+        trigger_sqls = [row[0] for row in cursor.fetchall()]
+        cursor.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sqlite_sequence'")
+        old_seq = None
+        if cursor.fetchone():
+            cursor.execute("SELECT seq FROM sqlite_sequence WHERE name='llm_usage'")
+            row = cursor.fetchone()
+            old_seq = row[0] if row else None
+        col_list = ", ".join('"' + col[1].replace('"', '""') + '"' for col in columns if col[6] == 0)
+        copy_sql = f"INSERT INTO llm_usage_new ({col_list}) SELECT {col_list} FROM llm_usage"
+
+        logger.info("执行 llm_usage 原地迁移: 将 token 列改为允许 NULL")
+        savepoint = "llm_usage_nullable_migration"
+        cursor.execute(f"SAVEPOINT {savepoint}")
+        try:
+            cursor.execute("DROP TABLE IF EXISTS llm_usage_new")
+            cursor.execute(create_sql)
+            cursor.execute(copy_sql)
+            cursor.execute("DROP TABLE llm_usage")
+            cursor.execute("ALTER TABLE llm_usage_new RENAME TO llm_usage")
+            if old_seq is not None:
+                cursor.execute("UPDATE sqlite_sequence SET seq = MAX(seq, ?) WHERE name = 'llm_usage'", (old_seq,))
+                if cursor.rowcount == 0:
+                    cursor.execute("INSERT INTO sqlite_sequence(name, seq) VALUES ('llm_usage', ?)", (old_seq,))
+            for trigger_sql in trigger_sqls:
+                cursor.execute(trigger_sql)
+            for index_sql in existing_index_sqls:
+                cursor.execute(index_sql)
+            cursor.execute(
+                'CREATE INDEX IF NOT EXISTS idx_llm_usage_task_id ON llm_usage(task_id)'
+            )
+            cursor.execute(
+                'CREATE INDEX IF NOT EXISTS idx_llm_usage_created_at ON llm_usage(created_at)'
+            )
+            cursor.execute(f"RELEASE SAVEPOINT {savepoint}")
+        except Exception:
+            cursor.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
+            cursor.execute(f"RELEASE SAVEPOINT {savepoint}")
+            raise
 
     def archive_task_snapshot(self, task: Dict[str, Any]) -> None:
         """Idempotently copy task metadata without reviving revoked capabilities."""

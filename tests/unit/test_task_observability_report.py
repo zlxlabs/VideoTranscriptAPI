@@ -593,3 +593,43 @@ def test_cli_rejects_missing_bad_permission_and_invalid_inputs_without_files(
     )
     output = capsys.readouterr()
     assert result != 0 and output.out == "" and "database denied" in output.err
+
+
+def test_report_aggregates_null_token_usage_rows_safely(tmp_path):
+    cache_path, audit_path = _create_databases(tmp_path)
+    _insert_task(
+        audit_path,
+        "task_audit_snapshots",
+        {
+            "task_id": "null-usage-task",
+            "status": "success",
+            "platform": "youtube",
+            "created_at": "2026-09-01 01:00:00",
+            "completed_at": "2026-09-01 01:00:05",
+        },
+    )
+    with sqlite3.connect(audit_path) as connection:
+        connection.executemany(
+            """INSERT INTO llm_usage
+                (task_id, stage, model, prompt_tokens, completion_tokens,
+                 total_tokens, duration_ms, usage_missing, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            [
+                ("null-usage-task", "summary", "m1", None, None, None, 300, 1, "2026-09-01 01:00:01"),
+                ("null-usage-task", "summary", "m1", 0, 0, 0, 200, 0, "2026-09-01 01:00:02"),
+            ],
+        )
+
+    result = _run(cache_path, audit_path)
+
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    assert report["llm_usage"] == {
+        "calls": 2,
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "total_tokens": 0,
+        "usage_missing_count": 1,
+        "duration_sum_ms": 500,
+        "tasks_without_usage_rows": 0,
+    }

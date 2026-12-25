@@ -69,7 +69,8 @@ class UsageRecorder:
                 缺失时记为 'unknown'
             model: 实际使用的模型名，缺失时记为 'unknown'
             prompt_tokens/completion_tokens/total_tokens: token 用量，provider
-                未回报时为 None（此时按 0 落库，但 usage_missing 置位）
+                未回报时为 None（按 NULL 落库，且 usage_missing 置位；确切 0
+                token 按 0 落库且 usage_missing 为 False）
             duration_ms: 本次调用耗时（毫秒）
             usage_missing: provider 未回报 usage 时为 True，用于审计识别
                 "有调用但拿不到用量" 的情况，避免和 "确实消耗 0 token" 混淆
@@ -97,9 +98,9 @@ class UsageRecorder:
                             resolved_task_id,
                             resolved_stage,
                             resolved_model,
-                            prompt_tokens or 0,
-                            completion_tokens or 0,
-                            total_tokens or 0,
+                            prompt_tokens,
+                            completion_tokens,
+                            total_tokens,
                             duration_ms,
                             1 if usage_missing else 0,
                             created_at,

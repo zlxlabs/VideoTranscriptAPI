@@ -13,6 +13,34 @@ All console output must be in English only (no emoji, no Chinese).
 import os
 import sys
 import sqlite3
+
+
+def test_nullable_migration_preserves_generated_constraints_trigger_and_sequence():
+    conn = sqlite3.connect(":memory:")
+    conn.executescript("""
+        CREATE TABLE llm_usage (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            task_id TEXT, created_at TEXT,
+            prompt_tokens INTEGER NOT NULL DEFAULT 0,
+            completion_tokens INTEGER NOT NULL DEFAULT 0,
+            total_tokens INTEGER NOT NULL DEFAULT 0,
+            doubled INTEGER GENERATED ALWAYS AS (total_tokens * 2) STORED,
+            CONSTRAINT nonnegative CHECK (total_tokens >= 0)
+        );
+        CREATE TABLE events (usage_id INTEGER);
+        CREATE TRIGGER usage_insert AFTER INSERT ON llm_usage BEGIN
+            INSERT INTO events VALUES (NEW.id);
+        END;
+        INSERT INTO llm_usage(id, total_tokens) VALUES (100, 2);
+        DELETE FROM llm_usage WHERE id = 100;
+    """)
+    AuditLogger.__new__(AuditLogger)._ensure_llm_usage_nullable_tokens(conn.cursor())
+    conn.execute("INSERT INTO llm_usage(total_tokens) VALUES (3)")
+    assert conn.execute("SELECT id, doubled FROM llm_usage").fetchone() == (101, 6)
+    assert conn.execute("SELECT usage_id FROM events ORDER BY usage_id").fetchall() == [(100,), (101,)]
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.execute("INSERT INTO llm_usage(total_tokens) VALUES (-1)")
+    conn.close()
 import tempfile
 import threading
 
@@ -628,6 +656,18 @@ class TestMigrateV3:
         }
         assert expected_columns == columns
 
+    def test_fresh_db_llm_usage_token_columns_nullable(self, tmp_db):
+        """Fresh DB token columns must accept NULL for missing usage."""
+        AuditLogger(db_path=tmp_db)
+        conn = sqlite3.connect(tmp_db)
+        cursor = conn.cursor()
+        cursor.execute("PRAGMA table_info(llm_usage)")
+        notnull_by_col = {col[1]: col[3] for col in cursor.fetchall()}
+        conn.close()
+
+        for col in ("prompt_tokens", "completion_tokens", "total_tokens"):
+            assert notnull_by_col[col] == 0
+
     def test_fresh_db_has_llm_usage_indexes(self, tmp_db):
         """A freshly created DB should have llm_usage indexes on task_id/created_at."""
         AuditLogger(db_path=tmp_db)
@@ -720,3 +760,273 @@ class TestMigrateV3:
         conn.close()
         assert "task_id" in columns
         assert "usage_missing" in columns
+
+    def test_v6_db_migrates_llm_usage_token_columns_to_nullable_in_place(self, tmp_db):
+        """Existing v6 DB with NOT NULL token columns keeps rows/indexes and accepts NULL."""
+        conn = sqlite3.connect(tmp_db)
+        conn.execute("CREATE TABLE schema_version (version INTEGER NOT NULL)")
+        conn.execute("INSERT INTO schema_version (version) VALUES (6)")
+        conn.execute('''
+            CREATE TABLE api_audit_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                api_key_masked TEXT NOT NULL,
+                user_id TEXT,
+                endpoint TEXT NOT NULL,
+                video_url TEXT,
+                request_time DATETIME DEFAULT CURRENT_TIMESTAMP,
+                processing_time_ms INTEGER,
+                status_code INTEGER,
+                task_id TEXT,
+                user_agent TEXT,
+                remote_ip TEXT,
+                wechat_webhook TEXT
+            )
+        ''')
+        conn.execute('''
+            CREATE TABLE task_audit_snapshots (
+                task_id TEXT PRIMARY KEY,
+                view_token TEXT,
+                title TEXT,
+                author TEXT,
+                platform TEXT,
+                status TEXT NOT NULL,
+                calibration_status TEXT,
+                summary_status TEXT,
+                chapters_status TEXT,
+                submitted_by TEXT,
+                processing_options TEXT,
+                created_at TEXT,
+                completed_at TEXT,
+                observability_json TEXT,
+                content_expired INTEGER NOT NULL DEFAULT 0,
+                archived_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+        ''')
+        conn.execute('''
+            CREATE TABLE llm_usage (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                task_id TEXT NOT NULL,
+                stage TEXT NOT NULL,
+                model TEXT NOT NULL,
+                prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                completion_tokens INTEGER NOT NULL DEFAULT 0,
+                total_tokens INTEGER NOT NULL DEFAULT 0,
+                duration_ms INTEGER NOT NULL DEFAULT 0,
+                usage_missing INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            )
+        ''')
+        conn.execute(
+            "CREATE INDEX idx_llm_usage_task_id ON llm_usage(task_id)"
+        )
+        conn.execute(
+            "CREATE INDEX idx_llm_usage_created_at ON llm_usage(created_at)"
+        )
+        conn.executemany(
+            """
+            INSERT INTO llm_usage
+            (id, task_id, stage, model, prompt_tokens, completion_tokens,
+             total_tokens, duration_ms, usage_missing, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                (10, "t-nonzero", "calibration", "m1", 100, 50, 150, 400, 0, "2026-01-01 00:00:00"),
+                (11, "t-zero", "summary", "m1", 0, 0, 0, 100, 0, "2026-01-01 00:01:00"),
+                (12, "t-legacy-missing", "summary", "m1", 0, 0, 0, 50, 1, "2026-01-01 00:02:00"),
+            ],
+        )
+        conn.commit()
+        conn.close()
+
+        logger_instance = AuditLogger(db_path=tmp_db)
+        # Re-running init must be an idempotent no-op.
+        logger_instance._init_database()
+
+        with logger_instance._get_cursor() as cursor:
+            assert logger_instance._get_schema_version(cursor) == CURRENT_SCHEMA_VERSION
+            cursor.execute("PRAGMA table_info(llm_usage)")
+            notnull_by_col = {col[1]: col[3] for col in cursor.fetchall()}
+            for col in ("prompt_tokens", "completion_tokens", "total_tokens"):
+                assert notnull_by_col[col] == 0
+
+            cursor.execute(
+                "SELECT name FROM sqlite_master WHERE type='index' AND name LIKE 'idx_llm_usage_%'"
+            )
+            indexes = {row[0] for row in cursor.fetchall()}
+            assert {"idx_llm_usage_task_id", "idx_llm_usage_created_at"}.issubset(indexes)
+
+            cursor.execute(
+                "SELECT id, task_id, stage, model, prompt_tokens, completion_tokens, "
+                "total_tokens, duration_ms, usage_missing, created_at "
+                "FROM llm_usage ORDER BY id"
+            )
+            rows = cursor.fetchall()
+            assert rows == [
+                (10, "t-nonzero", "calibration", "m1", 100, 50, 150, 400, 0, "2026-01-01 00:00:00"),
+                (11, "t-zero", "summary", "m1", 0, 0, 0, 100, 0, "2026-01-01 00:01:00"),
+                (12, "t-legacy-missing", "summary", "m1", 0, 0, 0, 50, 1, "2026-01-01 00:02:00"),
+            ]
+
+            cursor.execute(
+                """
+                INSERT INTO llm_usage
+                (task_id, stage, model, prompt_tokens, completion_tokens,
+                 total_tokens, duration_ms, usage_missing, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                ("t-new-null", "summary", "m2", None, None, None, 25, 1, "2026-01-02 00:00:00"),
+            )
+            cursor.execute(
+                "SELECT id, prompt_tokens, completion_tokens, total_tokens, usage_missing "
+                "FROM llm_usage WHERE task_id = ?",
+                ("t-new-null",),
+            )
+            inserted = cursor.fetchone()
+            assert inserted[0] > 12
+            assert inserted[1:] == (None, None, None, 1)
+
+    def test_v6_llm_usage_migration_clears_stale_staging_and_preserves_extras(self, tmp_db):
+        """Stale llm_usage_new, extra columns, and extra indexes must survive rebuild."""
+        conn = sqlite3.connect(tmp_db)
+        conn.execute("CREATE TABLE schema_version (version INTEGER NOT NULL)")
+        conn.execute("INSERT INTO schema_version (version) VALUES (6)")
+        conn.execute('''
+            CREATE TABLE api_audit_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                api_key_masked TEXT NOT NULL,
+                user_id TEXT,
+                endpoint TEXT NOT NULL,
+                video_url TEXT,
+                request_time DATETIME DEFAULT CURRENT_TIMESTAMP,
+                processing_time_ms INTEGER,
+                status_code INTEGER,
+                task_id TEXT,
+                user_agent TEXT,
+                remote_ip TEXT,
+                wechat_webhook TEXT
+            )
+        ''')
+        conn.execute('''
+            CREATE TABLE task_audit_snapshots (
+                task_id TEXT PRIMARY KEY,
+                view_token TEXT,
+                title TEXT,
+                author TEXT,
+                platform TEXT,
+                status TEXT NOT NULL,
+                calibration_status TEXT,
+                summary_status TEXT,
+                chapters_status TEXT,
+                submitted_by TEXT,
+                processing_options TEXT,
+                created_at TEXT,
+                completed_at TEXT,
+                observability_json TEXT,
+                content_expired INTEGER NOT NULL DEFAULT 0,
+                archived_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+        ''')
+        conn.execute('''
+            CREATE TABLE llm_usage (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                task_id TEXT NOT NULL,
+                stage TEXT NOT NULL,
+                model TEXT NOT NULL,
+                prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                completion_tokens INTEGER NOT NULL DEFAULT 0,
+                total_tokens INTEGER NOT NULL DEFAULT 0,
+                duration_ms INTEGER NOT NULL DEFAULT 0,
+                usage_missing INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                extra_note TEXT DEFAULT 'keep'
+            )
+        ''')
+        conn.execute("CREATE TABLE llm_usage_new (stale INTEGER)")
+        conn.execute("CREATE INDEX idx_llm_usage_task_id ON llm_usage(task_id)")
+        conn.execute("CREATE INDEX idx_llm_usage_created_at ON llm_usage(created_at)")
+        conn.execute("CREATE INDEX idx_llm_usage_model ON llm_usage(model)")
+        conn.execute(
+            """
+            INSERT INTO llm_usage
+            (id, task_id, stage, model, prompt_tokens, completion_tokens,
+             total_tokens, duration_ms, usage_missing, created_at, extra_note)
+            VALUES (5, 't-extra', 'summary', 'm-extra', 10, 5, 15, 200, 0, '2026-01-01 00:00:00', 'preserved')
+            """
+        )
+        conn.commit()
+        conn.close()
+
+        logger_instance = AuditLogger(db_path=tmp_db)
+        with logger_instance._get_cursor() as cursor:
+            cursor.execute("SELECT extra_note FROM llm_usage WHERE id = 5")
+            assert cursor.fetchone() == ("preserved",)
+            cursor.execute(
+                "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='llm_usage'"
+            )
+            indexes = {row[0] for row in cursor.fetchall()}
+            assert {
+                "idx_llm_usage_task_id",
+                "idx_llm_usage_created_at",
+                "idx_llm_usage_model",
+            }.issubset(indexes)
+            cursor.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='llm_usage_new'"
+            )
+            assert cursor.fetchone() is None
+
+    def test_v6_llm_usage_migration_rolls_back_atomically_on_failure(self, tmp_db):
+        """A failure during rebuild must leave original llm_usage rows untouched."""
+        conn = sqlite3.connect(tmp_db)
+        conn.execute("CREATE TABLE schema_version (version INTEGER NOT NULL)")
+        conn.execute("INSERT INTO schema_version (version) VALUES (6)")
+        conn.execute('''
+            CREATE TABLE llm_usage (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                task_id TEXT NOT NULL,
+                stage TEXT NOT NULL,
+                model TEXT NOT NULL,
+                prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                completion_tokens INTEGER NOT NULL DEFAULT 0,
+                total_tokens INTEGER NOT NULL DEFAULT 0,
+                duration_ms INTEGER NOT NULL DEFAULT 0,
+                usage_missing INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            )
+        ''')
+        conn.execute(
+            """
+            INSERT INTO llm_usage
+            (id, task_id, stage, model, prompt_tokens, completion_tokens,
+             total_tokens, duration_ms, usage_missing, created_at)
+            VALUES (1, 't-safe', 'summary', 'm1', 12, 8, 20, 100, 0, '2026-01-01 00:00:00')
+            """
+        )
+        conn.commit()
+        conn.close()
+
+        class _FailingCursor:
+            def __init__(self, real_cursor):
+                self._real = real_cursor
+
+            def execute(self, sql, *args):
+                if sql.startswith("ALTER TABLE llm_usage_new RENAME TO llm_usage"):
+                    raise sqlite3.OperationalError("simulated rename failure")
+                return self._real.execute(sql, *args)
+
+            def __getattr__(self, name):
+                return getattr(self._real, name)
+
+        conn = sqlite3.connect(tmp_db, isolation_level=None)
+        helper = AuditLogger.__new__(AuditLogger)
+        with pytest.raises(sqlite3.OperationalError, match="simulated rename failure"):
+            helper._ensure_llm_usage_nullable_tokens(_FailingCursor(conn.cursor()))
+
+        row = conn.execute(
+            "SELECT id, task_id, prompt_tokens, completion_tokens, total_tokens FROM llm_usage"
+        ).fetchone()
+        assert row == (1, "t-safe", 12, 8, 20)
+        staging = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='llm_usage_new'"
+        ).fetchone()
+        assert staging is None
+        conn.close()
