@@ -25,7 +25,6 @@ HTTP 状态来自生产代码中的 `ApiError(status, error_code)` 调用。`dyn
 | `caller_identity_missing` | 401 | 无法确定调用方身份 | The caller identity could not be determined |
 | `invalid_history_source` | 400 | source 仅支持 upload 或 url | Source must be upload or url |
 | `invalid_history_status` | 422 | status must be one of: success, failed, all | status must be one of: success, failed, all |
-| `invalid_search_query` | 400 | 搜索词不能为空 | The search query must not be blank |
 | `invalid_url` | 400 | 视频URL不能为空 | The video URL is required |
 | `llm_queue_full` | 503 | LLM 队列已满，请稍后重试{note} | The LLM queue is full. Please try again later.{note} |
 | `metadata_in_flight` | 409 | 该媒体仍有进行中的任务，结束后才能修改标题或作者 | This media still has tasks in progress; title/author can be edited after they finish |
@@ -52,7 +51,6 @@ HTTP 状态来自生产代码中的 `ApiError(status, error_code)` 调用。`dyn
 | `resummary_ownership_denied` | 403 | 无权对该任务发起重新生成总结 | You are not authorized to regenerate the summary for this task |
 | `resummary_permission_denied` | 403 | 无重新生成总结权限 | You do not have permission to regenerate summaries |
 | `resummary_transcript_missing` | 400 | 缓存中没有转录数据，无法重新生成总结 | No transcript is available for summary regeneration |
-| `search_unavailable` | 503 | 正文搜索暂时不可用 | Transcript search is temporarily unavailable |
 | `service_busy` | 503 | service busy or lock unavailable, retry shortly | Service busy or lock unavailable, retry shortly |
 | `service_unavailable` | 503 | 服务暂时不可用，请稍后重试 | The service is temporarily unavailable. Please try again later. |
 | `short_url_resolve_failed` | 422 | 短链地址无法解析为已知平台的视频地址: {error} | The short link could not be resolved to a known platform video URL: {error} |

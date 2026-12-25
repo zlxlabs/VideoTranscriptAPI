@@ -37,7 +37,7 @@ from .context import (
     run_with_runtime,
     unbind_runtime,
 )
-from .routes import audit, health, metadata, search, tasks, uploads, users, views
+from .routes import audit, health, metadata, tasks, uploads, users, views
 from .services.transcription import process_llm_queue, process_task_queue
 from .services.terminal_status import run_terminal_notification_dispatcher
 
@@ -556,7 +556,6 @@ def create_app(
     app.include_router(metadata.router)
     app.include_router(uploads.router)
     app.include_router(audit.router)
-    app.include_router(search.router)
     app.include_router(users.router)
     app.include_router(views.router)
 
