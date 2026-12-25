@@ -850,6 +850,9 @@ def test_cached_layer_handoff_preserves_explicit_contradiction_scan(monkeypatch)
         def __init__(self):
             self.status_updates = []
 
+        def get_cache_strict(self, *args, **kwargs):
+            return self.get_cache(*args, **kwargs)
+
         def get_cache(self, **kwargs):
             return {
                 "platform": "youtube",

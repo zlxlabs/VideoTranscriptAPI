@@ -200,6 +200,10 @@ def test_resubmit_queues_summary_and_logs_language_mismatch(language_config, mon
     }
 
     class DummyCacheManager:
+        def get_cache_strict(self, *args, **kwargs):
+            kwargs.pop("include_optional_card", None)
+            return self.get_cache(*args, **kwargs)
+
         def get_cache(self, platform, media_id, use_speaker_recognition, *, exact_variant=False):
             return cache_data
 

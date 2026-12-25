@@ -16,7 +16,7 @@ from video_transcript_api.api.routes.views import (
     _prepare_success_view,
     load_notes_anchor_chapters,
 )
-from video_transcript_api.cache.artifact_store import _read_artifact_snapshot
+from video_transcript_api.cache.artifact_store import CacheGenerationCorruptError, _read_artifact_snapshot
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -396,7 +396,7 @@ def test_unavailable_notes_anchor_chapters_leave_html_unchanged(tmp_path, cache_
         tmp_path = cache_file
 
     if cache_setup in ("corrupt", "read_failure"):
-        error = json.JSONDecodeError if cache_setup == "corrupt" else OSError
+        error = CacheGenerationCorruptError if cache_setup == "corrupt" else OSError
         with pytest.raises(error):
             _read_artifact_snapshot(tmp_path)
         return
