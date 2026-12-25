@@ -188,7 +188,7 @@ Options：`--platform youtube`、`--author 作者名`、`--q 关键词`、`--sta
 python3 scripts/videotranscript.py search <q> [options]
 ```
 
-在调用方自己已完成的 URL 任务里做大小写不敏感子串匹配（中文 2 字短词也能命中）。请求走 `POST /api/search`，搜索词在 JSON 体里，不进 URL。**只返回轻量指针和命中位置周围最多 160 字的片段；正文超过窗口时截断并加 `...`，绝不返回完整 summary 或校对正文。**
+在调用方自己已完成的 URL 任务里做大小写不敏感子串匹配（中文 2 字短词也能命中）。请求走 `POST /api/search`，搜索词在 JSON 体里，不进 URL。**`snippet` 是围绕命中的有界上下文窗口，上限 160 原始字符；超过窗口的长正文不整篇返回，短于窗口的正文在窗口内原样作为片段展示。** 查看完整正文仍走 `result <view_token>` / `/view/<token>`。
 
 Options：
 - `--scope meta|summary|calibrated|all`（默认 `all`）。`meta` 只搜标题/作者/URL；`summary` / `calibrated` 只搜对应正文

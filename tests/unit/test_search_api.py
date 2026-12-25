@@ -822,6 +822,63 @@ def test_casefold_expansion_keeps_the_snippet_on_the_hit(search_env):
     assert "n" * 150 not in item["snippet"]
 
 
+def test_snippet_window_keeps_short_bodies_and_truncates_long_ones(search_env):
+    """Bodies of at most 160 characters stay whole; longer bodies are windows."""
+    client, audit, cache, _state = search_env
+    short = ("a" * 79) + "算力" + ("b" * 79)
+    longer = ("a" * 80) + "算力" + ("b" * 79)
+    assert len(short) == 160
+    assert len(longer) == 161
+    short_token = _seed(
+        audit, task_id="task-short", title="short title",
+        request_time="2026-01-01 00:00:00",
+    )
+    _bind(cache, short_token, "task-short", summary=short, calibrated="short calibrated")
+    long_token = _seed(
+        audit, task_id="task-long", title="long title",
+        request_time="2026-02-01 00:00:00",
+    )
+    _bind(cache, long_token, "task-long", summary=longer, calibrated="long calibrated")
+
+    data = _data(client.post("/api/search", json={"q": "算力", "scope": "summary"}))
+    by_id = {item["task_id"]: item for item in data["items"]}
+    assert by_id["task-short"]["snippet"] == short
+    assert "..." not in by_id["task-short"]["snippet"]
+    long_snippet = by_id["task-long"]["snippet"]
+    assert long_snippet != longer
+    assert longer not in long_snippet
+    assert "算力" in long_snippet
+    assert len(long_snippet) <= 166
+    assert long_snippet.startswith("...") or long_snippet.endswith("...")
+
+
+def test_metadata_decode_error_is_unreadable_and_scan_continues(search_env):
+    """ValueError and JSONDecodeError on one task row do not abort the scan."""
+    client, audit, cache, _state = search_env
+    _seed(
+        audit, task_id="task-decode", title="broken json",
+        request_time="2026-02-01 00:00:00",
+    )
+    good = _seed(
+        audit, task_id="task-healthy", title="healthy title",
+        request_time="2026-03-01 00:00:00",
+    )
+    _bind(
+        cache, good, "task-healthy",
+        summary="visible 算力 notes", calibrated="visible calibrated",
+    )
+    errors = (
+        ValueError("bad notify_targets"),
+        json.JSONDecodeError("bad json", "{", 0),
+    )
+    for exc in errors:
+        cache.by_id["task-decode"] = exc
+        data = _data(client.post("/api/search", json={"q": "算力", "scope": "summary"}))
+        assert [item["task_id"] for item in data["items"]] == ["task-healthy"]
+        assert data["coverage"]["unreadable_tasks"] == 1
+        assert data["coverage"]["missing_content_tasks"] == 0
+
+
 def test_task_metadata_read_error_does_not_abort_the_scan(search_env):
     """One cache.db OperationalError is unreadable; other owned tasks still hit."""
     client, audit, cache, _state = search_env

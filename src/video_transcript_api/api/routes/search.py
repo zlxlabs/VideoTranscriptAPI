@@ -40,7 +40,12 @@ async def search(
     body: SearchRequest,
     user_info: dict = Depends(verify_token),
 ):
-    """Search the caller's own finished URL transcripts. Never returns full text."""
+    """Search the caller's own finished URL transcripts.
+
+    ``snippet`` is a bounded window around the hit, at most 160 original
+    characters. Longer bodies are not returned whole; shorter bodies are
+    shown as-is. Full text is fetched from /view/<token>.
+    """
     user_id = user_info.get("user_id")
     if not isinstance(user_id, str) or not user_id:
         logger.error("search: caller has no user_id, denying access (fail-closed)")

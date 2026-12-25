@@ -1,8 +1,10 @@
 """Read-only progressive-disclosure search over the caller's own transcripts.
 
 Candidates come only from audit.db rows the caller owns. Cache files are
-opened after that filter, and only for summary/calibrated scopes. Snippets
-never include the full summary or calibrated body.
+opened after that filter, and only for summary/calibrated scopes. A snippet
+is a bounded context window around the hit, at most 160 original characters.
+A body longer than the window is not returned whole. A body that already fits
+is shown as-is. Full text is fetched from /view/<token>.
 """
 
 import re
@@ -295,7 +297,7 @@ def _load_body(
         if task_info is None:
             by_token = cache_manager.get_task_by_view_token(view_token)
             task_info = by_token if by_token and by_token.get("task_id") == task_id else None
-    except (StorageReadError, sqlite3.Error, OSError) as exc:
+    except (StorageReadError, sqlite3.Error, OSError, ValueError, TypeError) as exc:
         _note_unreadable(counters, task_id, exc)
         return body
     if task_info is None:
@@ -377,58 +379,51 @@ def _contains(text: str, needle: str) -> bool:
     return needle in text.casefold()
 
 
-def _casefold_index(text: str) -> tuple[str, list[int]]:
-    """Map each casefold code point back to the original character index.
+def _folded_match_to_orig(text: str, folded: str, start: int, needle_len: int) -> tuple[int, int]:
+    """Map a casefold hit to original ``[start, end)`` without an index list.
 
-    ``ß``.casefold() is ``ss`` and ``İ``.casefold() is ``i`` plus a combining dot,
-    so a folded offset cannot be used to slice the original string.
+    Equal length is a 1:1 map: no character casefolds to the empty string, so
+    the folded offset is the original offset. A length change (``ß`` -> ``ss``,
+    ``İ`` -> ``i`` plus a combining dot) walks original characters only until
+    the match ends.
     """
-    parts: list[str] = []
-    fold_to_orig: list[int] = []
+    match_end = start + needle_len
+    if len(folded) == len(text):
+        return start, min(len(text), match_end)
+    folded_pos = 0
+    orig_start = 0
+    orig_end = len(text)
+    seen_start = False
     for index, char in enumerate(text):
-        folded = char.casefold()
-        parts.append(folded)
-        fold_to_orig.extend([index] * len(folded))
-    return "".join(parts), fold_to_orig
-
-
-def _folded_span_to_orig(
-    fold_to_orig: list[int],
-    text_len: int,
-    match_start: int,
-    match_end: int,
-) -> tuple[int, int]:
-    """Return the original ``[start, end)`` covering a folded match."""
-    orig_start = fold_to_orig[match_start]
-    if match_end >= len(fold_to_orig):
-        orig_end = text_len
-    else:
-        orig_end = fold_to_orig[match_end]
-        # The match can end in the middle of one expanding character.
-        if orig_end <= fold_to_orig[match_end - 1]:
-            orig_end = fold_to_orig[match_end - 1] + 1
+        width = len(char.casefold())
+        next_pos = folded_pos + width
+        if not seen_start and folded_pos <= start < next_pos:
+            orig_start = index
+            seen_start = True
+        if folded_pos < match_end <= next_pos:
+            orig_end = index + 1
+            break
+        folded_pos = next_pos
     if orig_end <= orig_start:
-        orig_end = min(text_len, orig_start + 1)
+        orig_end = min(len(text), orig_start + 1)
     return orig_start, orig_end
 
 
 def _build_snippet(text: str, needle: str, *, limit: int = SNIPPET_MAX_CHARS) -> str:
-    """Keep at most ``limit`` original characters around the first hit.
+    """Return a bounded context window around the first hit.
 
-    ``text`` is already whitespace-collapsed. The match is found on its
-    casefold, then mapped back to ``text`` so the window stays on the hit.
-    A body that already fits in ``limit`` is that window. A longer summary or
-    calibrated body is truncated with ``...`` and is never returned whole.
+    The window is at most ``limit`` original characters (default 160). A body
+    longer than the window is truncated with ``...`` and is not returned whole.
+    A body that already fits is returned as-is. Full text is fetched from
+    ``/view/<token>`` or ``result <view_token>``.
     """
     if len(text) <= limit:
         return text
-    folded, fold_to_orig = _casefold_index(text)
+    folded = text.casefold()
     start = folded.find(needle)
-    if start < 0 or not fold_to_orig:
+    if start < 0:
         return text[:limit] + "..."
-    orig_start, orig_end = _folded_span_to_orig(
-        fold_to_orig, len(text), start, start + len(needle)
-    )
+    orig_start, orig_end = _folded_match_to_orig(text, folded, start, len(needle))
     span = orig_end - orig_start
     if span >= limit:
         window_start = orig_start

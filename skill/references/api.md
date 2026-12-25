@@ -34,7 +34,7 @@ token 可能是 `config.jsonc` 中 `api.auth_token`（单用户），或 `config
 | `/api/audit/stats` | GET | ✓ | 调用统计（默认近 30 天） |
 | `/api/audit/calls` | GET | ✓ | 最近调用记录 |
 | `/api/audit/history` | GET | ✓ | 历史任务过滤查询（`q` 只匹配标题/作者/URL） |
-| `/api/search` | POST | ✓ | 只读正文搜索，JSON 体传搜索词，返回片段指针，不返回全文 |
+| `/api/search` | POST | ✓ | 只读正文搜索，JSON 体传搜索词，片段窗口最多 160 字 |
 | `/api/audit/summary` | GET | ✓ | 任务摘要预览（前 300 字） |
 | `/api/audit/filter-options` | GET | ✓ | 获取可选的过滤值 |
 | `/api/users/profile` | GET | ✓ | 当前用户信息 |
@@ -193,7 +193,7 @@ token 可能是 `config.jsonc` 中 `api.auth_token`（单用户），或 `config
 
 ## POST /api/search
 
-只读搜索调用方自己已完成的 URL 任务。先按租户归属筛候选，再在有界窗口内对 `summary` / `calibrated` 做大小写不敏感子串匹配（含中文 2 字短词）。本地上传任务不在结果里。请求体是 JSON，**不接受 URL query string `q`**，避免搜索词进入访问日志。响应只有轻量指针和命中位置周围最多 160 字的片段（超出窗口的正文截断并加 `...`），**没有完整正文**；要全文再调 `GET /view/{view_token}?raw=summary|calibrated`。
+只读搜索调用方自己已完成的 URL 任务。先按租户归属筛候选，再在有界窗口内对 `summary` / `calibrated` 做大小写不敏感子串匹配（含中文 2 字短词）。本地上传任务不在结果里。请求体是 JSON，**不接受 URL query string `q`**，避免搜索词进入访问日志。`snippet` 是围绕命中的有界上下文窗口，上限 160 原始字符；超过窗口的长正文不整篇返回，短于窗口的正文在窗口内原样作为片段展示。查看完整正文仍走 `GET /view/{view_token}?raw=summary|calibrated`。
 
 **JSON body**
 
