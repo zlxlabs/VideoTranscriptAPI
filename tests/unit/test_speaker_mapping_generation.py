@@ -161,7 +161,7 @@ def test_speaker_mapping_rollback_only_deletes_its_variant_and_generation(media)
 @pytest.fixture
 def failing_speaker_refresh(monkeypatch):
     cache = MagicMock()
-    cache.get_cache.return_value = {
+    cache.get_cache_strict.return_value = {
         "llm_calibrated": "old calibrated text",
         "llm_processed": {
             "dialogs": [{"speaker_id": "S1", "speaker": "Alice_old", "text": "line one"}],
