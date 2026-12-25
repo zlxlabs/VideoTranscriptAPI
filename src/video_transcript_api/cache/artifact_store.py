@@ -34,10 +34,9 @@ class CacheGenerationMissingError(StorageReadError):
 class CacheGenerationCorruptError(StorageReadError):
     """Deterministic corruption in a cache generation (bad UTF-8/JSON/schema or missing primary transcript)."""
 
-    def __init__(self, reason: str = "", *, artifact_name: str = ""):
-        super().__init__(retryable=False)
+    def __init__(self, reason: str = "", *, retryable: bool = False):
+        super().__init__(retryable=retryable)
         self.reason = reason
-        self.artifact_name = artifact_name
 
     def __str__(self) -> str:
         if self.reason:
@@ -77,7 +76,7 @@ def _read_artifact_snapshot(
                 raise ValueError(f"Unexpected JSON document in {path}")
         except (UnicodeDecodeError, ValueError) as exc:
             raise CacheGenerationCorruptError(
-                f"corrupt artifact {path.name}: {exc}", artifact_name=path.name
+                f"corrupt artifact {path.name}: {exc}"
             ) from exc
         if key == "transcript_funasr":
             artifacts.update(transcript_type="funasr", transcript_data=data, transcript_raw_text=text)
@@ -435,7 +434,7 @@ class _ArtifactStoreMixin:
         )
         if "transcript_data" not in artifacts:
             raise CacheGenerationCorruptError(
-                f"Missing primary transcript in {directory}", artifact_name="primary_transcript"
+                f"Missing primary transcript in {directory}", retryable=True
             )
         return {**dict(row), **artifacts, "file_path": str(directory)}
 
