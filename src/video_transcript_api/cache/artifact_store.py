@@ -217,7 +217,7 @@ class _ArtifactStoreMixin:
                             old_file_path, include_optional_card=False
                         )
                         if "transcript_data" not in old_artifacts:
-                            raise CacheGenerationCorruptError(
+                            raise CachePrimaryTranscriptMissingError(
                                 f"Missing primary transcript in {old_file_path}"
                             )
                     except CacheGenerationMissingError:
