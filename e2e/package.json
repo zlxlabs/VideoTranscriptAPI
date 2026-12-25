@@ -1,7 +1,7 @@
 {
   "name": "video-transcript-api-browser-tests",
   "private": true,
-  "version": "1.2.0",
+  "version": "2.0.0",
   "description": "Blocking Chromium regression tests for the existing VideoTranscriptAPI web pages",
   "scripts": {
     "test": "node run-browser-tests.mjs"
