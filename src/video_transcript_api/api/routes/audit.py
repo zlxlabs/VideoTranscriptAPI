@@ -933,7 +933,12 @@ async def get_task_summary(
 
     # upload_ capability 只从分享记录读取，绝不走旧 task_status.view_token 别名。
     is_upload = view_token.startswith("upload_")
-    missing_code = "task_not_found_or_share_closed" if is_upload else "task_not_found"
+
+    def missing_view_token() -> ApiError:
+        error = ApiError(404, "task_not_found_or_share_closed" if is_upload else "task_not_found")
+        error.headers = {"X-VTA-Error-Code": "view_token_not_found"}
+        return error
+
     try:
         lookup = (ViewTokenResolver(cache_manager)._local_upload_task_info
                   if is_upload else cache_manager.get_task_by_view_token)
@@ -944,7 +949,7 @@ async def get_task_summary(
         logger.error("STORAGE_READ_FAILED summary task lookup: {}", exc)
         raise ApiError(503, "summary_fetch_failed", error="STORAGE_READ_FAILED") from exc
     if not task_info:
-        raise ApiError(404, missing_code)
+        raise missing_view_token()
 
     # Never use a masked API key for tenant attribution, or bypass the
     # ownership check when a user's configuration has no user_id.
@@ -974,7 +979,7 @@ async def get_task_summary(
             ViewTokenResolver(cache_manager).get_view_data_by_token, view_token
         )
         if not view_data:
-            raise ApiError(404, missing_code)
+            raise missing_view_token()
         view_status = view_data["status"]
         if view_status == "file_cleaned":
             response.status_code = 410

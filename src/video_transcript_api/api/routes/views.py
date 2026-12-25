@@ -195,19 +195,7 @@ async def home():
 
 
 def resolve_export_file_path(cache_dir: str, export_type: str) -> Optional[Path]:
-    """根据导出类型解析缓存文件路径.
-
-    统一三个导出入口(raw / page / export)的文件定位逻辑,避免重复。
-    transcript 类型优先 FunASR JSON,缺失时降级到 CapsWriter TXT。
-
-    Args:
-        cache_dir: 缓存目录
-        export_type: 导出类型(calibrated / summary / notes / transcript)
-
-    Returns:
-        Path: 对应的文件路径;若 export_type 不支持则返回 None
-        （注意:返回的 Path 不保证存在,调用方需自行 .exists() 判断）
-    """
+    """Resolve legacy export paths for callers outside the snapshot-based routes."""
     base = Path(cache_dir)
     if export_type == "calibrated":
         return base / "llm_calibrated.txt"
@@ -1470,7 +1458,7 @@ async def _render_view_transcript(
         )
 
     except StorageReadError as exc:
-        if raw or page:
+        if raw:
             return _storage_read_response(exc)
         return templates.TemplateResponse(
             "error.html",
@@ -1553,8 +1541,10 @@ async def _render_og_share_card(view_token: str, ui_language: str) -> Response:
     if task_status in ("queued", "processing", "calibrating"):
         return Response(status_code=202, headers={"Cache-Control": "no-store"})
     if not cache_data.get("file_path"):
-        raise HTTPException(status_code=500 if task_status == "failed" else 410,
-                            detail="share card unavailable")
+        raise HTTPException(
+            status_code=500 if task_status == "failed" else 410,
+            detail="share card unavailable",
+        )
 
     cache_dir = Path(cache_data["file_path"])
     card = _share_card_from_snapshot(cache_data)
@@ -1566,9 +1556,10 @@ async def _render_og_share_card(view_token: str, ui_language: str) -> Response:
 
     def _cache_is_fresh() -> bool:
         json_mtime = json_path.stat().st_mtime_ns
-        return png_path.is_file() and (
-            cache_data["share_card_mtime_ns"] == json_mtime <= png_path.stat().st_mtime_ns
-        )
+        if cache_data["share_card_mtime_ns"] != json_mtime:
+            logger.error("STORAGE_READ_FAILED share card changed after snapshot")
+            raise StorageReadError(retryable=True)
+        return png_path.is_file() and json_mtime <= png_path.stat().st_mtime_ns
 
     try:
         cache_fresh = _cache_is_fresh()
@@ -1577,6 +1568,9 @@ async def _render_og_share_card(view_token: str, ui_language: str) -> Response:
         # before checking the image cache. It is now confirmed absent.
         logger.warning("OG 卡片缓存文件在发送窗口内消失: view_token={}", view_token)
         raise HTTPException(status_code=404, detail="share card not found") from exc
+    except OSError as exc:
+        logger.error("STORAGE_READ_FAILED share card stat: {}", exc)
+        raise StorageReadError(retryable=True) from exc
 
     if not cache_fresh:
         web_config = get_config().get("web", {})
@@ -1601,6 +1595,9 @@ async def _render_og_share_card(view_token: str, ui_language: str) -> Response:
     except FileNotFoundError as exc:
         logger.warning("OG 卡片缓存在读取前消失: view_token={}", view_token)
         raise HTTPException(status_code=404, detail="share card not found") from exc
+    except OSError as exc:
+        logger.error("STORAGE_READ_FAILED share card PNG: {}", exc)
+        raise StorageReadError(retryable=True) from exc
     return Response(
         content=png_bytes,
         media_type="image/png",

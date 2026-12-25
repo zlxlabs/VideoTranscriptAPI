@@ -41,6 +41,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from src.video_transcript_api.cache.artifact_store import _read_artifact_snapshot
 from src.video_transcript_api.cache.cache_manager import CacheManager
 from src.video_transcript_api.llm.coordinator import LLMCoordinator
 from src.video_transcript_api.llm.core.speaker_inferencer import SpeakerInferencer
@@ -224,7 +225,7 @@ def _prepare_view(cache_dir, *, switch_on):
     fingerprint re-check, anchor gate, chapters data island + inline chapter
     anchors) with the switch injected the same way views reads it in
     production."""
-    view_data = {"cache_dir": str(cache_dir)}
+    view_data = {"cache_dir": str(cache_dir), "artifact_snapshot": _read_artifact_snapshot(cache_dir)}
     with patch.object(
         views,
         "get_config",
@@ -320,7 +321,7 @@ class TestPlainStructuredChainSwitchOn:
 
         # ---- Assertion 3: fingerprint recomputed from the PERSISTED
         # anchor source (real views helpers) matches the stored one ----
-        anchor_source = views._load_chapters_anchor_source(cache_dir)
+        anchor_source = views._load_chapters_anchor_source(cache_data)
         assert [d.get("text") for d in anchor_source] == [d.get("text") for d in dialogs]
         current_fp = views._compute_anchor_fingerprint(anchor_source)
         assert current_fp == stored_fp
@@ -379,7 +380,7 @@ class TestPlainChainSwitchOffRegression:
         # Fingerprint DOES match (anchor source falls back to the same
         # segments) -- the nolink outcome comes from the missing dlg anchors
         # gate, not from a fingerprint mismatch.
-        anchor_source = views._load_chapters_anchor_source(cache_dir)
+        anchor_source = views._load_chapters_anchor_source(cache_data)
         current_fp = views._compute_anchor_fingerprint(anchor_source)
         assert current_fp == stored_fp
 

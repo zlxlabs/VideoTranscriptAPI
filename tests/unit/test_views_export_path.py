@@ -21,7 +21,6 @@ from video_transcript_api.api.routes.views import (
 from video_transcript_api.api.routes import audit, views
 from video_transcript_api.api.services.view_token_resolver import ViewTokenResolver
 from video_transcript_api.cache.cache_manager import CacheManager
-from video_transcript_api.errors import StorageReadError
 from video_transcript_api.transcriber import FunASRSpeakerClient
 from video_transcript_api.utils.llm_status import SummaryStatus
 from video_transcript_api.utils.logging.audit_logger import AuditLogger
@@ -243,8 +242,8 @@ def test_audit_summary_failed_without_payload_keeps_202():
 
 
 def test_raw_export_emits_stable_error_code_headers(tmp_path):
-    """Raw export route sets X-VTA-Error-Code without changing status codes or body contract."""
-    from video_transcript_api.api.routes import views
+    """Distinguish confirmed absence from a failed snapshot on the wire."""
+    from video_transcript_api.errors import StorageReadError
 
     app = FastAPI()
     app.include_router(views.router)
@@ -495,9 +494,11 @@ def test_view_http_states_are_not_storage_failures(persisted_view, state):
         with cache._get_cursor() as cursor:
             cursor.execute("DELETE FROM video_cache WHERE media_id = 'strict'")
     else:
-        cache.update_task_status(task["task_id"], "processing")
+        # Terminal rows cannot be transitioned back through the writer API.
+        with cache._get_cursor() as cursor:
+            cursor.execute("UPDATE task_status SET status = 'processing' WHERE task_id = ?", (task["task_id"],))
     for url in _view_urls(token):
         response = client.get(url)
         assert response.status_code == expected, (url, response.text[:160])
-        if state == "unknown" and not url.startswith("/api/"):
+        if state == "unknown":
             assert response.headers["X-VTA-Error-Code"] == "view_token_not_found"

@@ -533,7 +533,7 @@ class TestViewTokenResolver:
                 "transcript_data": "",
             }
 
-        monkeypatch.setattr(cm, "get_cache", fake_get_cache)
+        monkeypatch.setattr(cm, "get_cache_strict", fake_get_cache)
 
         view_data = resolver.get_view_data_by_token(task["view_token"])
 
@@ -561,7 +561,7 @@ class TestViewTokenResolver:
                 "transcript_data": body,
             }
 
-        monkeypatch.setattr(cm, "get_cache", fake_get_cache)
+        monkeypatch.setattr(cm, "get_cache_strict", fake_get_cache)
         view_data = resolver.get_view_data_by_token(task["view_token"])
 
         assert view_data["status"] == "interrupted"
@@ -591,7 +591,7 @@ class TestViewTokenResolver:
                 "transcript_data": transcript_data,
             }
 
-        monkeypatch.setattr(cm, "get_cache", fake_get_cache)
+        monkeypatch.setattr(cm, "get_cache_strict", fake_get_cache)
         view_data = resolver.get_view_data_by_token(task["view_token"])
 
         assert view_data["status"] == "failed"
@@ -630,7 +630,7 @@ class TestViewTokenResolver:
                 "transcript_data": transcript_data,
             }
 
-        monkeypatch.setattr(cm, "get_cache", fake_get_cache)
+        monkeypatch.setattr(cm, "get_cache_strict", fake_get_cache)
         view_data = resolver.get_view_data_by_token(task["view_token"])
 
         assert view_data["status"] == "interrupted"
@@ -663,7 +663,7 @@ class TestViewTokenResolver:
                 },
             }
 
-        monkeypatch.setattr(cm, "get_cache", fake_get_cache)
+        monkeypatch.setattr(cm, "get_cache_strict", fake_get_cache)
         view_data = resolver.get_view_data_by_token(task["view_token"])
 
         assert view_data["status"] == "interrupted"
@@ -694,7 +694,7 @@ class TestViewTokenResolver:
                 "llm_processed": plain_structured_payload,
             }
 
-        monkeypatch.setattr(cm, "get_cache", fake_only_plain_structured)
+        monkeypatch.setattr(cm, "get_cache_strict", fake_only_plain_structured)
         monkeypatch.setattr(
             "src.video_transcript_api.api.services.view_token_resolver.get_config",
             lambda: {"llm": {"structured_calibration_for_plain": False}},
@@ -729,7 +729,7 @@ class TestViewTokenResolver:
                 "llm_processed": plain_structured_payload,
             }
 
-        monkeypatch.setattr(cm, "get_cache", fake_plain_with_original)
+        monkeypatch.setattr(cm, "get_cache_strict", fake_plain_with_original)
         monkeypatch.setattr(
             "src.video_transcript_api.api.services.view_token_resolver.get_config",
             lambda: {"llm": {"structured_calibration_for_plain": False}},
@@ -756,7 +756,7 @@ class TestViewTokenResolver:
                 },
             }
 
-        monkeypatch.setattr(cm, "get_cache", fake_funasr_structured)
+        monkeypatch.setattr(cm, "get_cache_strict", fake_funasr_structured)
         funasr_still_structured = resolver.get_view_data_by_token(
             failed_only_structured["view_token"]
         )
@@ -830,7 +830,7 @@ class TestViewTokenResolver:
         # 1. Exact same generation -> structured wins
         monkeypatch.setattr(
             cm,
-            "get_cache",
+            "get_cache_strict",
             lambda **kw: _cache(
                 same_gen_calibrated,
                 {
@@ -847,7 +847,7 @@ class TestViewTokenResolver:
         # 2. Same generation after speaker-name refresh -> structured still wins
         monkeypatch.setattr(
             cm,
-            "get_cache",
+            "get_cache_strict",
             lambda **kw: _cache(
                 pre_refresh_calibrated,
                 {
@@ -874,7 +874,7 @@ class TestViewTokenResolver:
         }
         monkeypatch.setattr(
             cm,
-            "get_cache",
+            "get_cache_strict",
             lambda **kw: _cache(
                 same_gen_calibrated,
                 {
@@ -892,7 +892,7 @@ class TestViewTokenResolver:
         # even if calibrated text happens to match round 1 dialogs
         monkeypatch.setattr(
             cm,
-            "get_cache",
+            "get_cache_strict",
             lambda **kw: _cache(
                 same_gen_calibrated,
                 {
@@ -910,7 +910,7 @@ class TestViewTokenResolver:
         # 5. output_sha256 mismatch -> calibrated wins
         monkeypatch.setattr(
             cm,
-            "get_cache",
+            "get_cache_strict",
             lambda **kw: _cache(
                 "Updated calibrated outside status",
                 {
@@ -928,7 +928,7 @@ class TestViewTokenResolver:
         # 6. No llm_status and divergent text -> calibrated wins
         monkeypatch.setattr(
             cm,
-            "get_cache",
+            "get_cache_strict",
             lambda **kw: _cache("Divergent calibrated body", {}),
         )
         divergent = resolver.get_view_data_by_token(task["view_token"])
@@ -981,7 +981,7 @@ class TestViewTokenResolver:
         #    calibration_stats and dialog text match identically.
         monkeypatch.setattr(
             cm,
-            "get_cache",
+            "get_cache_strict",
             lambda **kw: _cache(
                 {
                     "calibration_status": "full",
@@ -998,7 +998,7 @@ class TestViewTokenResolver:
         # 2. Status carries generation tag, stale legacy processed lacks it -> reject.
         monkeypatch.setattr(
             cm,
-            "get_cache",
+            "get_cache_strict",
             lambda **kw: _cache(
                 {
                     "calibration_status": "full",
@@ -1016,7 +1016,7 @@ class TestViewTokenResolver:
         #    even without stats-based inference.
         monkeypatch.setattr(
             cm,
-            "get_cache",
+            "get_cache_strict",
             lambda **kw: _cache(
                 {
                     "calibration_status": "full",
@@ -1037,7 +1037,7 @@ class TestViewTokenResolver:
         # 4. Legacy cache lacking generation tags on both sides stays compatible.
         monkeypatch.setattr(
             cm,
-            "get_cache",
+            "get_cache_strict",
             lambda **kw: _cache(
                 {
                     "calibration_status": "full",
@@ -1086,7 +1086,7 @@ class TestViewTokenResolver:
         # 1. plain_structured + calibrated -> falls back to calibrated, not None
         monkeypatch.setattr(
             cm,
-            "get_cache",
+            "get_cache_strict",
             lambda **kw: {
                 "title": "Plain Video",
                 "author": "",
@@ -1115,7 +1115,7 @@ class TestViewTokenResolver:
         # 2. Interrupted plain_structured + original -> falls back to original
         monkeypatch.setattr(
             cm,
-            "get_cache",
+            "get_cache_strict",
             lambda **kw: {
                 "title": "Plain Video",
                 "author": "",
@@ -1136,7 +1136,7 @@ class TestViewTokenResolver:
         # 3. Interrupted plain_structured ONLY -> stays failed, not None
         monkeypatch.setattr(
             cm,
-            "get_cache",
+            "get_cache_strict",
             lambda **kw: {
                 "title": "Plain Video",
                 "author": "",
@@ -1155,7 +1155,7 @@ class TestViewTokenResolver:
         # 4. FunASR structured ignores plain_structured config failure
         monkeypatch.setattr(
             cm,
-            "get_cache",
+            "get_cache_strict",
             lambda **kw: {
                 "title": "FunASR Video",
                 "author": "",
@@ -1200,7 +1200,7 @@ class TestViewTokenResolver:
                 "transcript_data": transcript_data,
             }
 
-        monkeypatch.setattr(cm, "get_cache", fake_get_cache)
+        monkeypatch.setattr(cm, "get_cache_strict", fake_get_cache)
         view_data = resolver.get_view_data_by_token(task["view_token"])
 
         assert view_data["status"] == "failed"
@@ -1713,7 +1713,7 @@ class TestDownloadSourceViewTokenIsolation:
 
         # Once download_source cache exists, it takes precedence without fallback
         info_messages.clear()
-        cm.save_cache(
+        saved = cm.save_cache(
             platform="generic",
             url=page_url,
             media_id=old_hex16,
@@ -1735,6 +1735,19 @@ class TestDownloadSourceViewTokenIsolation:
         assert not any(
             "legacy-generic-download-url-view-fallback" in msg for msg in info_messages
         )
+
+        from src.video_transcript_api.errors import StorageReadError
+
+        status_file = cm.cache_dir / saved["files_loc"] / "llm_status.json"
+        status_file.write_text("{", encoding="utf-8")
+        info_messages.clear()
+        for resolve in (resolver.get_view_data_by_token, resolver.get_cache_by_view_token_strict):
+            with pytest.raises(StorageReadError) as failure:
+                resolve("view_gen_both_ns")
+            assert failure.value.status_code == 500
+        assert not any("legacy-generic-download-url-view-fallback" in msg for msg in info_messages)
+        status_file.unlink()
+        assert resolver.get_view_data_by_token("view_gen_both_ns")["transcript"] == "new download_source namespace body"
 
 
 @pytest.mark.parametrize("platform,first,second,public", [

@@ -431,12 +431,15 @@ class _ArtifactStoreMixin:
                     row = cursor.fetchone()
                 if row is None:
                     return None
-                directory = self.cache_dir / row["files_loc"]
+                location = Path(row["files_loc"])
+                if not location.parts or location.anchor or ".." in location.parts:
+                    raise ValueError("Invalid video_cache.files_loc")
+                directory = self.cache_dir / location
                 artifacts = _read_artifact_snapshot(directory)
                 if "transcript_data" not in artifacts:
                     raise FileNotFoundError(f"Missing primary transcript in {directory}")
                 return {**dict(row), **artifacts, "file_path": str(directory)}
-        except (OSError, sqlite3.Error, TypeError, ValueError, RecursionError) as exc:
+        except Exception as exc:
             logger.error("STORAGE_READ_FAILED artifact {}/{}: {}", platform, media_id, exc)
             raise StorageReadError(retryable=isinstance(exc, (OSError, sqlite3.Error))) from exc
 

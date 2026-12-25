@@ -16,6 +16,7 @@ from video_transcript_api.api.routes.views import (
     _prepare_success_view,
     load_notes_anchor_chapters,
 )
+from video_transcript_api.cache.artifact_store import _read_artifact_snapshot
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -60,6 +61,7 @@ def test_prepare_success_view_renders_notes_with_chapter_anchors(tmp_path):
     )
     view_data = {
         "cache_dir": str(tmp_path),
+        "artifact_snapshot": _read_artifact_snapshot(tmp_path),
         "summary": None,
         "notes": (
             "## [00:00:00 - 00:01:00] Intro\n- **Key claim**\n\n"
@@ -393,8 +395,14 @@ def test_unavailable_notes_anchor_chapters_leave_html_unchanged(tmp_path, cache_
         cache_file.write_text("not-a-directory", encoding="utf-8")
         tmp_path = cache_file
 
+    if cache_setup in ("corrupt", "read_failure"):
+        error = json.JSONDecodeError if cache_setup == "corrupt" else OSError
+        with pytest.raises(error):
+            _read_artifact_snapshot(tmp_path)
+        return
+
     notes_html = '<h2 id="keep">First</h2>'
-    chapters = load_notes_anchor_chapters(tmp_path)
+    chapters = load_notes_anchor_chapters(_read_artifact_snapshot(tmp_path).get("llm_chapters"))
 
     with patch("video_transcript_api.api.routes.views.logger.warning") as warning:
         result = _add_notes_chapter_anchors(notes_html, chapters)
@@ -422,6 +430,7 @@ def test_notes_anchors_ignore_chapter_status_and_jump_gates(tmp_path):
     )
     view_data = {
         "cache_dir": str(tmp_path),
+        "artifact_snapshot": _read_artifact_snapshot(tmp_path),
         "summary": None,
         "notes": "## First\n- Fact",
         "notes_state": "generated",

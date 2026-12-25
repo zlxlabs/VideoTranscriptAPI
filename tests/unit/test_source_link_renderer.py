@@ -163,19 +163,19 @@ def test_page_export_http_source_is_clickable_and_keeps_angle_brackets(view_clie
 
 
 @pytest.mark.parametrize("source_url", NON_HTTP_SOURCES)
-@pytest.mark.parametrize("status,marker", [
-    ("success", "floating-toc.css"),
-    ("failed", "status-error"),
-    ("file_cleaned", "status-cleaned"),
-    ("processing", "status-processing"),
+@pytest.mark.parametrize("status,marker,http_status", [
+    ("success", "floating-toc.css", 200),
+    ("failed", "status-error", 500),
+    ("file_cleaned", "status-cleaned", 410),
+    ("processing", "status-processing", 202),
 ])
 def test_view_templates_omit_href_for_non_http_source(
-    view_client, source_url, status, marker
+    view_client, source_url, status, marker, http_status
 ):
     client, cache, _token = view_client
     token = _seed_view_task(cache, source_url, status, f"non-http-{status}")
     response = client.get(f"/view/{token}")
-    assert response.status_code == 200
+    assert response.status_code == http_status
     assert marker in response.text
     assert "content-security-policy" in {name.lower() for name in response.headers}
     assert _source_anchors(response.text) == []
