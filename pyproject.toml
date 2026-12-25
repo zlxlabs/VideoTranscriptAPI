@@ -89,4 +89,4 @@ exclude_also = [
 
 [tool.uv.sources]
 capswriter-asr = { git = "https://github.com/zlxlabs/CapsWriter-ASR-Server.git", rev = "492fe191e3f9568ea178b61970c732c9d37c4e29", subdirectory = "sdk" }
-llm-compat = { git = "https://github.com/zlxlabs/llm-compat.git", tag = "v0.13.0" }
+llm-compat = { git = "https://github.com/zlxlabs/llm-compat.git", tag = "v0.10.0" }

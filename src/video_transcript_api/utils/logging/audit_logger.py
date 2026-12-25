@@ -151,8 +151,6 @@ class AuditLogger:
         if version < 6:
             self._migrate_v6(cursor)
 
-        self._ensure_llm_usage_nullable_tokens(cursor)
-
         if version < CURRENT_SCHEMA_VERSION:
             self._set_schema_version(cursor, CURRENT_SCHEMA_VERSION)
             logger.info(f"Schema 迁移完成: v{version} -> v{CURRENT_SCHEMA_VERSION}")
@@ -197,8 +195,7 @@ class AuditLogger:
 
         每行对应一次 LLMClient.call() 调用，记录 prompt/completion/total token
         用量、耗时、所属任务 task_id 与处理阶段 stage。provider 未回报 usage 时
-        仍写入一行（token 列记 NULL），并通过 usage_missing 标记，避免与确切
-        0 token 混淆或静默丢弃。
+        仍写入一行（token 记 0），并通过 usage_missing 标记，避免静默丢弃。
         """
         logger.info("执行 schema 迁移 v3: 创建 llm_usage 表")
         cursor.execute('''
@@ -207,9 +204,9 @@ class AuditLogger:
                 task_id TEXT NOT NULL,
                 stage TEXT NOT NULL,
                 model TEXT NOT NULL,
-                prompt_tokens INTEGER,
-                completion_tokens INTEGER,
-                total_tokens INTEGER,
+                prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                completion_tokens INTEGER NOT NULL DEFAULT 0,
+                total_tokens INTEGER NOT NULL DEFAULT 0,
                 duration_ms INTEGER NOT NULL DEFAULT 0,
                 usage_missing INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL
@@ -274,83 +271,6 @@ class AuditLogger:
                 cursor.execute(
                     f"ALTER TABLE task_audit_snapshots ADD COLUMN {column} TEXT"
                 )
-
-    def _ensure_llm_usage_nullable_tokens(self, cursor):
-        """Relax NOT NULL on llm_usage token columns in place, keeping schema v6.
-
-        Keeping schema_version at 6 avoids breaking external read-only reporters
-        (scripts/task_observability_report.py accepts only versions 5 and 6 and
-        already wraps SUM() in COALESCE(..., 0)) while letting existing
-        databases store NULL for missing usage instead of folding it into 0.
-        """
-        token_columns = {"prompt_tokens", "completion_tokens", "total_tokens"}
-        cursor.execute("PRAGMA table_info(llm_usage)")
-        columns = cursor.fetchall()
-        if not any(col[1] in token_columns and col[3] != 0 for col in columns):
-            return
-
-        cursor.execute(
-            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'llm_usage'"
-        )
-        table_sql_row = cursor.fetchone()
-        has_autoincrement = bool(
-            table_sql_row and table_sql_row[0] and "AUTOINCREMENT" in table_sql_row[0].upper()
-        )
-        cursor.execute(
-            "SELECT sql FROM sqlite_master "
-            "WHERE type = 'index' AND tbl_name = 'llm_usage' AND sql IS NOT NULL"
-        )
-        existing_index_sqls = [row[0] for row in cursor.fetchall()]
-
-        def _quote_ident(name: str) -> str:
-            return '"' + name.replace('"', '""') + '"'
-
-        col_defs = []
-        col_names = []
-        for _, col_name, col_type, notnull, dflt_value, pk in columns:
-            quoted = _quote_ident(col_name)
-            col_names.append(quoted)
-            if pk == 1 and (col_type or "").upper() == "INTEGER" and has_autoincrement:
-                col_defs.append(f"{quoted} INTEGER PRIMARY KEY AUTOINCREMENT")
-                continue
-            parts = [quoted]
-            if col_type:
-                parts.append(col_type)
-            if pk:
-                parts.append("PRIMARY KEY")
-            if col_name not in token_columns:
-                if notnull:
-                    parts.append("NOT NULL")
-                if dflt_value is not None:
-                    parts.append(f"DEFAULT {dflt_value}")
-            col_defs.append(" ".join(parts))
-
-        col_list = ", ".join(col_names)
-        create_sql = f"CREATE TABLE llm_usage_new ({', '.join(col_defs)})"
-        copy_sql = f"INSERT INTO llm_usage_new ({col_list}) SELECT {col_list} FROM llm_usage"
-
-        logger.info("执行 llm_usage 原地迁移: 将 token 列改为允许 NULL")
-        savepoint = "llm_usage_nullable_migration"
-        cursor.execute(f"SAVEPOINT {savepoint}")
-        try:
-            cursor.execute("DROP TABLE IF EXISTS llm_usage_new")
-            cursor.execute(create_sql)
-            cursor.execute(copy_sql)
-            cursor.execute("DROP TABLE llm_usage")
-            cursor.execute("ALTER TABLE llm_usage_new RENAME TO llm_usage")
-            for index_sql in existing_index_sqls:
-                cursor.execute(index_sql)
-            cursor.execute(
-                'CREATE INDEX IF NOT EXISTS idx_llm_usage_task_id ON llm_usage(task_id)'
-            )
-            cursor.execute(
-                'CREATE INDEX IF NOT EXISTS idx_llm_usage_created_at ON llm_usage(created_at)'
-            )
-            cursor.execute(f"RELEASE SAVEPOINT {savepoint}")
-        except Exception:
-            cursor.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
-            cursor.execute(f"RELEASE SAVEPOINT {savepoint}")
-            raise
 
     def archive_task_snapshot(self, task: Dict[str, Any]) -> None:
         """Idempotently copy task metadata without reviving revoked capabilities."""

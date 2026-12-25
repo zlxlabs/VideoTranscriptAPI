@@ -793,8 +793,8 @@ sdist = { url = "https://files.pythonhosted.org/packages/34/b8/aa7d6cf2d5efdd2fc
 
 [[package]]
 name = "llm-compat"
-version = "0.13.0"
-source = { git = "https://github.com/zlxlabs/llm-compat.git?tag=v0.13.0#968d910612b063e124fa63d5a6515b1d7a38624a" }
+version = "0.10.0"
+source = { git = "https://github.com/zlxlabs/llm-compat.git?tag=v0.10.0#7c6fa7fef00b4974e56fcb91e47ecf391600cca2" }
 dependencies = [
     { name = "httpx", extra = ["socks"] },
     { name = "pydantic" },
@@ -4719,7 +4719,7 @@ requires-dist = [
     { name = "httpx", specifier = "==0.28.1" },
     { name = "jinja2", specifier = ">=3.0.0" },
     { name = "keyboard", specifier = "==0.13.5" },
-    { name = "llm-compat", git = "https://github.com/zlxlabs/llm-compat.git?tag=v0.13.0" },
+    { name = "llm-compat", git = "https://github.com/zlxlabs/llm-compat.git?tag=v0.10.0" },
     { name = "loguru", specifier = "==0.7.0" },
     { name = "markdown", specifier = ">=3.4.0" },
     { name = "nh3", specifier = ">=0.2.0" },
