@@ -144,7 +144,9 @@ class CookieCloudClient:
         self._ttl_seconds = float(config["ttl_seconds"])
         self._condition = threading.Condition()
         self._syncing = False
-        self._rejected: Optional[str] = None
+        self._rejected_values: set[str] = set()
+        self._invalidate_inflight = False
+        self._forced_waiter_joined = False
         self._sessdata: Optional[str] = None
         self._expires_at = 0.0
         self._retry_after = 0.0
@@ -156,29 +158,44 @@ class CookieCloudClient:
         """Return cached SESSDATA, or synchronise once across concurrent callers.
 
         The condition variable keeps a single sync in flight; every network call
-        and retry pause happens with the condition released. A forced refresh
-        invalidates by value when ``rejected`` is supplied so a stale rejection
-        never evicts a newer session value.
+        and retry pause happens with the condition released. Forced refreshes
+        accumulate rejected values so a stale CookieCloud response is never
+        cached, while a newer session is never evicted by a late rejection.
         """
-        waited = False
+        rerun_after_invalidation = False
         with self._condition:
             if force_refresh:
                 if rejected is not None:
-                    if self._sessdata is not None and self._sessdata != rejected:
+                    self._rejected_values.add(rejected)
+                    if (
+                        self._sessdata is not None
+                        and self._sessdata not in self._rejected_values
+                    ):
                         return self._sessdata
-                    self._rejected = rejected
                     if self._sessdata == rejected:
                         self._sessdata = None
                         self._expires_at = 0.0
                 else:
+                    if self._sessdata is not None:
+                        self._rejected_values.add(self._sessdata)
                     self._sessdata = None
                     self._expires_at = 0.0
+                    if self._syncing:
+                        # Discard a sync that predates this parameterless forced
+                        # refresh: it may be about to replay the rejected value.
+                        self._invalidate_inflight = True
+                        if time.monotonic() - self._last_forced_refresh < 300:
+                            return None
+                        rerun_after_invalidation = True
+            waited = False
             while self._syncing:
                 if not force_refresh and self._sessdata is not None:
                     return self._sessdata
+                if force_refresh and not self._invalidate_inflight:
+                    self._forced_waiter_joined = True
                 waited = True
                 self._condition.wait()
-            if waited:
+            if waited and not rerun_after_invalidation:
                 return self._sessdata
             now = time.monotonic()
             if force_refresh:
@@ -187,7 +204,7 @@ class CookieCloudClient:
                 if now - self._last_forced_refresh < 300:
                     return self._sessdata
                 if now < self._retry_after:
-                    return None
+                    return self._sessdata
             elif self._sessdata is not None and now < self._expires_at:
                 return self._sessdata
             elif now < self._retry_after:
@@ -203,33 +220,42 @@ class CookieCloudClient:
         except Exception as exc:
             failure = exc
         with self._condition:
-            if (
-                failure is None
-                and self._rejected is not None
-                and sessdata == self._rejected
-            ):
-                self._retry_after = time.monotonic() + _FAILURE_BACKOFF_SECONDS
+            now = time.monotonic()
+            if self._invalidate_inflight:
+                # A parameterless forced refresh arrived during this sync: drop
+                # the result without caching a possibly rejected credential.
+                self._invalidate_inflight = False
+                self._forced_waiter_joined = False
+                if now - self._last_forced_refresh < 300:
+                    self._retry_after = now + _FAILURE_BACKOFF_SECONDS
+                self._syncing = False
+                self._condition.notify_all()
+                return self._sessdata
+            if failure is None and sessdata in self._rejected_values:
+                self._retry_after = now + _FAILURE_BACKOFF_SECONDS
                 logger.error(
                     "cookiecloud-still-serves-rejected-sessdata backoff_seconds=60"
                 )
             elif failure is None:
                 self._sessdata = sessdata
-                self._expires_at = time.monotonic() + self._ttl_seconds
+                self._expires_at = now + self._ttl_seconds
                 self._retry_after = 0.0
-                self._rejected = None
-                if force_refresh:
-                    self._last_forced_refresh = time.monotonic()
+                self._rejected_values.clear()
+                if force_refresh or self._forced_waiter_joined:
+                    self._last_forced_refresh = now
             else:
-                if force_refresh:
+                if force_refresh or self._forced_waiter_joined:
                     self._sessdata = None
                     self._expires_at = 0.0
-                self._retry_after = time.monotonic() + _FAILURE_BACKOFF_SECONDS
+                self._retry_after = now + _FAILURE_BACKOFF_SECONDS
                 # Log only the exception class: request errors carry credential URLs.
                 logger.error(
                     "bilibili-cookiecloud-sync-failed "
                     f"error={type(failure).__name__} backoff_seconds=60 "
                     f"retained_cached_sessdata={self._sessdata is not None}"
                 )
+            self._forced_waiter_joined = False
+            self._invalidate_inflight = False
             self._syncing = False
             self._condition.notify_all()
             return self._sessdata
