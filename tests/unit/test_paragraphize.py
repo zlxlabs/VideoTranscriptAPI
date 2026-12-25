@@ -177,15 +177,13 @@ class TestHardMaxFallback:
         assert _member_char_total(result[1]["text"]) == 40
 
     def test_breaks_at_first_comma_after_hard_max_when_none_before(self):
-        # 7 segments x 20 chars; the only comma is at segment 6 (index 5),
-        # i.e. cum 120 > hard_max 100 -- no authorized point exists before
-        # hard_max, so the first comma-level point after it wins.
+        # No authorization before the limit: break at the limit, not a later comma.
         segs = [_seg("文" * 20) for _ in range(7)]
         segs[5] = _seg("文" * 19 + "，")
         result = paragraphize_segments(segs, target_chars=50, hard_max_chars=100)
         assert len(result) == 2
-        assert _member_char_total(result[0]["text"]) == 120
-        assert result[0]["text"].rstrip().endswith("，")
+        assert _member_char_total(result[0]["text"]) == 100
+        assert result[1]["text"].startswith("文" * 19 + "，")
 
     def test_ascii_comma_also_authorized_at_hard_max(self):
         segs = [
@@ -208,13 +206,12 @@ class TestHardMaxFallback:
 
 class TestTerminalForceBreak:
     def test_english_cue_stream_force_breaks_before_2x_hard_max(self, warnings_sink):
-        # 5 segments x 60 chars, no punctuation, no time -> no authorization
-        # point ever exists. Groups must stay <= 2 * hard_max = 200.
+        # No punctuation or timing: break on member boundaries within hard_max.
         segs = [_seg("w" * 60) for _ in range(5)]
         result = paragraphize_segments(segs, target_chars=50, hard_max_chars=100)
-        assert len(result) == 2
+        assert len(result) == 5
         for paragraph in result:
-            assert _member_char_total(paragraph["text"]) <= 200
+            assert _member_char_total(paragraph["text"]) <= 100
         # Coverage: nothing lost, nothing duplicated.
         total = sum(_member_char_total(p["text"]) for p in result)
         assert total == 300
