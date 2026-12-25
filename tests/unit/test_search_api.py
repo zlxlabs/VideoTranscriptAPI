@@ -43,9 +43,16 @@ _ITEM_KEYS = {
 class FakeCache:
     def __init__(self):
         self.tasks = {}
+        self.by_id = {}
         self.caches = {}
         self.task_calls = []
         self.cache_calls = []
+
+    def get_task_by_id(self, task_id):
+        value = self.by_id.get(task_id)
+        if isinstance(value, Exception):
+            raise value
+        return value
 
     def get_task_by_view_token(self, view_token):
         self.task_calls.append(view_token)
@@ -79,12 +86,14 @@ class FakeCache:
 def _bind(cache, view_token, task_id, summary="", calibrated="", *,
           platform="youtube", media_id=None, speaker=False):
     media_id = media_id or task_id
-    cache.tasks[view_token] = {
+    cache.by_id[task_id] = {
         "task_id": task_id,
+        "view_token": view_token,
         "platform": platform,
         "media_id": media_id,
         "use_speaker_recognition": 1 if speaker else 0,
     }
+    cache.tasks[view_token] = dict(cache.by_id[task_id])
     cache.caches[(platform, media_id, bool(speaker))] = {
         "llm_summary": summary,
         "llm_calibrated": calibrated,
@@ -122,7 +131,7 @@ def search_env(tmp_path):
 def _seed(audit, *, task_id, user_id="user-a", view_token=_UNSET, title="Title",
           author="Author", platform="youtube", status="success",
           video_url="https://example.test/watch", request_time="2025-06-15 10:00:00",
-          summary_status="done", calibration_status="done", submitted_by=_UNSET,
+          summary_status="generated", calibration_status="full", submitted_by=_UNSET,
           with_log=True, log_user_id=None, endpoint="/api/transcribe"):
     if submitted_by is _UNSET:
         submitted_by = user_id
@@ -407,13 +416,11 @@ def test_bad_cache_does_not_abort_or_delete_rows(search_env, monkeypatch):
     _bind(cache, good, "task-good", summary="good 算力 notes")
     missing_token = _seed(audit, task_id="task-missing", title="missing title")
     cache.tasks[missing_token] = None
+    foreign_token = _seed(audit, task_id="task-foreign", title="foreign title")
+    _bind(cache, foreign_token, "task-foreign", summary=_long("FOREIGN_LEAK"))
     mismatch = _seed(audit, task_id="task-mismatch", title="mismatch title")
-    cache.tasks[mismatch] = {
-        "task_id": "someone-else",
-        "platform": "youtube",
-        "media_id": "foreign",
-        "use_speaker_recognition": 0,
-    }
+    cache.by_id["task-mismatch"] = dict(cache.by_id["task-foreign"])
+    cache.tasks[mismatch] = None
     cache.caches[("youtube", "foreign", False)] = {"llm_summary": _long("FOREIGN_LEAK")}
     expired = _seed(audit, task_id="task-expired", title="expired title")
     conn = sqlite3.connect(audit.db_path)
@@ -434,7 +441,7 @@ def test_bad_cache_does_not_abort_or_delete_rows(search_env, monkeypatch):
     _bind(cache, empty, "task-empty")
     cache.caches[("youtube", "task-empty", False)] = None
     read_fail = _seed(audit, task_id="task-read", title="read title")
-    cache.tasks[read_fail] = StorageReadError(retryable=True)
+    cache.by_id["task-read"] = StorageReadError(retryable=True)
 
     before = _snapshot_rows(audit)
     data = _data(client.get("/api/search", params={"q": "算力"}))
@@ -547,14 +554,223 @@ def test_failed_null_token_and_polling_do_not_match(search_env):
 def test_meta_hit_survives_unreadable_body(search_env):
     client, audit, cache, _state = search_env
     token = _seed(audit, task_id="task-meta-bad", title="Visible 算力")
-    cache.tasks[token] = {
-        "task_id": "task-meta-bad",
-        "platform": "youtube",
-        "media_id": "task-meta-bad",
-        "use_speaker_recognition": 0,
-    }
+    _bind(cache, token, "task-meta-bad")
     cache.caches[("youtube", "task-meta-bad", False)] = StorageReadError(retryable=False)
     data = _data(client.get("/api/search", params={"q": "算力", "scope": "all"}))
     assert data["items"][0]["matched_in"] == ["title"]
     assert data["items"][0]["snippet"] == "Visible 算力"
     assert data["coverage"]["unreadable_tasks"] == 1
+
+
+def _cache_with(cache, task_id, **extra):
+    """Bind a task and replace its cache payload with ``extra`` keys."""
+    cache.by_id[task_id] = {
+        "task_id": task_id,
+        "view_token": f"vt-{task_id}",
+        "platform": "youtube",
+        "media_id": task_id,
+        "use_speaker_recognition": 0,
+    }
+    cache.tasks[f"vt-{task_id}"] = dict(cache.by_id[task_id])
+    cache.caches[("youtube", task_id, False)] = extra
+    return cache.caches[("youtube", task_id, False)]
+
+
+def test_structured_calibration_is_searched_like_the_view_export(search_env):
+    """scope=calibrated finds the structured dialogs the raw view export returns."""
+    from video_transcript_api.api.services.view_token_resolver import ViewTokenResolver
+
+    client, audit, cache, _state = search_env
+    _seed(audit, task_id="task-struct", title="plain title")
+    structured = _cache_with(cache, "task-struct", **{
+        "llm_processed": {
+            "mode": "speaker_aware",
+            "dialogs": [
+                {"speaker": "Host", "text": "Welcome to the show."},
+                {"speaker": "Guest", "text": "structured calibration mentions GPU here"},
+            ],
+        },
+    })
+
+    data = _data(client.get("/api/search", params={"q": "gpu", "scope": "calibrated"}))
+    assert [item["task_id"] for item in data["items"]] == ["task-struct"]
+    assert data["items"][0]["matched_in"] == ["calibrated"]
+    assert "GPU" in data["items"][0]["snippet"]
+    assert data["coverage"]["missing_content_tasks"] == 0
+    expected = ViewTokenResolver(cache)._select_transcript_source(structured)
+    assert expected[0] == "structured"
+    assert data["items"][0]["snippet"] in " ".join(expected[1].split())
+
+    stale = _seed(audit, task_id="task-stale", title="stale title")
+    _bind(cache, stale, "task-stale", calibrated="fresh round talks about GPUs")
+    cache.caches[("youtube", "task-stale", False)].update({
+        "llm_status": {"calibration_generation": "gen-new"},
+        "llm_processed": {
+            "calibration_generation": "gen-old",
+            "dialogs": [{"speaker": "A", "text": "STALE_STRUCT_MARKER"}],
+        },
+    })
+    stale_data = _data(
+        client.get("/api/search", params={"q": "stale_struct_marker", "scope": "calibrated"}),
+    )
+    assert stale_data["items"] == []
+    fresh = _data(client.get("/api/search", params={"q": "gpus", "scope": "calibrated"}))
+    assert [item["task_id"] for item in fresh["items"]] == ["task-stale"]
+    assert ViewTokenResolver(cache)._select_transcript_source(
+        cache.caches[("youtube", "task-stale", False)]
+    )[0] == "calibrated"
+
+
+def test_invalid_summary_is_not_searched(search_env):
+    """Leftover summary files of failed / non-generated summaries stay hidden."""
+    client, audit, cache, _state = search_env
+    _seed(audit, task_id="task-sfailed", title="failed summary")
+    _cache_with(cache, "task-sfailed", llm_summary=_long("STALE_FAILED_SUMMARY"))
+    cache.by_id["task-sfailed"]["summary_status"] = "failed"
+
+    _seed(audit, task_id="task-sstatus", title="status summary")
+    _cache_with(cache, "task-sstatus", **{
+        "llm_summary": _long("STALE_STATUS_SUMMARY"),
+        "llm_status": {"summary_status": "failed"},
+    })
+
+    _seed(audit, task_id="task-sok", title="ok summary")
+    _cache_with(cache, "task-sok", llm_summary=_long("LIVE_SUMMARY"))
+
+    for query in ("STALE_FAILED_SUMMARY", "STALE_STATUS_SUMMARY"):
+        for scope in ("summary", "all"):
+            data = _data(client.get("/api/search", params={"q": query, "scope": scope}))
+            assert data["items"] == []
+            assert data["coverage"]["missing_content_tasks"] == 2
+    live = _data(client.get("/api/search", params={"q": "LIVE_SUMMARY", "scope": "summary"}))
+    assert [item["task_id"] for item in live["items"]] == ["task-sok"]
+
+
+def test_missing_content_counts_follow_the_requested_scope(search_env):
+    client, audit, cache, _state = search_env
+    for task_id in ("task-none", "task-sum", "task-cal", "task-both"):
+        _seed(audit, task_id=task_id, title=f"title {task_id}")
+    _cache_with(cache, "task-none", llm_summary="")
+    _cache_with(cache, "task-sum", llm_summary="only a summary")
+    _cache_with(cache, "task-cal", llm_calibrated="only calibrated text")
+    _cache_with(cache, "task-both", llm_summary="both", llm_calibrated="both")
+
+    def coverage(scope):
+        return _data(client.get("/api/search", params={"q": "no-such-token", "scope": scope}))["coverage"]
+
+    assert coverage("summary")["missing_content_tasks"] == 2
+    assert coverage("calibrated")["missing_content_tasks"] == 2
+    assert coverage("all")["missing_content_tasks"] == 1
+    assert coverage("summary")["scanned_tasks"] == 4
+    assert coverage("meta")["missing_content_tasks"] == 0
+
+
+def test_snippet_uses_the_matched_whitespace_collapsed_text(search_env):
+    client, audit, cache, _state = search_env
+    body = "intro\n\n" + "x" * 200 + "  The   GPU\n  cluster cut the bill.  " + "y" * 200
+    token = _seed(audit, task_id="task-ws", title="ws title")
+    _bind(cache, token, "task-ws", summary=body)
+
+    for query in ("the   gpu cluster", "THE gpu\ncluster"):
+        data = _data(client.get("/api/search", params={"q": query, "scope": "summary"}))
+        item = data["items"][0]
+        assert "GPU cluster" in item["snippet"]
+        assert len(item["snippet"]) <= 166
+        assert "\n" not in item["snippet"]
+        assert "x" * 150 not in item["snippet"]
+        assert "y" * 150 not in item["snippet"]
+    assert _data(client.get("/api/search", params={"q": "gpu   cluster", "scope": "summary"}))["total"] == 1
+
+
+def test_shared_view_token_history_tasks_are_all_searched(search_env):
+    """Re-submits share one view_token; each owned task_id is searched."""
+    client, audit, cache, _state = search_env
+    shared = _seed(audit, task_id="task-resub-1", view_token="vt-shared",
+                   title="first submit", request_time="2025-01-01 00:00:00")
+    cache.by_id["task-resub-1"] = {
+        "task_id": "task-resub-1", "view_token": shared,
+        "platform": "youtube", "media_id": "media-1", "use_speaker_recognition": 0,
+    }
+    cache.caches[("youtube", "media-1", False)] = {
+        "llm_summary": "first run OLDERUN_TOKEN", "llm_calibrated": "first body",
+    }
+    _seed(audit, task_id="task-resub-2", view_token=shared,
+          title="second submit", request_time="2025-02-01 00:00:00")
+    cache.by_id["task-resub-2"] = {
+        "task_id": "task-resub-2", "view_token": shared,
+        "platform": "youtube", "media_id": "media-2", "use_speaker_recognition": 0,
+    }
+    cache.caches[("youtube", "media-2", False)] = {
+        "llm_summary": "second run NEWERRUN_TOKEN", "llm_calibrated": "second body",
+    }
+    # get_task_by_view_token only knows the newest task for the shared token.
+    cache.tasks[shared] = dict(cache.by_id["task-resub-2"])
+
+    data = _data(client.get("/api/search", params={"q": "run", "scope": "summary"}))
+    assert [item["task_id"] for item in data["items"]] == ["task-resub-2", "task-resub-1"]
+    assert data["coverage"]["missing_content_tasks"] == 0
+    assert {call["media_id"] for call in cache.cache_calls} == {"media-1", "media-2"}
+
+
+def test_count_and_scan_read_one_audit_snapshot(search_env, monkeypatch):
+    """A row archived between COUNT and SELECT stays out of both numbers."""
+    client, audit, cache, _state = search_env
+    _seed(audit, task_id="task-base", title="stable common")
+    real_connect = sqlite3.connect
+    armed = {"live": True}
+
+    class _Cursor:
+        def __init__(self, cursor):
+            self._cursor = cursor
+
+        def execute(self, sql, params=()):
+            self._cursor.execute(sql, params)
+            if "COUNT(*)" in sql and armed["live"]:
+                armed["live"] = False
+                _seed(audit, task_id="task-late", title="late common",
+                      request_time="2027-01-01 00:00:00")
+
+        def fetchone(self):
+            return self._cursor.fetchone()
+
+        def fetchall(self):
+            return self._cursor.fetchall()
+
+    class _Conn:
+        def __init__(self, conn):
+            self._conn = conn
+            self.statements = []
+
+        def execute(self, sql, params=()):
+            self.statements.append(sql)
+            return self._conn.execute(sql, params)
+
+        def cursor(self):
+            return _Cursor(self._conn.cursor())
+
+        def rollback(self):
+            self._conn.rollback()
+
+        def close(self):
+            self._conn.close()
+
+    seen = []
+
+    def _connect(*args, **kwargs):
+        conn = real_connect(*args, **kwargs)
+        if armed["live"]:
+            wrapper = _Conn(conn)
+            seen.append(wrapper)
+            return wrapper
+        return conn
+
+    from video_transcript_api.api.services import search as search_service
+    monkeypatch.setattr(search_service.sqlite3, "connect", _connect)
+
+    data = _data(client.get("/api/search", params={"q": "common", "scope": "meta"}))
+    assert armed["live"] is False
+    assert seen[0].statements[2] == "BEGIN"
+    assert [item["task_id"] for item in data["items"]] == ["task-base"]
+    assert data["coverage"]["total_candidates"] == 1
+    assert data["coverage"]["scanned_tasks"] == 1
+    assert _data(client.get("/api/search", params={"q": "common", "scope": "meta"}))["total"] == 2

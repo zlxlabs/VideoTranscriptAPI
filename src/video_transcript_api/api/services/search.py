@@ -9,6 +9,8 @@ import re
 import sqlite3
 from typing import Any, Optional
 
+from ...utils.llm_status import SummaryStatus
+
 from ...errors import StorageReadError
 from ...utils.logging import setup_logger
 from ...utils.timeutil.timezone_helper import (
@@ -20,6 +22,7 @@ from ..routes.audit import (
     _submission_log_join_condition,
     _task_attribution_condition,
 )
+from .view_token_resolver import ViewTokenResolver
 
 logger = setup_logger("api_search")
 
@@ -72,7 +75,8 @@ def search_transcripts(
     sqlite3.Error propagates so the route can fail closed with
     search_unavailable. Cache read failures are counted and skipped.
     """
-    needle = query.casefold()
+    # Match and slice on the same whitespace-collapsed, casefolded text.
+    needle = _WS_RE.sub(" ", query).strip().casefold()
     if not needle:
         raise ValueError("search query must not be blank")
     active_fields = _SCOPE_FIELDS.get(scope)
@@ -89,19 +93,20 @@ def search_transcripts(
     )
     needs_body = scope in _BODY_SCOPES
     counters = {"unreadable": 0, "missing": 0}
+    resolver = ViewTokenResolver(cache_manager)
     hits: list[dict[str, Any]] = []
     for candidate in rows:
         body = (
-            _load_body(candidate, cache_manager, counters)
+            _load_body(candidate, cache_manager, resolver, counters, scope)
             if needs_body
-            else {}
+            else {"summary": "", "calibrated": ""}
         )
         values = {
-            "title": candidate.get("title") or "",
-            "author": candidate.get("author") or "",
-            "url": candidate.get("video_url") or "",
-            "summary": body.get("summary") or "",
-            "calibrated": body.get("calibrated") or "",
+            "title": _collapse(candidate.get("title")),
+            "author": _collapse(candidate.get("author")),
+            "url": _collapse(candidate.get("video_url")),
+            "summary": body["summary"],
+            "calibrated": body["calibrated"],
         }
         matched = [
             field
@@ -236,12 +241,15 @@ def _load_candidates(
     try:
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA query_only = 1")
+        # One read transaction: COUNT and the scan share one snapshot.
+        conn.execute("BEGIN")
         cur = conn.cursor()
         cur.execute(count_sql, params)
         total_candidates = int(cur.fetchone()[0])
         cur.execute(scan_sql, [*params, MAX_SCAN_TASKS])
         rows = [_row_dict(row) for row in cur.fetchall()]
     finally:
+        conn.rollback()
         conn.close()
     return total_candidates, rows
 
@@ -264,30 +272,41 @@ def _row_dict(row: tuple) -> dict[str, Any]:
     return item
 
 
-def _load_body(candidate: dict[str, Any], cache_manager, counters: dict[str, int]) -> dict[str, str]:
-    task_id = candidate["task_id"]
+def _load_body(
+    candidate: dict[str, Any],
+    cache_manager,
+    resolver: ViewTokenResolver,
+    counters: dict[str, int],
+    scope: str,
+) -> dict[str, str]:
+    """Read the bodies /view/<token> would export, or count why they are absent."""
+    body = {"summary": "", "calibrated": ""}
     if candidate.get("content_expired"):
-        counters["missing"] += 1
-        return {}
+        _count_missing(counters, scope, body)
+        return body
+    task_id = candidate["task_id"]
+    view_token = candidate["view_token"]
     try:
-        task_info = cache_manager.get_task_by_view_token(candidate["view_token"])
-    except StorageReadError as exc:
-        _note_unreadable(counters, task_id, exc)
-        return {}
-    if not task_info or task_info.get("task_id") != task_id:
-        counters["missing"] += 1
-        return {}
-    platform = task_info.get("platform")
-    media_id = task_info.get("media_id")
-    if (
-        not isinstance(platform, str)
-        or not platform
-        or not isinstance(media_id, str)
-        or not media_id
-    ):
-        counters["missing"] += 1
-        return {}
-    try:
+        # Re-submits of one video share a view_token; the task row is per task_id.
+        task_info = cache_manager.get_task_by_id(task_id)
+        if task_info is not None and task_info.get("view_token") != view_token:
+            task_info = None
+        if task_info is None:
+            by_token = cache_manager.get_task_by_view_token(view_token)
+            task_info = by_token if by_token and by_token.get("task_id") == task_id else None
+        if task_info is None:
+            _count_missing(counters, scope, body)
+            return body
+        platform = task_info.get("platform")
+        media_id = task_info.get("media_id")
+        if (
+            not isinstance(platform, str)
+            or not platform
+            or not isinstance(media_id, str)
+            or not media_id
+        ):
+            _count_missing(counters, scope, body)
+            return body
         cache = cache_manager.get_cache_strict(
             platform,
             media_id,
@@ -297,14 +316,28 @@ def _load_body(candidate: dict[str, Any], cache_manager, counters: dict[str, int
         )
     except StorageReadError as exc:
         _note_unreadable(counters, task_id, exc)
-        return {}
+        return body
     if not cache:
+        _count_missing(counters, scope, body)
+        return body
+    # Same body selection and summary validity as /view/<token>: only a
+    # calibrated or structured source answers, a stale structured artifact
+    # never wins, and a non-generated summary is never shown.
+    source, transcript, _structured = resolver._select_transcript_source(cache)
+    if source in ("calibrated", "structured"):
+        body["calibrated"] = _collapse(transcript)
+    summary_state, summary = resolver._resolve_summary_state(task_info, cache)
+    if summary_state == SummaryStatus.GENERATED:
+        body["summary"] = _collapse(summary)
+    _count_missing(counters, scope, body)
+    return body
+
+
+def _count_missing(counters: dict[str, int], scope: str, body: dict[str, str]) -> None:
+    """Count tasks whose requested body is absent, so "not searched" is visible."""
+    wanted = _SCOPE_FIELDS[scope]
+    if all(not body[field] for field in wanted if field in body):
         counters["missing"] += 1
-        return {}
-    return {
-        "summary": _text(cache.get("llm_summary")),
-        "calibrated": _text(cache.get("llm_calibrated")),
-    }
 
 
 def _note_unreadable(counters: dict[str, int], task_id: str, exc: BaseException) -> None:
@@ -317,8 +350,8 @@ def _note_unreadable(counters: dict[str, int], task_id: str, exc: BaseException)
     )
 
 
-def _text(value: Any) -> str:
-    return value if isinstance(value, str) else ""
+def _collapse(value: Any) -> str:
+    return _WS_RE.sub(" ", value).strip() if isinstance(value, str) else ""
 
 
 def _contains(text: str, needle: str) -> bool:
@@ -327,39 +360,30 @@ def _contains(text: str, needle: str) -> bool:
     return needle in text.casefold()
 
 
-def _casefold_map(text: str) -> tuple[str, list[int]]:
-    parts: list[str] = []
-    index_map: list[int] = []
-    for index, char in enumerate(text):
-        folded = char.casefold()
-        parts.append(folded)
-        index_map.extend([index] * len(folded))
-    return "".join(parts), index_map
-
-
 def _build_snippet(text: str, needle: str, *, limit: int = SNIPPET_MAX_CHARS) -> str:
-    """Collapse whitespace and keep at most ``limit`` characters around the hit."""
-    collapsed = _WS_RE.sub(" ", text).strip()
-    if len(collapsed) <= limit:
-        return collapsed
-    folded, index_map = _casefold_map(collapsed)
-    found = folded.find(needle)
-    if found < 0 or not index_map:
-        return collapsed[:limit] + "..."
-    start = index_map[found]
-    end = index_map[min(found + len(needle), len(index_map)) - 1] + 1
+    """Keep at most ``limit`` characters around the first hit.
+
+    ``text`` is already whitespace-collapsed and ``needle`` is matched on
+    ``text.casefold()``, so a hit is always found at the offset used here.
+    """
+    if len(text) <= limit:
+        return text
+    start = text.casefold().find(needle)
+    if start < 0:
+        return text[:limit] + "..."
+    end = start + len(needle)
     if end - start >= limit:
         window_start = start
         window_end = start + limit
     else:
         pad = limit - (end - start)
         window_start = max(0, start - pad // 2)
-        window_end = min(len(collapsed), end + (pad - pad // 2))
+        window_end = min(len(text), end + (pad - pad // 2))
         if window_end - window_start < limit:
             if window_start == 0:
-                window_end = min(len(collapsed), limit)
+                window_end = limit
             else:
-                window_start = max(0, window_end - limit)
+                window_start = window_end - limit
     prefix = "..." if window_start > 0 else ""
-    suffix = "..." if window_end < len(collapsed) else ""
-    return prefix + collapsed[window_start:window_end] + suffix
+    suffix = "..." if window_end < len(text) else ""
+    return prefix + text[window_start:window_end] + suffix
