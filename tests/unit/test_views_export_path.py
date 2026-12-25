@@ -382,7 +382,8 @@ def test_upload_summary_missing_primary_requests_reupload(persisted_view, monkey
     cache, _, task, directory, client = persisted_view
     monkeypatch.setattr(audit, "get_ui_language", lambda: language)
     monkeypatch.setattr(
-        audit.ViewTokenResolver, "_local_upload_task_info", lambda self, token: task,
+        audit.ViewTokenResolver, "_local_upload_task_info",
+        lambda self, token: {**task, "status": "success"},
     )
     transcript = directory / "transcript_funasr.json"
     transcript.rename(directory / "hidden-transcript.json")
