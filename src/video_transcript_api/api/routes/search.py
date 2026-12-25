@@ -1,10 +1,15 @@
-"""Read-only progressive-disclosure transcript search route."""
+"""Read-only progressive-disclosure transcript search route.
+
+POST /api/search takes the query in a JSON body so the search term is not
+written into reverse-proxy or uvicorn access logs.
+"""
 
 import asyncio
 import sqlite3
 from typing import Literal, Optional
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends
+from pydantic import BaseModel, Field
 
 from ..context import ApiError, get_audit_logger, get_cache_manager, get_logger, lazy_resource
 from ..services.search import search_transcripts
@@ -17,16 +22,22 @@ logger = lazy_resource(get_logger)
 audit_logger = lazy_resource(get_audit_logger)
 
 
-@router.get("/search")
+class SearchRequest(BaseModel):
+    """JSON body for POST /api/search. Query-string ``q`` is not accepted."""
+
+    q: str = Field(..., min_length=1, max_length=200)
+    scope: Literal["meta", "summary", "calibrated", "all"] = "all"
+    platform: Optional[str] = None
+    author: Optional[str] = None
+    start_date: Optional[IsoDate] = None
+    end_date: Optional[IsoDate] = None
+    limit: int = Field(20, ge=1, le=100)
+    offset: int = Field(0, ge=0)
+
+
+@router.post("/search")
 async def search(
-    q: str = Query(..., min_length=1, max_length=200),
-    scope: Literal["meta", "summary", "calibrated", "all"] = Query("all"),
-    platform: Optional[str] = Query(None),
-    author: Optional[str] = Query(None),
-    start_date: Optional[IsoDate] = Query(None),
-    end_date: Optional[IsoDate] = Query(None),
-    limit: int = Query(20, ge=1, le=100),
-    offset: int = Query(0, ge=0),
+    body: SearchRequest,
     user_info: dict = Depends(verify_token),
 ):
     """Search the caller's own finished URL transcripts. Never returns full text."""
@@ -34,7 +45,7 @@ async def search(
     if not isinstance(user_id, str) or not user_id:
         logger.error("search: caller has no user_id, denying access (fail-closed)")
         raise ApiError(401, "caller_identity_missing")
-    normalized = q.strip()
+    normalized = body.q.strip()
     if not normalized:
         raise ApiError(400, "invalid_search_query")
 
@@ -43,13 +54,13 @@ async def search(
             search_transcripts,
             user_id=user_id,
             query=normalized,
-            scope=scope,
-            platform=platform,
-            author=author,
-            start_date=start_date,
-            end_date=end_date,
-            limit=limit,
-            offset=offset,
+            scope=body.scope,
+            platform=body.platform,
+            author=body.author,
+            start_date=body.start_date,
+            end_date=body.end_date,
+            limit=body.limit,
+            offset=body.offset,
             audit_logger=audit_logger,
             cache_manager=get_cache_manager(),
         )

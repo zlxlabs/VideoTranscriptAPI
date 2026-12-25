@@ -288,25 +288,30 @@ def _load_body(
     view_token = candidate["view_token"]
     try:
         # Re-submits of one video share a view_token; the task row is per task_id.
+        # One task's cache.db metadata failure must not abort the rest of the scan.
         task_info = cache_manager.get_task_by_id(task_id)
         if task_info is not None and task_info.get("view_token") != view_token:
             task_info = None
         if task_info is None:
             by_token = cache_manager.get_task_by_view_token(view_token)
             task_info = by_token if by_token and by_token.get("task_id") == task_id else None
-        if task_info is None:
-            _count_missing(counters, scope, body)
-            return body
-        platform = task_info.get("platform")
-        media_id = task_info.get("media_id")
-        if (
-            not isinstance(platform, str)
-            or not platform
-            or not isinstance(media_id, str)
-            or not media_id
-        ):
-            _count_missing(counters, scope, body)
-            return body
+    except (StorageReadError, sqlite3.Error, OSError) as exc:
+        _note_unreadable(counters, task_id, exc)
+        return body
+    if task_info is None:
+        _count_missing(counters, scope, body)
+        return body
+    platform = task_info.get("platform")
+    media_id = task_info.get("media_id")
+    if (
+        not isinstance(platform, str)
+        or not platform
+        or not isinstance(media_id, str)
+        or not media_id
+    ):
+        _count_missing(counters, scope, body)
+        return body
+    try:
         cache = cache_manager.get_cache_strict(
             platform,
             media_id,
@@ -334,9 +339,21 @@ def _load_body(
 
 
 def _count_missing(counters: dict[str, int], scope: str, body: dict[str, str]) -> None:
-    """Count tasks whose requested body is absent, so "not searched" is visible."""
-    wanted = _SCOPE_FIELDS[scope]
-    if all(not body[field] for field in wanted if field in body):
+    """Count one task when a requested transcript body could not be searched.
+
+    ``all`` counts the task when either summary or calibrated is missing, so a
+    partial body is not reported as fully covered. A task is counted at most
+    once. ``meta`` does not read bodies.
+    """
+    if scope == "summary":
+        missing = not body["summary"]
+    elif scope == "calibrated":
+        missing = not body["calibrated"]
+    elif scope == "all":
+        missing = not body["summary"] or not body["calibrated"]
+    else:
+        missing = False
+    if missing:
         counters["missing"] += 1
 
 
@@ -360,30 +377,71 @@ def _contains(text: str, needle: str) -> bool:
     return needle in text.casefold()
 
 
-def _build_snippet(text: str, needle: str, *, limit: int = SNIPPET_MAX_CHARS) -> str:
-    """Keep at most ``limit`` characters around the first hit.
+def _casefold_index(text: str) -> tuple[str, list[int]]:
+    """Map each casefold code point back to the original character index.
 
-    ``text`` is already whitespace-collapsed and ``needle`` is matched on
-    ``text.casefold()``, so a hit is always found at the offset used here.
+    ``ß``.casefold() is ``ss`` and ``İ``.casefold() is ``i`` plus a combining dot,
+    so a folded offset cannot be used to slice the original string.
+    """
+    parts: list[str] = []
+    fold_to_orig: list[int] = []
+    for index, char in enumerate(text):
+        folded = char.casefold()
+        parts.append(folded)
+        fold_to_orig.extend([index] * len(folded))
+    return "".join(parts), fold_to_orig
+
+
+def _folded_span_to_orig(
+    fold_to_orig: list[int],
+    text_len: int,
+    match_start: int,
+    match_end: int,
+) -> tuple[int, int]:
+    """Return the original ``[start, end)`` covering a folded match."""
+    orig_start = fold_to_orig[match_start]
+    if match_end >= len(fold_to_orig):
+        orig_end = text_len
+    else:
+        orig_end = fold_to_orig[match_end]
+        # The match can end in the middle of one expanding character.
+        if orig_end <= fold_to_orig[match_end - 1]:
+            orig_end = fold_to_orig[match_end - 1] + 1
+    if orig_end <= orig_start:
+        orig_end = min(text_len, orig_start + 1)
+    return orig_start, orig_end
+
+
+def _build_snippet(text: str, needle: str, *, limit: int = SNIPPET_MAX_CHARS) -> str:
+    """Keep at most ``limit`` original characters around the first hit.
+
+    ``text`` is already whitespace-collapsed. The match is found on its
+    casefold, then mapped back to ``text`` so the window stays on the hit.
+    A body that already fits in ``limit`` is that window. A longer summary or
+    calibrated body is truncated with ``...`` and is never returned whole.
     """
     if len(text) <= limit:
         return text
-    start = text.casefold().find(needle)
-    if start < 0:
+    folded, fold_to_orig = _casefold_index(text)
+    start = folded.find(needle)
+    if start < 0 or not fold_to_orig:
         return text[:limit] + "..."
-    end = start + len(needle)
-    if end - start >= limit:
-        window_start = start
-        window_end = start + limit
+    orig_start, orig_end = _folded_span_to_orig(
+        fold_to_orig, len(text), start, start + len(needle)
+    )
+    span = orig_end - orig_start
+    if span >= limit:
+        window_start = orig_start
+        window_end = orig_start + limit
     else:
-        pad = limit - (end - start)
-        window_start = max(0, start - pad // 2)
-        window_end = min(len(text), end + (pad - pad // 2))
+        pad = limit - span
+        window_start = max(0, orig_start - pad // 2)
+        window_end = min(len(text), orig_end + (pad - pad // 2))
         if window_end - window_start < limit:
             if window_start == 0:
-                window_end = limit
+                window_end = min(len(text), limit)
             else:
-                window_start = window_end - limit
+                window_start = max(0, window_end - limit)
     prefix = "..." if window_start > 0 else ""
     suffix = "..." if window_end < len(text) else ""
     return prefix + text[window_start:window_end] + suffix

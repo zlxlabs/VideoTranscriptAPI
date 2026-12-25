@@ -8,7 +8,7 @@ import io
 import json
 from pathlib import Path
 from urllib import error as urlerror
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import urlparse
 
 import pytest
 
@@ -131,16 +131,21 @@ def test_query_mapping_uses_search_endpoint(skill, monkeypatch, capsys):
     assert rc == 0
     assert len(calls) == 1
     parsed = urlparse(calls[0].full_url)
-    query = parse_qs(parsed.query)
+    assert calls[0].get_method() == "POST"
     assert parsed.path == "/api/search"
-    assert query["q"] == ["gpu"]
-    assert query["scope"] == ["summary"]
-    assert query["platform"] == ["youtube"]
-    assert query["author"] == ["Ada,Grace"]
-    assert query["start_date"] == ["2026-01-01"]
-    assert query["end_date"] == ["2026-01-31"]
-    assert query["limit"] == ["5"]
-    assert query["offset"] == ["2"]
+    assert parsed.query == ""
+    assert "q=" not in calls[0].full_url
+    body = json.loads(calls[0].data.decode("utf-8"))
+    assert body == {
+        "q": "gpu",
+        "scope": "summary",
+        "platform": "youtube",
+        "author": "Ada,Grace",
+        "start_date": "2026-01-01",
+        "end_date": "2026-01-31",
+        "limit": 5,
+        "offset": 2,
+    }
     emitted = json.loads(capsys.readouterr().out)
     assert emitted["data"]["items"][0]["view_token"] == "vt-1"
 
@@ -150,10 +155,14 @@ def test_markdown_shows_coverage_snippet_and_fetch_hint(skill, monkeypatch, caps
     assert skill.main(["search", "gpu"]) == 0
     out = capsys.readouterr().out
     parsed = urlparse(calls[0].full_url)
-    query = parse_qs(parsed.query)
-    assert query["scope"] == ["all"]
-    assert query["limit"] == ["20"]
-    assert query["offset"] == ["0"]
+    assert calls[0].get_method() == "POST"
+    assert parsed.path == "/api/search"
+    assert parsed.query == ""
+    body = json.loads(calls[0].data.decode("utf-8"))
+    assert body["q"] == "gpu"
+    assert body["scope"] == "all"
+    assert body["limit"] == 20
+    assert body["offset"] == 0
     assert "命中 1" in out
     assert "截断" in out
     assert "不可读" in out

@@ -188,7 +188,7 @@ Options：`--platform youtube`、`--author 作者名`、`--q 关键词`、`--sta
 python3 scripts/videotranscript.py search <q> [options]
 ```
 
-在调用方自己已完成的 URL 任务里做大小写不敏感子串匹配（中文 2 字短词也能命中）。**只返回轻量指针和约 160 字片段，绝不返回完整 summary 或校对正文。**
+在调用方自己已完成的 URL 任务里做大小写不敏感子串匹配（中文 2 字短词也能命中）。请求走 `POST /api/search`，搜索词在 JSON 体里，不进 URL。**只返回轻量指针和命中位置周围最多 160 字的片段；正文超过窗口时截断并加 `...`，绝不返回完整 summary 或校对正文。**
 
 Options：
 - `--scope meta|summary|calibrated|all`（默认 `all`）。`meta` 只搜标题/作者/URL；`summary` / `calibrated` 只搜对应正文
@@ -280,9 +280,11 @@ curl -s "$BASE_URL/view/$VIEW_TOKEN?raw=transcript"
 # 历史查询（需要 token；q 只匹配标题/作者/URL）
 curl -s -H "Authorization: Bearer $TOKEN" "$BASE_URL/api/audit/history?platform=youtube&limit=20"
 
-# 搜正文片段（需要 token；只返回指针和 snippet，不返回全文）
+# 搜正文片段（需要 token；POST JSON，搜索词不进 URL；只返回指针和最多 160 字 snippet）
 curl -s -H "Authorization: Bearer $TOKEN" \
-  "$BASE_URL/api/search?q=算力&scope=all&limit=20"
+  -H "Content-Type: application/json" \
+  -d '{"q":"算力","scope":"all","limit":20}' \
+  "$BASE_URL/api/search"
 ```
 
 **注意端点不要搞混**：

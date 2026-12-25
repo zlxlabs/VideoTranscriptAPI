@@ -34,7 +34,7 @@ token 可能是 `config.jsonc` 中 `api.auth_token`（单用户），或 `config
 | `/api/audit/stats` | GET | ✓ | 调用统计（默认近 30 天） |
 | `/api/audit/calls` | GET | ✓ | 最近调用记录 |
 | `/api/audit/history` | GET | ✓ | 历史任务过滤查询（`q` 只匹配标题/作者/URL） |
-| `/api/search` | GET | ✓ | 只读正文搜索，返回片段指针，不返回全文 |
+| `/api/search` | POST | ✓ | 只读正文搜索，JSON 体传搜索词，返回片段指针，不返回全文 |
 | `/api/audit/summary` | GET | ✓ | 任务摘要预览（前 300 字） |
 | `/api/audit/filter-options` | GET | ✓ | 获取可选的过滤值 |
 | `/api/users/profile` | GET | ✓ | 当前用户信息 |
@@ -191,13 +191,13 @@ token 可能是 `config.jsonc` 中 `api.auth_token`（单用户），或 `config
 
 注意：字段名是 `items`（不是 `tasks`），时间字段是 `request_time` 且为本地时间字符串。`q` 不检索 summary / calibrated 正文。
 
-## GET /api/search
+## POST /api/search
 
-只读搜索调用方自己已完成的 URL 任务。先按租户归属筛候选，再在有界窗口内对 `summary` / `calibrated` 做大小写不敏感子串匹配（含中文 2 字短词）。本地上传任务不在结果里。响应只有轻量指针和片段，**没有完整正文**；要全文再调 `GET /view/{view_token}?raw=summary|calibrated`。
+只读搜索调用方自己已完成的 URL 任务。先按租户归属筛候选，再在有界窗口内对 `summary` / `calibrated` 做大小写不敏感子串匹配（含中文 2 字短词）。本地上传任务不在结果里。请求体是 JSON，**不接受 URL query string `q`**，避免搜索词进入访问日志。响应只有轻量指针和命中位置周围最多 160 字的片段（超出窗口的正文截断并加 `...`），**没有完整正文**；要全文再调 `GET /view/{view_token}?raw=summary|calibrated`。
 
-**Query params**
+**JSON body**
 
-| 参数 | 说明 |
+| 字段 | 说明 |
 |------|------|
 | `q` | 必填，1–200 字符。去掉首尾空白后为空返回 `invalid_search_query` |
 | `scope` | `meta` / `summary` / `calibrated` / `all`，默认 `all` |

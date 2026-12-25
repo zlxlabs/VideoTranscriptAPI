@@ -651,20 +651,22 @@ def cmd_search(args: argparse.Namespace) -> int:
     if args.offset < 0:
         raise ConfigError(f"--offset must be >= 0, got {args.offset}")
 
-    http_status, resp, _ = _request(
-        "GET",
-        "/api/search",
-        query={
-            "q": query_text,
-            "scope": args.scope,
-            "platform": args.platform,
-            "author": args.author,
-            "start_date": args.start,
-            "end_date": args.end,
-            "limit": args.limit,
-            "offset": args.offset,
-        },
-    )
+    # POST body keeps the search term out of access logs.
+    payload: dict[str, Any] = {
+        "q": query_text,
+        "scope": args.scope,
+        "limit": args.limit,
+        "offset": args.offset,
+    }
+    if args.platform:
+        payload["platform"] = args.platform
+    if args.author:
+        payload["author"] = args.author
+    if args.start:
+        payload["start_date"] = args.start
+    if args.end:
+        payload["end_date"] = args.end
+    http_status, resp, _ = _request("POST", "/api/search", json_body=payload)
     if http_status in (400, 422):
         raise BusinessError(f"搜索请求被拒绝 HTTP {http_status}: {resp}")
     if http_status != 200:
