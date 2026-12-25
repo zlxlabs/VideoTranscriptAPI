@@ -292,7 +292,7 @@ def test_clock_rollback_keeps_new_backup(tmp_path, monkeypatch):
     module.backup(source, output, None, prefix)
     current[0] = datetime(2026, 12, 25, 11, 30, 0, tzinfo=timezone.utc)
     module.backup(source, output, None, prefix)
-    os.utime(older_backup, (older_backup.stat().st_atime, 2_000_000_100))
+    os.utime(older_backup, (older_backup.stat().st_atime, 2_000_000_300))
     os.utime(newer_backup, (newer_backup.stat().st_atime, 2_000_000_200))
     os.utime(new_backup, (new_backup.stat().st_atime, 2_000_000_050))
 
