@@ -421,6 +421,9 @@ class _ArtifactStoreMixin:
                     shapes = (dict, list) if name == "transcript_funasr.json" else (dict,)
                     if not isinstance(payload, shapes):
                         raise ValueError(f"Invalid JSON payload shape: {path}")
+                    if name == "transcript_funasr.json":
+                        # Raw export preserves the original JSON text, not a reserialization.
+                        data["transcript_raw_text"] = text
                     return payload
 
                 if "transcript_funasr.json" in names:

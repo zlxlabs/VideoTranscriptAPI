@@ -451,24 +451,79 @@ def test_view_storage_fault_is_not_a_miss_and_keeps_cache(live_view, monkeypatch
 
 
 @pytest.mark.parametrize("url", ["/view/{token}?raw=summary", "/view/{token}?page=summary", "/export/{token}/summary"])
-def test_export_body_removed_after_snapshot_is_unavailable(live_view, monkeypatch, url):
+def test_export_body_removed_during_snapshot_is_unavailable(live_view, monkeypatch, url):
+    client, _, _, task, directory = live_view
+    summary_path = directory / "llm_summary.txt"
+    read_text = Path.read_text
+
+    def remove_before_read(path, *args, **kwargs):
+        if path == summary_path:
+            path.unlink()
+        return read_text(path, *args, **kwargs)
+
+    export_url = url.format(token=task["view_token"])
+    with monkeypatch.context() as race:
+        race.setattr(Path, "read_text", remove_before_read)
+        result = client.get(export_url)
+        assert result.status_code == 503
+        assert result.headers["x-vta-error-code"] == "storage_read_failed"
+    assert not summary_path.exists()
+    summary_path.write_text("summary body", encoding="utf-8")
+    assert client.get(export_url).status_code == 200
+
+
+@pytest.mark.parametrize("url", ["/view/{token}?raw={kind}", "/view/{token}?page={kind}", "/export/{token}/{kind}"])
+@pytest.mark.parametrize(("kind", "filename", "body"), [
+    ("summary", "llm_summary.txt", "snapshot body"),
+    ("notes", "llm_notes.txt", "snapshot body"),
+    ("transcript", "transcript_capswriter.txt", "snapshot body"),
+    ("transcript", "transcript_funasr.json", ' { "segments" : [ { "text": "snapshot body" } ] }\n'),
+])
+def test_export_body_is_stable_after_snapshot(live_view, monkeypatch, url, kind, filename, body):
     from video_transcript_api.api.services.view_token_resolver import ViewTokenResolver
 
     client, _, _, task, directory = live_view
-    original = ViewTokenResolver.get_view_data_by_token
-    summary_path = directory / "llm_summary.txt"
+    path = directory / filename
+    path.write_text(body, encoding="utf-8")
+    replacement = directory / "successor.tmp"
+    replacement.write_text(body.replace("snapshot body", "successor body"), encoding="utf-8")
+    get_view = ViewTokenResolver.get_view_data_by_token
 
-    def resolve_then_remove(self, token):
-        data = original(self, token)
-        assert data["summary"] == "summary body"
-        summary_path.unlink()
+    def replace_after_snapshot(self, token):
+        data = get_view(self, token)
+        replacement.replace(path)
         return data
 
+    export_url = url.format(token=task["view_token"], kind=kind)
     with monkeypatch.context() as race:
-        race.setattr(ViewTokenResolver, "get_view_data_by_token", resolve_then_remove)
-        assert client.get(url.format(token=task["view_token"])).status_code == 503
-    summary_path.write_text("summary body", encoding="utf-8")
-    assert client.get(url.format(token=task["view_token"])).status_code == 200
+        race.setattr(ViewTokenResolver, "get_view_data_by_token", replace_after_snapshot)
+        result = client.get(export_url)
+    assert result.status_code == 200
+    assert "snapshot body" in result.text
+    assert "successor body" not in result.text
+    if "?page=" not in url:
+        assert result.text.split("\n---\n", 1)[1] == body
+    assert "successor body" in client.get(export_url).text
+
+
+def test_funasr_original_length_failure_does_not_break_view(live_view, monkeypatch):
+    from video_transcript_api.api.routes import views
+
+    client, _, _, task, directory = live_view
+    # The resolver supports this legacy list form, but the optional speaker
+    # formatter used for length statistics expects a dict with segments.
+    (directory / "llm_calibrated.txt").unlink()
+    (directory / "transcript_funasr.json").write_text(
+        '[{"speaker":"A","text":"Legacy transcript body"}]', encoding="utf-8",
+    )
+    warning = MagicMock(wraps=views.logger.warning)
+    monkeypatch.setattr(views.logger, "warning", warning)
+
+    result = client.get(f"/view/{task['view_token']}")
+    assert result.status_code == 200
+    assert "Legacy transcript body" in result.text
+    assert "summary body" in result.text
+    assert any("FunASR original length formatting failed" in args[0] for args, _ in warning.call_args_list)
 
 
 def test_ownership_snapshot_failure_cannot_reuse_other_positive_evidence(live_view, monkeypatch):

@@ -254,15 +254,19 @@ def _read_export_content(
             return None
         selected = view_data.get("transcript")
         return selected if isinstance(selected, str) and selected.strip() else None
+    snapshot = view_data.get("artifact_snapshot")
+    if snapshot is not None:
+        # The resolver has already read this generation. Disk may now refer
+        # to another generation, so export only the captured body.
+        if export_type == "transcript":
+            if snapshot.get("transcript_type") == "funasr":
+                return snapshot.get("transcript_raw_text")
+            return snapshot.get("transcript_data")
+        return snapshot.get(f"llm_{export_type}")
+    # Standalone callers without a view-token snapshot read the supplied file once.
     if not file_path:
         return None
     path = Path(file_path)
-    snapshot = view_data.get("artifact_snapshot")
-    if snapshot is not None:
-        # Do not replace a missing observed file with a different variant,
-        # and do not serve a sidecar created after this snapshot.
-        key = "transcript_data" if export_type == "transcript" else path.stem
-        return path.read_text(encoding="utf-8") if key in snapshot else None
     if not path.is_file():
         return None
     return path.read_text(encoding="utf-8")
@@ -1294,11 +1298,14 @@ def _prepare_success_view(view_data: Dict[str, Any]) -> Dict[str, Any]:
         # 1. 计算原始转录字数
         funasr_data = read_artifact("transcript_funasr.json")
         if funasr_data is not None:
-            from ...transcriber import FunASRSpeakerClient
+            try:
+                from ...transcriber import FunASRSpeakerClient
 
-            funasr_client = FunASRSpeakerClient()
-            transcript_text = funasr_client.format_transcript_with_speakers(funasr_data)
-            stats["original_length"] = len(transcript_text)
+                funasr_client = FunASRSpeakerClient()
+                transcript_text = funasr_client.format_transcript_with_speakers(funasr_data)
+                stats["original_length"] = len(transcript_text)
+            except Exception as exc:
+                logger.warning("FunASR original length formatting failed: {}", exc)
         else:
             stats["original_length"] = len(read_artifact("transcript_capswriter.txt") or "")
         for layer in ("calibrated", "summary", "notes"):
