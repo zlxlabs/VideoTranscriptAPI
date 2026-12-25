@@ -605,8 +605,13 @@ body.toc-wide-margin {
 }
 
 /* 打印时面板隐藏，正文不因停靠让位留出右侧空白（须在宽屏规则之后覆盖） */
+body.toc-pinned-margin {
+    padding-right: calc(var(--toc-width-expanded) + var(--toc-right-offset) + 20px);
+}
+
 @media print {
-    body.toc-wide-margin {
+    body.toc-wide-margin,
+    body.toc-pinned-margin {
         padding-right: 20px;
     }
 }
