@@ -168,7 +168,7 @@ def test_result_classifies_real_asgi_raw_export_responses(monkeypatch, tmp_path,
         # 5. A dangling cache row is now a storage failure, not business 404.
         from video_transcript_api.errors import StorageReadError
 
-        with patch.object(fake_resolver.get_view_data_by_token, "side_effect", StorageReadError(retryable=True)):
+        with patch.object(fake_resolver, "get_view_data_by_token", side_effect=StorageReadError(retryable=True)):
             rc_cache = skill.main(["result", "vt-cache-missing", "--type", "summary"])
         err_cache = capsys.readouterr().err
         assert rc_cache == 2

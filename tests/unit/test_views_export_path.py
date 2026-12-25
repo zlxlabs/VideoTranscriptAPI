@@ -306,7 +306,7 @@ def test_raw_export_emits_stable_error_code_headers(tmp_path):
         assert r_artifact.headers.get("X-VTA-Error-Code") == "artifact_missing"
 
         with patch.object(
-            fake_resolver.get_view_data_by_token, "side_effect", StorageReadError(retryable=True),
+            fake_resolver, "get_view_data_by_token", side_effect=StorageReadError(retryable=True),
         ):
             r_read_err = client.get("/view/vt-read-error?raw=summary")
         assert r_read_err.status_code == 503
