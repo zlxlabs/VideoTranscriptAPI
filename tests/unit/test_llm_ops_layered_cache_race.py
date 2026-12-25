@@ -83,8 +83,8 @@ class TestSaveLLMResultsConcurrentSuppressCheck:
         a_took_snapshot = threading.Event()
         b_started = threading.Event()
 
-        orig_get_cache = real_cm.get_cache
-        generation = orig_get_cache("youtube", "vidRace", exact_variant=True)["files_loc"]
+        orig_get_cache = real_cm.get_cache_strict
+        generation = orig_get_cache("youtube", "vidRace", use_speaker_recognition=False, exact_variant=True)["files_loc"]
 
         def patched_get_cache(*args, **kwargs):
             # Only the FIRST call made by task A's thread is the layered-cache
@@ -101,7 +101,7 @@ class TestSaveLLMResultsConcurrentSuppressCheck:
                 time.sleep(0.3)
             return result
 
-        monkeypatch.setattr(real_cm, "get_cache", patched_get_cache)
+        monkeypatch.setattr(real_cm, "get_cache_strict", patched_get_cache)
 
         def run_task_a():
             a_thread_id["id"] = threading.get_ident()

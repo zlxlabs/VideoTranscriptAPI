@@ -117,7 +117,7 @@ class TestSaveLlmResultsChapters:
         mock_cm = MagicMock()
         mock_cm.media_lock.return_value.__enter__ = MagicMock(return_value=None)
         mock_cm.media_lock.return_value.__exit__ = MagicMock(return_value=False)
-        mock_cm.get_cache.return_value = snapshot or {
+        mock_cm.get_cache_strict.return_value = snapshot or {
             "file_path": "/tmp/cache/x",
         }
         mock_cm.invalidate_llm_status.return_value = old_status or {}
@@ -538,7 +538,7 @@ class TestRecalibrateChaptersSkipGate:
         llm_status = {}
         if old_status is not None:
             llm_status["chapters_status"] = old_status
-        mock_cm.get_cache.return_value = {
+        mock_cm.get_cache_strict.return_value = {
             # no file_path -> _should_backfill_summary deterministically False
             "llm_status": llm_status,
             "llm_processed": {
@@ -767,7 +767,7 @@ class TestResolveChaptersTimeline:
         )
         assert kind == "segments"
         assert segs[0]["text"] == "a"
-        mock_cm.get_cache.assert_not_called()
+        mock_cm.get_cache_strict.assert_not_called()
 
     def test_task_timeline_segments_kind_passthrough(self, monkeypatch):
         """Issue #227 last broken link: the kind recorded by transcription at
@@ -786,11 +786,11 @@ class TestResolveChaptersTimeline:
         )
         assert kind == "cached_dialogs"
         assert segs[0]["text"] == "d0"
-        mock_cm.get_cache.assert_not_called()
+        mock_cm.get_cache_strict.assert_not_called()
 
     def test_uses_cached_dialogs(self, monkeypatch):
         mock_cm = MagicMock()
-        mock_cm.get_cache.return_value = {
+        mock_cm.get_cache_strict.return_value = {
             "llm_processed": {
                 "dialogs": [{"text": "d0", "start_time": "00:00:01"}],
             },

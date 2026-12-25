@@ -542,11 +542,7 @@ class TestSaveLLMResultsLayeredCacheSuppression:
 
     The guard only activates when processing_options explicitly requests
     calibrate=False or summarize=False AND the corresponding cache file
-    already existed before this round started -- it must be a complete no-op
-    (zero extra cache_manager.get_cache calls, identical behavior) for every
-    caller that omits processing_options entirely (the default is
-    calibrate=True/summarize=True), which is what all the older tests in this
-    file exercise.
+    already existed before this round started.
     """
 
     def _patch_cache_manager(self, monkeypatch):
@@ -569,8 +565,8 @@ class TestSaveLLMResultsLayeredCacheSuppression:
         ]
 
     def test_default_processing_options_never_probes_cache(self, monkeypatch):
-        """Omitting processing_options (all existing callers) must not trigger
-        the new get_cache() snapshot lookup at all -- zero behavior change."""
+        """Omitting processing_options runs the unconditional pre-write strict
+        validation and still writes both calibrated and summary layers."""
         mock_cm = self._patch_cache_manager(monkeypatch)
 
         _save_llm_results(
@@ -592,7 +588,13 @@ class TestSaveLLMResultsLayeredCacheSuppression:
             summary_backfill=False,
         )
 
-        mock_cm.get_cache.assert_not_called()
+        mock_cm.get_cache_strict.assert_called_once_with(
+            "youtube",
+            "abc",
+            use_speaker_recognition=False,
+            exact_variant=True,
+            include_optional_card=False,
+        )
         assert len(self._calibrated_calls(mock_cm)) == 1
         assert len(self._summary_calls(mock_cm)) == 1
 
@@ -604,7 +606,7 @@ class TestSaveLLMResultsLayeredCacheSuppression:
         calibration_status=None to save_llm_status (preserve the real status,
         not the disabled placeholder this round's skip_calibration produced)."""
         mock_cm = self._patch_cache_manager(monkeypatch)
-        mock_cm.get_cache.return_value = {
+        mock_cm.get_cache_strict.return_value = {
             "llm_calibrated": "existing REAL calibrated text",
             "llm_summary": "existing summary",
         }
@@ -644,7 +646,7 @@ class TestSaveLLMResultsLayeredCacheSuppression:
         be written (it's the only "calibrated" artifact this task will ever
         produce) and calibration_status=DISABLED must be persisted."""
         mock_cm = self._patch_cache_manager(monkeypatch)
-        mock_cm.get_cache.return_value = {}  # nothing exists yet
+        mock_cm.get_cache_strict.return_value = {}  # nothing exists yet
 
         result = _save_llm_results(
             task_id="t3",
@@ -678,7 +680,7 @@ class TestSaveLLMResultsLayeredCacheSuppression:
         (unlike skipped_short) the calibrated text must NOT be copied in as a
         stand-in summary file."""
         mock_cm = self._patch_cache_manager(monkeypatch)
-        mock_cm.get_cache.return_value = {"llm_calibrated": "some calibrated text"}
+        mock_cm.get_cache_strict.return_value = {"llm_calibrated": "some calibrated text"}
 
         result = _save_llm_results(
             task_id="t4",
@@ -715,7 +717,7 @@ class TestSaveLLMResultsLayeredCacheSuppression:
         summary_status=None to preserve the existing GENERATED value rather
         than stamping DISABLED over it."""
         mock_cm = self._patch_cache_manager(monkeypatch)
-        mock_cm.get_cache.return_value = {
+        mock_cm.get_cache_strict.return_value = {
             "llm_calibrated": "old calibrated text",
             "llm_summary": "old real summary",
         }
@@ -773,7 +775,13 @@ class TestSaveLLMResultsLayeredCacheSuppression:
             # recalibrate call site in tasks.py.
         )
 
-        mock_cm.get_cache.assert_not_called()
+        mock_cm.get_cache_strict.assert_called_once_with(
+            "youtube",
+            "abc",
+            use_speaker_recognition=False,
+            exact_variant=True,
+            include_optional_card=False,
+        )
         assert len(self._calibrated_calls(mock_cm)) == 1
 
     def test_structured_data_none_does_not_crash_when_not_suppressed(self, monkeypatch):
@@ -958,7 +966,7 @@ class TestSaveLLMResultsCalibrationNoneStillPersists:
         existing real layer must not be clobbered by this round's NONE
         fallback text."""
         mock_cm = self._patch_cache_manager(monkeypatch)
-        mock_cm.get_cache.return_value = {"llm_calibrated": "existing REAL calibrated text"}
+        mock_cm.get_cache_strict.return_value = {"llm_calibrated": "existing REAL calibrated text"}
 
         _save_llm_results(
             task_id="none4",
@@ -1188,7 +1196,7 @@ class TestPrepareLLMContentPlainStructured:
         from video_transcript_api.api.services import llm_ops
 
         mock_cm = MagicMock()
-        mock_cm.get_cache.return_value = snapshot
+        mock_cm.get_cache_strict.return_value = snapshot
         monkeypatch.setattr(llm_ops, "cache_manager", mock_cm)
         return mock_cm
 
@@ -1286,7 +1294,7 @@ class TestPrepareLLMContentPlainStructured:
             use_speaker_recognition=False,
         )
         assert result == segments
-        assert mock_cm.get_cache.call_args.kwargs["use_speaker_recognition"] is False
+        assert mock_cm.get_cache_strict.call_args.kwargs["use_speaker_recognition"] is False
 
     def test_switch_on_cache_funasr_row_returns_str(self, monkeypatch):
         """get_cache(use_speaker_recognition=False) does not filter row type and
@@ -1330,7 +1338,7 @@ class TestPrepareLLMContentPlainStructured:
     def test_switch_on_cache_lookup_failure_returns_str(self, monkeypatch):
         self._patch_config(monkeypatch, True)
         mock_cm = self._patch_cache_snapshot(monkeypatch, None)
-        mock_cm.get_cache.side_effect = RuntimeError("db down")
+        mock_cm.get_cache_strict.side_effect = RuntimeError("db down")
         result = _prepare_llm_content(
             llm_task={
                 "platform": "youtube",

@@ -1957,30 +1957,33 @@ class TestSaveLLMStatus:
         ]
         assert tmp_files == []
 
-    def test_corrupted_status_file_does_not_crash_save(self, cm, cache_dir):
-        """save_llm_status's own read-merge-write must tolerate a corrupted
-        (e.g. truncated by a crash mid-write) existing llm_status.json by
-        treating it as empty and rewriting cleanly, rather than raising."""
+    def test_corrupted_status_file_fails_closed_on_save(self, cm, cache_dir):
+        """save_llm_status must fail closed on a corrupted llm_status.json and
+        preserve the existing bytes rather than resetting to an empty object."""
+        from src.video_transcript_api.errors import StorageReadError
+
         published = _save_sample_capswriter(cm)
         cm.save_llm_status(
             platform="youtube", media_id="vid1", use_speaker_recognition=False,
             calibration_status="full", expected_files_loc=published["files_loc"],
         )
         status_files = list(cache_dir.rglob("llm_status.json"))
-        status_files[0].write_text("{not valid json!!", encoding="utf-8")
+        corrupted = "{not valid json!!"
+        status_files[0].write_text(corrupted, encoding="utf-8")
 
-        ok = cm.save_llm_status(
-            platform="youtube", media_id="vid1", use_speaker_recognition=False,
-            summary_status="generated", expected_files_loc=published["files_loc"],
-        )
-        assert ok["summary_status"] == "generated"
-        data = json.loads(status_files[0].read_text(encoding="utf-8"))
-        assert data["summary_status"] == "generated"
+        with pytest.raises(StorageReadError) as exc_info:
+            cm.save_llm_status(
+                platform="youtube", media_id="vid1", use_speaker_recognition=False,
+                summary_status="generated", expected_files_loc=published["files_loc"],
+            )
+        assert exc_info.value.retryable is False
+        assert status_files[0].read_text(encoding="utf-8") == corrupted
 
-    def test_corrupted_status_file_does_not_crash_get_cache(self, cm, cache_dir):
-        """A hand-corrupted llm_status.json must not raise from get_cache;
-        downstream readers see no llm_status key and fall back to their
-        legacy-compat inference instead of crashing."""
+    def test_corrupted_status_file_raises_storage_read_error_from_get_cache(self, cm, cache_dir):
+        """get_cache delegates to strict reads and raises StorageReadError on a
+        corrupted llm_status.json without deleting or swallowing the failure."""
+        from src.video_transcript_api.errors import StorageReadError
+
         published = _save_sample_capswriter(cm)
         cm.save_llm_status(
             platform="youtube", media_id="vid1", use_speaker_recognition=False,
@@ -1989,9 +1992,17 @@ class TestSaveLLMStatus:
         status_files = list(cache_dir.rglob("llm_status.json"))
         status_files[0].write_text("{not valid json!!", encoding="utf-8")
 
-        result = cm.get_cache(platform="youtube", media_id="vid1")
-        assert result is not None
-        assert "llm_status" not in result
+        with pytest.raises(StorageReadError) as exc_info:
+            cm.get_cache(platform="youtube", media_id="vid1")
+        assert exc_info.value.retryable is False
+        with cm._get_cursor() as cursor:
+            cursor.execute(
+                "SELECT files_loc FROM video_cache WHERE platform = ? AND media_id = ?",
+                ("youtube", "vid1"),
+            )
+            row = cursor.fetchone()
+        assert row is not None
+        assert row["files_loc"] == published["files_loc"]
 
 
 class TestSaveLLMStatusChaptersError:
