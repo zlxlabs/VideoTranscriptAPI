@@ -201,7 +201,13 @@ class ViewTokenResolver:
         self._plain_structured_enabled = plain_structured_enabled
 
     def _resolve_task_cache(
-        self, platform: str, media_id: str, use_speaker_recognition: Any, *, exact_only: bool = False
+        self,
+        platform: str,
+        media_id: str,
+        use_speaker_recognition: Any,
+        *,
+        exact_only: bool = False,
+        strict_sidecars: bool = True,
     ) -> Optional[Dict[str, Any]]:
         """Resolve a task's own cache variant before legacy read-side reuse."""
         variant = bool(use_speaker_recognition)
@@ -210,12 +216,14 @@ class ViewTokenResolver:
             media_id=media_id,
             use_speaker_recognition=variant,
             exact_variant=True,
+            strict_sidecars=strict_sidecars,
         )
         if cache_data is None and not variant and not exact_only:
             return self._cache_manager.get_cache_strict(
                 platform=platform,
                 media_id=media_id,
                 use_speaker_recognition=False,
+                strict_sidecars=strict_sidecars,
             )
         return cache_data
 
@@ -226,7 +234,11 @@ class ViewTokenResolver:
         return self._cache_manager.get_task_by_view_token(view_token)
 
     def _resolve_cache_for_task(
-        self, task_info: Dict[str, Any], *, exact_only: bool = False
+        self,
+        task_info: Dict[str, Any],
+        *,
+        exact_only: bool = False,
+        strict_sidecars: bool = True,
     ) -> tuple[Optional[str], Optional[str], Optional[Dict[str, Any]]]:
         """Resolve storage identity and look up cache with legacy generic fallback."""
         raw_platform, raw_media_id = task_info.get("platform"), task_info.get("media_id")
@@ -237,7 +249,9 @@ class ViewTokenResolver:
             return platform, media_id, None
 
         use_speaker = task_info.get("use_speaker_recognition", False)
-        cache_data = self._resolve_task_cache(platform, media_id, use_speaker, exact_only=exact_only)
+        cache_data = self._resolve_task_cache(
+            platform, media_id, use_speaker, exact_only=exact_only, strict_sidecars=strict_sidecars
+        )
         if exact_only and cache_data is not None and not self._cache_has_usable_payload(cache_data):
             cache_data = None
         # Only historical generic rows with an explicit non-empty media_id and
@@ -248,7 +262,9 @@ class ViewTokenResolver:
             and raw_media_id
             and (platform, media_id) != ("generic", raw_media_id)
         ):
-            fallback = self._resolve_task_cache("generic", raw_media_id, use_speaker, exact_only=exact_only)
+            fallback = self._resolve_task_cache(
+                "generic", raw_media_id, use_speaker, exact_only=exact_only, strict_sidecars=strict_sidecars
+            )
             if fallback is not None:
                 cache_url = str(fallback.get("url") or "").strip()
                 task_url = str(task_info.get("url") or "").strip()
@@ -755,7 +771,9 @@ class ViewTokenResolver:
                 "View metadata read failed", retryable=isinstance(exc, (sqlite3.Error, OSError))
             ) from exc
 
-    def get_cache_by_view_token(self, view_token: str) -> Optional[Dict[str, Any]]:
+    def get_cache_by_view_token(
+        self, view_token: str, *, strict_sidecars: bool = True
+    ) -> Optional[Dict[str, Any]]:
         """Return complete cache data plus task information for a view token."""
         if not view_token:
             return None
@@ -763,7 +781,9 @@ class ViewTokenResolver:
         if not task_info:
             return None
 
-        platform, media_id, cache_data = self._resolve_cache_for_task(task_info)
+        platform, media_id, cache_data = self._resolve_cache_for_task(
+            task_info, strict_sidecars=strict_sidecars
+        )
         if cache_data:
             cache_data["task_info"] = task_info
             logger.info(f"通过 view_token 获取缓存成功: platform={platform}, media_id={media_id}")

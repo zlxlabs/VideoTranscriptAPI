@@ -426,7 +426,15 @@ def test_view_storage_fault_is_not_a_miss_and_keeps_cache(live_view, monkeypatch
         for url in _read_urls(token):
             result = client.get(url)
             assert result.status_code == status, (url, result.status_code)
-        for endpoint in ("recalibrate", "resummarize", "generate_notes", "edit_metadata"):
+        strict_posts = (
+            ("edit_metadata",)
+            if fault in {
+                "io", "llm_status.json", "llm_processed.json", "llm_chapters.json",
+                "llm_calibrated.txt", "llm_summary.txt", "llm_notes.txt",
+            }
+            else ("recalibrate", "resummarize", "generate_notes", "edit_metadata")
+        )
+        for endpoint in strict_posts:
             result = client.post(f"/api/{endpoint}", json={
                 "view_token": token, **({"title": "Changed"} if endpoint == "edit_metadata" else {}),
             })
@@ -566,3 +574,43 @@ def test_absent_cleaned_and_processing_are_distinct_http_states(live_view):
     )
     for url in _read_urls(pending["view_token"]):
         assert client.get(url).status_code == 202, url
+
+
+@pytest.mark.parametrize("sidecar", ["llm_chapters.json", "llm_status.json"])
+def test_reprocessing_skips_corrupt_sidecar_while_views_return_500(live_view, monkeypatch, sidecar):
+    import queue
+
+    from video_transcript_api.api import context
+    from video_transcript_api.cache import artifact_store
+
+    client, _, _, task, directory = live_view
+    token = task["view_token"]
+    sidecar_path = directory / sidecar
+    original = sidecar_path.read_bytes()
+    sidecar_path.write_bytes(b"{broken-json")
+    warning = MagicMock(wraps=artifact_store.logger.warning)
+    llm_queue = queue.Queue()
+    registry = MagicMock()
+    registry.try_register.return_value = True
+    monkeypatch.setattr(artifact_store.logger, "warning", warning)
+    monkeypatch.setattr(context, "get_llm_queue", lambda: llm_queue)
+    monkeypatch.setattr(context, "get_inflight_registry", lambda: registry)
+
+    for url in _read_urls(token):
+        assert client.get(url).status_code == 500, url
+    assert client.post("/api/edit_metadata", json={"view_token": token, "title": "Changed"}).status_code == 500
+
+    response = client.post("/api/recalibrate", json={"view_token": token})
+    assert response.status_code == 200, response.text
+    queued = llm_queue.get_nowait()
+    assert queued["transcript"] == "original body"
+    assert queued["platform"] == "youtube"
+    assert queued["media_id"] == "readonly"
+    assert any(
+        "Skipping unreadable optional cache sidecar" in args[0] and sidecar in args
+        for args, _ in warning.call_args_list
+    )
+
+    sidecar_path.write_bytes(original)
+    for url in _read_urls(token):
+        assert client.get(url).status_code == 200, url

@@ -382,9 +382,14 @@ class _ArtifactStoreMixin:
 
     def get_cache_strict(
         self, *, platform: str, media_id: str, use_speaker_recognition: bool,
-        exact_variant: bool = False,
+        exact_variant: bool = False, strict_sidecars: bool = True,
     ) -> Optional[Dict[str, Any]]:
-        """Read a view snapshot for an already resolved media identity; never repair it."""
+        """Read a view snapshot for an already resolved media identity; never repair it.
+
+        When strict_sidecars is False (used by reprocessing recovery paths),
+        optional LLM sidecar read/parse failures log a warning and are skipped
+        while DB row, directory, and primary transcript checks stay strict.
+        """
         try:
             # Writers use the same identity lock, so the row and its files are
             # selected together without the legacy reader's repair-on-miss.
@@ -437,7 +442,16 @@ class _ArtifactStoreMixin:
                     "llm_status.json", "llm_processed.json", "llm_chapters.json",
                 ):
                     if name in names:
-                        data[Path(name).stem] = read_artifact(name)
+                        if strict_sidecars:
+                            data[Path(name).stem] = read_artifact(name)
+                        else:
+                            try:
+                                data[Path(name).stem] = read_artifact(name)
+                            except (OSError, ValueError, TypeError, RecursionError) as sidecar_exc:
+                                logger.warning(
+                                    "Skipping unreadable optional cache sidecar {}/{}/{}: {}",
+                                    platform, media_id, name, sidecar_exc,
+                                )
 
                 try:
                     from video_transcript_api.transcriber.segments import load_segments

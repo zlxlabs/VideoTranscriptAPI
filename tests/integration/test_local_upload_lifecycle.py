@@ -732,8 +732,8 @@ def test_reprocess_snapshot_before_close_is_rejected_by_fresh_transaction(
     release_request = threading.Event()
     original_resolve = ViewTokenResolver.get_cache_by_view_token
 
-    def pause_after_initial_resolution(resolver, view_token):
-        data = original_resolve(resolver, view_token)
+    def pause_after_initial_resolution(resolver, view_token, **kwargs):
+        data = original_resolve(resolver, view_token, **kwargs)
         if data and data.get("platform") == "local_upload":
             cache_loaded.set()
             if not release_request.wait(timeout=5):

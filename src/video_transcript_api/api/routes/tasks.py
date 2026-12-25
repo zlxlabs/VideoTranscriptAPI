@@ -485,7 +485,7 @@ async def get_webhook_status_info(
 async def _load_reprocessing_snapshot(view_token: str):
     try:
         return await asyncio.to_thread(
-            ViewTokenResolver(cache_manager).get_cache_by_view_token, view_token
+            ViewTokenResolver(cache_manager).get_cache_by_view_token, view_token, strict_sidecars=False
         )
     except StorageReadError as exc:
         raise ApiError(exc.status_code, "service_unavailable") from exc
