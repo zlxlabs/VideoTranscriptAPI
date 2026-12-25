@@ -1,6 +1,6 @@
 ---
 name: videotranscript-api
-description: 通过自部署的 VideoTranscriptAPI 服务，把 YouTube、Bilibili、抖音、小红书、小宇宙播客等平台链接（或直接可访问的音视频直链 URL）转成 AI 校对过的文字稿与总结。当用户分享视频/播客链接并希望拿到文字版、总结、要点、逐字稿时必须使用，即使只是说"这个视频讲了啥"、"帮我听一下这期播客"、"给我这个节目的文字版"、"总结一下这个 B 站视频"、"小宇宙这期在聊什么"也要触发。同样用于查询过去提交过的转录任务历史（按平台、作者、关键词、日期过滤），以及在历史 summary/校对正文里按关键词搜片段（`search`，先拿指针再按 view_token 拉全文）。注意：服务只接受 URL（平台链接或直链），不支持上传本地文件；若用户想转本地录音，需先把文件放到可访问的 URL 后再提交。
+description: 通过自部署的 VideoTranscriptAPI 服务，把 YouTube、Bilibili、抖音、小红书、小宇宙播客等平台链接（或直接可访问的音视频直链 URL）转成 AI 校对过的文字稿与总结。当用户分享视频/播客链接并希望拿到文字版、总结、要点、逐字稿时必须使用，即使只是说"这个视频讲了啥"、"帮我听一下这期播客"、"给我这个节目的文字版"、"总结一下这个 B 站视频"、"小宇宙这期在聊什么"也要触发。同样用于查询过去提交过的转录任务历史（按平台、作者、关键词、日期过滤）。注意：服务只接受 URL（平台链接或直链），不支持上传本地文件；若用户想转本地录音，需先把文件放到可访问的 URL 后再提交。
 metadata:
   openclaw:
     requires:
@@ -59,7 +59,6 @@ metadata:
 - 「总结一下这个小宇宙节目」「提取这个 YouTube 的要点」
 - 「我上次那个转录好了没」（查询历史任务）
 - 「我最近转过哪些 YouTube 视频」（按平台过滤历史）
-- 「我以前转过的那期里提到算力降本的是哪一个」（搜历史正文片段，不是只搜标题）
 
 **输入形态**：
 - 平台链接 —— YouTube、Bilibili（含 b23.tv 短链）、抖音、小红书、小宇宙播客，自动识别
@@ -180,35 +179,10 @@ python3 scripts/videotranscript.py history [options]
 
 Options：`--platform youtube`、`--author 作者名`、`--q 关键词`、`--start 2026-01-01 --end 2026-01-31`、`--status success|failed|all`（终态历史仅支持 `all`/`success`/`failed`，不支持 `processing`）、`--limit 20 --offset 0`。
 
-`history --q` 只匹配标题、作者和 URL，**不搜** summary / 校对正文。要搜正文用下面的 `search`。
-
-### search — 搜历史正文片段（渐进式披露）
-
-```bash
-python3 scripts/videotranscript.py search <q> [options]
-```
-
-在调用方自己已完成的 URL 任务里做大小写不敏感子串匹配（中文 2 字短词也能命中）。**只返回轻量指针和约 160 字片段，绝不返回完整 summary 或校对正文。**
-
-Options：
-- `--scope meta|summary|calibrated|all`（默认 `all`）。`meta` 只搜标题/作者/URL；`summary` / `calibrated` 只搜对应正文
-- `--platform`、`--author`（逗号分隔多选）、`--start` / `--end`（`YYYY-MM-DD`）
-- `--limit`（默认 20，上限 100）、`--offset`
-
-用法是两步，不要指望这一条命令吐全文：
-
-1. `search` 拿到命中列表。每条有 `matched_in`、`snippet`，以及原样 `[url](url)` 查看链接
-2. 需要正文时再调 `result <view_token> --type summary` 或 `result <view_token> --type calibrated`
-
-输出里如果出现「截断」或「不可读」，说明只扫描了最近一批候选，或个别缓存读不出来；那几条不要当成「库里没有」。
-
-空白搜索词会本地直接失败（exit 3），不会发请求。
-
 ### 辅助命令
 
 - `wait <task_id>`：长轮询等任务结束（见上文），代替手动反复 `status`/`result` 探测
 - `status <task_id>`：用 task_id 查详细进度（一般不需要，`result` 已经能判断是否完成）
-- `search <q>`：在历史 summary/校对正文里搜片段，再按 `view_token` 拉全文（见上文）
 - `filter-options`：列出服务端已有的平台/作者/webhook 列表（做下拉时用）
 - `profile`：查当前 token 对应的用户信息
 - `health`：无鉴权探活，用来排查连不上的问题
@@ -229,13 +203,6 @@ Options：
 1. 用户：「我上周转过的那个小宇宙播客在哪」
 2. 调 `history --platform xiaoyuzhou --start 2026-04-16 --end 2026-04-23`
 3. 把结果列表贴给用户，附上 `view_token` 和查看页面链接
-
-**场景 B2：记得正文里的一句话，不记得标题**
-
-1. 用户：「我之前转过的那期提到算力降本，是哪一个」
-2. 调 `search 算力降本 --scope all`
-3. 把脚本输出的查看链接原样发给用户，并贴上每条的 `snippet`。不要把没返回的全文编出来
-4. 用户要看总结或全文时，再调 `result <view_token> --type summary` 或 `--type calibrated`
 
 **场景 C：想要带说话人分段的多人对话**
 
@@ -277,12 +244,8 @@ curl -s "$BASE_URL/view/$VIEW_TOKEN?raw=calibrated"
 # 拉原始转录（不需要 token）
 curl -s "$BASE_URL/view/$VIEW_TOKEN?raw=transcript"
 
-# 历史查询（需要 token；q 只匹配标题/作者/URL）
+# 历史查询（需要 token）
 curl -s -H "Authorization: Bearer $TOKEN" "$BASE_URL/api/audit/history?platform=youtube&limit=20"
-
-# 搜正文片段（需要 token；只返回指针和 snippet，不返回全文）
-curl -s -H "Authorization: Bearer $TOKEN" \
-  "$BASE_URL/api/search?q=算力&scope=all&limit=20"
 ```
 
 **注意端点不要搞混**：

@@ -7,7 +7,6 @@ Subcommands:
   wait           Poll with server-side long-polling until the task is done.
   result         Fetch the finished text (calibrated/summary/transcript) by view_token.
   history        Query past tasks with filters.
-  search         Search transcript text and return snippets, not full bodies.
   filter-options List available filter values (platforms/authors/webhooks).
   profile        Show the current user profile.
   health         Probe the server health endpoint.
@@ -39,7 +38,6 @@ from urllib import request as urlrequest
 DEFAULT_TIMEOUT = 30
 RESULT_TYPES = ("calibrated", "summary", "transcript")
 HISTORY_STATUSES = ("all", "success", "failed")
-SEARCH_SCOPES = ("meta", "summary", "calibrated", "all")
 
 # `wait` subcommand: server-side long polling (GET /api/task/{id}?wait=N).
 # The client HTTP timeout must exceed the per-request wait slice.
@@ -638,104 +636,6 @@ def cmd_history(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_search(args: argparse.Namespace) -> int:
-    query_text = (args.q or "").strip()
-    if not query_text:
-        raise ConfigError("搜索词 q 不能为空白 (blank query)")
-    if args.scope not in SEARCH_SCOPES:
-        raise ConfigError(
-            f"--scope must be one of {'/'.join(SEARCH_SCOPES)}, got {args.scope!r}"
-        )
-    if args.limit < 1 or args.limit > 100:
-        raise ConfigError(f"--limit must be between 1 and 100, got {args.limit}")
-    if args.offset < 0:
-        raise ConfigError(f"--offset must be >= 0, got {args.offset}")
-
-    http_status, resp, _ = _request(
-        "GET",
-        "/api/search",
-        query={
-            "q": query_text,
-            "scope": args.scope,
-            "platform": args.platform,
-            "author": args.author,
-            "start_date": args.start,
-            "end_date": args.end,
-            "limit": args.limit,
-            "offset": args.offset,
-        },
-    )
-    if http_status in (400, 422):
-        raise BusinessError(f"搜索请求被拒绝 HTTP {http_status}: {resp}")
-    if http_status != 200:
-        raise TransportError(f"搜索失败 HTTP {http_status}: {resp}")
-    data = (resp or {}).get("data") if isinstance(resp, dict) else None
-    if not isinstance(data, dict):
-        raise TransportError(f"搜索响应缺少 data: {resp}")
-    if args.format == "json":
-        _emit_json(resp)
-        return 0
-    _emit_search_markdown(data)
-    return 0
-
-
-def _emit_search_markdown(data: dict[str, Any]) -> None:
-    items = data.get("items") if isinstance(data.get("items"), list) else []
-    total = data.get("total")
-    coverage = data.get("coverage") if isinstance(data.get("coverage"), dict) else {}
-    header = f"# 搜索结果 ({len(items)} 条"
-    if isinstance(total, int):
-        header += f" / 命中 {total}"
-    print(header + ")")
-    scope = coverage.get("scope")
-    scanned = coverage.get("scanned_tasks")
-    candidates = coverage.get("total_candidates")
-    if scope:
-        print(f"\n- **范围**: {scope}")
-    if scanned is not None and candidates is not None:
-        print(f"- **覆盖**: 扫描 {scanned} / 候选 {candidates}")
-    if coverage.get("truncated"):
-        print("- **截断**: 仅扫描最新候选任务，更早的记录未检索")
-    unreadable = coverage.get("unreadable_tasks") or 0
-    if unreadable:
-        print(f"- **不可读**: {unreadable} 条任务缓存无法读取")
-    missing = coverage.get("missing_content_tasks") or 0
-    if missing:
-        print(f"- **缺失**: {missing} 条任务正文缺失或已过期")
-    if not items:
-        print("\n_（无匹配记录）_")
-        return
-    for item in items:
-        if not isinstance(item, dict):
-            continue
-        title = item.get("title") or "(无标题)"
-        platform = item.get("platform") or "?"
-        author = item.get("author") or ""
-        when = item.get("request_time_display") or ""
-        matched = item.get("matched_in") or []
-        if isinstance(matched, list):
-            matched_text = ", ".join(str(field) for field in matched)
-        else:
-            matched_text = str(matched)
-        snippet = item.get("snippet") or ""
-        view_token = item.get("view_token") or ""
-        print(f"\n## {title}")
-        bits = [f"平台: {platform}"]
-        if author:
-            bits.append(f"作者: {author}")
-        if when:
-            bits.append(f"时间: {when}")
-        print("- " + "  ".join(bits))
-        if matched_text:
-            print(f"- 命中: {matched_text}")
-        if snippet:
-            print(f"- 片段: {snippet}")
-        if view_token:
-            url = f"{_public_url()}/view/{view_token}"
-            print(f"- 查看: [{url}]({url})")
-            print(f"- 拉取: `result {view_token} --type summary|calibrated`")
-
-
 def cmd_filter_options(args: argparse.Namespace) -> int:
     status, resp, _ = _request("GET", "/api/audit/filter-options")
     if status != 200:
@@ -852,23 +752,6 @@ def _build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--offset", type=int, default=0, help="偏移（分页用）")
     add_format(sp)
     sp.set_defaults(func=cmd_history)
-
-    # search
-    sp = sub.add_parser("search", help="搜索历史正文，只返回片段指针")
-    sp.add_argument("q", help="搜索词（支持中文短词，不区分大小写）")
-    sp.add_argument(
-        "--scope",
-        default="all",
-        help="搜索范围：meta/summary/calibrated/all，默认 all",
-    )
-    sp.add_argument("--platform", help="平台精确过滤（youtube/bilibili/...)")
-    sp.add_argument("--author", help="作者/频道过滤（可多值，用逗号分隔）")
-    sp.add_argument("--start", help="起始日期 YYYY-MM-DD")
-    sp.add_argument("--end", help="结束日期 YYYY-MM-DD")
-    sp.add_argument("--limit", type=int, default=20, help="每页条数（默认 20，上限 100）")
-    sp.add_argument("--offset", type=int, default=0, help="偏移（分页用）")
-    add_format(sp)
-    sp.set_defaults(func=cmd_search)
 
     # filter-options
     sp = sub.add_parser("filter-options", help="获取可用的过滤选项（平台/作者/webhook 列表）")
