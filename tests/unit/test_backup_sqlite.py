@@ -3,6 +3,7 @@ import importlib.util
 import sqlite3
 import subprocess
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 import pytest
 
@@ -105,7 +106,7 @@ def test_retention_isolated_by_resolved_source_path(tmp_path):
             values.append(conn.execute("SELECT value FROM items").fetchone()[0])
     assert sorted(values) == [0, 1]
     expected_prefixes = {
-        f"cache-{hashlib.sha256(str(source.resolve()).encode('utf-8')).hexdigest()[:16]}-"
+        f"cache-{hashlib.sha256(str(source.resolve()).encode('utf-8')).hexdigest()}-"
         for source in sources
     }
     assert {path.name.rsplit("-", 1)[0] + "-" for path in backups} == expected_prefixes
@@ -148,3 +149,35 @@ def test_prefix_collision_fails_before_backup(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="collision"):
         module.main()
     assert not output.exists()
+
+
+def test_same_timestamp_publish_fails_without_overwriting(tmp_path, monkeypatch):
+    source = tmp_path / "cache.db"
+    output = tmp_path / "out"
+    with sqlite3.connect(source) as conn:
+        conn.execute("CREATE TABLE items (value TEXT)")
+        conn.execute("INSERT INTO items VALUES ('original')")
+    output.mkdir()
+
+    spec = importlib.util.spec_from_file_location("backup_sqlite_publish_test", SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    class FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 12, 25, 10, 0, 0, 123456, tzinfo=timezone.utc)
+
+    monkeypatch.setattr(module, "datetime", FixedDatetime)
+    prefix = "cache-" + hashlib.sha256(str(source.resolve()).encode("utf-8")).hexdigest() + "-"
+    module.backup(source, output, None, prefix)
+    destination = output / f"{prefix}20261225T100000123456Z.sqlite3"
+    with sqlite3.connect(source) as conn:
+        conn.execute("INSERT INTO items VALUES ('second')")
+
+    with pytest.raises(FileExistsError):
+        module.backup(source, output, None, prefix)
+
+    with sqlite3.connect(destination) as conn:
+        assert conn.execute("SELECT value FROM items").fetchall() == [("original",)]
+    assert [p for p in output.iterdir()] == [destination]

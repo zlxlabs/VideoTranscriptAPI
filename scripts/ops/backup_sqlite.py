@@ -39,7 +39,7 @@ def backup(source, output, keep, prefix):
         with closing(open_readonly(source)) as src, closing(sqlite3.connect(temporary)) as dst:
             src.backup(dst)
             verify(dst, Path(temporary))
-        os.replace(temporary, destination)
+        os.link(temporary, destination)
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
@@ -77,7 +77,7 @@ def main():
     seen_prefixes = {}
     for source in sources:
         resolved = source.resolve()
-        digest = hashlib.sha256(os.fsencode(resolved)).hexdigest()[:16]
+        digest = hashlib.sha256(str(resolved).encode("utf-8")).hexdigest()
         prefix = f"{source.stem}-{digest}-"
         existing = seen_prefixes.get(prefix)
         if existing is not None and existing != resolved:

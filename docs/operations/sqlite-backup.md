@@ -1,8 +1,10 @@
 # SQLite online backups
 
 The script uses SQLite's online backup API, including committed WAL data, and checks
-`PRAGMA integrity_check` before atomically publishing each backup. Databases are
-backed up separately, not as a cross-database transaction. Store copies off-host
+`PRAGMA integrity_check` before atomically publishing each backup with `os.link`,
+which never overwrites an existing file: a timestamp collision fails instead of
+replacing an earlier recovery point. Databases are backed up separately, not as a
+cross-database transaction. Store copies off-host
 with access controls: they contain tokens and potentially sensitive audit data.
 
 From the repository root:
@@ -17,7 +19,7 @@ Without `--db`, both `data-dir/cache/cache.db` and `data-dir/audit.db` must exis
 use explicit `--db` arguments to back up a single database. Verification rejects
 empty files and databases without user tables. Without `--keep`, no backups are
 deleted. Retention applies separately per resolved source path, identified by a
-16-character SHA-256 path digest in the filename, and only to matching
+64-character SHA-256 path digest in the filename, and only to matching
 script-generated names. Failures return a nonzero status.
 
 Cron example (use absolute paths and an account with appropriate permissions):
