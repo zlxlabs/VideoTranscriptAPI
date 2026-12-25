@@ -3,9 +3,12 @@
 All console output must be in English only (no emoji, no Chinese).
 """
 
+import json
+import sqlite3
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -15,16 +18,19 @@ from video_transcript_api.api.routes.views import (
     handle_raw_export,
     resolve_export_file_path,
 )
+from video_transcript_api.api.routes import audit, views
+from video_transcript_api.api.services.view_token_resolver import ViewTokenResolver
+from video_transcript_api.cache.cache_manager import CacheManager
+from video_transcript_api.errors import StorageReadError
+from video_transcript_api.transcriber import FunASRSpeakerClient
 from video_transcript_api.utils.llm_status import SummaryStatus
+from video_transcript_api.utils.logging.audit_logger import AuditLogger
 
 
 def _content_view_data(tmp_path, status):
-    (tmp_path / "llm_calibrated.txt").write_text(
-        "calibrated transcript body",
-        encoding="utf-8",
-    )
     return {
         "status": status,
+        "artifact_snapshot": {"llm_calibrated": "calibrated transcript body"},
         "cache_dir": str(tmp_path),
         "title": "Demo",
         "platform": "youtube",
@@ -73,6 +79,7 @@ def test_raw_notes_export_includes_notes_metadata(tmp_path):
             "platform": "youtube",
             "url": "https://example.com/demo",
             "view_token": "view-notes",
+            "artifact_snapshot": {"llm_notes": "## Chapter\n- Detailed note."},
             "notes_state": "generated",
         },
         "notes",
@@ -105,6 +112,7 @@ def test_page_notes_export_renders_notes_content(tmp_path):
             "platform": "youtube",
             "url": "https://example.com/demo",
             "view_token": "view-notes",
+            "artifact_snapshot": {"llm_notes": "## Chapter\n- Detailed note."},
             "notes_state": "generated",
         },
         "notes",
@@ -244,8 +252,6 @@ def test_raw_export_emits_stable_error_code_headers(tmp_path):
 
     empty_cache = tmp_path / "empty_cache"
     empty_cache.mkdir()
-    missing_cache = tmp_path / "does_not_exist"
-
     scenarios = {
         "vt-failed": {
             "status": "failed",
@@ -263,14 +269,10 @@ def test_raw_export_emits_stable_error_code_headers(tmp_path):
             "title": "Notes",
             "notes_state": "failed",
         },
-        "vt-cache-missing": {
-            "status": "success",
-            "cache_dir": str(missing_cache),
-            "title": "NoCache",
-        },
         "vt-artifact-missing": {
             "status": "success",
             "cache_dir": str(empty_cache),
+            "artifact_snapshot": {},
             "title": "NoSummary",
         },
         "vt-read-error": {
@@ -300,17 +302,202 @@ def test_raw_export_emits_stable_error_code_headers(tmp_path):
         assert r_notes.status_code == 404
         assert r_notes.headers.get("X-VTA-Error-Code") == "notes_not_generated"
 
-        r_cache = client.get("/view/vt-cache-missing?raw=summary")
-        assert r_cache.status_code == 404
-        assert r_cache.headers.get("X-VTA-Error-Code") == "cache_missing"
-
         r_artifact = client.get("/view/vt-artifact-missing?raw=summary")
         assert r_artifact.status_code == 404
         assert r_artifact.headers.get("X-VTA-Error-Code") == "artifact_missing"
 
         with patch.object(
-            views, "_read_export_content", side_effect=OSError("disk i/o failure")
+            fake_resolver.get_view_data_by_token, "side_effect", StorageReadError(retryable=True),
         ):
             r_read_err = client.get("/view/vt-read-error?raw=summary")
-        assert r_read_err.status_code == 500
-        assert r_read_err.headers.get("X-VTA-Error-Code") == "export_read_failed"
+        assert r_read_err.status_code == 503
+        assert r_read_err.headers.get("X-VTA-Error-Code") == "storage_read_failed"
+
+
+@pytest.fixture
+def persisted_view(tmp_path, monkeypatch):
+    cache = CacheManager(str(tmp_path / "cache"))
+    audit_log = AuditLogger(str(tmp_path / "audit.db"))
+    cache.audit_logger = audit_log
+    url = "https://youtu.be/strict"
+    task = cache.create_task(url, platform="youtube", media_id="strict", submitted_by="owner")
+    cache.update_task_status(task["task_id"], "success", platform="youtube", media_id="strict")
+    original = [{"speaker": "S1", "start": 0, "end": 1, "text": "Original text"}]
+    stored = cache.save_cache(
+        "youtube", url, "strict", False, original, "funasr", title="Snapshot title",
+    )
+    cache.save_cache("youtube", url, "strict", True, "Wrong variant", "capswriter")
+    directory = cache.cache_dir / stored["files_loc"]
+    for filename, content in {
+        "transcript_funasr.json": json.dumps(original, indent=2).replace("\n", "\r\n") + "\r\n",
+        "llm_calibrated.txt": "Calibrated body",
+        "llm_summary.txt": "Summary body",
+        "llm_notes.txt": "Notes body",
+        "llm_processed.json": "{}",
+        "llm_chapters.json": "{}",
+        "llm_status.json": '{"notes_status":"generated"}',
+        "llm_share_card.json": '{"version":1,"headline":"Card","points":["Point"],'
+                               '"generated_at":"2026-12-01T00:00:00+00:00"}',
+    }.items():
+        (directory / filename).write_bytes(content.encode("utf-8"))
+    (directory / "og_card.zh-CN.png").write_bytes(b"cached card")
+    monkeypatch.setattr(views, "cache_manager", cache)
+    monkeypatch.setattr(audit, "get_cache_manager", lambda: cache)
+    monkeypatch.setattr(audit, "audit_logger", audit_log)
+
+    async def verify_owner():
+        return {"user_id": "owner"}
+
+    app = FastAPI()
+    app.include_router(views.router)
+    app.include_router(audit.router)
+    app.dependency_overrides[audit.verify_token] = verify_owner
+    with TestClient(app) as client:
+        yield cache, audit_log, task, directory, client
+    cache.close()
+    audit_log.close()
+
+
+def _view_urls(token):
+    return [
+        *(f"/view/{token}?raw={kind}" for kind in ("calibrated", "summary", "notes", "transcript")),
+        f"/view/{token}", f"/view/{token}?page=notes", f"/export/{token}/transcript",
+        f"/og/{token}.png", f"/api/audit/summary?view_token={token}",
+    ]
+
+
+@pytest.mark.parametrize(("fault", "expected"), [
+    ("task-sql", 503), ("artifact-sql", 503), ("audit", 503), ("directory", 503),
+    ("transcript_funasr.json", 503), ("llm_notes.txt", 503),
+    ("llm_summary.txt", 500), ("llm_calibrated.txt", 500),
+    ("llm_status.json", 500), ("llm_processed.json", 500),
+    ("llm_chapters.json", 500), ("llm_share_card.json", 500),
+])
+def test_view_storage_faults_never_become_missing_or_delete_rows(persisted_view, monkeypatch, fault, expected):
+    from video_transcript_api.cache import task_store
+
+    cache, audit_log, task, directory, client = persisted_view
+    queries = []
+    connect = cache._get_connection
+    table = {"artifact-sql": "video_cache", "task-sql": "task_status"}.get(fault)
+
+    def connection_with_trace():
+        conn = connect()
+        conn.set_trace_callback(queries.append)
+        conn.set_authorizer(lambda action, name, *_: (
+            sqlite3.SQLITE_DENY if action == sqlite3.SQLITE_READ and name == table else sqlite3.SQLITE_OK
+        ))
+        return conn
+
+    monkeypatch.setattr(cache, "_get_connection", connection_with_trace)
+    with monkeypatch.context() as injected:
+        if fault == "audit":
+            injected.setattr(audit_log, "get_task_snapshot", MagicMock(side_effect=sqlite3.OperationalError("audit unavailable")))
+        if fault == "llm_notes.txt":
+            original_read = Path.read_bytes
+
+            def fail_notes(path):
+                if path == directory / fault:
+                    raise PermissionError("notes unavailable after enumeration")
+                return original_read(path)
+
+            injected.setattr(Path, "read_bytes", fail_notes)
+        moved = directory if fault == "directory" else directory / fault
+        if fault in ("directory", "transcript_funasr.json"):
+            moved.rename(moved.with_name("hidden-" + moved.name))
+        elif expected == 500:
+            original = moved.read_bytes()
+            moved.write_bytes(b"\xff" if moved.suffix == ".txt" else b"{")
+        try:
+            with patch.object(task_store.logger, "error", wraps=task_store.logger.error) as error:
+                for url in _view_urls(task["view_token"]):
+                    response = client.get(url)
+                    assert response.status_code == expected, (url, response.text[:160])
+                if fault in ("task-sql", "audit"):
+                    assert any("STORAGE_READ_FAILED" in args[0] for args, _ in error.call_args_list)
+        finally:
+            if fault in ("directory", "transcript_funasr.json"):
+                moved.with_name("hidden-" + moved.name).rename(moved)
+            elif expected == 500:
+                moved.write_bytes(original)
+    assert not any("DELETE FROM VIDEO_CACHE" in sql.upper() for sql in queries)
+    table = None
+    for url in _view_urls(task["view_token"]):
+        assert client.get(url).status_code == 200, url
+
+
+@pytest.mark.parametrize("route", ["raw/summary", "page/notes", "raw/transcript", "download", "html"])
+def test_exports_and_html_use_captured_artifacts(persisted_view, monkeypatch, route):
+    _, _, task, directory, client = persisted_view
+    resolve = ViewTokenResolver.get_view_data_by_token
+    transcript = (directory / "transcript_funasr.json").read_bytes()
+
+    def replace_after_snapshot(resolver, token):
+        data = resolve(resolver, token)
+        for name in ("llm_summary", "llm_notes", "transcript_funasr"):
+            ext = "json" if name == "transcript_funasr" else "txt"
+            (directory / f"{name}.{ext}").unlink()
+        return data
+
+    monkeypatch.setattr(ViewTokenResolver, "get_view_data_by_token", replace_after_snapshot)
+    token = task["view_token"]
+    url, body = {
+        "raw/summary": (f"/view/{token}?raw=summary", b"Summary body"),
+        "page/notes": (f"/view/{token}?page=notes", b"Notes body"),
+        "raw/transcript": (f"/view/{token}?raw=transcript", transcript),
+        "download": (f"/export/{token}/transcript", transcript),
+        "html": (f"/view/{token}", b"Summary body"),
+    }[route]
+    response = client.get(url)
+    assert response.status_code == 200 and body in response.content
+    if route == "html":
+        assert response.context["stats"]["original_length"] > 0
+
+
+@pytest.mark.parametrize("format_fails", [False, True])
+def test_legacy_funasr_list_stats_warn_only_on_formatter_error(persisted_view, monkeypatch, format_fails):
+    _, _, task, _, client = persisted_view
+    if format_fails:
+        monkeypatch.setattr(FunASRSpeakerClient, "format_transcript_with_speakers",
+                            MagicMock(side_effect=ValueError("invalid format")))
+    with patch.object(views.logger, "warning") as warning:
+        response = client.get(f"/view/{task['view_token']}")
+    assert response.status_code == 200
+    assert (response.context["stats"]["original_length"] == 0) is format_fails
+    assert any("计算FunASR转录字数失败" in str(call) for call in warning.call_args_list) is format_fails
+
+
+def test_ownership_snapshot_failure_rejects_even_with_legacy_submission(persisted_view, monkeypatch):
+    _, audit_log, task, _, client = persisted_view
+    task_id = task["task_id"]
+    audit_log.log_api_call(api_key="fixture", user_id="owner", endpoint="/api/transcribe", task_id=task_id)
+    url = f"/api/audit/summary?view_token={task['view_token']}"
+    assert client.get(url).status_code == 200
+
+    # Initial token lookup succeeds, but the ownership enumeration cannot
+    # determine whether the same task was revoked. Legacy evidence is unsafe.
+    monkeypatch.setattr(audit_log, "get_task_snapshot", MagicMock(side_effect=[
+        audit_log.get_task_snapshot(task_id), sqlite3.OperationalError("snapshot unavailable"),
+    ]))
+    response = client.get(url)
+    assert response.status_code == 503
+    assert "Summary body" not in response.text
+
+
+@pytest.mark.parametrize("state", ["unknown", "cleaned", "processing"])
+def test_view_http_states_are_not_storage_failures(persisted_view, state):
+    cache, _, task, _, client = persisted_view
+    token = task["view_token"]
+    expected = {"unknown": 404, "cleaned": 410, "processing": 202}[state]
+    if state == "unknown":
+        token = "view_missing"
+    elif state == "cleaned":
+        with cache._get_cursor() as cursor:
+            cursor.execute("DELETE FROM video_cache WHERE media_id = 'strict'")
+    else:
+        cache.update_task_status(task["task_id"], "processing")
+    for url in _view_urls(token):
+        response = client.get(url)
+        assert response.status_code == expected, (url, response.text[:160])
+        if state == "unknown" and not url.startswith("/api/"):
+            assert response.headers["X-VTA-Error-Code"] == "view_token_not_found"

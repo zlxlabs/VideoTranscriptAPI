@@ -6,6 +6,7 @@ import secrets
 import uuid
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from ..errors import StorageReadError
 from ..utils.logging import setup_logger
 from ..utils.url_parser import normalize_share_url
 from ..utils.task_status import TaskStatus
@@ -568,8 +569,8 @@ class _TaskStoreMixin:
                 return None
 
         except Exception as e:
-            logger.error(f"根据view_token获取任务信息失败: {e}")
-            return None
+            logger.error("STORAGE_READ_FAILED lookup task by view token: {}", e)
+            raise StorageReadError(retryable=True) from e
 
     def list_tasks_by_view_token(self, view_token: str) -> List[Dict[str, Any]]:
         """按 view_token 枚举 cache.db task_status 里的全部任务行（任意状态，
@@ -608,10 +609,8 @@ class _TaskStoreMixin:
         Returns:
             List[Dict]: 每条为 {"task_id": str, "submitted_by": Optional[str]}，
             已跳过 content_expired 的行，按 task_status 表的自然顺序返回，
-            不保证排序（调用方只需要做成员归属判定，不关心顺序）。查询异常
-            时返回空列表并记录日志，与本类其它只读查询方法（如
-            get_task_by_id）的 fail-safe 约定一致——调用方（归属校验）在
-            拿不到数据时会退回既有的两级检查，不会因为这里异常而整体失败。
+            不保证排序（调用方只需要做成员归属判定，不关心顺序）。
+            查询或快照读取失败时抛出 StorageReadError，禁止使用不完整的归属证据。
         """
         try:
             with self._get_cursor() as cursor:
@@ -635,8 +634,8 @@ class _TaskStoreMixin:
                 results.append({"task_id": task_id, "submitted_by": submitted_by})
             return results
         except Exception as e:
-            logger.error(f"按view_token枚举任务失败: {e}")
-            return []
+            logger.error("STORAGE_READ_FAILED list tasks by view token: {}", e)
+            raise StorageReadError(retryable=True) from e
 
     def task_exists(self, task_id: str) -> bool:
         """Check task existence for cross-database cleanup; database errors propagate."""

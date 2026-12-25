@@ -11,7 +11,7 @@ import sqlite3
 from pathlib import Path
 from typing import Annotated, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pydantic import AfterValidator
 
 from ..context import (
@@ -28,6 +28,7 @@ from ..services.summary_ratio_stats import compute_summary_ratio_stats
 from ..services.transcription import TranscribeResponse, verify_token
 from ...llm.core.summary_budget import SummaryBudgetConfig
 from ..services.view_token_resolver import ViewTokenResolver
+from ...errors import StorageReadError
 from ...utils.llm_status import SummaryStatus
 from ...utils.timeutil.timezone_helper import (
     format_datetime_with_timezone,
@@ -741,6 +742,17 @@ async def get_filter_options(user_info: dict = Depends(verify_token)):
 
 
 def check_view_token_ownership(
+    view_token: str, task_id: str, user_id: Optional[str], cache_manager, audit_logger,
+) -> bool:
+    """Fail closed before using partial ownership evidence if either store fails."""
+    try:
+        return _collect_view_token_ownership(view_token, task_id, user_id, cache_manager, audit_logger)
+    except Exception as exc:
+        logger.error("STORAGE_READ_FAILED view token ownership: {}", exc)
+        raise ApiError(503, "ownership_check_unavailable") from exc
+
+
+def _collect_view_token_ownership(
     view_token: str,
     task_id: str,
     user_id: Optional[str],
@@ -908,6 +920,7 @@ def check_view_token_ownership(
 
 @router.get("/summary")
 async def get_task_summary(
+    response: Response,
     view_token: str = Query(..., description="任务的 view_token"),
     user_info: dict = Depends(verify_token),
 ):
@@ -919,46 +932,28 @@ async def get_task_summary(
     cache_manager = get_cache_manager()
 
     # upload_ capability 只从分享记录读取，绝不走旧 task_status.view_token 别名。
-    if view_token.startswith("upload_"):
-        task_info = await asyncio.to_thread(
-            ViewTokenResolver(cache_manager)._local_upload_task_info, view_token
-        )
-        if not task_info:
-            raise ApiError(404, "task_not_found_or_share_closed")
-    else:
-        task_info = await asyncio.to_thread(cache_manager.get_task_by_view_token, view_token)
-        if not task_info:
-            raise ApiError(404, "task_not_found")
+    is_upload = view_token.startswith("upload_")
+    missing_code = "task_not_found_or_share_closed" if is_upload else "task_not_found"
+    try:
+        lookup = (ViewTokenResolver(cache_manager)._local_upload_task_info
+                  if is_upload else cache_manager.get_task_by_view_token)
+        task_info = await asyncio.to_thread(lookup, view_token)
+    except StorageReadError as exc:
+        raise ApiError(exc.status_code, "summary_fetch_failed", error=str(exc)) from exc
+    except (OSError, sqlite3.Error) as exc:
+        logger.error("STORAGE_READ_FAILED summary task lookup: {}", exc)
+        raise ApiError(503, "summary_fetch_failed", error="STORAGE_READ_FAILED") from exc
+    if not task_info:
+        raise ApiError(404, missing_code)
 
-    # 校验归属：task_info 中暂无 user_id，通过 audit_log 反查（租户边界用
-    # user_id，不用可能碰撞的 api_key_masked，见云端 CI codex gate）。
-    # 若查不到任何关联审计记录，允许访问（兼容早期未落审计日志的旧任务）；
-    # 但查询本身抛异常（数据库锁/连接问题等）时，绝不能等同于"允许访问"——
-    # 之前的 fail-open 会让任何认证用户在审计库异常时读到不属于自己的摘要，
-    # 这里改为 fail-closed，异常时拒绝访问并返回 503（云端 CI codex gate）。
-    #
-    # 注意：条件只看 task_id，不再要求 user_id 非空（本地 codex review 追加
-    # 发现）——多用户配置里缺失 user_id 字段时，_load_users_config() 只记
-    # warning、并不拒绝该配置项，validate_token() 依然会正常签发这个
-    # user_info（user_id 为 None）。若这里保留 "and user_id"，配置不完整
-    # 的租户会被直接跳过整段归属校验，等同于对任何 view_token 都放行。
-    # user_id=None 传入下面的参数化查询会被 SQLite 翻译成 SQL NULL，
-    # "user_id = NULL" 语义上不匹配任何行（即使目标行的 user_id 也是
-    # NULL），因此天然会落到"有记录但不属于当前调用方"的拒绝分支，行为
-    # 仍是安全的 fail-closed，不需要特殊分支。
+    # Never use a masked API key for tenant attribution, or bypass the
+    # ownership check when a user's configuration has no user_id.
     task_id = task_info.get("task_id")
-    if task_id and not view_token.startswith("upload_"):
-        # 归属判定逻辑（本地 codex review 第 8 轮 K1 抽成模块级
-        # check_view_token_ownership，供 routes/tasks.py::recalibrate 复用
-        # 同一套判定——见该函数的完整 docstring）。
-        try:
-            owned = await asyncio.to_thread(
-                check_view_token_ownership,
-                view_token, task_id, user_id, cache_manager, audit_logger,
-            )
-        except Exception as e:
-            logger.error("summary auth check failed, denying access (fail-closed): {}", e)
-            raise ApiError(503, "ownership_check_unavailable")
+    if not is_upload:
+        owned = await asyncio.to_thread(
+            check_view_token_ownership,
+            view_token, task_id, user_id, cache_manager, audit_logger,
+        )
         if not owned:
             raise ApiError(403, "task_access_denied")
 
@@ -966,6 +961,7 @@ async def get_task_summary(
     # ViewTokenResolver 会给出 interrupted，摘要端点按产物存在性放行。
     task_status = task_info.get("status", "")
     if task_status not in ("success", "failed"):
+        response.status_code = 202
         return TranscribeResponse(
             code=202,
             message="任务处理中",
@@ -977,8 +973,18 @@ async def get_task_summary(
         view_data = await asyncio.to_thread(
             ViewTokenResolver(cache_manager).get_view_data_by_token, view_token
         )
-        if not view_data or view_data.get("status") not in ("success", "interrupted"):
-            if task_status == "failed":
+        if not view_data:
+            raise ApiError(404, missing_code)
+        view_status = view_data["status"]
+        if view_status == "file_cleaned":
+            response.status_code = 410
+            return TranscribeResponse(
+                code=410, message="摘要不可用", data={"summary": None, "status": view_status},
+            )
+        if view_status == "processing":
+            response.status_code = 202
+        if view_status not in ("success", "interrupted"):
+            if view_status == "processing" or task_status == "failed":
                 return TranscribeResponse(
                     code=202,
                     message="任务处理中",
@@ -987,7 +993,7 @@ async def get_task_summary(
             return TranscribeResponse(
                 code=200,
                 message="摘要不可用",
-                data={"summary": None, "status": view_data.get("status") if view_data else "unknown"},
+                data={"summary": None, "status": view_status},
             )
 
         # 诚实状态模型：不再把"总结处理中..."之类的占位字符串当真实摘要返回。
@@ -1024,6 +1030,10 @@ async def get_task_summary(
                 "task_status": task_status,
             },
         )
+    except StorageReadError as exc:
+        raise ApiError(exc.status_code, "summary_fetch_failed", error=str(exc)) from exc
+    except ApiError:
+        raise
     except Exception as exc:
-        logger.exception("get summary failed for view_token={}: {}", view_token, exc)
-        raise ApiError(500, "summary_fetch_failed", error=str(exc))
+        logger.exception("get summary failed: {}", exc)
+        raise ApiError(500, "summary_fetch_failed", error="STORAGE_READ_FAILED") from exc
