@@ -20,7 +20,7 @@ def verify(connection, path):
     if result != [("ok",)]:
         raise RuntimeError(f"integrity_check failed: {result}")
     count = connection.execute(
-        "SELECT count(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+        "SELECT count(*) FROM sqlite_master WHERE type='table' AND substr(name, 1, 7) != 'sqlite_'"
     ).fetchone()[0]
     if not count:
         raise RuntimeError(f"Database has no user tables: {path}")
@@ -30,9 +30,7 @@ def open_readonly(path):
     return sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
 
 
-def backup(source, output, keep):
-    digest = hashlib.sha256(os.fsencode(source.resolve())).hexdigest()[:8]
-    prefix = f"{source.stem}-{digest}-"
+def backup(source, output, keep, prefix):
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     destination = output / f"{prefix}{timestamp}.sqlite3"
     fd, temporary = tempfile.mkstemp(prefix=f".{prefix}", suffix=".tmp", dir=output)
@@ -75,14 +73,27 @@ def main():
     for source in sources:
         if not source.is_file():
             raise FileNotFoundError(f"Database not found: {source}")
-    args.output_dir.mkdir(parents=True, exist_ok=True)
+    targets = []
+    seen_prefixes = {}
     for source in sources:
-        backup(source, args.output_dir, args.keep)
+        resolved = source.resolve()
+        digest = hashlib.sha256(os.fsencode(resolved)).hexdigest()[:16]
+        prefix = f"{source.stem}-{digest}-"
+        existing = seen_prefixes.get(prefix)
+        if existing is not None and existing != resolved:
+            raise ValueError(
+                f"Backup prefix collision between {existing} and {resolved}: {prefix}"
+            )
+        seen_prefixes[prefix] = resolved
+        targets.append((resolved, prefix))
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    for resolved, prefix in targets:
+        backup(resolved, args.output_dir, args.keep, prefix)
 
 
 if __name__ == "__main__":
     try:
         main()
-    except (OSError, sqlite3.Error, RuntimeError) as exc:
+    except (OSError, sqlite3.Error, RuntimeError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         sys.exit(1)

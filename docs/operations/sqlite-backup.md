@@ -16,8 +16,8 @@ python scripts/ops/backup_sqlite.py --verify-only /srv/vta-backups/cache-HASH-TI
 Without `--db`, both `data-dir/cache/cache.db` and `data-dir/audit.db` must exist;
 use explicit `--db` arguments to back up a single database. Verification rejects
 empty files and databases without user tables. Without `--keep`, no backups are
-deleted. Retention applies separately per resolved source path, identified by an
-eight-character SHA-256 path digest in the filename, and only to matching
+deleted. Retention applies separately per resolved source path, identified by a
+16-character SHA-256 path digest in the filename, and only to matching
 script-generated names. Failures return a nonzero status.
 
 Cron example (use absolute paths and an account with appropriate permissions):

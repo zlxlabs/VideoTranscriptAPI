@@ -1,7 +1,10 @@
+import hashlib
+import importlib.util
 import sqlite3
 import subprocess
 import sys
 from pathlib import Path
+import pytest
 
 
 SCRIPT = Path(__file__).resolve().parents[2] / "scripts/ops/backup_sqlite.py"
@@ -101,3 +104,47 @@ def test_retention_isolated_by_resolved_source_path(tmp_path):
         with sqlite3.connect(path) as conn:
             values.append(conn.execute("SELECT value FROM items").fetchone()[0])
     assert sorted(values) == [0, 1]
+    expected_prefixes = {
+        f"cache-{hashlib.sha256(str(source.resolve()).encode('utf-8')).hexdigest()[:16]}-"
+        for source in sources
+    }
+    assert {path.name.rsplit("-", 1)[0] + "-" for path in backups} == expected_prefixes
+
+
+def test_verify_accepts_user_table_named_sqlitefoo(tmp_path):
+    db = tmp_path / "sqlitefoo.db"
+    output = tmp_path / "out"
+    with sqlite3.connect(db) as conn:
+        conn.execute("CREATE TABLE sqlitefoo (id INTEGER PRIMARY KEY)")
+        conn.execute("INSERT INTO sqlitefoo VALUES (1)")
+    verify_result = run("--verify-only", db)
+    assert verify_result.returncode == 0, verify_result.stderr
+    backup_result = run("--db", db, "--output-dir", output)
+    assert backup_result.returncode == 0, backup_result.stderr
+    assert len(list(output.glob("sqlitefoo-*.sqlite3"))) == 1
+
+
+def test_prefix_collision_fails_before_backup(tmp_path, monkeypatch):
+    sources = [tmp_path / name / "cache.db" for name in ("a", "b")]
+    for source in sources:
+        source.parent.mkdir()
+        with sqlite3.connect(source) as conn:
+            conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY)")
+    output = tmp_path / "out"
+    spec = importlib.util.spec_from_file_location("backup_sqlite_collision_test", SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    class FixedDigest:
+        def hexdigest(self):
+            return "a" * 64
+
+    monkeypatch.setattr(module.hashlib, "sha256", lambda _data: FixedDigest())
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [str(SCRIPT), "--db", str(sources[0]), "--db", str(sources[1]), "--output-dir", str(output)],
+    )
+    with pytest.raises(ValueError, match="collision"):
+        module.main()
+    assert not output.exists()
