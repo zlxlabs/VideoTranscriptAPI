@@ -130,6 +130,8 @@ def main():
     client.max_retries, client.retry_delay = 1, 0
     client.log = lambda *a, **k: state["logs"].append(a[0] if a else "")
     cc.Config.server_url = f"ws://127.0.0.1:{port}"
+    # This isolated SDK probe must not depend on a local, untracked config file.
+    cc.load_config = lambda: {"capswriter": {"enabled": True}}
     cc.Config.generate_txt, cc.Config.generate_merge_txt = True, True
     cc.Config.generate_json, cc.Config.generate_funasr_compat = False, True
     cc.Config.file_seg_duration, cc.Config.file_seg_overlap = 25, 2
