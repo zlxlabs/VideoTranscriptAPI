@@ -205,7 +205,9 @@ class TestAuditStats:
         assert "total_users" in body["data"]
 
     def test_usage_stats_error_returns_500(self, client, mock_user_manager):
-        with patch("video_transcript_api.api.routes.audit.usage_recorder.get_stats", side_effect=RuntimeError("db error")):
+        mock_recorder = MagicMock()
+        mock_recorder.get_stats.side_effect = RuntimeError("db error")
+        with patch("video_transcript_api.api.routes.audit.usage_recorder", mock_recorder):
             resp = client.get("/api/audit/stats")
         assert resp.status_code == 500
         assert resp.json()["error_code"] == "audit_stats_failed"

@@ -37,7 +37,8 @@ def test_snapshot_aggregation_sums_known_usage():
     missing = snapshot("m", 100, 100, 200, True)
     for snapshots, expected_missing in ((known, False), (known + (missing,), True)):
         result = _usage_from_snapshots(snapshots)
-        assert (result.prompt_tokens, result.completion_tokens, result.total_tokens) == (30, 10, 40)
+        # Keep last known completion_tokens (7) for single-response truncation checks.
+        assert (result.prompt_tokens, result.completion_tokens, result.total_tokens) == (30, 7, 40)
         assert result.usage_missing is expected_missing
     assert _usage_from_snapshots((missing,)).usage_missing is True
     assert _usage_from_snapshots(()) is None
