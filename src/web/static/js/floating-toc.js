@@ -743,6 +743,7 @@
         }
 
         document.body.classList.toggle('toc-wide-margin', hasChapters && mode === 'wide');
+        document.body.classList.toggle('toc-pinned-margin', !hasChapters && isPinned && mode === 'wide');
         updateStickyBar();
         scrollPanelToCurrentChapter();
     }
@@ -925,6 +926,7 @@
         }
 
         savePinState(isPinned);
+        applyMode();
     }
 
     function handleCollapseToggle() {
@@ -1301,12 +1303,12 @@
 
         renderTOC();
         bindEvents();
+        isPinned = !hasChapters && loadPinState();
         applyMode();
 
         if (!hasChapters) {
             // Legacy behavior: collapsed indicator bar, pin to keep expanded.
-            isPinned = loadPinState();
-            if (isPinned && mode !== 'mobile') {
+            if (isPinned) {
                 const container = document.getElementById('floating-toc');
                 const pinBtn = document.getElementById('toc-pin-btn');
                 if (container && pinBtn) {

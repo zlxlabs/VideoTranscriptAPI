@@ -275,43 +275,55 @@ for (const width of layoutViewports) {
   });
 }
 
-const chapterlessExpectedWidth: Record<number, number> = {
-  1280: 900,
-  1720: 1080,
-  2560: 1200,
-};
-
-for (const width of [1280, 1720, 2560]) {
-  test(`chapterless reading page stays centered and clear of expanded TOC at ${width}px`, async ({ page }) => {
+for (const [width, expected] of [[1280, 900], [1720, 1080], [2560, 1200]]) {
+  test(`chapterless unpinned card keeps its width at ${width}px`, async ({ page }) => {
     await page.setViewportSize({ width, height: 900 });
     await page.goto('/view/browser-layout-overflow');
-    await expectNoHorizontalOverflow(page);
     const metrics = await measureContainer(page);
-    expect(metrics.wideMargin, 'chapterless page must not reserve docked TOC space').toBe(false);
     const viewportWidth = await page.evaluate(() => document.documentElement.clientWidth);
-    const leftBlank = metrics.left;
-    const rightBlank = viewportWidth - metrics.right;
-    expect(Math.abs(leftBlank - rightBlank), 'card must stay centered without chapters')
-      .toBeLessThanOrEqual(2);
-    expect(
-      Math.abs(metrics.width - chapterlessExpectedWidth[width]),
-      `chapterless card width must stay near ${chapterlessExpectedWidth[width]}px at ${width}px`,
-    ).toBeLessThanOrEqual(1.5);
+    expect(Math.abs(metrics.width - expected)).toBeLessThanOrEqual(1.5);
+    expect(Math.abs(metrics.left - (viewportWidth - metrics.right))).toBeLessThanOrEqual(2);
+    await expectNoHorizontalOverflow(page);
+  });
+}
 
+for (const width of [1279, 1280, 1366, 1440, 1535, 1536, 1720]) {
+  test(`chapterless pinned TOC reserves space at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 900 });
+    await page.goto('/view/browser-layout-overflow');
     const toc = page.locator('#floating-toc');
-    await expect(toc, 'chapterless fixture page must attach floating TOC').toBeAttached();
+    await expect(toc).toBeAttached();
+    const initial = await measureContainer(page);
+    const assertPinnedLayout = async (viewportWidth: number) => {
+      await expect(toc).toHaveClass(/\bpinned\b/);
+      await toc.evaluate((el) => el.getAnimations().forEach((animation) => animation.finish()));
+      const box = await toc.boundingBox();
+      expect(box).not.toBeNull();
+      expect(box!.width).toBeGreaterThanOrEqual(280);
+      const card = await measureContainer(page);
+      if (viewportWidth >= 1280) {
+        expect(card.right).toBeLessThanOrEqual(box!.x + 0.5);
+      } else {
+        expect(Math.abs(card.left - (viewportWidth - card.right))).toBeLessThanOrEqual(2);
+      }
+      await expectNoHorizontalOverflow(page);
+    };
     await toc.hover();
+    const hovered = await measureContainer(page);
+    expect(Math.abs(hovered.left - initial.left)).toBeLessThanOrEqual(1);
     await page.locator('#toc-pin-btn').click();
-    await expect(toc).toHaveClass(/\bpinned\b/);
-    await toc.evaluate((el) => el.getAnimations().forEach((animation) => animation.finish()));
-    await expect.poll(async () => (await toc.boundingBox())?.width ?? 0).toBeGreaterThanOrEqual(280);
-
-    if (width >= 1720) {
-      const tocBox = await toc.boundingBox();
-      expect(tocBox).not.toBeNull();
-      expect(tocBox!.x, 'expanded TOC left edge must not overlap card right edge')
-        .toBeGreaterThanOrEqual(metrics.right);
-    }
+    await assertPinnedLayout(width);
+    await page.reload();
+    await assertPinnedLayout(width);
+    const intermediateWidth = width >= 1280 ? 1279 : 1280;
+    await page.setViewportSize({ width: intermediateWidth, height: 900 });
+    await assertPinnedLayout(intermediateWidth);
+    await page.setViewportSize({ width, height: 900 });
+    await assertPinnedLayout(width);
+    await page.locator('#toc-pin-btn').click();
+    const unpinned = await measureContainer(page);
+    expect(Math.abs(unpinned.left - initial.left)).toBeLessThanOrEqual(1);
+    await expectNoHorizontalOverflow(page);
   });
 }
 

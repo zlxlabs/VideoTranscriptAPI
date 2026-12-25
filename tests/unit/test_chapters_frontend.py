@@ -714,9 +714,7 @@ class TestReadingPageLayout:
         assert "margin: 0 auto" in container_rule.group(1)
 
     def test_reading_page_caps_container_at_1200px(self, repo_root: Path):
-        """Docked TOC pages allow 1200px; overlay/chapterless pages shrink the
-        cap symmetrically around --toc-width-expanded and --toc-right-offset
-        (clamped between 900px and 1200px), with no media query needed."""
+        """Only permanently visible TOCs widen the reading card."""
         transcript = self._read(repo_root, "src/web/templates/transcript.html")
         style_block = re.search(r"<style>(.*?)</style>", transcript, re.DOTALL)
         assert style_block, "inline style block missing from transcript.html"
@@ -729,7 +727,7 @@ class TestReadingPageLayout:
             css,
         )
         assert re.search(
-            r"body\.toc-wide-margin\s+\.container\s*\{\s*max-width:\s*1200px;\s*\}",
+            r"body\.toc-wide-margin\s+\.container,\s*body\.toc-pinned-margin\s+\.container\s*\{\s*max-width:\s*1200px;\s*\}",
             css,
         )
 
@@ -749,12 +747,15 @@ class TestReadingPageLayout:
         assert "padding-right: calc(var(--toc-docked-width) + 20px)" in wide.group(1)
         assert "100vw" not in wide.group(1)
         assert "margin-right" not in wide.group(1)
+        assert "padding-right: calc(var(--toc-width-expanded) + var(--toc-right-offset) + 20px)" in css
+        js = self._read(repo_root, "src/web/static/js/floating-toc.js")
+        assert "!hasChapters && isPinned && mode === 'wide'" in js
 
     def test_print_resets_docked_reservation(self, repo_root: Path):
         css = self._read(repo_root, "src/web/static/css/floating-toc.css")
         after_wide = css.split("body.toc-wide-margin", 1)[1]
         print_reset = re.search(
-            r"@media print\s*\{[^}]*body\.toc-wide-margin\s*\{([^}]*)\}",
+            r"@media print\s*\{[^}]*body\.toc-wide-margin,\s*body\.toc-pinned-margin\s*\{([^}]*)\}",
             after_wide,
         )
         assert print_reset, "print padding reset must follow the wide rule"
