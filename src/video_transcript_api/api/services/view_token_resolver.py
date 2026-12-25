@@ -4,12 +4,10 @@ import datetime
 import hashlib
 import json
 import os
-import sqlite3
-from typing import TYPE_CHECKING, Any, Callable, Dict, Optional
+from typing import TYPE_CHECKING, Any, Dict, Optional
 
 from ..context import get_config
 from ...cache.variant_isolation import resolve_media_storage_identity
-from ...errors import StorageReadError
 from ...i18n import t
 from ...transcriber.segments import normalize_segments
 from ...utils.llm_status import (
@@ -201,19 +199,18 @@ class ViewTokenResolver:
         self._plain_structured_enabled = plain_structured_enabled
 
     def _resolve_task_cache(
-        self, read_cache: Callable[..., Optional[Dict[str, Any]]], platform: str,
-        media_id: str, use_speaker_recognition: Any, *, exact_only: bool = False,
+        self, platform: str, media_id: str, use_speaker_recognition: Any, *, exact_only: bool = False
     ) -> Optional[Dict[str, Any]]:
         """Resolve a task's own cache variant before legacy read-side reuse."""
         variant = bool(use_speaker_recognition)
-        cache_data = read_cache(
+        cache_data = self._cache_manager.get_cache(
             platform=platform,
             media_id=media_id,
             use_speaker_recognition=variant,
             exact_variant=True,
         )
         if cache_data is None and not variant and not exact_only:
-            return read_cache(
+            return self._cache_manager.get_cache(
                 platform=platform,
                 media_id=media_id,
                 use_speaker_recognition=False,
@@ -223,16 +220,11 @@ class ViewTokenResolver:
     def _lookup_task_info(self, view_token: str) -> Optional[Dict[str, Any]]:
         """Resolve task metadata for either an upload_ token or a regular view token."""
         if view_token.startswith("upload_"):
-            try:
-                return self._local_upload_task_info(view_token)
-            except (OSError, sqlite3.Error) as exc:
-                logger.error("STORAGE_READ_FAILED local upload lookup: {}", exc)
-                raise StorageReadError(retryable=True) from exc
+            return self._local_upload_task_info(view_token)
         return self._cache_manager.get_task_by_view_token(view_token)
 
     def _resolve_cache_for_task(
-        self, task_info: Dict[str, Any], *, exact_only: bool = False,
-        read_cache: Optional[Callable[..., Optional[Dict[str, Any]]]] = None,
+        self, task_info: Dict[str, Any], *, exact_only: bool = False
     ) -> tuple[Optional[str], Optional[str], Optional[Dict[str, Any]]]:
         """Resolve storage identity and look up cache with legacy generic fallback."""
         raw_platform, raw_media_id = task_info.get("platform"), task_info.get("media_id")
@@ -242,10 +234,8 @@ class ViewTokenResolver:
         if not platform or not media_id:
             return platform, media_id, None
 
-        if read_cache is None:
-            read_cache = self._cache_manager.get_cache
         use_speaker = task_info.get("use_speaker_recognition", False)
-        cache_data = self._resolve_task_cache(read_cache, platform, media_id, use_speaker, exact_only=exact_only)
+        cache_data = self._resolve_task_cache(platform, media_id, use_speaker, exact_only=exact_only)
         if exact_only and cache_data is not None and not self._cache_has_usable_payload(cache_data):
             cache_data = None
         # Only historical generic rows with an explicit non-empty media_id and
@@ -256,7 +246,7 @@ class ViewTokenResolver:
             and raw_media_id
             and (platform, media_id) != ("generic", raw_media_id)
         ):
-            fallback = self._resolve_task_cache(read_cache, "generic", raw_media_id, use_speaker, exact_only=exact_only)
+            fallback = self._resolve_task_cache("generic", raw_media_id, use_speaker, exact_only=exact_only)
             if fallback is not None:
                 cache_url = str(fallback.get("url") or "").strip()
                 task_url = str(task_info.get("url") or "").strip()
@@ -592,7 +582,7 @@ class ViewTokenResolver:
         if transcript is None:
             transcript = "转录文本获取中..."
 
-        llm_config = json.loads(task_info["llm_config"]) if task_info.get("llm_config") else None
+        llm_config = self._cache_manager.get_task_llm_config(task_info["task_id"])
         if not llm_config and task_info.get("platform") != "local_upload":
             llm_config = self._get_llm_config_by_view_token(task_info["view_token"])
 
@@ -613,7 +603,6 @@ class ViewTokenResolver:
                 "use_speaker_recognition", False
             ),
             "created_at": task_info["created_at"],
-            "artifact_snapshot": cache_data,
             "cache_dir": cache_data.get("file_path"),
             "llm_config": llm_config,
             "platform": cache_data.get("platform", ""),
@@ -720,11 +709,8 @@ class ViewTokenResolver:
                     ),
                 }
 
-            read_cache = self._cache_manager.get_cache_strict
             if task_info["status"] == "failed":
-                _, _, cache_data = self._resolve_cache_for_task(
-                    task_info, exact_only=True, read_cache=read_cache,
-                )
+                _, _, cache_data = self._resolve_cache_for_task(task_info, exact_only=True)
                 if cache_data:
                     return self._assemble_content_view(
                         task_info, cache_data, display_url, status="interrupted"
@@ -736,7 +722,7 @@ class ViewTokenResolver:
                     "message": task_info.get("error_message") or "转录任务失败，请重新提交",
                 }
 
-            platform, media_id, cache_data = self._resolve_cache_for_task(task_info, read_cache=read_cache)
+            platform, media_id, cache_data = self._resolve_cache_for_task(task_info)
             if platform and media_id:
                 if cache_data:
                     return self._assemble_content_view(
@@ -755,22 +741,9 @@ class ViewTokenResolver:
                 "url": display_url,
                 "created_at": task_info["created_at"],
             }
-        except (OSError, sqlite3.Error, ValueError, RecursionError) as exc:
-            logger.error("STORAGE_READ_FAILED view data: {}", exc)
-            raise StorageReadError(retryable=isinstance(exc, (OSError, sqlite3.Error))) from exc
-
-    def get_cache_by_view_token_strict(self, view_token: str) -> Optional[Dict[str, Any]]:
-        """Resolve a share-card snapshot, retaining task state when no cache row exists."""
-        task_info = self._lookup_task_info(view_token)
-        if task_info is None:
+        except Exception as exc:
+            logger.error(f"获取查看页面数据失败: {exc}")
             return None
-        if task_info["status"] in ("queued", "processing", "calibrating"):
-            return {"task_info": task_info}
-        _, _, cache_data = self._resolve_cache_for_task(
-            task_info, exact_only=task_info["status"] == "failed",
-            read_cache=self._cache_manager.get_cache_strict,
-        )
-        return {**(cache_data or {}), "task_info": task_info}
 
     def get_cache_by_view_token(self, view_token: str) -> Optional[Dict[str, Any]]:
         """Return complete cache data plus task information for a view token."""
@@ -804,15 +777,21 @@ class ViewTokenResolver:
         """Find the newest non-empty LLM config for tasks sharing a token."""
         if not view_token or view_token.startswith("upload_"):
             return None
-        with self._cache_manager._get_cursor() as cursor:
-            cursor.execute(
-                """SELECT llm_config FROM task_status
-                   WHERE view_token = ?
-                     AND llm_config IS NOT NULL
-                     AND llm_config != ''
-                   ORDER BY created_at DESC
-                   LIMIT 1""",
-                (view_token,),
-            )
-            row = cursor.fetchone()
-        return json.loads(row["llm_config"]) if row and row["llm_config"] else None
+        try:
+            with self._cache_manager._get_cursor() as cursor:
+                cursor.execute(
+                    """SELECT llm_config FROM task_status
+                       WHERE view_token = ?
+                         AND llm_config IS NOT NULL
+                         AND llm_config != ''
+                       ORDER BY created_at DESC
+                       LIMIT 1""",
+                    (view_token,),
+                )
+                row = cursor.fetchone()
+                if row and row["llm_config"]:
+                    return json.loads(row["llm_config"])
+                return None
+        except Exception as exc:
+            logger.error(f"回退查找LLM配置失败: {exc}")
+            return None

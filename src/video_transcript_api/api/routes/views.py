@@ -1,5 +1,6 @@
 import asyncio
 from html import unescape
+import os
 import re
 import threading
 from datetime import datetime, timezone
@@ -21,19 +22,17 @@ from ..context import (
     get_templates,
 )
 from ..services.view_token_resolver import ViewTokenResolver
-from ...errors import StorageReadError
-from ...llm.processors.share_card_processor import _overview_or_reason, _validate_card
-from ...llm.prompts.schemas.share_card import SHARE_CARD_FORMAT_VERSION
-from ...transcriber.segments import normalize_segments
 from ...utils.rendering import (
     get_base_url,
     render_calibrated_content_smart,
     render_markdown_to_html,
+    render_transcript_content,
 )
 from ...utils.rendering.og_card import (
     CARD_FILENAME,
     DEFAULT_FONT_BOLD_PATH,
     DEFAULT_FONT_PATH,
+    load_share_card,
     png_filename,
     render_og_card,
 )
@@ -195,7 +194,19 @@ async def home():
 
 
 def resolve_export_file_path(cache_dir: str, export_type: str) -> Optional[Path]:
-    """Resolve legacy export paths for callers outside the snapshot-based routes."""
+    """根据导出类型解析缓存文件路径.
+
+    统一三个导出入口(raw / page / export)的文件定位逻辑,避免重复。
+    transcript 类型优先 FunASR JSON,缺失时降级到 CapsWriter TXT。
+
+    Args:
+        cache_dir: 缓存目录
+        export_type: 导出类型(calibrated / summary / notes / transcript)
+
+    Returns:
+        Path: 对应的文件路径;若 export_type 不支持则返回 None
+        （注意:返回的 Path 不保证存在,调用方需自行 .exists() 判断）
+    """
     base = Path(cache_dir)
     if export_type == "calibrated":
         return base / "llm_calibrated.txt"
@@ -223,15 +234,27 @@ def _read_plain_structured_enabled(
         return False
 
 
-def _read_export_content(view_data: Dict[str, Any], export_type: str) -> Optional[str]:
-    """Use the captured generation; original text must never answer a calibrated export."""
+def _read_export_content(
+    view_data: Dict[str, Any], file_path: Optional[Path], export_type: str
+) -> Optional[str]:
+    """Read export content; calibrated exports serve only the resolver's calibrated body.
+
+    A bare original transcript must never answer the calibrated export: when the
+    resolver selected the original source this returns None so all three export
+    entry points keep their existing missing-artifact response, and the original
+    transcript stays reachable through the "transcript" export type.
+    """
     if export_type == "calibrated" and "transcript_source" in view_data:
         if view_data["transcript_source"] not in ("calibrated", "structured"):
             return None
         selected = view_data.get("transcript")
         return selected if isinstance(selected, str) and selected.strip() else None
-    key = "transcript_raw_text" if export_type == "transcript" else f"llm_{export_type}"
-    return view_data["artifact_snapshot"].get(key)
+    if not file_path:
+        return None
+    path = Path(file_path)
+    if not path.is_file():
+        return None
+    return path.read_text(encoding="utf-8")
 
 
 def is_notes_export_generated(
@@ -540,13 +563,31 @@ def handle_page_export(
             status_code=404,
         )
 
-    if export_type not in _EXPORT_TYPE_KEYS:
+    # 2. 获取缓存目录
+    cache_dir = view_data.get("cache_dir")
+    if not cache_dir or not os.path.exists(cache_dir):
+        return HTMLResponse(
+            content=f"<html><body><p>{t('web.export.page_cache_missing')}</p></body></html>",
+            status_code=404,
+        )
+
+    # 3. 根据导出类型确定文件路径
+    file_path = resolve_export_file_path(cache_dir, export_type)
+    if file_path is None:
         return HTMLResponse(
             content=f"<html><body><p>{t('web.export.page_unsupported')}</p></body></html>",
             status_code=400,
         )
 
-    content = _read_export_content(view_data, export_type)
+    # 4. 读取导出正文；校对导出与查看页共用 resolver 选出的正文
+    try:
+        content = _read_export_content(view_data, file_path, export_type)
+    except Exception as exc:
+        logger.error("读取文件失败: {}, 错误: {}", file_path, exc)
+        return HTMLResponse(
+            content=f"<html><body><p>{t('web.export.page_read_failed')}</p></body></html>",
+            status_code=500,
+        )
     if content is None:
         content_type_cn = _export_type_label(export_type)
         return HTMLResponse(
@@ -685,7 +726,19 @@ def handle_raw_export(
             headers={"X-VTA-Error-Code": "notes_not_generated"},
         )
 
-    if export_type not in _EXPORT_TYPE_KEYS:
+    # 2. 获取缓存目录
+    cache_dir = view_data.get("cache_dir")
+    if not cache_dir or not os.path.exists(cache_dir):
+        return Response(
+            content=t("web.export.raw_cache_missing"),
+            media_type="text/plain; charset=utf-8",
+            status_code=404,
+            headers={"X-VTA-Error-Code": "cache_missing"},
+        )
+
+    # 3. 根据导出类型确定文件路径（优先 FunASR JSON，降级 CapsWriter TXT）
+    file_path = resolve_export_file_path(cache_dir, export_type)
+    if file_path is None:
         return Response(
             content=t("web.export.raw_unsupported", export_type=export_type),
             media_type="text/plain; charset=utf-8",
@@ -693,7 +746,17 @@ def handle_raw_export(
             headers={"X-VTA-Error-Code": "unsupported_export_type"},
         )
 
-    content = _read_export_content(view_data, export_type)
+    # 4. 读取导出正文；校对导出与查看页共用 resolver 选出的正文
+    try:
+        content = _read_export_content(view_data, file_path, export_type)
+    except Exception as exc:
+        logger.error("读取文件失败: {}, 错误: {}", file_path, exc)
+        return Response(
+            content=t("web.export.raw_read_failed"),
+            media_type="text/plain; charset=utf-8",
+            status_code=500,
+            headers={"X-VTA-Error-Code": "export_read_failed"},
+        )
     if content is None:
         content_type_cn = _export_type_label(export_type)
         return Response(
@@ -777,8 +840,6 @@ async def export_content(view_token: str, export_type: str, request: Request):
                 status_code=404,
                 headers={"X-VTA-Error-Code": "view_token_not_found"},
             )
-        if view_data.get("status") not in _CONTENT_VIEW_STATUSES:
-            return handle_raw_export(view_data, export_type, view_token)
         if not is_notes_export_generated(view_data, export_type):
             return Response(
                 content=t("web.export.raw_notes_missing"),
@@ -787,7 +848,17 @@ async def export_content(view_token: str, export_type: str, request: Request):
                 headers={"X-VTA-Error-Code": "notes_not_generated"},
             )
 
-        if export_type not in _EXPORT_TYPE_KEYS:
+        cache_dir = view_data.get("cache_dir")
+        if not cache_dir or not os.path.exists(cache_dir):
+            return Response(
+                content=t("web.export.raw_cache_missing"),
+                media_type="text/plain; charset=utf-8",
+                status_code=404,
+                headers={"X-VTA-Error-Code": "cache_missing"},
+            )
+
+        file_path = resolve_export_file_path(cache_dir, export_type)
+        if file_path is None:
             return Response(
                 content=t("web.export.raw_unsupported", export_type=export_type),
                 media_type="text/plain; charset=utf-8",
@@ -795,7 +866,18 @@ async def export_content(view_token: str, export_type: str, request: Request):
                 headers={"X-VTA-Error-Code": "unsupported_export_type"},
             )
 
-        content = _read_export_content(view_data, export_type)
+        try:
+            content = await asyncio.to_thread(
+                _read_export_content, view_data, file_path, export_type
+            )
+        except Exception as exc:
+            logger.error("读取文件失败: {}, 错误: {}", file_path, exc)
+            return Response(
+                content=t("web.export.raw_read_failed"),
+                media_type="text/plain; charset=utf-8",
+                status_code=500,
+                headers={"X-VTA-Error-Code": "export_read_failed"},
+            )
         if content is None:
             content_type_cn = _export_type_label(export_type)
             return Response(
@@ -840,8 +922,6 @@ async def export_content(view_token: str, export_type: str, request: Request):
             headers=headers,
         )
 
-    except StorageReadError as exc:
-        return _storage_read_response(exc)
     except Exception as exc:
         logger.exception("导出文件异常: {}", exc)
         return Response(
@@ -871,21 +951,74 @@ def _derive_legacy_calibration_status(cal_stats: Dict[str, Any]) -> CalibrationS
 
 
 def _page_has_dialog_anchors(
-    processed_data: Dict[str, Any], plain_structured_enabled: bool = False
+    cache_dir_path: Path, plain_structured_enabled: bool = False
 ) -> bool:
-    """Mirror the legacy renderer's plain-structured gate for dialog anchors."""
-    if not plain_structured_enabled and processed_data.get("mode") == "plain_structured":
+    """True only when the success page will emit ``id=\"dlg-{i}\"`` anchors.
+
+    Structured dialog rendering (``llm_processed.json`` with non-empty dialogs)
+    is the only path that writes those ids. Timeline-only sources (YouTube
+    subtitle / CapsWriter sidecar) can still produce chapters, but jumping to
+    ``#dlg-N`` would be a dead jump on the public view page.
+
+    The gate must mirror the rendering strategy: a plain-source structured
+    artifact (top-level ``"mode": "plain_structured"``) is ignored when the
+    ``llm.structured_calibration_for_plain`` switch is off, so the body falls
+    back to plain rendering without anchors — chapter links would be dead.
+    """
+    import json
+
+    processed_file = cache_dir_path / "llm_processed.json"
+    if not processed_file.exists():
         return False
-    dialogs = processed_data.get("dialogs")
-    return isinstance(dialogs, list) and bool(dialogs)
+    try:
+        with open(processed_file, "r", encoding="utf-8") as f:
+            processed_data = json.load(f)
+        if not isinstance(processed_data, dict):
+            return False
+        if (
+            not plain_structured_enabled
+            and processed_data.get("mode") == "plain_structured"
+        ):
+            return False
+        dialogs = processed_data.get("dialogs")
+        return isinstance(dialogs, list) and len(dialogs) > 0
+    except Exception as exc:
+        logger.warning(f"Failed to inspect llm_processed.json for dlg anchors: {exc}")
+        return False
 
 
-def _load_chapters_anchor_source(snapshot: Dict[str, Any]) -> list:
-    """Mirror chapter generation: structured dialogs first, then timeline segments."""
-    dialogs = snapshot.get("llm_processed", {}).get("dialogs")
-    if isinstance(dialogs, list) and dialogs:
-        return dialogs
-    return snapshot.get("segments") or []
+def _load_chapters_anchor_source(cache_dir_path: Path) -> list:
+    """Load the current chapters anchor source for fingerprint re-check.
+
+    Priority mirrors generation (coordinator / llm_ops input gradient):
+    1. ``llm_processed.json`` dialogs (structured calibration output)
+    2. timeline segments via ``load_segments`` (FunASR / CapsWriter JSON)
+
+    Returns an empty list when nothing usable is found.
+    """
+    import json
+
+    processed_file = cache_dir_path / "llm_processed.json"
+    if processed_file.exists():
+        try:
+            with open(processed_file, "r", encoding="utf-8") as f:
+                processed_data = json.load(f)
+            dialogs = processed_data.get("dialogs") if isinstance(processed_data, dict) else None
+            if isinstance(dialogs, list) and dialogs:
+                return dialogs
+        except Exception as exc:
+            logger.warning(f"Failed to read llm_processed.json for chapters fingerprint: {exc}")
+
+    try:
+        from ...transcriber.segments import load_segments
+
+        segments = load_segments(cache_dir_path)
+        if isinstance(segments, list) and segments:
+            return segments
+    except Exception as exc:
+        logger.warning(f"Failed to load timeline segments for chapters fingerprint: {exc}")
+
+    return []
 
 
 def _compute_anchor_fingerprint(segments: list) -> Optional[str]:
@@ -920,10 +1053,25 @@ def _compute_anchor_fingerprint(segments: list) -> Optional[str]:
 
 
 def load_notes_anchor_chapters(
-    payload: Optional[Dict[str, Any]],
+    cache_dir_path: Optional[Path],
 ) -> Optional[list[Dict[str, Any]]]:
-    """Extract detailed-notes chapter anchors independently from dialog jump gates."""
-    chapters = payload.get("chapters") if payload else None
+    """Load detailed-notes chapter anchors independently from jump gates.
+
+    The returned list comes only from ``llm_chapters.json``. Fingerprint and
+    ``jump_ok`` decisions belong to the transcript chapter data island and do
+    not affect detailed-notes heading anchors.
+    """
+    import json
+
+    if cache_dir_path is None:
+        return None
+    try:
+        with open(cache_dir_path / "llm_chapters.json", "r", encoding="utf-8") as file:
+            payload = json.load(file)
+    except Exception:
+        return None
+
+    chapters = payload.get("chapters") if isinstance(payload, dict) else None
     if not isinstance(chapters, list) or not chapters:
         return None
     if not all(isinstance(chapter, dict) for chapter in chapters):
@@ -1039,21 +1187,21 @@ def _prepare_success_view(view_data: Dict[str, Any]) -> Dict[str, Any]:
     """
     成功任务的视图准备：渲染 HTML、统计各阶段文本字数。
 
-    包含同步 Markdown 渲染，调用方通过线程池执行。所有产物来自同一快照。
-    会就地修改 view_data（summary_html / calibrated_html / chapters_data），返回 stats。
+    包含大量同步文件读取与 Markdown 渲染，调用方需通过线程池执行，
+    避免阻塞事件循环。会就地修改 view_data（summary_html / calibrated_html /
+    chapters_data），返回 stats。
     """
     import json
     import math
 
-    snapshot = view_data["artifact_snapshot"]
     cache_dir = view_data.get("cache_dir")
-    chapters_payload = snapshot.get("llm_chapters")
+    cache_dir_path = Path(cache_dir) if cache_dir else None
 
     if view_data.get("summary"):
         view_data["summary_html"] = render_markdown_to_html(view_data["summary"])
     if view_data.get("notes") and view_data.get("notes_state") == NotesStatus.GENERATED:
         rendered_notes = render_markdown_to_html(view_data["notes"])
-        notes_anchor_chapters = load_notes_anchor_chapters(chapters_payload)
+        notes_anchor_chapters = load_notes_anchor_chapters(cache_dir_path)
         view_data["notes_html"] = _add_notes_chapter_anchors(
             rendered_notes, notes_anchor_chapters
         )
@@ -1089,52 +1237,118 @@ def _prepare_success_view(view_data: Dict[str, Any]) -> Dict[str, Any]:
         plain_structured_enabled = False
 
     chapters_status: Optional[str] = None
-    if snapshot:
-        if snapshot.get("transcript_type") == "funasr":
+    if cache_dir_path and cache_dir_path.exists():
+        # 1. 计算原始转录字数
+        funasr_file = cache_dir_path / "transcript_funasr.json"
+        capswriter_file = cache_dir_path / "transcript_capswriter.txt"
+
+        if funasr_file.exists():
+            # FunASR JSON 格式：提取 text 字段
             try:
+                with open(funasr_file, "r", encoding="utf-8") as f:
+                    funasr_data = json.load(f)
+                # 复用现有的格式化方法
                 from ...transcriber import FunASRSpeakerClient
 
-                normalized_segments = normalize_segments(snapshot["transcript_data"])
-                transcript_text = FunASRSpeakerClient().format_transcript_with_speakers(
-                    {"segments": normalized_segments}
-                )
+                funasr_client = FunASRSpeakerClient()
+                transcript_text = funasr_client.format_transcript_with_speakers(funasr_data)
                 stats["original_length"] = len(transcript_text)
+                logger.debug(f"原始转录字数(FunASR): {stats['original_length']}")
             except Exception as exc:
-                logger.warning(f"计算FunASR转录字数失败: {exc}")
-        elif snapshot.get("transcript_type") == "capswriter":
-            stats["original_length"] = len(snapshot["transcript_data"])
+                logger.error(f"计算FunASR转录字数失败: {exc}")
+        elif capswriter_file.exists():
+            # CapsWriter 纯文本格式
+            try:
+                with open(capswriter_file, "r", encoding="utf-8") as f:
+                    stats["original_length"] = len(f.read())
+                logger.debug(f"原始转录字数(CapsWriter): {stats['original_length']}")
+            except Exception as exc:
+                logger.error(f"计算CapsWriter转录字数失败: {exc}")
 
-        for name in ("calibrated", "summary", "notes"):
-            stats[f"{name}_length"] = len(snapshot.get(f"llm_{name}", ""))
+        # 2. 计算校对文本字数
+        calibrated_file = cache_dir_path / "llm_calibrated.txt"
+        if calibrated_file.exists():
+            try:
+                with open(calibrated_file, "r", encoding="utf-8") as f:
+                    stats["calibrated_length"] = len(f.read())
+                logger.debug(f"校对文本字数: {stats['calibrated_length']}")
+            except Exception as exc:
+                logger.error(f"计算校对文本字数失败: {exc}")
 
-        # Prefer the authoritative status sidecar; legacy structured caches
-        # predate it and carry calibration stats in llm_processed instead.
-        if "llm_status" in snapshot:
-            status_data = snapshot["llm_status"]
-            stats["calibration_status"] = status_data.get("calibration_status")
-            for key in ("calibration_stats", "chapters_status", "notes_status"):
-                if status_data.get(key) is not None:
-                    stats[key] = status_data[key]
-            chapters_status = status_data.get("chapters_status")
+        # 3. 计算总结文本字数
+        summary_file = cache_dir_path / "llm_summary.txt"
+        if summary_file.exists():
+            try:
+                with open(summary_file, "r", encoding="utf-8") as f:
+                    stats["summary_length"] = len(f.read())
+                logger.debug(f"总结文本字数: {stats['summary_length']}")
+            except Exception as exc:
+                logger.error(f"计算总结文本字数失败: {exc}")
+
+        notes_file = cache_dir_path / "llm_notes.txt"
+        if notes_file.exists():
+            try:
+                with open(notes_file, "r", encoding="utf-8") as f:
+                    stats["notes_length"] = len(f.read())
+                logger.debug(f"详细笔记字数: {stats['notes_length']}")
+            except Exception as exc:
+                logger.error(f"计算详细笔记字数失败: {exc}")
+
+        # 4. 读取校准质量统计（诚实状态模型）
+        # 优先读 llm_status.json：两条校对路径（纯文本/结构化）都会写这份文件，
+        # 统一提供 calibration_status + calibration_stats，模板据此渲染警告条。
+        # 旧任务（早于本功能上线，没有 llm_status.json）回退读 llm_processed.json——
+        # 但那只有结构化路径才有，且没有 calibration_status 字段，需要按同样的
+        # full/partial/none 口径现算一次，保证旧缓存的警告条不会突然消失。
+        status_file = cache_dir_path / "llm_status.json"
+        if status_file.exists():
+            try:
+                with open(status_file, "r", encoding="utf-8") as f:
+                    status_data = json.load(f)
+                stats["calibration_status"] = status_data.get("calibration_status")
+                cal_stats = status_data.get("calibration_stats")
+                if cal_stats:
+                    stats["calibration_stats"] = cal_stats
+                chapters_status = status_data.get("chapters_status")
+                if chapters_status is not None:
+                    stats["chapters_status"] = chapters_status
+                notes_status = status_data.get("notes_status")
+                if notes_status is not None:
+                    stats["notes_status"] = notes_status
+            except Exception as exc:
+                logger.error(f"读取 llm_status.json 失败: {exc}")
         else:
-            cal_stats = snapshot.get("llm_processed", {}).get("calibration_stats")
-            if cal_stats:
-                stats["calibration_stats"] = cal_stats
-                stats["calibration_status"] = cal_stats.get(
-                    "calibration_status"
-                ) or _derive_legacy_calibration_status(cal_stats)
+            processed_file = cache_dir_path / "llm_processed.json"
+            if processed_file.exists():
+                try:
+                    with open(processed_file, "r", encoding="utf-8") as f:
+                        processed_data = json.load(f)
+                    cal_stats = processed_data.get("calibration_stats")
+                    if cal_stats:
+                        stats["calibration_stats"] = cal_stats
+                        stats["calibration_status"] = cal_stats.get(
+                            "calibration_status"
+                        ) or _derive_legacy_calibration_status(cal_stats)
+                except Exception as exc:
+                    logger.error(f"读取校准统计失败: {exc}")
 
         # 5. Chapters data island (T11): only when status is GENERATED and
         # llm_chapters.json exists. Fingerprint mismatch keeps the data island
         # but marks every chapter jump_ok=False so the frontend never offers
         # a stale #dlg-{start_seg} jump. jump_ok chapters also get inline
         # .chapter-anchor headers in the transcript rendering below.
-        if chapters_status == ChaptersStatus.GENERATED:
-            if chapters_payload is not None:
+        if chapters_status == ChaptersStatus.GENERATED or chapters_status == "generated":
+            chapters_file = cache_dir_path / "llm_chapters.json"
+            if chapters_file.exists():
                 try:
-                    source = chapters_payload.get("source") or {}
-                    stored_fp = source.get("fingerprint") if isinstance(source, dict) else None
-                    current_segments = _load_chapters_anchor_source(snapshot)
+                    with open(chapters_file, "r", encoding="utf-8") as f:
+                        chapters_payload = json.load(f)
+                    stored_fp = None
+                    if isinstance(chapters_payload, dict):
+                        source = chapters_payload.get("source") or {}
+                        if isinstance(source, dict):
+                            stored_fp = source.get("fingerprint")
+                    current_segments = _load_chapters_anchor_source(cache_dir_path)
                     current_fp = _compute_anchor_fingerprint(current_segments)
                     fingerprint_match = bool(
                         stored_fp and current_fp and stored_fp == current_fp
@@ -1146,7 +1360,7 @@ def _prepare_success_view(view_data: Dict[str, Any]) -> Dict[str, Any]:
                         view_data.get("transcript_source") == "structured"
                         if "transcript_source" in view_data
                         else _page_has_dialog_anchors(
-                            snapshot.get("llm_processed", {}), plain_structured_enabled
+                            cache_dir_path, plain_structured_enabled
                         )
                     )
                     fingerprint_ok = fingerprint_match and has_dlg_anchors
@@ -1165,7 +1379,11 @@ def _prepare_success_view(view_data: Dict[str, Any]) -> Dict[str, Any]:
                             "Chapters fingerprint cannot be recomputed; "
                             "marking chapters not jumpable"
                         )
-                    raw_chapters = chapters_payload.get("chapters")
+                    raw_chapters = (
+                        chapters_payload.get("chapters")
+                        if isinstance(chapters_payload, dict)
+                        else None
+                    )
                     chapters_for_view = []
                     if isinstance(raw_chapters, list):
                         for ch in raw_chapters:
@@ -1295,38 +1513,6 @@ async def view_transcript(
     return response
 
 
-def _storage_read_response(exc: StorageReadError) -> Response:
-    return Response(
-        content=t("web.export.raw_read_failed"),
-        media_type="text/plain",
-        status_code=exc.status_code,
-        headers={"X-VTA-Error-Code": "storage_read_failed", "Cache-Control": "no-store"},
-    )
-
-
-def _share_card_from_snapshot(snapshot: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    """Validate an optional card without reopening the snapshot's JSON file."""
-    data = snapshot.get("llm_share_card")
-    if not data or data.get("version") != SHARE_CARD_FORMAT_VERSION or _validate_card(data):
-        return None
-    generated_at = data.get("generated_at")
-    if not isinstance(generated_at, str) or not generated_at.strip():
-        return None
-    try:
-        datetime.fromisoformat(generated_at)
-    except ValueError:
-        return None
-    card = {
-        "headline": data["headline"].strip(),
-        "points": [point.strip() for point in data["points"]],
-        "generated_at": generated_at,
-    }
-    overview, _reason = _overview_or_reason(data)
-    if overview is not None:
-        card["overview"] = overview
-    return card
-
-
 async def _render_view_transcript(
     view_token: str,
     request: Request,
@@ -1356,7 +1542,6 @@ async def _render_view_transcript(
                 return HTMLResponse(
                     content=f"<html><body><p>{t('web.export.page_missing')}</p></body></html>",
                     status_code=404,
-                    headers={"X-VTA-Error-Code": "view_token_not_found"},
                 )
             else:
                 return templates.TemplateResponse(
@@ -1367,8 +1552,6 @@ async def _render_view_transcript(
                         "view_token": view_token,
                         **_public_language_context(request, ui_language),
                     },
-                    status_code=404,
-                    headers={"X-VTA-Error-Code": "view_token_not_found"},
                 )
 
         # 如果请求导出原始文件（GitHub Raw 模式）
@@ -1404,18 +1587,16 @@ async def _render_view_transcript(
                         title=view_data.get("title") or t("web.processing.default_title"),
                     ),
                 },
-                status_code=202,
             )
         if view_data["status"] == "failed":
             return templates.TemplateResponse(
                 "error.html",
                 {
                     "request": request,
-                    "message": view_data.get("message", t("web.error.message_failed")),
+                    "message": view_data.get("error_message", t("web.error.message_failed")),
                     **view_data,
                     **_public_language_context(request, ui_language),
                 },
-                status_code=500,
             )
         if view_data["status"] == "file_cleaned":
             return templates.TemplateResponse(
@@ -1425,18 +1606,39 @@ async def _render_view_transcript(
                     **view_data,
                     **_public_language_context(request, ui_language),
                 },
-                status_code=410,
             )
         stats: Dict[str, Any] = {"original_length": 0, "calibrated_length": 0, "summary_length": 0}
         if view_data["status"] in _CONTENT_VIEW_STATUSES:
             stats = await asyncio.to_thread(_prepare_success_view, view_data)
 
-        snapshot = view_data.get("artifact_snapshot", {})
-        share_card = _share_card_from_snapshot(snapshot)
-        og_image_url = (
-            f"{get_base_url()}/og/{view_token}.png?v={snapshot['share_card_mtime_ns']}"
-            if share_card else None
-        )
+        def _read_share_card_for_view() -> tuple[Optional[Dict[str, Any]], Optional[str]]:
+            """Load a contract-valid share card for the transcript page.
+
+            Runs in a worker thread (SQLite/file IO). Missing dir, missing
+            json, invalid contract, or a json deleted between load and stat
+            all mean "no card": callers must not emit twitter/og image tags.
+            """
+            cache_dir = view_data.get("cache_dir")
+            if not cache_dir:
+                cache_data = ViewTokenResolver(cache_manager).get_cache_by_view_token(
+                    view_token
+                )
+                cache_dir = (cache_data or {}).get("file_path")
+            if not cache_dir or not os.path.isdir(cache_dir):
+                return None, None
+            card = load_share_card(cache_dir)
+            if not card:
+                return None, None
+            try:
+                mtime_ns = (Path(cache_dir) / CARD_FILENAME).stat().st_mtime_ns
+            except FileNotFoundError:
+                logger.warning(
+                    "分享卡片 JSON 在读取后消失: view_token={}", view_token
+                )
+                return None, None
+            return card, f"{get_base_url()}/og/{view_token}.png?v={mtime_ns}"
+
+        share_card, og_image_url = await asyncio.to_thread(_read_share_card_for_view)
         share_overview = resolve_share_overview(
             view_data.get("summary") or "", share_card
         )
@@ -1457,27 +1659,8 @@ async def _render_view_transcript(
             },
         )
 
-    except StorageReadError as exc:
-        if raw:
-            return _storage_read_response(exc)
-        return templates.TemplateResponse(
-            "error.html",
-            {
-                "request": request,
-                "message": t("web.error.message_view"),
-                "view_token": view_token,
-                **_public_language_context(request, ui_language),
-            },
-            status_code=exc.status_code,
-            headers={"X-VTA-Error-Code": "storage_read_failed", "Cache-Control": "no-store"},
-        )
     except Exception as exc:
         logger.exception("查看转录页面异常: {}", exc)
-        if raw:
-            return Response(
-                content=t("web.export.raw_read_failed"), status_code=500, media_type="text/plain",
-                headers={"X-VTA-Error-Code": "export_read_failed"},
-            )
         return templates.TemplateResponse(
             "error.html",
             {
@@ -1486,7 +1669,6 @@ async def _render_view_transcript(
                 "view_token": view_token,
                 **_public_language_context(request, ui_language),
             },
-            status_code=500,
         )
 
 
@@ -1511,8 +1693,6 @@ async def og_share_card(view_token: str, lang: Optional[str] = None):
     try:
         with ui_language_scope(ui_language):
             response = await _render_og_share_card(view_token, ui_language)
-    except StorageReadError as exc:
-        return _storage_read_response(exc)
     except HTTPException as exc:
         if lang is None:
             raise
@@ -1530,24 +1710,13 @@ async def og_share_card(view_token: str, lang: Optional[str] = None):
 
 async def _render_og_share_card(view_token: str, ui_language: str) -> Response:
     cache_data = await asyncio.to_thread(
-        ViewTokenResolver(cache_manager).get_cache_by_view_token_strict, view_token
+        ViewTokenResolver(cache_manager).get_cache_by_view_token, view_token
     )
-    if cache_data is None:
-        raise HTTPException(
-            status_code=404, detail="share card not found",
-            headers={"X-VTA-Error-Code": "view_token_not_found"},
-        )
-    task_status = cache_data["task_info"]["status"]
-    if task_status in ("queued", "processing", "calibrating"):
-        return Response(status_code=202, headers={"Cache-Control": "no-store"})
-    if not cache_data.get("file_path"):
-        raise HTTPException(
-            status_code=500 if task_status == "failed" else 410,
-            detail="share card unavailable",
-        )
+    if not cache_data or not cache_data.get("file_path"):
+        raise HTTPException(status_code=404, detail="share card not found")
 
     cache_dir = Path(cache_data["file_path"])
-    card = _share_card_from_snapshot(cache_data)
+    card = await asyncio.to_thread(load_share_card, cache_dir)
     if not card:
         raise HTTPException(status_code=404, detail="share card not found")
 
@@ -1555,22 +1724,18 @@ async def _render_og_share_card(view_token: str, ui_language: str) -> Response:
     png_path = cache_dir / png_filename(ui_language)
 
     def _cache_is_fresh() -> bool:
-        json_mtime = json_path.stat().st_mtime_ns
-        if cache_data["share_card_mtime_ns"] != json_mtime:
-            logger.error("STORAGE_READ_FAILED share card changed after snapshot")
-            raise StorageReadError(retryable=True)
-        return png_path.is_file() and json_mtime <= png_path.stat().st_mtime_ns
+        if not png_path.is_file():
+            return False
+        return png_path.stat().st_mtime_ns >= json_path.stat().st_mtime_ns
 
     try:
         cache_fresh = _cache_is_fresh()
     except FileNotFoundError as exc:
-        # A resummarize can delete the optional card after the snapshot and
-        # before checking the image cache. It is now confirmed absent.
+        # A resummarize deletes llm_share_card.json / og_card.png between
+        # load_share_card and the stat: treat as no card. Render errors
+        # (e.g. missing font) must stay loud, so only stat is guarded.
         logger.warning("OG 卡片缓存文件在发送窗口内消失: view_token={}", view_token)
         raise HTTPException(status_code=404, detail="share card not found") from exc
-    except OSError as exc:
-        logger.error("STORAGE_READ_FAILED share card stat: {}", exc)
-        raise StorageReadError(retryable=True) from exc
 
     if not cache_fresh:
         web_config = get_config().get("web", {})
@@ -1595,9 +1760,6 @@ async def _render_og_share_card(view_token: str, ui_language: str) -> Response:
     except FileNotFoundError as exc:
         logger.warning("OG 卡片缓存在读取前消失: view_token={}", view_token)
         raise HTTPException(status_code=404, detail="share card not found") from exc
-    except OSError as exc:
-        logger.error("STORAGE_READ_FAILED share card PNG: {}", exc)
-        raise StorageReadError(retryable=True) from exc
     return Response(
         content=png_bytes,
         media_type="image/png",

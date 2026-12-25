@@ -12,7 +12,6 @@ from .network import (
     ResolverAuthError,
     ResolverServerError,
 )
-from .storage import StorageReadError
 from .transcription import ASRConnectionError, EmptyTranscriptError
 from .download import (
     DownloadFailedError,
@@ -25,7 +24,6 @@ from .download import (
 
 __all__ = [
     "TranscriptAPIError",
-    "StorageReadError",
     "NetworkError",
     "DownloadTimeoutError",
     "HTTPForbiddenError",

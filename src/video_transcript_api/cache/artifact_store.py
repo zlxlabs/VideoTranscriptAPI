@@ -4,14 +4,11 @@ import datetime
 import json
 import os
 import shutil
-import sqlite3
 import threading
 import uuid
 from pathlib import Path
 from typing import Any, Collection, Dict, Optional, Union
 
-from ..errors import StorageReadError
-from ..transcriber.segments import normalize_segments
 from ..utils.logging import setup_logger
 from .variant_isolation import (
     DOWNLOAD_SOURCE_NAMESPACE,
@@ -22,40 +19,6 @@ from .variant_isolation import (
 )
 
 logger = setup_logger("cache_manager")
-
-
-def _read_artifact_snapshot(directory: Path) -> Dict[str, Any]:
-    # Enumerate once: an optional artifact is absent only if it wasn't listed.
-    # Reading a listed file must raise even if it disappears before open().
-    entries = {path.name: path for path in directory.iterdir()}
-    artifacts: Dict[str, Any] = {}
-    for name in (
-        "transcript_funasr.json", "transcript_capswriter.txt", "transcript_capswriter.json",
-        "llm_calibrated.txt", "llm_summary.txt", "llm_notes.txt", "llm_status.json",
-        "llm_processed.json", "llm_chapters.json", "llm_share_card.json",
-    ):
-        if name not in entries:
-            continue
-        path = entries[name]
-        key = path.stem
-        text = path.read_bytes().decode("utf-8")
-        data = json.loads(text) if path.suffix == ".json" else text
-        if path.suffix == ".json" and not (
-            isinstance(data, dict) or (key.startswith("transcript_") and isinstance(data, list))
-        ):
-            raise ValueError(f"Unexpected JSON document in {path}")
-        if key == "transcript_funasr":
-            artifacts.update(transcript_type="funasr", transcript_data=data, transcript_raw_text=text)
-        elif name == "transcript_capswriter.txt":
-            if "transcript_data" not in artifacts:
-                artifacts.update(transcript_type="capswriter", transcript_data=text, transcript_raw_text=text)
-        elif key != "transcript_capswriter":
-            artifacts[key] = data
-        if key.startswith("transcript_") and path.suffix == ".json" and not artifacts.get("segments"):
-            artifacts["segments"] = normalize_segments(data)
-        if key == "llm_share_card":
-            artifacts["share_card_mtime_ns"] = path.stat().st_mtime_ns
-    return artifacts
 
 
 class _ArtifactStoreMixin:
@@ -413,35 +376,6 @@ class _ArtifactStoreMixin:
         except Exception as e:
             logger.error(f"获取缓存失败: {e}")
             return None
-
-    def get_cache_strict(
-        self, platform: str, media_id: str, *, use_speaker_recognition: bool,
-        exact_variant: bool = False,
-    ) -> Optional[Dict[str, Any]]:
-        """Read one row and its artifact generation under the media lock; never repair it."""
-        try:
-            with self.media_lock(platform, media_id):
-                with self._get_cursor() as cursor:
-                    cursor.execute(
-                        "SELECT * FROM video_cache WHERE platform = ? AND media_id = ? "
-                        "AND (? = 0 OR use_speaker_recognition = ?) "
-                        "ORDER BY use_speaker_recognition DESC, updated_at DESC LIMIT 1",
-                        (platform, media_id, int(exact_variant or use_speaker_recognition), int(use_speaker_recognition)),
-                    )
-                    row = cursor.fetchone()
-                if row is None:
-                    return None
-                location = Path(row["files_loc"])
-                if not location.parts or location.anchor or ".." in location.parts:
-                    raise ValueError("Invalid video_cache.files_loc")
-                directory = self.cache_dir / location
-                artifacts = _read_artifact_snapshot(directory)
-                if "transcript_data" not in artifacts:
-                    raise FileNotFoundError(f"Missing primary transcript in {directory}")
-                return {**dict(row), **artifacts, "file_path": str(directory)}
-        except Exception as exc:
-            logger.error("STORAGE_READ_FAILED artifact {}/{}: {}", platform, media_id, exc)
-            raise StorageReadError(retryable=isinstance(exc, (OSError, sqlite3.Error))) from exc
 
     def _resolve_variant_artifact_dir(
         self, platform: str, media_id: str, use_speaker_recognition: bool, *,
