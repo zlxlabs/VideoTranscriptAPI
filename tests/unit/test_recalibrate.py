@@ -383,7 +383,7 @@ class TestSaveLLMResultsSpeakerNameRefresh:
         from video_transcript_api.api.services import llm_ops
 
         mock_cm = MagicMock()
-        mock_cm.get_cache.return_value = existing_snapshot
+        mock_cm.get_cache_strict.return_value = existing_snapshot
         monkeypatch.setattr(llm_ops, "cache_manager", mock_cm)
         return mock_cm
 

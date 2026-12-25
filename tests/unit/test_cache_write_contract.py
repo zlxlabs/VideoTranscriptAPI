@@ -8,7 +8,12 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from src.video_transcript_api.api.services import llm_notes, llm_ops, transcription
+from src.video_transcript_api.api.services import (
+    llm_notes,
+    llm_ops,
+    llm_presentation,
+    transcription,
+)
 from src.video_transcript_api.cache.artifact_store import CacheGenerationMissingError
 from src.video_transcript_api.cache.cache_manager import CacheManager
 from src.video_transcript_api.errors import StorageReadError
@@ -880,5 +885,173 @@ def test_transcription_cache_hit_with_corrupt_share_card_uses_cache(tmp_path, mo
         )
 
         assert result == {"status": "success", "cache_data_files_loc": published["files_loc"]}
+    finally:
+        cm.close()
+
+
+def test_plain_structured_segments_ignores_corrupt_share_card(tmp_path, monkeypatch):
+    cm = CacheManager(cache_dir=str(tmp_path))
+    try:
+        published = cm.save_cache(
+            platform="youtube",
+            url="https://example.com/vid1",
+            media_id="vid1",
+            use_speaker_recognition=False,
+            transcript_data="Plain transcript text",
+            transcript_type="capswriter",
+            title="Plain Video",
+            extra_json_data={
+                "segments": [
+                    {"start_time": 0.0, "end_time": 2.0, "text": "Opening segment"}
+                ]
+            },
+        )
+        gen_dir = cm.cache_dir / published["files_loc"]
+        (gen_dir / "llm_share_card.json").write_text("{corrupt", encoding="utf-8")
+
+        with pytest.raises(StorageReadError):
+            cm.get_cache_strict(
+                "youtube", "vid1", use_speaker_recognition=False, exact_variant=True
+            )
+
+        monkeypatch.setattr(llm_ops, "cache_manager", cm)
+        segments = llm_presentation._resolve_plain_structured_segments(
+            {"platform": "youtube", "media_id": "vid1"}
+        )
+
+        assert segments is not None
+        assert len(segments) == 1
+        assert segments[0]["text"] == "Opening segment"
+    finally:
+        cm.close()
+
+
+def test_chapter_seed_segments_ignores_corrupt_share_card(tmp_path, monkeypatch):
+    cm = CacheManager(cache_dir=str(tmp_path))
+    try:
+        published = cm.save_cache(
+            platform="youtube",
+            url="https://example.com/vid1",
+            media_id="vid1",
+            use_speaker_recognition=False,
+            transcript_data="Plain transcript text",
+            transcript_type="capswriter",
+            title="Chapter Video",
+            extra_json_data={
+                "segments": [
+                    {"start_time": 0.0, "end_time": 5.0, "text": "Chapter seed segment"}
+                ]
+            },
+        )
+        gen_dir = cm.cache_dir / published["files_loc"]
+        (gen_dir / "llm_share_card.json").write_text("{corrupt", encoding="utf-8")
+
+        with pytest.raises(StorageReadError):
+            cm.get_cache_strict(
+                "youtube", "vid1", use_speaker_recognition=False, exact_variant=True
+            )
+
+        monkeypatch.setattr(llm_ops, "cache_manager", cm)
+        segments, source_kind = llm_notes._resolve_chapters_timeline_segments(
+            llm_task={},
+            platform="youtube",
+            media_id="vid1",
+            use_speaker_recognition=False,
+        )
+
+        assert source_kind == "segments"
+        assert segments is not None
+        assert len(segments) == 1
+        assert segments[0]["text"] == "Chapter seed segment"
+    finally:
+        cm.close()
+
+
+@pytest.mark.parametrize(
+    "failure_kind,expected_retryable",
+    [
+        ("corrupt_json", False),
+        ("non_dict_json", False),
+        ("permission_error", True),
+    ],
+)
+def test_save_llm_results_default_path_fails_closed_on_unreadable_status(
+    tmp_path, monkeypatch, failure_kind, expected_retryable
+):
+    cm = CacheManager(cache_dir=str(tmp_path))
+    try:
+        published = _seed_capswriter(cm)
+        gen_dir = cm.cache_dir / published["files_loc"]
+        cm.save_llm_result(
+            platform="youtube",
+            media_id="vid1",
+            use_speaker_recognition=False,
+            llm_type="calibrated",
+            content="Existing calibrated bytes",
+            expected_files_loc=published["files_loc"],
+        )
+        cm.save_llm_result(
+            platform="youtube",
+            media_id="vid1",
+            use_speaker_recognition=False,
+            llm_type="summary",
+            content="Existing summary bytes",
+            expected_files_loc=published["files_loc"],
+        )
+        cm.save_llm_status(
+            platform="youtube",
+            media_id="vid1",
+            use_speaker_recognition=False,
+            calibration_status=CalibrationStatus.FULL,
+            summary_status=SummaryStatus.GENERATED,
+            expected_files_loc=published["files_loc"],
+        )
+        status_file = gen_dir / "llm_status.json"
+        calibrated_file = gen_dir / "llm_calibrated.txt"
+        summary_file = gen_dir / "llm_summary.txt"
+
+        real_open = open
+        if failure_kind == "corrupt_json":
+            status_file.write_text("{corrupt", encoding="utf-8")
+        elif failure_kind == "non_dict_json":
+            status_file.write_text("[]", encoding="utf-8")
+        else:
+            def deny_status_read(file, mode="r", *args, **kwargs):
+                if Path(file) == status_file and "r" in mode:
+                    raise PermissionError("cannot read status")
+                return real_open(file, mode, *args, **kwargs)
+
+            monkeypatch.setattr("builtins.open", deny_status_read)
+
+        with real_open(status_file, "rb") as f:
+            original_status = f.read()
+        original_calibrated = calibrated_file.read_bytes()
+        original_summary = summary_file.read_bytes()
+
+        monkeypatch.setattr(llm_ops, "cache_manager", cm)
+
+        with pytest.raises(StorageReadError) as exc_info:
+            llm_ops._save_llm_results(
+                task_id=f"t-default-status-fail-{failure_kind}",
+                platform="youtube",
+                media_id="vid1",
+                use_speaker_recognition=False,
+                result_dict={
+                    "expected_files_loc": published["files_loc"],
+                    "校对文本": "Must not overwrite calibration",
+                    "内容总结": "Must not overwrite summary",
+                    "skip_summary": False,
+                    "summary_status": SummaryStatus.GENERATED,
+                    "stats": {"calibration_status": CalibrationStatus.FULL},
+                    "models_used": {},
+                },
+                calibrate_only=False,
+            )
+
+        assert exc_info.value.retryable is expected_retryable
+        with real_open(status_file, "rb") as f:
+            assert f.read() == original_status
+        assert calibrated_file.read_bytes() == original_calibrated
+        assert summary_file.read_bytes() == original_summary
     finally:
         cm.close()

@@ -486,10 +486,12 @@ class _ArtifactStoreMixin:
                 不相关的变体（见 _resolve_variant_artifact_dir 文档）。
 
         Returns:
-            Dict[str, Any]: 撤销前的状态内容；文件不存在、内容损坏、或
-                找不到对应的缓存目录，均视为"没有旧内容"，返回空 dict。
+            Dict[str, Any]: 撤销前的状态内容；状态文件不存在或找不到对应的
+                缓存目录时返回空 dict。
 
         Raises:
+            StorageReadError: 状态文件存在但读取失败（OSError，retryable=True）
+                或内容不是合法 JSON 对象（retryable=False）——不删除旧状态文件。
             OSError: 状态文件确实存在但删除失败（如权限问题）——调用方
                 应据此中止整段重写，避免在一个连撤销都做不干净的目录里
                 继续写入更多产物，制造更难排查的混合态。
@@ -502,18 +504,26 @@ class _ArtifactStoreMixin:
             if artifact_dir is None:
                 return {}
             status_file = artifact_dir / "llm_status.json"
-            if not status_file.exists():
-                return {}
-            old_status: Dict[str, Any] = {}
             try:
                 with open(status_file, 'r', encoding='utf-8') as f:
-                    old_status = json.load(f)
-            except (OSError, json.JSONDecodeError) as read_exc:
-                logger.warning(
-                    f"撤销前读取旧 llm_status.json 失败，按无旧内容处理: "
-                    f"{platform}/{media_id}: {read_exc}"
+                    loaded_status = json.load(f)
+                if not isinstance(loaded_status, dict):
+                    raise ValueError(
+                        f"llm_status.json must be a JSON object: {status_file}"
+                    )
+                old_status: Dict[str, Any] = loaded_status
+            except FileNotFoundError:
+                return {}
+            except (OSError, ValueError) as read_exc:
+                logger.error(
+                    "STORAGE_READ_FAILED invalidate_llm_status {}/{}: {}",
+                    platform,
+                    media_id,
+                    read_exc,
                 )
-                old_status = {}
+                raise StorageReadError(
+                    retryable=isinstance(read_exc, OSError)
+                ) from read_exc
             try:
                 status_file.unlink()
             except FileNotFoundError:
@@ -524,7 +534,7 @@ class _ArtifactStoreMixin:
                     f"{platform}/{media_id}: {exc}"
                 )
                 raise
-            return old_status if isinstance(old_status, dict) else {}
+            return old_status
 
     def _atomic_write(self, path: Path, write_fn) -> None:
         """原子写入：先写同目录下的临时文件，写完整后再 os.replace 原地

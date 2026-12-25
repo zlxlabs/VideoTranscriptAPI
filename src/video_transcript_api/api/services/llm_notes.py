@@ -80,7 +80,9 @@ def _resolve_chapters_timeline_segments(
                 cache_snapshot = get_cache(
                     platform,
                     media_id,
-                    use_speaker_recognition=use_speaker_recognition, exact_variant=True,
+                    use_speaker_recognition=use_speaker_recognition,
+                    exact_variant=True,
+                    include_optional_card=False,
                 )
             except Exception as exc:
                 logger.warning(

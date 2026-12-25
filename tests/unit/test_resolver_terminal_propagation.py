@@ -41,7 +41,7 @@ class _RaisingDownloader:
 def patched_env(monkeypatch):
     """Stub out singletons so the function reaches the metadata stage on cache miss."""
     fake_cache = MagicMock()
-    fake_cache.get_cache.return_value = None  # force cache miss
+    fake_cache.get_cache_strict.return_value = None  # force cache miss
     monkeypatch.setattr(svc, "cache_manager", fake_cache)
     monkeypatch.setattr(svc, "get_notification_router", lambda: MagicMock())
     return fake_cache

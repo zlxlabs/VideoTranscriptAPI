@@ -218,7 +218,11 @@ def _resolve_plain_structured_segments(llm_task: dict) -> Optional[list]:
         return None
     try:
         cache_snapshot = cache_manager.get_cache_strict(
-            platform, media_id, use_speaker_recognition=False, exact_variant=True
+            platform,
+            media_id,
+            use_speaker_recognition=False,
+            exact_variant=True,
+            include_optional_card=False,
         )
     except Exception as exc:
         logger.warning(
