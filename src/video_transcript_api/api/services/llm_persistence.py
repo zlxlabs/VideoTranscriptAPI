@@ -365,6 +365,10 @@ def _save_llm_results(
         # 逻辑视为未确认完成、触发一次真实重算——是可接受的保守行为（多算
         # 一次，不会返回错误产物）。并发写入则被这把 media lock 完全阻塞，
         # 不会有两个写者同时撤销/重写同一份状态文件。
+        publication_snapshot = cache_manager.get_cache_strict(
+            platform, media_id, use_speaker_recognition=use_speaker_recognition,
+            exact_variant=True,
+        )
         old_llm_status = cache_manager.invalidate_llm_status(
             platform, media_id, use_speaker_recognition=use_speaker_recognition, expected_files_loc=expected_files_loc,
         )
@@ -474,10 +478,7 @@ def _save_llm_results(
             # error 痕迹（task_id + 异常类型 + 信息 + traceback，loguru 的
             # exc_info 等价写法是 opt(exception=True)）。
             try:
-                artifact_cache_for_card = cache_manager.get_cache_strict(
-                    platform, media_id,
-                    use_speaker_recognition=use_speaker_recognition, exact_variant=True,
-                )
+                artifact_cache_for_card = publication_snapshot
                 if artifact_cache_for_card and artifact_cache_for_card.get("file_path"):
                     share_card_path = (
                         Path(artifact_cache_for_card["file_path"]) / "llm_share_card.json"
@@ -681,10 +682,7 @@ def _save_llm_results(
                 ):
                     return None
 
-                artifact_cache = cache_manager.get_cache_strict(
-                    platform, media_id,
-                    use_speaker_recognition=use_speaker_recognition, exact_variant=True,
-                )
+                artifact_cache = publication_snapshot
                 if not artifact_cache:
                     raise FileNotFoundError(
                         f"cache record not found while hashing artifacts for {platform}/{media_id}"
@@ -753,12 +751,7 @@ def _save_llm_results(
         if chapters_saved:
             notes_removed = False
             prev_notes_status = old_llm_status.get("notes_status")
-            artifact_cache_for_notes = cache_manager.get_cache_strict(
-                platform,
-                media_id,
-                use_speaker_recognition=use_speaker_recognition,
-                exact_variant=True,
-            )
+            artifact_cache_for_notes = publication_snapshot
             if artifact_cache_for_notes and artifact_cache_for_notes.get("file_path"):
                 resolved_files_loc = artifact_cache_for_notes.get("files_loc")
                 if expected_files_loc and resolved_files_loc != expected_files_loc:

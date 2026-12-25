@@ -100,18 +100,19 @@ def test_save_cache_fails_fast_on_source_dir_stat_permission_error(tmp_path, mon
         cm.close()
 
 
-def test_save_cache_fails_fast_on_source_dir_copytree_oserror(tmp_path, monkeypatch):
+@pytest.mark.parametrize("error_type", [OSError, shutil.Error])
+def test_save_cache_fails_fast_on_source_dir_copytree_oserror(tmp_path, monkeypatch, error_type):
     cm = CacheManager(cache_dir=str(tmp_path))
     try:
         published = _seed_capswriter(cm)
         old_dir = cm.cache_dir / published["files_loc"]
 
         def fail_copytree(src, dst, *args, **kwargs):
-            raise OSError("I/O error while copying generation")
+            raise error_type("I/O error while copying generation")
 
         monkeypatch.setattr(shutil, "copytree", fail_copytree)
 
-        with pytest.raises(OSError, match="I/O error"):
+        with pytest.raises(error_type, match="I/O error"):
             _seed_capswriter(cm, text="Must not replace")
 
         rows = _video_cache_rows(cm)
@@ -370,7 +371,7 @@ def test_notes_commit_merge_fails_closed_on_storage_read_error(tmp_path, monkeyp
         cm.close()
 
 
-def test_transcription_cache_check_storage_read_error_logs_and_degrades_to_miss(monkeypatch):
+def test_transcription_cache_check_storage_read_error_fails_closed(monkeypatch):
     fake_cache = MagicMock()
     fake_cache.get_cache_strict.side_effect = StorageReadError(retryable=True)
     fake_cache.update_task_status.return_value = True
@@ -401,5 +402,5 @@ def test_transcription_cache_check_storage_read_error_logs_and_degrades_to_miss(
     )
 
     assert result["status"] == "failed"
-    assert downloader_called, "cache StorageReadError must degrade to miss and continue to downloader"
-    assert any("CACHE-READ-DEGRADED-TO-MISS" in w and "t-degrade" in w for w in warnings)
+    assert not downloader_called, "cache StorageReadError must not trigger transcription"
+    fake_cache.save_cache.assert_not_called()

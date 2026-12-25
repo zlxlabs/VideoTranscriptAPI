@@ -264,6 +264,11 @@ def _handle_notes_generation(
                 cache_dir=cache_dir,
                 generated_fingerprint=notes_result.fingerprint,
             )
+            notes_cache = cache_manager.get_cache_strict(
+                platform,
+                media_id,
+                use_speaker_recognition=use_speaker_recognition, exact_variant=True,
+            )
             if not cache_manager.save_llm_result(
                 platform=platform,
                 media_id=media_id,
@@ -273,11 +278,6 @@ def _handle_notes_generation(
             ):
                 raise OSError("Failed to persist detailed notes artifact")
 
-            notes_cache = cache_manager.get_cache_strict(
-                platform,
-                media_id,
-                use_speaker_recognition=use_speaker_recognition, exact_variant=True,
-            )
             notes_layers = dict(
                 _provenance_layers((notes_cache or {}).get("llm_status"))
             )

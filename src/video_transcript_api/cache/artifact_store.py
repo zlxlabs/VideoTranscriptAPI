@@ -189,7 +189,7 @@ class _ArtifactStoreMixin:
                     else:
                         try:
                             shutil.copytree(old_file_path, file_path)
-                        except OSError:
+                        except (OSError, shutil.Error):
                             source_generation_error = True
                             raise
 
