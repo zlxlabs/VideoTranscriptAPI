@@ -662,7 +662,7 @@ class _Cache:
     def __init__(self):
         self.saved = []
 
-    def get_cache(self, **kwargs):
+    def get_cache_strict(self, **kwargs):
         return None
 
     def save_cache(self, **kwargs):

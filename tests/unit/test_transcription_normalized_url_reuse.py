@@ -45,7 +45,7 @@ class _RecordingDownloader:
 def test_bilibili_normalized_url_is_reused_for_metadata_and_download_info(monkeypatch):
     """A b23 URL resolved once by URLParser must not reach downstream downloaders."""
     fake_cache = MagicMock()
-    fake_cache.get_cache.return_value = None
+    fake_cache.get_cache_strict.return_value = None
     monkeypatch.setattr(svc, "cache_manager", fake_cache)
     monkeypatch.setattr(svc, "get_notification_router", lambda: MagicMock())
 
@@ -81,7 +81,7 @@ def test_bilibili_normalized_url_is_reused_for_metadata_and_download_info(monkey
 def test_preparsed_bilibili_url_skips_parser_and_preserves_original_notification(monkeypatch):
     """The API-resolved canonical URL is authoritative for worker processing."""
     fake_cache = MagicMock()
-    fake_cache.get_cache.return_value = None
+    fake_cache.get_cache_strict.return_value = None
     monkeypatch.setattr(svc, "cache_manager", fake_cache)
 
     notification_router = MagicMock()
@@ -118,7 +118,7 @@ def test_preparsed_bilibili_url_skips_parser_and_preserves_original_notification
     )
 
     assert result["status"] == "failed"
-    fake_cache.get_cache.assert_called_once_with(
+    fake_cache.get_cache_strict.assert_called_once_with(
         platform="bilibili",
         media_id="BV1AoEg6SEW4",
         use_speaker_recognition=False,

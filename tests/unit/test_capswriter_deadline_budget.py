@@ -237,7 +237,7 @@ def test_transcription_reads_duration_from_actual_downloader(monkeypatch):
     monkeypatch.setattr(tx, "get_temp_manager", lambda: MagicMock())
     monkeypatch.setattr(tx, "create_downloader", lambda u: fake_dl)
     monkeypatch.setattr(tx, "Transcriber", _FakeTranscriber)
-    monkeypatch.setattr(tx, "cache_manager", MagicMock(get_cache=lambda *a, **k: None, save_cache=lambda *a, **k: True, update_task_status=lambda *a, **k: True, is_terminal_notification_pending=lambda *a: False, list_unattempted_terminal_notifications=lambda *a: [], get_task_by_id=lambda *a, **k: {}))
+    monkeypatch.setattr(tx, "cache_manager", MagicMock(get_cache_strict=lambda *a, **k: None, save_cache=lambda *a, **k: True, update_task_status=lambda *a, **k: True, is_terminal_notification_pending=lambda *a: False, list_unattempted_terminal_notifications=lambda *a: [], get_task_by_id=lambda *a, **k: {}))
     monkeypatch.setattr(tx, "llm_task_queue", MagicMock())
     monkeypatch.setattr(tx, "get_notification_router", lambda: MagicMock())
 

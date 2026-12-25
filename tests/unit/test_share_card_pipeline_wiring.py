@@ -38,7 +38,7 @@ def _patch_cm(monkeypatch, tmp_path: Path, *, snapshot=None):
     mock_cm = MagicMock()
     mock_cm.media_lock.return_value.__enter__ = MagicMock(return_value=None)
     mock_cm.media_lock.return_value.__exit__ = MagicMock(return_value=False)
-    mock_cm.get_cache.return_value = snapshot or {"file_path": str(tmp_path)}
+    mock_cm.get_cache_strict.return_value = snapshot or {"file_path": str(tmp_path)}
     mock_cm.invalidate_llm_status.return_value = {}
     mock_cm.save_llm_result.return_value = True
     monkeypatch.setattr(llm_ops, "cache_manager", mock_cm)
@@ -207,7 +207,7 @@ class TestShareCardPersistence:
             },
         )
 
-        mock_cm.get_cache.assert_not_called()
+        mock_cm.get_cache_strict.assert_not_called()
 
     def test_summary_failed_deletes_stale_card(self, monkeypatch, tmp_path):
         """A round that attempted the summary but FAILED must not leave the
@@ -307,7 +307,7 @@ class TestShareCardPersistence:
         from unittest.mock import patch
 
         mock_cm = _patch_cm(monkeypatch, tmp_path)
-        mock_cm.get_cache.return_value = cache_return
+        mock_cm.get_cache_strict.return_value = cache_return
 
         with patch("video_transcript_api.api.services.llm_ops.logger") as mock_logger:
             result = llm_ops._save_llm_results(

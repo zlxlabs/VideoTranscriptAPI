@@ -128,7 +128,7 @@ class FakeCacheManager:
         self.tasks = {}
         self._outbox = {}
 
-    def get_cache(self, *a, **k):
+    def get_cache_strict(self, *a, **k):
         return None
 
     def save_cache(self, **kwargs):

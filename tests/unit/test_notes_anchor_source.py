@@ -134,7 +134,7 @@ class _FileBackedCacheManager:
     def __init__(self, cache_dir: Path):
         self.cache_dir = cache_dir
 
-    def get_cache(
+    def get_cache_strict(
         self, platform, media_id, use_speaker_recognition=False, exact_variant: bool = False
     ):
         processed = json.loads(
@@ -284,7 +284,7 @@ class TestCachedDialogsSeedAnchorsNotesReader:
         captured: Dict[str, Any] = {}
 
         mock_cache_manager = MagicMock()
-        mock_cache_manager.get_cache.return_value = {"llm_processed": {"dialogs": DIALOGS}}
+        mock_cache_manager.get_cache_strict.return_value = {"llm_processed": {"dialogs": DIALOGS}}
         mock_cache_manager.media_lock.return_value.__enter__ = MagicMock(return_value=None)
         mock_cache_manager.media_lock.return_value.__exit__ = MagicMock(return_value=False)
         mock_cache_manager.invalidate_llm_status.return_value = {}
@@ -438,7 +438,7 @@ class TestSingleSpeakerNoCalibrationNotesConsistency:
         ]
 
         mock_cm = MagicMock()
-        mock_cm.get_cache.return_value = {
+        mock_cm.get_cache_strict.return_value = {
             "llm_processed": {"dialogs": single_dialog},
             "segments": raw_segments,
             "file_path": str(tmp_path),
