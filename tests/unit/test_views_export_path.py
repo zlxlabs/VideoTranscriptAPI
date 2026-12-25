@@ -422,6 +422,10 @@ def test_view_storage_faults_never_become_missing_or_delete_rows(persisted_view,
                 for url in _view_urls(task["view_token"]):
                     response = client.get(url)
                     assert response.status_code == expected, (url, response.text[:160])
+                    if fault == "transcript_funasr.json" and "/api/audit/summary" in url:
+                        assert str(directory) not in response.text
+                        assert "重新提交" in response.text or "Resubmit" in response.text
+                        assert "不会恢复" in response.text or "will not recover" in response.text
                 if fault in ("task-sql", "audit"):
                     assert any("STORAGE_READ_FAILED" in args[0] for args, _ in error.call_args_list)
         finally:

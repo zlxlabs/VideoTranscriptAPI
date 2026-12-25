@@ -30,6 +30,7 @@ from ...llm.core.summary_budget import SummaryBudgetConfig
 from ..services.view_token_resolver import ViewTokenResolver
 from ...cache.artifact_store import CachePrimaryTranscriptMissingError
 from ...errors import StorageReadError
+from ...i18n import get_ui_language
 from ...utils.llm_status import SummaryStatus
 from ...utils.timeutil.timezone_helper import (
     format_datetime_with_timezone,
@@ -942,18 +943,27 @@ async def get_task_summary(
         return error
 
     def summary_storage_error(exc: StorageReadError) -> ApiError:
-        # 缺失主转录是确定性损坏（retryable=False），重读不会修复。
-        # #538 导出契约仍要求这里返回 HTTP 503 且 error_code 保持
-        # service_unavailable（绝不能变成 404）。原因留在响应 detail 和日志里，
-        # 调用方才能区分「需要重新提交恢复」与真正的瞬态不可用。
+        # 缺失主转录是确定性损坏（retryable=False），等待或重读都不会修复。
+        # #538 导出契约仍要求 HTTP 503（绝不能变成 404）。
+        # 客户端只看不含缓存路径的静态提示；exc.reason 只进服务端日志。
         if isinstance(exc, CachePrimaryTranscriptMissingError):
-            logger.error(
+            logger.warning(
                 "STORAGE_READ_FAILED summary missing primary transcript "
-                "(HTTP 503/service_unavailable per export contract, not transient): {}",
-                exc,
+                "(HTTP 503 per export contract, resubmit required): {}",
+                exc.reason,
             )
             error = ApiError(503, "service_unavailable")
-            error.detail = f"{error.detail} ({exc.reason})"
+            if get_ui_language() == "en":
+                error.detail = (
+                    "Primary transcript artifact is missing. "
+                    "Resubmit the task to rebuild the cache. "
+                    "Waiting or retrying this read will not recover it."
+                )
+            else:
+                error.detail = (
+                    "主转录产物缺失。请重新提交任务以重建缓存。"
+                    "等待或重试本次读取不会恢复。"
+                )
             return error
         if exc.retryable:
             return ApiError(503, "service_unavailable")
