@@ -490,10 +490,13 @@ def process_transcription(
                         exact_variant=True,
                         include_optional_card=False,
                     )
-                # Only a generation directory missing at entry or deterministic
-                # corruption (bad UTF-8/JSON/schema or missing primary transcript)
-                # can be healed by save_cache rebuilding a clean generation;
-                # other read errors fail fast to protect intact data.
+                # #559 refinement: degrade only CacheGenerationMissingError
+                # (generation dir missing at entry) and CacheGenerationCorruptError
+                # (bad UTF-8/JSON/schema or missing primary transcript) to a cache
+                # miss so the same URL can be re-submitted and save_cache rebuilds.
+                # Transient/infrastructure StorageReadError (PermissionError,
+                # OSError/EIO, sqlite3.Error, mid-read FileNotFoundError) stays
+                # fail-fast and must not download+ASR or overwrite an intact generation.
                 except CacheGenerationMissingError as exc:
                     logger.warning(
                         f"CACHE-GENERATION-DIR-MISSING-DEGRADED-TO-MISS "

@@ -1419,3 +1419,80 @@ def test_invalid_files_loc_and_sqlite_error_stay_plain_storage_read_error(tmp_pa
         assert db_exc.value.retryable is True
     finally:
         cm.close()
+
+
+def _bili_save(cm, text):
+    return cm.save_cache(
+        platform="bilibili",
+        url="https://www.bilibili.com/video/BV1xx411c7mD",
+        media_id="BV1xx411c7mD",
+        use_speaker_recognition=False,
+        transcript_data=text,
+        transcript_type="capswriter",
+    )
+
+
+def _fail_quarantine_mkdir(monkeypatch):
+    real_mkdir = Path.mkdir
+
+    def _mkdir(self, *args, **kwargs):
+        if self.name.endswith(".corrupt"):
+            raise OSError(13, "quarantine mkdir denied")
+        return real_mkdir(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "mkdir", _mkdir)
+
+
+def _seed_corrupt_status(cm):
+    published = _bili_save(cm, "Original transcript")
+    old_dir = cm.cache_dir / published["files_loc"]
+    (old_dir / "llm_status.json").write_text("{corrupt", encoding="utf-8")
+    return published, old_dir
+
+
+def _strict_bili(cm):
+    return cm.get_cache_strict(
+        "bilibili",
+        "BV1xx411c7mD",
+        use_speaker_recognition=False,
+        exact_variant=True,
+        include_optional_card=False,
+    )
+
+
+def test_quarantine_mkdir_oserror_still_returns_committed_generation(tmp_path, monkeypatch):
+    cm = CacheManager(cache_dir=str(tmp_path))
+    try:
+        published, _old_dir = _seed_corrupt_status(cm)
+        _fail_quarantine_mkdir(monkeypatch)
+        saved = _bili_save(cm, "Rebuilt after quarantine fail")
+        assert saved is not None
+        assert saved["files_loc"] != published["files_loc"]
+        assert not (cm.cache_dir / saved["files_loc"] / "llm_status.json").exists()
+        snap = _strict_bili(cm)
+        assert snap["files_loc"] == saved["files_loc"]
+        assert snap["transcript_data"] == "Rebuilt after quarantine fail"
+    finally:
+        cm.close()
+
+
+def test_failed_quarantine_corrupt_generation_survives_next_save(tmp_path, monkeypatch):
+    cm = CacheManager(cache_dir=str(tmp_path))
+    try:
+        _published, old_dir = _seed_corrupt_status(cm)
+        _fail_quarantine_mkdir(monkeypatch)
+        first = _bili_save(cm, "Rebuilt after quarantine fail")
+        preserved = old_dir.with_name(f".corrupt-{old_dir.name}")
+        assert first is not None
+        assert preserved.is_dir()
+        assert (preserved / "llm_status.json").read_text(encoding="utf-8") == "{corrupt"
+        second = _bili_save(cm, "Second clean transcript")
+        assert second is not None
+        assert second["files_loc"] != first["files_loc"]
+        assert preserved.is_dir()
+        assert (preserved / "llm_status.json").read_text(encoding="utf-8") == "{corrupt"
+        snap = _strict_bili(cm)
+        assert snap["transcript_data"] == "Second clean transcript"
+        assert snap["files_loc"] == second["files_loc"]
+    finally:
+        cm.close()

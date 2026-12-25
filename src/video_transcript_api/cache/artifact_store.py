@@ -192,6 +192,8 @@ class _ArtifactStoreMixin:
                             not in referenced
                             and stale_generation.is_dir()
                             and not stale_generation.is_symlink()
+                            and not stale_generation.name.startswith(".corrupt-")
+                            and not (stale_generation / ".corrupt-preserved").is_file()
                         ):
                             shutil.rmtree(stale_generation)
 
@@ -312,8 +314,8 @@ class _ArtifactStoreMixin:
                             / f".{base_path.name}.corrupt"
                             / quarantine_corrupt_old_path.name
                         )
-                        quarantine_dir.parent.mkdir(parents=True, exist_ok=True)
                         try:
+                            quarantine_dir.parent.mkdir(parents=True, exist_ok=True)
                             shutil.move(
                                 str(quarantine_corrupt_old_path), str(quarantine_dir)
                             )
@@ -327,6 +329,20 @@ class _ArtifactStoreMixin:
                                 quarantine_dir,
                                 move_exc,
                             )
+                            # DB row already points at the new generation. Keep the
+                            # corrupt dir inside generation_root from the orphan sweep.
+                            renamed = quarantine_corrupt_old_path.with_name(
+                                ".corrupt-" + quarantine_corrupt_old_path.name
+                            )
+                            try:
+                                quarantine_corrupt_old_path.rename(renamed)
+                            except OSError:
+                                try:
+                                    (
+                                        quarantine_corrupt_old_path / ".corrupt-preserved"
+                                    ).write_text("", encoding="utf-8")
+                                except OSError:
+                                    pass
                 elif old_file_path and old_file_path.parent.name == generation_root.name:
                     with self._get_cursor() as cursor:
                         cursor.execute(
