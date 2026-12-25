@@ -9,7 +9,6 @@ import uuid
 from pathlib import Path
 from typing import Any, Collection, Dict, Optional, Union
 
-from ..errors import StorageReadError
 from ..utils.logging import setup_logger
 from .variant_isolation import (
     DOWNLOAD_SOURCE_NAMESPACE,
@@ -274,10 +273,7 @@ class _ArtifactStoreMixin:
             download_url: 独立下载地址（可选；提供时定位到 download_source 命名空间）
             
         Returns:
-            Dict: 缓存数据，包含数据库记录和文件内容；无对应记录时返回 None。
-
-        Raises:
-            StorageReadError: 查询失败，或已有记录指向的转录产物无法读取。
+            Dict: 缓存数据，包含数据库记录和文件内容
         """
         try:
             platform, media_id = resolve_media_storage_identity(
@@ -318,24 +314,29 @@ class _ArtifactStoreMixin:
                 if not row:
                     return None
                 cache_data = dict(row)
-                if not cache_data["files_loc"]:
-                    raise ValueError("Cache row has no artifact directory")
                 file_path = self.cache_dir / Path(cache_data["files_loc"])
-                # A published row with missing files is not a cache miss: the
-                # mount may be unavailable. Only retention may delete the row.
-                filenames = {entry.name for entry in file_path.iterdir()}
+                if not file_path.exists():
+                    logger.warning(f"缓存文件夹不存在: {file_path}")
+                    with self._get_cursor() as cursor:
+                        cursor.execute("DELETE FROM video_cache WHERE id = ?", (cache_id,))
+                    return None
 
                 transcript_funasr = file_path / "transcript_funasr.json"
                 transcript_capswriter = file_path / "transcript_capswriter.txt"
-                if transcript_funasr.name in filenames:
-                    with transcript_funasr.open("r", encoding="utf-8") as f:
+                if transcript_funasr.exists():
+                    with open(transcript_funasr, "r", encoding="utf-8") as f:
                         cache_data["transcript_data"] = json.load(f)
                     cache_data["transcript_type"] = "funasr"
-                elif transcript_capswriter.name in filenames:
-                    cache_data["transcript_data"] = transcript_capswriter.read_text(encoding="utf-8")
+                elif transcript_capswriter.exists():
+                    with open(transcript_capswriter, "r", encoding="utf-8") as f:
+                        cache_data["transcript_data"] = f.read()
                     cache_data["transcript_type"] = "capswriter"
                 else:
-                    raise FileNotFoundError(f"Cache row has no transcript: {file_path}")
+                    logger.warning(f"未找到转录文件: {file_path}")
+                    with self._get_cursor() as cursor:
+                        cursor.execute("DELETE FROM video_cache WHERE id = ?", (cache_id,))
+                    logger.info(f"已删除无效的缓存记录: {cache_id}")
+                    return None
 
                 for key, filename in (
                     ("llm_calibrated", "llm_calibrated.txt"),
@@ -343,9 +344,7 @@ class _ArtifactStoreMixin:
                     ("llm_notes", "llm_notes.txt"),
                 ):
                     artifact = file_path / filename
-                    if filename in filenames:
-                        # Body artifacts were observed in this generation: any
-                        # read failure, including disappearance, must propagate.
+                    if artifact.exists():
                         cache_data[key] = artifact.read_text(encoding="utf-8")
                 for key, filename in (
                     ("llm_status", "llm_status.json"),
@@ -353,12 +352,12 @@ class _ArtifactStoreMixin:
                     ("llm_chapters", "llm_chapters.json"),
                 ):
                     artifact = file_path / filename
-                    if filename in filenames:
+                    if artifact.exists():
                         try:
                             with artifact.open("r", encoding="utf-8") as f:
                                 cache_data[key] = json.load(f)
-                        except json.JSONDecodeError as read_exc:
-                            logger.warning(f"解析 {filename} 失败，忽略损坏的 JSON: {read_exc}")
+                        except (OSError, json.JSONDecodeError) as read_exc:
+                            logger.warning(f"读取 {filename} 失败，忽略: {read_exc}")
                 try:
                     from video_transcript_api.transcriber.segments import load_segments
 
@@ -374,9 +373,9 @@ class _ArtifactStoreMixin:
                     f"{cache_data['use_speaker_recognition']}"
                 )
                 return cache_data
-        except Exception as exc:
-            logger.error("STORAGE_READ_FAILED: get_cache: {}", exc)
-            raise StorageReadError("get_cache", exc) from exc
+        except Exception as e:
+            logger.error(f"获取缓存失败: {e}")
+            return None
 
     def _resolve_variant_artifact_dir(
         self, platform: str, media_id: str, use_speaker_recognition: bool, *,
