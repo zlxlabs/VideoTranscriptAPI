@@ -185,10 +185,10 @@ def _save_llm_results(
     if not (platform and media_id):
         return None
 
-    # ---- 分层缓存保护：判断本轮是否需要"已存在层不覆盖"，整段持媒体锁 ----
-    # processing_options 缺省按全流程兜底，此时 calibrate_requested/summarize_requested
-    # 均为 True，need_snapshot 恒为 False，不会发起额外的 get_cache 查询——保证本函数
-    # 现有全部调用方（包括不传 processing_options 的旧测试）行为完全不变。
+    # ---- 分层缓存保护与写前严格校验，整段持媒体锁 ----
+    # 锁内无条件调用一次 get_cache_strict(..., include_optional_card=False) 校验目标代次
+    # 核心产物健康（损坏/不可读在写前即 fail-closed）；分层保护、降级保护、姓名恢复与
+    # share_card 段均复用该快照。
     #
     # 加锁范围覆盖"判断层是否已存在 -> 写入产物 -> 合并落盘状态"整段
     # （codex-review R3 #1）：同一媒体的两个并发任务（例如任务 A 只要
@@ -207,34 +207,26 @@ def _save_llm_results(
         calibrated_exists_before = False
         summary_exists_before = False
         chapters_generated_before = False
-        existing_snapshot = None
-        publication_snapshot = None
-        snapshot_loaded = False
-        need_snapshot = (
-            (not calibrate_requested)
-            or (not summarize_requested)
-            or (not chapters_requested)
+        # Unconditionally validate the entire target generation (excluding the
+        # optional share card) before any write-ahead invalidation or overwrite.
+        publication_snapshot = cache_manager.get_cache_strict(
+            platform,
+            media_id,
+            use_speaker_recognition=use_speaker_recognition,
+            exact_variant=True,
+            include_optional_card=False,
         )
-        if need_snapshot:
-            existing_snapshot = cache_manager.get_cache_strict(
-                platform,
-                media_id,
-                use_speaker_recognition=use_speaker_recognition,
-                exact_variant=True,
-                include_optional_card=False,
+        existing_snapshot = publication_snapshot
+        if existing_snapshot:
+            calibrated_exists_before = "llm_calibrated" in existing_snapshot
+            summary_exists_before = "llm_summary" in existing_snapshot
+            prior_chapters_status = (
+                (existing_snapshot.get("llm_status") or {}).get("chapters_status")
             )
-            publication_snapshot = existing_snapshot
-            snapshot_loaded = True
-            if existing_snapshot:
-                calibrated_exists_before = "llm_calibrated" in existing_snapshot
-                summary_exists_before = "llm_summary" in existing_snapshot
-                prior_chapters_status = (
-                    (existing_snapshot.get("llm_status") or {}).get("chapters_status")
-                )
-                chapters_generated_before = (
-                    prior_chapters_status == ChaptersStatus.GENERATED
-                    and "llm_chapters" in existing_snapshot
-                )
+            chapters_generated_before = (
+                prior_chapters_status == ChaptersStatus.GENERATED
+                and "llm_chapters" in existing_snapshot
+            )
 
         # 校对层已存在、且本轮未请求（重新）校对 -> 抑制写入，保护已有的真实产物
         # 不被本轮 skip_calibration=True 产出的占位内容覆盖。
@@ -271,15 +263,6 @@ def _save_llm_results(
             and isinstance(result_dict.get("structured_data"), dict)
             and stats.get("speaker_inference_source") == "identity_fallback"
         ):
-            if not snapshot_loaded:
-                publication_snapshot = cache_manager.get_cache_strict(
-                    platform,
-                    media_id,
-                    use_speaker_recognition=use_speaker_recognition,
-                    exact_variant=True,
-                    include_optional_card=False,
-                )
-                snapshot_loaded = True
             snapshot_for_names = publication_snapshot
             restored_structured, name_replacements = _restore_real_names_after_identity_fallback(
                 platform=platform,
@@ -333,15 +316,6 @@ def _save_llm_results(
             CalibrationStatus.PARTIAL,
             CalibrationStatus.PENDING,
         ):
-            if not snapshot_loaded:
-                publication_snapshot = cache_manager.get_cache_strict(
-                    platform,
-                    media_id,
-                    use_speaker_recognition=use_speaker_recognition,
-                    exact_variant=True,
-                    include_optional_card=False,
-                )
-                snapshot_loaded = True
             snapshot = publication_snapshot
             if isinstance(snapshot, dict) and snapshot.get("files_loc") == expected_files_loc:
                 previous = (snapshot.get("llm_status") or {}).get("calibration_status")
@@ -400,38 +374,8 @@ def _save_llm_results(
             return source
 
         calibrated_saved = not suppress_calibration
-        summary_will_save = (
-            not (calibrate_only and not summary_backfill)
-            and (
-                (summary_status == SummaryStatus.GENERATED and summary_text is not None)
-                or summary_status == SummaryStatus.SKIPPED_SHORT
-            )
-        )
-        chapters_will_save = (
-            not (
-                suppress_chapters_artifact
-                or (chapters_status is None and not chapters_requested)
-            )
-            and chapters_status == ChaptersStatus.GENERATED
-        )
-        # Every publication validates status fail-closed during invalidation below.
-        # A full strict snapshot is needed only for provenance/layer preservation,
-        # keeping the default write path free of cache probes.
-        need_prewrite_snapshot = (
-            (calibrated_saved and _validated_artifact_source("calibration") is not None)
-            or (summary_will_save and _validated_artifact_source("summary") is not None)
-            or chapters_will_save
-        )
-        if need_prewrite_snapshot and not snapshot_loaded:
-            publication_snapshot = cache_manager.get_cache_strict(
-                platform,
-                media_id,
-                use_speaker_recognition=use_speaker_recognition,
-                exact_variant=True,
-                include_optional_card=False,
-            )
-            snapshot_loaded = True
-
+        # Keep invalidate_llm_status() fail-closed check as defense in depth
+        # even after the unconditional pre-write get_cache_strict() above.
         old_llm_status = cache_manager.invalidate_llm_status(
             platform, media_id, use_speaker_recognition=use_speaker_recognition, expected_files_loc=expected_files_loc,
         )
@@ -540,19 +484,7 @@ def _save_llm_results(
             # error 痕迹（task_id + 异常类型 + 信息 + traceback，loguru 的
             # exc_info 等价写法是 opt(exception=True)）。
             try:
-                # 卡片是可选旁路产物，按设计不变式 2（F1）若此前未加载快照，
-                # 目录查询仍须隔离在 try/except 内，避免旁路读失败打断主产物落盘。
-                artifact_cache_for_card = (
-                    publication_snapshot
-                    if snapshot_loaded
-                    else cache_manager.get_cache_strict(
-                        platform,
-                        media_id,
-                        use_speaker_recognition=use_speaker_recognition,
-                        exact_variant=True,
-                        include_optional_card=False,
-                    )
-                )
+                artifact_cache_for_card = publication_snapshot
                 if artifact_cache_for_card and artifact_cache_for_card.get("file_path"):
                     share_card_path = (
                         Path(artifact_cache_for_card["file_path"]) / "llm_share_card.json"

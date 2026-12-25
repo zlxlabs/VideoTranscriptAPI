@@ -202,7 +202,7 @@ def test_only_a_valid_source_requires_readable_saved_bytes(
             llm_ops._save_llm_results(**save_args)
     else:
         llm_ops._save_llm_results(**save_args)
-    assert proxy.get_cache_strict.call_count == int(has_source)
+    assert proxy.get_cache_strict.call_count == 1
     assert proxy.save_llm_status.called is (not (has_source and not file_exists))
     if not has_source:
         status = cache.get_cache(

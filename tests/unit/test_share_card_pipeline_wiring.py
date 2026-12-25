@@ -179,20 +179,21 @@ class TestShareCardPersistence:
         assert card["headline"] == VALID_CARD["headline"]
 
     def test_legacy_result_dict_never_probes_cache(self, monkeypatch, tmp_path):
-        """A legacy (hand-built) result_dict without the share_card key must
-        not trigger a get_cache probe in a full-flow round — the layered-cache
-        performance contract (no probing when all layers are requested) is
-        preserved."""
+        """A legacy (hand-built) result_dict without the share_card key still
+        validates the target generation before writing, completes the core save,
+        and leaves llm_share_card.json untouched."""
         from unittest.mock import MagicMock
 
+        _write_card(tmp_path, {"version": 1, "headline": "untouched", "points": ["p"]})
         mock_cm = MagicMock()
         mock_cm.media_lock.return_value.__enter__ = MagicMock(return_value=None)
         mock_cm.media_lock.return_value.__exit__ = MagicMock(return_value=False)
+        mock_cm.get_cache_strict.return_value = {"file_path": str(tmp_path)}
         mock_cm.invalidate_llm_status.return_value = {}
         mock_cm.save_llm_result.return_value = True
         monkeypatch.setattr(llm_ops, "cache_manager", mock_cm)
 
-        llm_ops._save_llm_results(
+        result = llm_ops._save_llm_results(
             task_id="t-legacy",
             platform="youtube",
             media_id="m1",
@@ -207,7 +208,16 @@ class TestShareCardPersistence:
             },
         )
 
-        mock_cm.get_cache_strict.assert_not_called()
+        assert result["summary_status"] == SummaryStatus.GENERATED
+        mock_cm.get_cache_strict.assert_called_once_with(
+            "youtube",
+            "m1",
+            use_speaker_recognition=False,
+            exact_variant=True,
+            include_optional_card=False,
+        )
+        card = json.loads((tmp_path / "llm_share_card.json").read_text(encoding="utf-8"))
+        assert card["headline"] == "untouched"
 
     def test_summary_failed_deletes_stale_card(self, monkeypatch, tmp_path):
         """A round that attempted the summary but FAILED must not leave the

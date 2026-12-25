@@ -31,6 +31,19 @@ class CacheGenerationMissingError(StorageReadError):
     """Generation directory itself was missing at initial stat/enumeration entry."""
 
 
+class CacheGenerationCorruptError(StorageReadError):
+    """Deterministic corruption in a cache generation (bad UTF-8/JSON/schema or missing primary transcript)."""
+
+    def __init__(self, reason: str = ""):
+        super().__init__(retryable=False)
+        self.reason = reason
+
+    def __str__(self) -> str:
+        if self.reason:
+            return f"{super().__str__()}: {self.reason}"
+        return super().__str__()
+
+
 def _read_artifact_snapshot(
     directory: Path, *, include_optional_card: bool = True
 ) -> Dict[str, Any]:
@@ -53,12 +66,18 @@ def _read_artifact_snapshot(
             continue
         path = entries[name]
         key = path.stem
-        text = path.read_bytes().decode("utf-8")
-        data = json.loads(text) if path.suffix == ".json" else text
-        if path.suffix == ".json" and not (
-            isinstance(data, dict) or (key.startswith("transcript_") and isinstance(data, list))
-        ):
-            raise ValueError(f"Unexpected JSON document in {path}")
+        raw = path.read_bytes()
+        try:
+            text = raw.decode("utf-8")
+            data = json.loads(text) if path.suffix == ".json" else text
+            if path.suffix == ".json" and not (
+                isinstance(data, dict) or (key.startswith("transcript_") and isinstance(data, list))
+            ):
+                raise ValueError(f"Unexpected JSON document in {path}")
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise CacheGenerationCorruptError(
+                f"corrupt artifact {path.name}: {exc}"
+            ) from exc
         if key == "transcript_funasr":
             artifacts.update(transcript_type="funasr", transcript_data=data, transcript_raw_text=text)
         elif name == "transcript_capswriter.txt":
@@ -181,14 +200,21 @@ class _ArtifactStoreMixin:
                     self.cache_dir / Path(source_row["files_loc"])
                     if source_row is not None else None
                 )
+                quarantine_corrupt_old_path: Optional[Path] = None
                 file_path = generation_root / uuid.uuid4().hex
                 file_path.parent.mkdir(parents=True, exist_ok=True)
                 if old_file_path is None:
                     file_path.mkdir()
                 else:
                     try:
-                        old_file_path.stat()
-                    except FileNotFoundError:
+                        old_artifacts = _read_artifact_snapshot(
+                            old_file_path, include_optional_card=False
+                        )
+                        if "transcript_data" not in old_artifacts:
+                            raise CacheGenerationCorruptError(
+                                f"Missing primary transcript in {old_file_path}"
+                            )
+                    except CacheGenerationMissingError:
                         logger.warning(
                             "cache-generation-dir-missing-recovering: "
                             "{}/{} missing_dir={}",
@@ -196,6 +222,18 @@ class _ArtifactStoreMixin:
                             media_id,
                             old_file_path,
                         )
+                        old_file_path = None
+                        file_path.mkdir()
+                    except CacheGenerationCorruptError as corrupt_exc:
+                        logger.error(
+                            "cache-generation-corrupt-recovering: "
+                            "{}/{} corrupt_dir={} reason={}",
+                            platform,
+                            media_id,
+                            old_file_path,
+                            corrupt_exc,
+                        )
+                        quarantine_corrupt_old_path = old_file_path
                         old_file_path = None
                         file_path.mkdir()
                     except OSError:
@@ -261,7 +299,35 @@ class _ArtifactStoreMixin:
                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
                     ''', (platform, url, title, author, description, media_id, use_speaker_recognition, files_loc))
 
-                if old_file_path and old_file_path.parent.name == generation_root.name:
+                if quarantine_corrupt_old_path and quarantine_corrupt_old_path.parent.name == generation_root.name:
+                    with self._get_cursor() as cursor:
+                        cursor.execute(
+                            "SELECT 1 FROM video_cache WHERE files_loc = ? LIMIT 1",
+                            (source_row["files_loc"],),
+                        )
+                        still_referenced = cursor.fetchone() is not None
+                    if not still_referenced:
+                        quarantine_dir = (
+                            base_path.parent
+                            / f".{base_path.name}.corrupt"
+                            / quarantine_corrupt_old_path.name
+                        )
+                        quarantine_dir.parent.mkdir(parents=True, exist_ok=True)
+                        try:
+                            shutil.move(
+                                str(quarantine_corrupt_old_path), str(quarantine_dir)
+                            )
+                        except OSError as move_exc:
+                            logger.error(
+                                "cache-generation-corrupt-quarantine-failed: "
+                                "{}/{} corrupt_dir={} quarantine_dir={} error={}",
+                                platform,
+                                media_id,
+                                quarantine_corrupt_old_path,
+                                quarantine_dir,
+                                move_exc,
+                            )
+                elif old_file_path and old_file_path.parent.name == generation_root.name:
                     with self._get_cursor() as cursor:
                         cursor.execute(
                             "SELECT 1 FROM video_cache WHERE files_loc = ? LIMIT 1",
@@ -351,7 +417,9 @@ class _ArtifactStoreMixin:
             directory, include_optional_card=include_optional_card
         )
         if "transcript_data" not in artifacts:
-            raise FileNotFoundError(f"Missing primary transcript in {directory}")
+            raise CacheGenerationCorruptError(
+                f"Missing primary transcript in {directory}"
+            )
         return {**dict(row), **artifacts, "file_path": str(directory)}
 
     def get_cache(self,
@@ -409,7 +477,7 @@ class _ArtifactStoreMixin:
                     f"{cache_data['use_speaker_recognition']}"
                 )
                 return cache_data
-        except CacheGenerationMissingError:
+        except (CacheGenerationMissingError, CacheGenerationCorruptError):
             raise
         except Exception as exc:
             logger.error("STORAGE_READ_FAILED artifact url={}: {}", url, exc)
@@ -435,7 +503,7 @@ class _ArtifactStoreMixin:
                 return self._read_cache_row(
                     row, include_optional_card=include_optional_card
                 )
-        except CacheGenerationMissingError:
+        except (CacheGenerationMissingError, CacheGenerationCorruptError):
             raise
         except Exception as exc:
             logger.error("STORAGE_READ_FAILED artifact {}/{}: {}", platform, media_id, exc)

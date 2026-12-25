@@ -14,7 +14,10 @@ from src.video_transcript_api.api.services import (
     llm_presentation,
     transcription,
 )
-from src.video_transcript_api.cache.artifact_store import CacheGenerationMissingError
+from src.video_transcript_api.cache.artifact_store import (
+    CacheGenerationCorruptError,
+    CacheGenerationMissingError,
+)
 from src.video_transcript_api.cache.cache_manager import CacheManager
 from src.video_transcript_api.errors import StorageReadError
 from src.video_transcript_api.utils.llm_status import (
@@ -209,10 +212,10 @@ def test_get_cache_missing_transcript_raises_and_preserves_row(tmp_path):
         published = _seed_capswriter(cm)
         (cm.cache_dir / published["files_loc"] / "transcript_capswriter.txt").unlink()
 
-        with pytest.raises(StorageReadError) as exc_info:
+        with pytest.raises(CacheGenerationCorruptError) as exc_info:
             cm.get_cache(platform="youtube", media_id="vid1")
 
-        assert exc_info.value.retryable is True
+        assert exc_info.value.retryable is False
         rows = _video_cache_rows(cm)
         assert len(rows) == 1
         assert rows[0]["files_loc"] == published["files_loc"]
@@ -657,13 +660,13 @@ def test_get_cache_strict_missing_generation_error_only_at_entry(tmp_path):
         published = _seed_capswriter(cm)
         gen_dir = cm.cache_dir / published["files_loc"]
 
-        # Missing primary transcript while generation dir exists: plain StorageReadError.
+        # Missing primary transcript while generation dir exists: CacheGenerationCorruptError.
         (gen_dir / "transcript_capswriter.txt").unlink()
-        with pytest.raises(StorageReadError) as missing_file_exc:
+        with pytest.raises(CacheGenerationCorruptError) as missing_file_exc:
             cm.get_cache_strict(
                 "youtube", "vid1", use_speaker_recognition=False, exact_variant=True
             )
-        assert type(missing_file_exc.value) is StorageReadError
+        assert missing_file_exc.value.retryable is False
 
         # Generation dir itself missing before enumeration: CacheGenerationMissingError.
         shutil.rmtree(gen_dir)
@@ -1011,6 +1014,7 @@ def test_save_llm_results_default_path_fails_closed_on_unreadable_status(
         summary_file = gen_dir / "llm_summary.txt"
 
         real_open = open
+        real_read_bytes = Path.read_bytes
         if failure_kind == "corrupt_json":
             status_file.write_text("{corrupt", encoding="utf-8")
         elif failure_kind == "non_dict_json":
@@ -1021,7 +1025,13 @@ def test_save_llm_results_default_path_fails_closed_on_unreadable_status(
                     raise PermissionError("cannot read status")
                 return real_open(file, mode, *args, **kwargs)
 
+            def deny_status_read_bytes(self):
+                if self == status_file:
+                    raise PermissionError("cannot read status")
+                return real_read_bytes(self)
+
             monkeypatch.setattr("builtins.open", deny_status_read)
+            monkeypatch.setattr(Path, "read_bytes", deny_status_read_bytes)
 
         with real_open(status_file, "rb") as f:
             original_status = f.read()
@@ -1029,11 +1039,6 @@ def test_save_llm_results_default_path_fails_closed_on_unreadable_status(
         original_summary = summary_file.read_bytes()
 
         monkeypatch.setattr(llm_ops, "cache_manager", cm)
-
-        def reject_cache_probe(*args, **kwargs):
-            pytest.fail("default publication must not probe cache")
-
-        monkeypatch.setattr(cm, "get_cache_strict", reject_cache_probe)
 
         with pytest.raises(StorageReadError) as exc_info:
             llm_ops._save_llm_results(
@@ -1054,9 +1059,363 @@ def test_save_llm_results_default_path_fails_closed_on_unreadable_status(
             )
 
         assert exc_info.value.retryable is expected_retryable
+        if failure_kind in ("corrupt_json", "non_dict_json"):
+            assert isinstance(exc_info.value, CacheGenerationCorruptError)
+        else:
+            assert not isinstance(exc_info.value, CacheGenerationCorruptError)
         with real_open(status_file, "rb") as f:
             assert f.read() == original_status
         assert calibrated_file.read_bytes() == original_calibrated
         assert summary_file.read_bytes() == original_summary
+    finally:
+        cm.close()
+
+
+@pytest.mark.parametrize("corrupt_target", ["llm_processed.json", "transcript_capswriter.txt"])
+def test_save_llm_results_default_path_blocks_on_corrupt_core_sibling(
+    tmp_path, monkeypatch, corrupt_target
+):
+    cm = CacheManager(cache_dir=str(tmp_path))
+    try:
+        published = _seed_capswriter(cm)
+        gen_dir = cm.cache_dir / published["files_loc"]
+        cm.save_llm_result(
+            platform="youtube",
+            media_id="vid1",
+            use_speaker_recognition=False,
+            llm_type="calibrated",
+            content="Original calibrated",
+            expected_files_loc=published["files_loc"],
+        )
+        cm.save_llm_result(
+            platform="youtube",
+            media_id="vid1",
+            use_speaker_recognition=False,
+            llm_type="summary",
+            content="Original summary",
+            expected_files_loc=published["files_loc"],
+        )
+        cm.save_llm_result(
+            platform="youtube",
+            media_id="vid1",
+            use_speaker_recognition=False,
+            llm_type="structured",
+            content={"dialogs": []},
+            expected_files_loc=published["files_loc"],
+        )
+        cm.save_llm_status(
+            platform="youtube",
+            media_id="vid1",
+            use_speaker_recognition=False,
+            calibration_status=CalibrationStatus.FULL,
+            summary_status=SummaryStatus.GENERATED,
+            expected_files_loc=published["files_loc"],
+        )
+
+        if corrupt_target == "llm_processed.json":
+            (gen_dir / "llm_processed.json").write_text("{corrupt", encoding="utf-8")
+        else:
+            (gen_dir / "transcript_capswriter.txt").write_bytes(b"\xff\xfe\x00bad")
+
+        status_bytes = (gen_dir / "llm_status.json").read_bytes()
+        calibrated_bytes = (gen_dir / "llm_calibrated.txt").read_bytes()
+        summary_bytes = (gen_dir / "llm_summary.txt").read_bytes()
+        monkeypatch.setattr(llm_ops, "cache_manager", cm)
+
+        with pytest.raises(CacheGenerationCorruptError) as exc_info:
+            llm_ops._save_llm_results(
+                task_id=f"t-corrupt-sibling-{corrupt_target}",
+                platform="youtube",
+                media_id="vid1",
+                use_speaker_recognition=False,
+                result_dict={
+                    "expected_files_loc": published["files_loc"],
+                    "校对文本": "Must not overwrite",
+                    "内容总结": "Must not overwrite",
+                    "skip_summary": False,
+                    "summary_status": SummaryStatus.GENERATED,
+                    "stats": {"calibration_status": CalibrationStatus.FULL},
+                    "models_used": {},
+                },
+                calibrate_only=False,
+            )
+
+        assert exc_info.value.retryable is False
+        assert (gen_dir / "llm_status.json").read_bytes() == status_bytes
+        assert (gen_dir / "llm_calibrated.txt").read_bytes() == calibrated_bytes
+        assert (gen_dir / "llm_summary.txt").read_bytes() == summary_bytes
+    finally:
+        cm.close()
+
+
+def test_save_llm_results_default_path_allows_corrupt_optional_share_card(tmp_path, monkeypatch):
+    cm = CacheManager(cache_dir=str(tmp_path))
+    try:
+        published = _seed_capswriter(cm)
+        gen_dir = cm.cache_dir / published["files_loc"]
+        (gen_dir / "llm_share_card.json").write_text("{corrupt", encoding="utf-8")
+        monkeypatch.setattr(llm_ops, "cache_manager", cm)
+
+        result = llm_ops._save_llm_results(
+            task_id="t-default-corrupt-card",
+            platform="youtube",
+            media_id="vid1",
+            use_speaker_recognition=False,
+            result_dict={
+                "expected_files_loc": published["files_loc"],
+                "校对文本": "Fresh calibrated",
+                "内容总结": "Fresh summary",
+                "skip_summary": False,
+                "summary_status": SummaryStatus.GENERATED,
+                "stats": {"calibration_status": CalibrationStatus.FULL},
+                "models_used": {},
+            },
+            calibrate_only=False,
+        )
+
+        assert result["summary_status"] == SummaryStatus.GENERATED
+        assert (gen_dir / "llm_calibrated.txt").read_text(encoding="utf-8") == "Fresh calibrated"
+    finally:
+        cm.close()
+
+
+@pytest.mark.parametrize(
+    "corruption_kind",
+    ["corrupt_status", "corrupt_processed", "missing_transcript"],
+)
+def test_corrupt_generation_rebuilds_cleanly_on_resubmit(
+    tmp_path, monkeypatch, corruption_kind
+):
+    cm = CacheManager(cache_dir=str(tmp_path))
+    try:
+        url = "https://www.bilibili.com/video/BV1xx411c7mD"
+        published = cm.save_cache(
+            platform="bilibili",
+            url=url,
+            media_id="BV1xx411c7mD",
+            use_speaker_recognition=False,
+            transcript_data="Original transcript",
+            transcript_type="capswriter",
+            title="Original Title",
+        )
+        old_dir = cm.cache_dir / published["files_loc"]
+        if corruption_kind == "corrupt_status":
+            (old_dir / "llm_status.json").write_text("{corrupt", encoding="utf-8")
+            corrupt_filename = "llm_status.json"
+        elif corruption_kind == "corrupt_processed":
+            (old_dir / "llm_processed.json").write_text("{corrupt", encoding="utf-8")
+            corrupt_filename = "llm_processed.json"
+        else:
+            (old_dir / "transcript_capswriter.txt").unlink()
+            corrupt_filename = None
+
+        error_logs = []
+        monkeypatch.setattr(
+            "src.video_transcript_api.cache.artifact_store.logger.error",
+            lambda msg, *args, **kwargs: error_logs.append(
+                msg.format(*args) if args else str(msg)
+            ),
+        )
+        monkeypatch.setattr(
+            transcription.logger,
+            "error",
+            lambda msg, *args, **kwargs: error_logs.append(
+                msg.format(*args) if args else str(msg)
+            ),
+        )
+        monkeypatch.setattr(transcription, "cache_manager", cm)
+        monkeypatch.setattr(transcription, "create_downloader", lambda u: MagicMock())
+        monkeypatch.setattr(
+            transcription, "_run_youtube_api_fast_path", lambda **kwargs: None
+        )
+
+        rebuilt_holder = {}
+
+        def fake_standard_asr(**kwargs):
+            rebuilt = cm.save_cache(
+                platform="bilibili",
+                url=url,
+                media_id="BV1xx411c7mD",
+                use_speaker_recognition=False,
+                transcript_data="Rebuilt clean transcript",
+                transcript_type="capswriter",
+                title="Rebuilt Title",
+            )
+            rebuilt_holder["rebuilt"] = rebuilt
+            return {"status": "success", "files_loc": rebuilt["files_loc"]}
+
+        monkeypatch.setattr(
+            transcription, "_run_standard_download_and_asr", fake_standard_asr
+        )
+
+        result = transcription.process_transcription(
+            task_id=f"t-rebuild-{corruption_kind}",
+            url=url,
+        )
+
+        rebuilt = rebuilt_holder["rebuilt"]
+        assert result == {"status": "success", "files_loc": rebuilt["files_loc"]}
+        assert rebuilt["files_loc"] != published["files_loc"]
+        assert any("CACHE-GENERATION-CORRUPT-DEGRADED-TO-MISS" in m for m in error_logs)
+        assert any("cache-generation-corrupt-recovering" in m for m in error_logs)
+
+        new_dir = cm.cache_dir / rebuilt["files_loc"]
+        if corrupt_filename is not None:
+            assert not (new_dir / corrupt_filename).exists()
+
+        quarantined_dir = old_dir.parent.parent / f".BV1xx411c7mD.corrupt" / old_dir.name
+        assert quarantined_dir.is_dir()
+        if corrupt_filename is not None:
+            assert (quarantined_dir / corrupt_filename).read_text(encoding="utf-8") == "{corrupt"
+
+        snap = cm.get_cache_strict(
+            "bilibili", "BV1xx411c7mD", use_speaker_recognition=False,
+            exact_variant=True, include_optional_card=False,
+        )
+        assert snap is not None
+        assert snap["transcript_data"] == "Rebuilt clean transcript"
+
+        monkeypatch.setattr(llm_ops, "cache_manager", cm)
+        save_res = llm_ops._save_llm_results(
+            task_id=f"t-post-rebuild-{corruption_kind}",
+            platform="bilibili",
+            media_id="BV1xx411c7mD",
+            use_speaker_recognition=False,
+            result_dict={
+                "expected_files_loc": rebuilt["files_loc"],
+                "校对文本": "Clean calibrated",
+                "内容总结": "Clean summary",
+                "skip_summary": False,
+                "summary_status": SummaryStatus.GENERATED,
+                "stats": {"calibration_status": CalibrationStatus.FULL},
+                "models_used": {},
+            },
+            calibrate_only=False,
+        )
+        assert save_res["summary_status"] == SummaryStatus.GENERATED
+
+        # A subsequent save_cache must NOT remove the quarantined corrupt generation.
+        cm.save_cache(
+            platform="bilibili",
+            url=url,
+            media_id="BV1xx411c7mD",
+            use_speaker_recognition=False,
+            transcript_data="Second clean transcript",
+            transcript_type="capswriter",
+            title="Second Title",
+        )
+        assert quarantined_dir.is_dir()
+    finally:
+        cm.close()
+
+
+@pytest.mark.parametrize(
+    "exc_factory",
+    [
+        lambda: PermissionError("denied"),
+        lambda: OSError(5, "EIO"),
+        lambda: FileNotFoundError("disappeared mid-read"),
+    ],
+)
+def test_non_corrupt_read_errors_fail_fast_in_transcription_and_save_cache(
+    tmp_path, monkeypatch, exc_factory
+):
+    cm = CacheManager(cache_dir=str(tmp_path))
+    try:
+        url = "https://www.bilibili.com/video/BV1xx411c7mD"
+        published = cm.save_cache(
+            platform="bilibili",
+            url=url,
+            media_id="BV1xx411c7mD",
+            use_speaker_recognition=False,
+            transcript_data="Healthy transcript",
+            transcript_type="capswriter",
+            title="Healthy Title",
+        )
+        old_dir = cm.cache_dir / published["files_loc"]
+        transcript_file = old_dir / "transcript_capswriter.txt"
+        real_read_bytes = Path.read_bytes
+
+        def fail_transcript_read(self):
+            if self == transcript_file:
+                raise exc_factory()
+            return real_read_bytes(self)
+
+        monkeypatch.setattr(Path, "read_bytes", fail_transcript_read)
+
+        with pytest.raises(StorageReadError) as read_exc:
+            cm.get_cache_strict(
+                "bilibili", "BV1xx411c7mD", use_speaker_recognition=False,
+                exact_variant=True, include_optional_card=False,
+            )
+        assert read_exc.value.retryable is True
+        assert not isinstance(read_exc.value, CacheGenerationCorruptError)
+        assert not isinstance(read_exc.value, CacheGenerationMissingError)
+
+        monkeypatch.setattr(transcription, "cache_manager", cm)
+
+        def forbid_downloader(u):
+            raise AssertionError("downloader must not be invoked on transient StorageReadError")
+
+        monkeypatch.setattr(transcription, "create_downloader", forbid_downloader)
+        monkeypatch.setattr(
+            transcription,
+            "finalize_terminal_status_and_notify",
+            lambda *a, **k: True,
+        )
+
+        res = transcription.process_transcription(
+            task_id="t-transient-fail-fast",
+            url=url,
+        )
+        assert res["status"] == "failed"
+
+        with pytest.raises(OSError):
+            cm.save_cache(
+                platform="bilibili",
+                url=url,
+                media_id="BV1xx411c7mD",
+                use_speaker_recognition=False,
+                transcript_data="Must not replace",
+                transcript_type="capswriter",
+                title="Must not replace",
+            )
+
+        rows = _video_cache_rows(cm, platform="bilibili", media_id="BV1xx411c7mD")
+        assert len(rows) == 1
+        assert rows[0]["files_loc"] == published["files_loc"]
+        assert real_read_bytes(transcript_file) == b"Healthy transcript"
+    finally:
+        cm.close()
+
+
+def test_invalid_files_loc_and_sqlite_error_stay_plain_storage_read_error(tmp_path, monkeypatch):
+    import sqlite3
+
+    cm = CacheManager(cache_dir=str(tmp_path))
+    try:
+        _seed_capswriter(cm)
+        with cm._get_cursor() as cursor:
+            cursor.execute(
+                "UPDATE video_cache SET files_loc = ? WHERE platform = ? AND media_id = ?",
+                ("../escape", "youtube", "vid1"),
+            )
+        with pytest.raises(StorageReadError) as loc_exc:
+            cm.get_cache_strict(
+                "youtube", "vid1", use_speaker_recognition=False, exact_variant=True
+            )
+        assert type(loc_exc.value) is StorageReadError
+        assert loc_exc.value.retryable is False
+
+        def raise_sqlite(*args, **kwargs):
+            raise sqlite3.OperationalError("database is locked")
+
+        monkeypatch.setattr(cm, "_get_cursor", raise_sqlite)
+        with pytest.raises(StorageReadError) as db_exc:
+            cm.get_cache_strict(
+                "youtube", "vid1", use_speaker_recognition=False, exact_variant=True
+            )
+        assert type(db_exc.value) is StorageReadError
+        assert db_exc.value.retryable is True
     finally:
         cm.close()

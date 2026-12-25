@@ -542,11 +542,7 @@ class TestSaveLLMResultsLayeredCacheSuppression:
 
     The guard only activates when processing_options explicitly requests
     calibrate=False or summarize=False AND the corresponding cache file
-    already existed before this round started -- it must be a complete no-op
-    (zero extra cache_manager.get_cache calls, identical behavior) for every
-    caller that omits processing_options entirely (the default is
-    calibrate=True/summarize=True), which is what all the older tests in this
-    file exercise.
+    already existed before this round started.
     """
 
     def _patch_cache_manager(self, monkeypatch):
@@ -569,8 +565,8 @@ class TestSaveLLMResultsLayeredCacheSuppression:
         ]
 
     def test_default_processing_options_never_probes_cache(self, monkeypatch):
-        """Omitting processing_options (all existing callers) must not trigger
-        the new get_cache() snapshot lookup at all -- zero behavior change."""
+        """Omitting processing_options runs the unconditional pre-write strict
+        validation and still writes both calibrated and summary layers."""
         mock_cm = self._patch_cache_manager(monkeypatch)
 
         _save_llm_results(
@@ -592,7 +588,13 @@ class TestSaveLLMResultsLayeredCacheSuppression:
             summary_backfill=False,
         )
 
-        mock_cm.get_cache_strict.assert_not_called()
+        mock_cm.get_cache_strict.assert_called_once_with(
+            "youtube",
+            "abc",
+            use_speaker_recognition=False,
+            exact_variant=True,
+            include_optional_card=False,
+        )
         assert len(self._calibrated_calls(mock_cm)) == 1
         assert len(self._summary_calls(mock_cm)) == 1
 
@@ -773,7 +775,13 @@ class TestSaveLLMResultsLayeredCacheSuppression:
             # recalibrate call site in tasks.py.
         )
 
-        mock_cm.get_cache_strict.assert_not_called()
+        mock_cm.get_cache_strict.assert_called_once_with(
+            "youtube",
+            "abc",
+            use_speaker_recognition=False,
+            exact_variant=True,
+            include_optional_card=False,
+        )
         assert len(self._calibrated_calls(mock_cm)) == 1
 
     def test_structured_data_none_does_not_crash_when_not_suppressed(self, monkeypatch):

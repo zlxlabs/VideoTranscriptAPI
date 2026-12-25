@@ -51,7 +51,10 @@ _TERMINAL_RESOLVER_ERRORS = (
     StorageReadError,
 )
 
-from ...cache.artifact_store import CacheGenerationMissingError
+from ...cache.artifact_store import (
+    CacheGenerationCorruptError,
+    CacheGenerationMissingError,
+)
 from ...cache.variant_isolation import resolve_media_storage_identity
 from ...utils.notifications import get_notification_router, slow_alert
 from ...utils.perf_tracker import PerfTracker
@@ -487,11 +490,21 @@ def process_transcription(
                         exact_variant=True,
                         include_optional_card=False,
                     )
-                # Only a generation directory missing at entry can be healed by
-                # save_cache; other read errors fail fast to protect intact data.
+                # Only a generation directory missing at entry or deterministic
+                # corruption (bad UTF-8/JSON/schema or missing primary transcript)
+                # can be healed by save_cache rebuilding a clean generation;
+                # other read errors fail fast to protect intact data.
                 except CacheGenerationMissingError as exc:
                     logger.warning(
                         f"CACHE-GENERATION-DIR-MISSING-DEGRADED-TO-MISS "
+                        f"task_id={task_id} platform={platform} media_id={video_id} "
+                        f"use_speaker_recognition={use_speaker_recognition} "
+                        f"error={exc}"
+                    )
+                    cache_data = None
+                except CacheGenerationCorruptError as exc:
+                    logger.error(
+                        f"CACHE-GENERATION-CORRUPT-DEGRADED-TO-MISS "
                         f"task_id={task_id} platform={platform} media_id={video_id} "
                         f"use_speaker_recognition={use_speaker_recognition} "
                         f"error={exc}"
