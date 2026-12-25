@@ -20,8 +20,54 @@ def test_secondary_pause_before_limit():
 
 def test_shared_boundaries_and_join():
     from src.video_transcript_api.utils.text_split import is_sentence_boundary, ends_with_sentence_boundary, smart_join_cjk
-    for token in ("0.9", "v2.0", "example.com", "e.g.", "..."):
+    for token in ("0.9", "v2.0", "example.com", "e.g."):
         assert not any(is_sentence_boundary(token, i) for i in range(len(token)))
     assert ends_with_sentence_boundary('中文。"')
     assert not ends_with_sentence_boundary("Dr.")
     assert smart_join_cjk(["第一句。", "第二句。", "English", "words"]) == "第一句。第二句。English words"
+
+
+def test_unicode_ellipsis_only_breaks_at_final_char():
+    from src.video_transcript_api.utils.text_split import ends_with_sentence_boundary, is_sentence_boundary
+
+    assert not is_sentence_boundary("……", 0)
+    assert is_sentence_boundary("……", 1)
+    sample = "然后……接下来"
+    assert not is_sentence_boundary(sample, 2)
+    assert is_sentence_boundary(sample, 3)
+    assert ends_with_sentence_boundary("然后……")
+
+    r = DialogRenderer()
+    long_text = "这是一段用于触发智能分段的中文句子。" * 8 + "然后……接下来继续描述更多内容。"
+    out = r.smart_paragraph_split(long_text)
+    assert "……" in out
+    assert "… …" not in out
+
+
+def test_ascii_ellipsis_terminal_boundary():
+    from src.video_transcript_api.utils.text_split import ends_with_sentence_boundary, is_sentence_boundary
+
+    assert not is_sentence_boundary("...", 0)
+    assert not is_sentence_boundary("...", 1)
+    assert is_sentence_boundary("...", 2)
+
+    assert not is_sentence_boundary("wait...", 4)
+    assert not is_sentence_boundary("wait...", 5)
+    assert is_sentence_boundary("wait...", 6)
+    assert ends_with_sentence_boundary("wait...")
+
+    assert not is_sentence_boundary("中文...", 2)
+    assert not is_sentence_boundary("中文...", 3)
+    assert is_sentence_boundary("中文...", 4)
+    assert ends_with_sentence_boundary("中文...")
+
+    assert not any(is_sentence_boundary("wait...go", i) for i in range(len("wait...go")))
+
+
+def test_ascii_period_before_cjk_is_sentence_boundary():
+    from src.video_transcript_api.utils.text_split import is_sentence_boundary
+
+    assert is_sentence_boundary("Hello.你好", 5)
+    for token in ("0.9", "v2.0", "example.com"):
+        assert not any(is_sentence_boundary(token, i) for i in range(len(token)))
+    assert not is_sentence_boundary("Dr.你好", 2)

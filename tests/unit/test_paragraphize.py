@@ -121,6 +121,20 @@ class TestPauseAuthorization:
         )
         assert len(result) == 2
 
+    def test_pause_threshold_accepts_float_boundary_point_three_seconds(self):
+        # 1.3 - 1.0 == 0.29999999999999993 in IEEE 754; must count as >= 0.3s.
+        segs = [
+            _seg("字" * 20, 0.0, 0.5),
+            _seg("字" * 20, 0.5, 1.0),
+            _seg("字" * 20, 1.3, 1.8),
+        ]
+        result = paragraphize_segments(
+            segs, target_chars=30, hard_max_chars=1000, pause_threshold_seconds=0.3
+        )
+        assert len(result) == 2
+        assert _member_char_total(result[0]["text"]) == 40
+        assert _member_char_total(result[1]["text"]) == 20
+
 
 # ---------------------------------------------------------------------------
 # missing time
@@ -405,6 +419,22 @@ class TestDeterminismAndEdges:
         assert len(result[0]["text"]) == 40
         assert result[-1]["end_time"] is None
         assert "".join(p["text"] for p in result) == "文" * 80
+
+    def test_secondary_pause_accepts_float_boundary_point_three_seconds(self, warnings_sink):
+        # 1.3 - 1.0 == 0.29999999999999993 in IEEE 754; must qualify as >= 0.3s.
+        segs = [
+            _seg("文" * 20, 0.0, 0.5),
+            _seg("文" * 20, 0.5, 1.0),
+            _seg("文" * 20, 1.3, 1.8),
+            _seg("文" * 20, 1.8, 2.3),
+        ]
+        result = paragraphize_segments(
+            segs, target_chars=30, hard_max_chars=60, pause_threshold_seconds=2.0
+        )
+        assert len(result) == 2
+        assert _member_char_total(result[0]["text"]) == 40
+        assert _member_char_total(result[1]["text"]) == 40
+        assert not warnings_sink
 
     def test_empty_input_returns_empty_list(self):
         assert paragraphize_segments([]) == []

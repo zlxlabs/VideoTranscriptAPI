@@ -20,11 +20,13 @@ def is_sentence_boundary(text: str, index: int) -> bool:
     """Identify punctuation ending a sentence, excluding dots inside tokens."""
     if not 0 <= index < len(text) or text[index] not in "。！？…!?.":
         return False
+    if text[index] == "…":
+        return index + 1 >= len(text) or text[index + 1] != "…"
     if text[index] != ".":
         return True
-    if (index and text[index - 1] == ".") or (index + 1 < len(text) and text[index + 1] == "."):
+    if index + 1 < len(text) and text[index + 1] == ".":
         return False
-    if index + 1 < len(text) and text[index + 1].isalnum():
+    if index + 1 < len(text) and text[index + 1].isascii() and text[index + 1].isalnum():
         return False
     prefix = text[:index + 1]
     if re.search(r"(?i)(?:\b(?:mr|dr|e\.g|i\.e|etc))\.$", prefix):

@@ -106,7 +106,7 @@ def _boundary_level(
     if (
         left_end is not None
         and right_start is not None
-        and right_start - left_end >= pause_threshold_seconds
+        and right_start - left_end + 1e-9 >= pause_threshold_seconds
     ):
         return 2
     if _ends_with_char_in(left["text"], _COMMA_LEVEL_CHARS):
@@ -242,7 +242,7 @@ def paragraphize_segments(
                             right_start = records[k + 1]["start_time"]
                             if target_chars <= length <= hard_max_chars and left_end is not None and right_start is not None:
                                 gap = right_start - left_end
-                                if gap >= _SECONDARY_PAUSE_THRESHOLD_SECONDS:
+                                if gap + 1e-9 >= _SECONDARY_PAUSE_THRESHOLD_SECONDS:
                                     candidates.append((gap, k + 1))
                         brk = max(candidates)[1] if candidates else i
                         force_break = not candidates
