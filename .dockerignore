@@ -63,6 +63,7 @@
 !src/video_transcript_api/downloaders/base.py
 !src/video_transcript_api/downloaders/bilibili.py
 !src/video_transcript_api/downloaders/bilibili_cookie.py
+!src/video_transcript_api/downloaders/bilibili_playurl.py
 !src/video_transcript_api/downloaders/bilibili_subtitle.py
 !src/video_transcript_api/downloaders/bilibili_wbi.py
 !src/video_transcript_api/downloaders/factory.py

@@ -3,16 +3,16 @@
 Background (the bug this guards against)
 ----------------------------------------
 ``_fetch_metadata`` used to call ``get_video_info`` after fetching the
-official Bilibili ``x/web-interface/view`` metadata. With BBDown that call is
-a full audio download, so a BBDown timeout propagated and discarded the
-title/author already fetched from the official API, leaving the task with a
-garbage title (the short-link code) and ``author="Unknown"``.
+official Bilibili ``x/web-interface/view`` metadata. With the audio download
+path, calling ``get_video_info`` during metadata would be a full audio
+download, so a timeout propagated and discarded the title/author already
+fetched from the official API, leaving the task with a garbage title (the
+short-link code) and ``author="Unknown"``.
 
 The fix (L1 + L2):
 - L1: the metadata phase relies only on the official API. It never starts a
   download and never sends a TikHub request: Bilibili has a single download
-  path (BBDown), so the retired ``bbdown.use_bbdown`` switch selects nothing,
-  whatever value a legacy config still carries.
+  path (WBI playurl), so legacy ``bbdown`` keys select nothing.
 - L2: the official API is hardened with a buvid3 cookie + retry/backoff so
   risk-control responses (code -412 / -799 / -509) and transient timeouts
   self-heal instead of falling straight back to the video id.
@@ -155,16 +155,16 @@ def _tikhub_stub() -> Mock:
 def _metadata_phase(dl):
     """Observe both download paths while a metadata fetch runs.
 
-    ``make_api_request`` is the TikHub client and ``_get_video_info_bbdown``
-    the BBDown download. Yields ``(tikhub, bbdown_download)`` so each test can
+    ``make_api_request`` is the TikHub client and ``_get_video_info_playurl``
+    the audio download. Yields ``(tikhub, audio_download)`` so each test can
     assert that the metadata phase used neither.
     """
     dl.make_api_request = _tikhub_stub()
-    bbdown_download = Mock(
-        side_effect=AssertionError("the metadata phase must not start a BBDown download")
+    audio_download = Mock(
+        side_effect=AssertionError("the metadata phase must not start an audio download")
     )
-    with patch.object(dl, "_get_video_info_bbdown", bbdown_download):
-        yield dl.make_api_request, bbdown_download
+    with patch.object(dl, "_get_video_info_playurl", audio_download):
+        yield dl.make_api_request, audio_download
 
 
 # ---------------------------------------------------------------------------
@@ -174,7 +174,7 @@ def _metadata_phase(dl):
 @BBDOWN_CASES
 def test_official_ok_metadata_uses_no_download_path(bbdown):
     """Official API success -> full metadata (and no cid) with neither the
-    BBDown download nor the TikHub client invoked during the metadata phase,
+    audio download nor the TikHub client invoked during the metadata phase,
     whether ``bbdown`` is absent, carries no switch or a legacy ``false``."""
     dl = _make_downloader(bbdown)
     with patch(
@@ -221,17 +221,17 @@ def test_legacy_switch_true_behaves_like_a_config_without_the_switch():
         bbdown_download.assert_not_called()
 
 
-def test_official_ok_bbdown_would_fail_regression():
+def test_official_ok_download_would_fail_regression():
     """REGRESSION: reproduces the reported bug. Official API succeeds but the
-    downloader (BBDown) would fail. Metadata must still be correct, never the
+    audio download would fail. Metadata must still be correct, never the
     BV id / Unknown fallback, and the failing download must never run."""
     dl = _make_downloader()
     with patch(
         "video_transcript_api.downloaders.bilibili.requests.get",
         return_value=_official_response(title="69_guide", author="white_rabbit"),
-    ), _metadata_phase(dl) as (tikhub, bbdown_download):
-        bbdown_download.side_effect = ValueError(
-            "BBDown failed: net_http_request_timedout, 120"
+    ), _metadata_phase(dl) as (tikhub, audio_download):
+        audio_download.side_effect = ValueError(
+            "playurl download failed: deadline exceeded"
         )
         meta = dl.get_metadata(URL)
 
@@ -239,7 +239,7 @@ def test_official_ok_bbdown_would_fail_regression():
     assert meta.author == "white_rabbit"
     assert meta.author != "Unknown"
     tikhub.assert_not_called()
-    bbdown_download.assert_not_called()
+    audio_download.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
