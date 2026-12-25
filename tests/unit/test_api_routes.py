@@ -204,6 +204,14 @@ class TestAuditStats:
         assert "is_multi_user_mode" in body["data"]
         assert "total_users" in body["data"]
 
+    def test_usage_stats_error_returns_500(self, client, mock_user_manager):
+        mock_recorder = MagicMock()
+        mock_recorder.get_stats.side_effect = RuntimeError("db error")
+        with patch("video_transcript_api.api.routes.audit.usage_recorder", mock_recorder):
+            resp = client.get("/api/audit/stats")
+        assert resp.status_code == 500
+        assert resp.json()["error_code"] == "audit_stats_failed"
+
     def test_get_stats_error_returns_500(self, client, mock_audit_logger):
         mock_audit_logger.get_user_stats.side_effect = RuntimeError("db error")
         resp = client.get("/api/audit/stats")

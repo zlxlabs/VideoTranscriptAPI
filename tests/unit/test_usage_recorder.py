@@ -211,12 +211,11 @@ class TestRecordFailOpen:
         )
         assert ok is False
 
-    def test_get_stats_returns_empty_on_db_error(self, recorder, monkeypatch):
+    def test_get_stats_raises_on_db_error(self, recorder, monkeypatch):
         def _broken_cursor():
             raise sqlite3.OperationalError("simulated DB failure")
 
         monkeypatch.setattr(recorder._audit_logger, "_get_cursor", _broken_cursor)
 
-        stats = recorder.get_stats(days=30)
-        assert stats["by_stage"] == []
-        assert stats["total"]["call_count"] == 0
+        with pytest.raises(sqlite3.OperationalError, match="simulated DB failure"):
+            recorder.get_stats(days=30)

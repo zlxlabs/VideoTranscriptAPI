@@ -52,6 +52,7 @@ def _usage_from_snapshots(
     last = known[-1]
     return LLMUsage(
         prompt_tokens=sum(snapshot.prompt_tokens or 0 for snapshot in known),
+        # Keep the last completion_tokens for _is_truncated() vs sent_max_tokens; _record_usage() sums all snapshots.
         completion_tokens=last.completion_tokens,
         total_tokens=sum(snapshot.total_tokens or 0 for snapshot in known),
         usage_missing=len(known) < len(snapshots),

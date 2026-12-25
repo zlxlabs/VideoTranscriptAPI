@@ -25,10 +25,23 @@ from unittest.mock import MagicMock, patch
 import pytest
 from llm_compat import ChatResult, TokenUsage
 
-from video_transcript_api.llm.core.llm_client import LLMClient
+from video_transcript_api.llm.core.llm_client import LLMClient, _usage_from_snapshots
 from video_transcript_api.llm.core import usage_context
 from video_transcript_api.utils.logging.audit_logger import AuditLogger
 from video_transcript_api.utils.logging.usage_recorder import UsageRecorder
+
+
+def test_snapshot_aggregation_sums_known_usage():
+    snapshot = usage_context.ChatUsageSnapshot
+    known = (snapshot("m", 10, 3, 13, False), snapshot("m", 20, 7, 27, False))
+    missing = snapshot("m", 100, 100, 200, True)
+    for snapshots, expected_missing in ((known, False), (known + (missing,), True)):
+        result = _usage_from_snapshots(snapshots)
+        # Keep last known completion_tokens (7) for single-response truncation checks.
+        assert (result.prompt_tokens, result.completion_tokens, result.total_tokens) == (30, 7, 40)
+        assert result.usage_missing is expected_missing
+    assert _usage_from_snapshots((missing,)).usage_missing is True
+    assert _usage_from_snapshots(()) is None
 
 
 @pytest.fixture
