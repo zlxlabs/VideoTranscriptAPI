@@ -113,7 +113,7 @@ def test_contract_empty_text_accu_raises_and_writes_nothing(tmp_path, all_output
     with pytest.raises(CapsWriterContractError) as excinfo:
         asyncio.run(client._save_results(Path("audio.mp3"), raw, "audio"))
 
-    assert excinfo.value.condition == COND_TEXT_ACCU
+    assert excinfo.value.condition == COND_JOIN_MISMATCH
     _assert_nothing_on_disk(tmp_path)
 
 
@@ -143,6 +143,42 @@ def test_contract_join_mismatch_raises_and_writes_nothing(tmp_path, all_outputs_
     _assert_nothing_on_disk(tmp_path)
 
 
+@pytest.mark.parametrize("raw", [
+    {"text_accu": "", "timestamps": []},
+    {"text_accu": "", "tokens": []},
+    {"text_accu": "", "tokens": None, "timestamps": []},
+    {"text_accu": None, "tokens": [], "timestamps": []},
+    {"tokens": [], "timestamps": []},
+    {"text_accu": "a", "tokens": ["b"], "timestamps": [0]},
+    {"text_accu": "", "tokens": ["a"], "timestamps": [0]},
+])
+def test_raw_invalid_even_when_sdk_supplies_defaults(tmp_path, raw):
+    from capswriter_asr.client import _transcript
+
+    client = _make_client(tmp_path)
+    client.max_retries = 3
+    transcript = _transcript({"text": "", **raw})
+    with patch("video_transcript_api.transcriber.capswriter_client.transcribe_file_sync", return_value=transcript) as sdk:
+        with pytest.raises(CapsWriterContractError, match=CONTRACT_ERROR_LITERAL):
+            client.transcribe_file(str(tmp_path / "audio.mp3"), output_base="audio")
+    assert sdk.call_count == 1
+    _assert_nothing_on_disk(tmp_path)
+
+
+def test_raw_empty_is_nonretryable_and_writes_nothing(tmp_path):
+    from capswriter_asr.client import _transcript
+    from video_transcript_api.errors import EmptyTranscriptError
+
+    client = _make_client(tmp_path)
+    client.max_retries = 3
+    transcript = _transcript({"text": "", "text_accu": "", "tokens": [], "timestamps": []})
+    with patch("video_transcript_api.transcriber.capswriter_client.transcribe_file_sync", return_value=transcript) as sdk:
+        with pytest.raises(EmptyTranscriptError):
+            client.transcribe_file(str(tmp_path / "audio.mp3"), output_base="audio")
+    assert sdk.call_count == 1
+    _assert_nothing_on_disk(tmp_path)
+
+
 def test_validate_returns_contract_fields():
     raw = _payload(["你", "好"], [0.0, 1.0])
     text_accu, tokens, timestamps = _validate_capswriter_contract(raw)
@@ -162,7 +198,7 @@ def test_contract_error_propagates_through_transcribe_file(tmp_path, monkeypatch
         tokens=list("ab"),
         timestamps=[0.0],
         duration=1.0,
-        raw={"text_accu": "ab"},
+        raw={"text_accu": "ab", "tokens": list("ab"), "timestamps": [0.0]},
     )
     with patch(
         "video_transcript_api.transcriber.capswriter_client.transcribe_file_sync",
@@ -202,7 +238,7 @@ def test_body_is_token_join_not_transcript_text(tmp_path, monkeypatch):
         tokens=list("你好。"),
         timestamps=[0.0, 0.4, 0.8],
         duration=1.0,
-        raw={"text_accu": "你好。", "task_id": "t1"},
+        raw={"text_accu": "你好。", "tokens": list("你好。"), "timestamps": [0.0, 0.4, 0.8], "task_id": "t1"},
     )
     with patch(
         "video_transcript_api.transcriber.capswriter_client.transcribe_file_sync",
