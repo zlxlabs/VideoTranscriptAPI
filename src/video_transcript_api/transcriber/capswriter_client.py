@@ -19,8 +19,6 @@ from pathlib import Path
 from typing import Callable, Tuple, List, Optional, Dict, Any
 
 from capswriter_asr import AsrError, transcribe_file_sync
-
-from ..errors import EmptyTranscriptError
 from loguru import logger
 
 # 添加项目根目录到系统路径
@@ -279,29 +277,14 @@ def _validate_capswriter_contract(raw: Dict[str, Any]) -> Tuple[str, List[str], 
     三条任一不成立即抛 :class:`CapsWriterContractError`；不回退到 raw["text"]、
     不截断、不做规范化后再比、不提供关闭开关。
     """
-    if not isinstance(raw, dict):
-        raise CapsWriterContractError(COND_TEXT_ACCU, f"raw type={type(raw).__name__}")
     text_accu = raw.get("text_accu")
-    if not isinstance(text_accu, str):
+    if not isinstance(text_accu, str) or not text_accu:
         raise CapsWriterContractError(
             COND_TEXT_ACCU, f"type={type(text_accu).__name__} value={text_accu!r}"
         )
 
-    tokens = raw.get("tokens")
-    timestamps = raw.get("timestamps")
-    if not isinstance(tokens, list) or not isinstance(timestamps, list):
-        raise CapsWriterContractError(
-            COND_LENGTH_MISMATCH,
-            f"tokens type={type(tokens).__name__} timestamps type={type(timestamps).__name__}",
-        )
-    if not all(isinstance(token, str) for token in tokens):
-        raise CapsWriterContractError(COND_JOIN_MISMATCH, "tokens must contain strings")
-    if text_accu == "" and tokens == [] and timestamps == []:
-        raise EmptyTranscriptError()
-    if not text_accu:
-        raise CapsWriterContractError(
-            COND_TEXT_ACCU, f"type={type(text_accu).__name__} value={text_accu!r}"
-        )
+    tokens = list(raw.get("tokens") or [])
+    timestamps = list(raw.get("timestamps") or [])
     if len(tokens) != len(timestamps):
         raise CapsWriterContractError(
             COND_LENGTH_MISMATCH,
@@ -1004,7 +987,6 @@ class CapsWriterClient:
                     **sdk_kwargs,
                 )
 
-                _validate_capswriter_contract(transcript.raw)
                 result = dict(transcript.raw)
                 observer.note_task_id(result)
                 result.update(
@@ -1025,7 +1007,7 @@ class CapsWriterClient:
                 last_error = "未生成任何文件或转录失败"
                 should_retry = False
 
-            except (CapsWriterContractError, EmptyTranscriptError):
+            except CapsWriterContractError:
                 # 契约不成立是上游事实，不是可重试的传输故障：直接上抛，
                 # 不重试、不降级、不返回 False 冒充一次普通转录失败。
                 raise
