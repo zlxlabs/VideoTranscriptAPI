@@ -22,11 +22,8 @@ from ..utils.logging import setup_logger
 
 logger = setup_logger("bilibili_cookie")
 
-_sleep = time.sleep
 _FAILURE_BACKOFF_SECONDS = 60.0
 _REQUEST_TIMEOUT_SECONDS = 15.0
-_MAX_SYNC_ATTEMPTS = 3
-_RETRY_BACKOFF_SECONDS = 0.1
 _CLIENTS: dict[tuple, "CookieCloudClient"] = {}
 _CLIENTS_LOCK = threading.Lock()
 
@@ -142,107 +139,52 @@ class CookieCloudClient:
         self._uuid = config["uuid"]
         self._password = config["password"]
         self._ttl_seconds = float(config["ttl_seconds"])
-        self._condition = threading.Condition()
-        self._syncing = False
-        self._rejected: Optional[str] = None
+        self._lock = threading.Lock()
         self._sessdata: Optional[str] = None
         self._expires_at = 0.0
         self._retry_after = 0.0
         self._last_forced_refresh = float("-inf")
 
-    def get_sessdata(
-        self, *, force_refresh: bool = False, rejected: Optional[str] = None
-    ) -> Optional[str]:
-        """Return cached SESSDATA, or synchronise once across concurrent callers.
-
-        The condition variable keeps a single sync in flight; every network call
-        and retry pause happens with the condition released. A forced refresh
-        invalidates by value when ``rejected`` is supplied so a stale rejection
-        never evicts a newer session value.
-        """
-        waited = False
-        with self._condition:
-            if force_refresh:
-                if rejected is not None:
-                    if self._sessdata is not None and self._sessdata != rejected:
-                        return self._sessdata
-                    self._rejected = rejected
-                    if self._sessdata == rejected:
-                        self._sessdata = None
-                        self._expires_at = 0.0
-                else:
-                    self._sessdata = None
-                    self._expires_at = 0.0
-            while self._syncing:
-                if not force_refresh and self._sessdata is not None:
-                    return self._sessdata
-                waited = True
-                self._condition.wait()
-            if waited:
-                return self._sessdata
+    def get_sessdata(self, *, force_refresh: bool = False) -> Optional[str]:
+        """Return cached SESSDATA, or synchronise once across concurrent callers."""
+        with self._lock:
             now = time.monotonic()
-            if force_refresh:
-                # 300s forced-refresh cooldown rate-limits CookieCloud calls only:
-                # return current cache (None if cleared above, newer value otherwise).
-                if now - self._last_forced_refresh < 300:
-                    return self._sessdata
-                if now < self._retry_after:
-                    return None
-            elif self._sessdata is not None and now < self._expires_at:
-                return self._sessdata
-            elif now < self._retry_after:
-                # Inside the failure backoff: keep serving what the cache holds.
-                return self._sessdata
-            self._syncing = True
-        failure = None
-        sessdata = None
-        try:
-            sessdata = self._sync_with_retry()
-            if sessdata is None:
-                raise ValueError("SESSDATA missing from CookieCloud payload")
-        except Exception as exc:
-            failure = exc
-        with self._condition:
             if (
-                failure is None
-                and self._rejected is not None
-                and sessdata == self._rejected
+                not force_refresh
+                and self._sessdata is not None
+                and now < self._expires_at
             ):
+                return self._sessdata
+            if now < self._retry_after:
+                return None
+            if force_refresh and now - self._last_forced_refresh < 300:
+                return self._sessdata
+            if force_refresh:
+                # A server-reported expired credential must not reappear from the
+                # local TTL cache when the forced refresh fails.
+                self._sessdata = None
+                self._expires_at = 0.0
+            try:
+                sessdata = self._sync()
+                if sessdata is None:
+                    raise ValueError("SESSDATA missing from CookieCloud payload")
+            except Exception as exc:
+                # Sync/decrypt failure is an expected ASR-fallback path.  Log only
+                # the exception class: request errors can contain credential URLs.
+                self._sessdata = None
+                self._expires_at = 0.0
                 self._retry_after = time.monotonic() + _FAILURE_BACKOFF_SECONDS
-                logger.error(
-                    "cookiecloud-still-serves-rejected-sessdata backoff_seconds=60"
-                )
-            elif failure is None:
-                self._sessdata = sessdata
-                self._expires_at = time.monotonic() + self._ttl_seconds
-                self._retry_after = 0.0
-                self._rejected = None
-                if force_refresh:
-                    self._last_forced_refresh = time.monotonic()
-            else:
-                if force_refresh:
-                    self._sessdata = None
-                    self._expires_at = 0.0
-                self._retry_after = time.monotonic() + _FAILURE_BACKOFF_SECONDS
-                # Log only the exception class: request errors carry credential URLs.
                 logger.error(
                     "bilibili-cookiecloud-sync-failed "
-                    f"error={type(failure).__name__} backoff_seconds=60 "
-                    f"retained_cached_sessdata={self._sessdata is not None}"
+                    f"error={type(exc).__name__} backoff_seconds=60"
                 )
-            self._syncing = False
-            self._condition.notify_all()
-            return self._sessdata
-
-    def _sync_with_retry(self) -> Optional[str]:
-        """Sync once, retrying at most twice and only for transient transport errors."""
-        for attempt in range(_MAX_SYNC_ATTEMPTS):
-            try:
-                return self._sync()
-            except (requests.ConnectionError, requests.Timeout):
-                if attempt == _MAX_SYNC_ATTEMPTS - 1:
-                    raise
-                _sleep(_RETRY_BACKOFF_SECONDS * (attempt + 1))
+                return None
+            self._sessdata = sessdata
+            self._expires_at = time.monotonic() + self._ttl_seconds
+            self._retry_after = 0.0
+            if force_refresh:
+                self._last_forced_refresh = time.monotonic()
+            return sessdata
 
     def _sync(self) -> Optional[str]:
         response = requests.get(
