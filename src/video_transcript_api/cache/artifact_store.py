@@ -27,12 +27,20 @@ logger = setup_logger("cache_manager")
 _OPTIONAL_CARD_FILENAME = "llm_share_card.json"
 
 
+class CacheGenerationMissingError(StorageReadError):
+    """Generation directory itself was missing at initial stat/enumeration entry."""
+
+
 def _read_artifact_snapshot(
     directory: Path, *, include_optional_card: bool = True
 ) -> Dict[str, Any]:
     # Enumerate once: an optional artifact is absent only if it wasn't listed.
     # Reading a listed file must raise even if it disappears before open().
-    entries = {path.name: path for path in directory.iterdir()}
+    try:
+        directory.stat()
+        entries = {path.name: path for path in directory.iterdir()}
+    except FileNotFoundError as exc:
+        raise CacheGenerationMissingError(retryable=True) from exc
     artifacts: Dict[str, Any] = {}
     for name in (
         "transcript_funasr.json", "transcript_capswriter.txt", "transcript_capswriter.json",
@@ -198,17 +206,18 @@ class _ArtifactStoreMixin:
                             shutil.copytree(old_file_path, file_path)
                         except (OSError, shutil.Error) as copy_exc:
                             source_generation_error = True
-                            if file_path.exists():
-                                try:
-                                    shutil.rmtree(file_path)
-                                except OSError as cleanup_exc:
-                                    logger.error(
-                                        "Failed to clean up staging dir after copytree error: "
-                                        "staging_dir={} cleanup_error={} original_error={}",
-                                        file_path,
-                                        cleanup_exc,
-                                        copy_exc,
-                                    )
+                            try:
+                                shutil.rmtree(file_path)
+                            except FileNotFoundError:
+                                pass
+                            except OSError as cleanup_exc:
+                                logger.error(
+                                    "Failed to clean up staging dir after copytree error: "
+                                    "staging_dir={} cleanup_error={} original_error={}",
+                                    file_path,
+                                    cleanup_exc,
+                                    copy_exc,
+                                )
                             raise
 
                 # Each generation is immutable after the database row points to it.
@@ -400,6 +409,8 @@ class _ArtifactStoreMixin:
                     f"{cache_data['use_speaker_recognition']}"
                 )
                 return cache_data
+        except CacheGenerationMissingError:
+            raise
         except Exception as exc:
             logger.error("STORAGE_READ_FAILED artifact url={}: {}", url, exc)
             raise StorageReadError(retryable=isinstance(exc, (OSError, sqlite3.Error))) from exc
@@ -424,6 +435,8 @@ class _ArtifactStoreMixin:
                 return self._read_cache_row(
                     row, include_optional_card=include_optional_card
                 )
+        except CacheGenerationMissingError:
+            raise
         except Exception as exc:
             logger.error("STORAGE_READ_FAILED artifact {}/{}: {}", platform, media_id, exc)
             raise StorageReadError(retryable=isinstance(exc, (OSError, sqlite3.Error))) from exc

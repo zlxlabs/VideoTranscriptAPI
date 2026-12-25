@@ -2,12 +2,14 @@
 
 import json
 import shutil
+from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
 
 from src.video_transcript_api.api.services import llm_notes, llm_ops, transcription
+from src.video_transcript_api.cache.artifact_store import CacheGenerationMissingError
 from src.video_transcript_api.cache.cache_manager import CacheManager
 from src.video_transcript_api.errors import StorageReadError
 from src.video_transcript_api.utils.llm_status import (
@@ -640,5 +642,243 @@ def test_transcription_cache_check_missing_generation_dir_degrades_to_miss(tmp_p
         rows = _video_cache_rows(cm, platform="bilibili", media_id="BV1xx411c7mD")
         assert len(rows) == 1
         assert rows[0]["files_loc"] == published["files_loc"]
+    finally:
+        cm.close()
+
+
+def test_get_cache_strict_missing_generation_error_only_at_entry(tmp_path):
+    cm = CacheManager(cache_dir=str(tmp_path))
+    try:
+        published = _seed_capswriter(cm)
+        gen_dir = cm.cache_dir / published["files_loc"]
+
+        # Missing primary transcript while generation dir exists: plain StorageReadError.
+        (gen_dir / "transcript_capswriter.txt").unlink()
+        with pytest.raises(StorageReadError) as missing_file_exc:
+            cm.get_cache_strict(
+                "youtube", "vid1", use_speaker_recognition=False, exact_variant=True
+            )
+        assert type(missing_file_exc.value) is StorageReadError
+
+        # Generation dir itself missing before enumeration: CacheGenerationMissingError.
+        shutil.rmtree(gen_dir)
+        with pytest.raises(CacheGenerationMissingError) as missing_dir_exc:
+            cm.get_cache_strict(
+                "youtube", "vid1", use_speaker_recognition=False, exact_variant=True
+            )
+        assert isinstance(missing_dir_exc.value, StorageReadError)
+        assert missing_dir_exc.value.retryable is True
+        with pytest.raises(CacheGenerationMissingError):
+            cm.get_cache(url="https://example.com/vid1")
+    finally:
+        cm.close()
+
+
+def _simulate_dir_removed_during_read_bytes(monkeypatch, gen_dir: Path):
+    removed = []
+    real_read_bytes = Path.read_bytes
+
+    def read_bytes_then_vanish(self, *args, **kwargs):
+        if not removed and gen_dir in self.parents:
+            removed.append(gen_dir)
+            shutil.rmtree(gen_dir)
+        return real_read_bytes(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_bytes", read_bytes_then_vanish)
+    return removed
+
+
+def test_get_cache_strict_mid_read_disappearance_is_plain_storage_read_error(tmp_path, monkeypatch):
+    cm = CacheManager(cache_dir=str(tmp_path))
+    try:
+        published = _seed_capswriter(cm)
+        gen_dir = cm.cache_dir / published["files_loc"]
+        removed = _simulate_dir_removed_during_read_bytes(monkeypatch, gen_dir)
+
+        with pytest.raises(StorageReadError) as exc_info:
+            cm.get_cache_strict(
+                "youtube", "vid1", use_speaker_recognition=False, exact_variant=True
+            )
+        assert removed, "expected generation dir to disappear mid-read after enumeration"
+        assert type(exc_info.value) is StorageReadError
+    finally:
+        cm.close()
+
+
+def test_transcription_mid_read_disappearance_fails_fast_without_retranscription(tmp_path, monkeypatch):
+    cm = CacheManager(cache_dir=str(tmp_path))
+    try:
+        published = cm.save_cache(
+            platform="bilibili",
+            url="https://www.bilibili.com/video/BV1xx411c7mD",
+            media_id="BV1xx411c7mD",
+            use_speaker_recognition=False,
+            transcript_data="Existing transcript",
+            transcript_type="capswriter",
+            title="Test Video",
+        )
+        gen_dir = cm.cache_dir / published["files_loc"]
+        _simulate_dir_removed_during_read_bytes(monkeypatch, gen_dir)
+
+        monkeypatch.setattr(transcription, "cache_manager", cm)
+        monkeypatch.setattr(transcription, "get_notification_router", lambda: MagicMock())
+        save_spy = MagicMock(wraps=cm.save_cache)
+        monkeypatch.setattr(cm, "save_cache", save_spy)
+
+        downloader_called = []
+
+        class _RecordingDownloader:
+            def get_metadata(self, url):
+                downloader_called.append(url)
+                raise RuntimeError("must not download")
+
+        monkeypatch.setattr(transcription, "create_downloader", lambda url: _RecordingDownloader())
+
+        result = transcription.process_transcription(
+            task_id="t-mid-read-vanish",
+            url="https://www.bilibili.com/video/BV1xx411c7mD",
+        )
+
+        assert result["status"] == "failed"
+        assert not downloader_called
+        save_spy.assert_not_called()
+        assert not gen_dir.exists()
+        rows = _video_cache_rows(cm, platform="bilibili", media_id="BV1xx411c7mD")
+        assert len(rows) == 1
+        assert rows[0]["files_loc"] == published["files_loc"]
+    finally:
+        cm.close()
+
+
+def test_save_cache_copytree_staging_cleanup_uses_no_exists_probe(tmp_path, monkeypatch):
+    cm = CacheManager(cache_dir=str(tmp_path))
+    try:
+        published = _seed_capswriter(cm)
+        old_dir = cm.cache_dir / published["files_loc"]
+        real_exists = Path.exists
+
+        def forbid_staging_exists(self, *args, **kwargs):
+            if self.parent.name.startswith(".") and self.parent.name.endswith(".generations"):
+                raise AssertionError(f"exists() probe on staging dir is forbidden: {self}")
+            return real_exists(self, *args, **kwargs)
+
+        def fail_copytree_without_dst(src, dst, *args, **kwargs):
+            # Fails before creating staging dst: rmtree must tolerate FileNotFoundError.
+            raise shutil.Error("copytree failed before staging mkdir")
+
+        monkeypatch.setattr(Path, "exists", forbid_staging_exists)
+        monkeypatch.setattr(shutil, "copytree", fail_copytree_without_dst)
+
+        with pytest.raises(shutil.Error, match="copytree failed before staging mkdir"):
+            _seed_capswriter(cm, text="Must not replace")
+
+        assert list(old_dir.parent.iterdir()) == [old_dir]
+        rows = _video_cache_rows(cm)
+        assert len(rows) == 1
+        assert rows[0]["files_loc"] == published["files_loc"]
+    finally:
+        cm.close()
+
+
+def test_notes_generation_with_corrupt_share_card_succeeds(tmp_path, monkeypatch):
+    cm = CacheManager(cache_dir=str(tmp_path))
+    try:
+        published = _seed_capswriter(cm)
+        gen_dir = cm.cache_dir / published["files_loc"]
+        (gen_dir / "llm_share_card.json").write_text("{corrupt", encoding="utf-8")
+        (gen_dir / "llm_chapters.json").write_text(
+            json.dumps({
+                "source": {"kind": "segments", "fingerprint": "fp-1"},
+                "chapters": [{"title": "Intro", "start_seg": 0}],
+            }),
+            encoding="utf-8",
+        )
+
+        class _FakeNotesResult:
+            status = NotesStatus.GENERATED
+            text = "# Fresh notes despite corrupt card"
+            fingerprint = "fp-1"
+            error = None
+            chapter_count = 1
+
+        class _FakeNotesProcessor:
+            def __init__(self, **kwargs):
+                pass
+
+            def process(self, **kwargs):
+                return _FakeNotesResult()
+
+        monkeypatch.setattr(llm_ops, "cache_manager", cm)
+        monkeypatch.setattr(llm_ops, "NotesProcessor", _FakeNotesProcessor)
+        monkeypatch.setattr(
+            llm_ops, "llm_coordinator", MagicMock(config=MagicMock(get_models=lambda: {}))
+        )
+        monkeypatch.setattr(llm_ops, "finalize_terminal_status_and_notify", lambda *a, **kwargs: True)
+        monkeypatch.setattr(llm_ops, "get_notification_router", lambda: MagicMock())
+        monkeypatch.setattr(llm_notes, "inflight_result_guard", lambda *a, **k: nullcontext())
+        monkeypatch.setattr(llm_notes, "_validate_notes_commit_fingerprint", lambda **kwargs: None)
+
+        notes_outcome = {}
+        llm_notes._handle_notes_generation(
+            llm_task={
+                "task_id": "t-notes-corrupt-card",
+                "platform": "youtube",
+                "media_id": "vid1",
+                "use_speaker_recognition": False,
+                "url": "https://example.com/vid1",
+            },
+            tracker=MagicMock(
+                track=lambda *a, **k: MagicMock(__enter__=lambda s: None, __exit__=lambda *e: False),
+                observation=lambda: {},
+            ),
+            processing_options={},
+            expected_files_loc=published["files_loc"],
+            notes_outcome=notes_outcome,
+        )
+
+        assert notes_outcome["notes_status"] == NotesStatus.GENERATED
+        assert (gen_dir / "llm_notes.txt").read_text(encoding="utf-8") == _FakeNotesResult.text
+        snap = cm.get_cache_strict(
+            "youtube", "vid1", use_speaker_recognition=False, exact_variant=True,
+            include_optional_card=False,
+        )
+        assert snap["llm_status"]["notes_status"] == NotesStatus.GENERATED
+    finally:
+        cm.close()
+
+
+def test_transcription_cache_hit_with_corrupt_share_card_uses_cache(tmp_path, monkeypatch):
+    cm = CacheManager(cache_dir=str(tmp_path))
+    try:
+        published = cm.save_cache(
+            platform="bilibili",
+            url="https://www.bilibili.com/video/BV1xx411c7mD",
+            media_id="BV1xx411c7mD",
+            use_speaker_recognition=False,
+            transcript_data="Cached transcript body",
+            transcript_type="capswriter",
+            title="Cached Title",
+        )
+        gen_dir = cm.cache_dir / published["files_loc"]
+        (gen_dir / "llm_share_card.json").write_text("{corrupt", encoding="utf-8")
+
+        monkeypatch.setattr(transcription, "cache_manager", cm)
+        monkeypatch.setattr(
+            transcription,
+            "_try_handle_cache_hit",
+            lambda **kwargs: {"status": "success", "cache_data_files_loc": kwargs["cache_data"]["files_loc"]},
+        )
+
+        def forbid_downloader(url):
+            raise AssertionError("downloader must not be created on valid cache hit")
+
+        monkeypatch.setattr(transcription, "create_downloader", forbid_downloader)
+
+        result = transcription.process_transcription(
+            task_id="t-hit-corrupt-card",
+            url="https://www.bilibili.com/video/BV1xx411c7mD",
+        )
+
+        assert result == {"status": "success", "cache_data_files_loc": published["files_loc"]}
     finally:
         cm.close()

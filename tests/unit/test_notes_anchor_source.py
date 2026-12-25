@@ -135,7 +135,7 @@ class _FileBackedCacheManager:
         self.cache_dir = cache_dir
 
     def get_cache_strict(
-        self, platform, media_id, use_speaker_recognition=False, exact_variant: bool = False
+        self, platform, media_id, use_speaker_recognition=False, exact_variant: bool = False, include_optional_card: bool = True
     ):
         processed = json.loads(
             (self.cache_dir / "llm_processed.json").read_text(encoding="utf-8")

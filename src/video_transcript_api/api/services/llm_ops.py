@@ -431,6 +431,7 @@ def _handle_llm_task(llm_task: dict):
                     cache_snapshot_for_flags = cache_manager.get_cache_strict(
                         platform, media_id,
                         use_speaker_recognition=use_speaker_recognition, exact_variant=True,
+                        include_optional_card=False,
                     )
                     if cache_snapshot_for_flags is not None:
                         summary_validity = artifact_layer_validity(
@@ -498,6 +499,7 @@ def _handle_llm_task(llm_task: dict):
                         platform,
                         media_id,
                         use_speaker_recognition=use_speaker_recognition, exact_variant=True,
+                        include_optional_card=False,
                     )
                 language_mismatches = language_mismatched_generation_layers(lang_cache)
                 if not calibrate_only:
@@ -628,6 +630,7 @@ def _handle_llm_task(llm_task: dict):
                         merged_snapshot = cache_manager.get_cache_strict(
                             platform, media_id,
                             use_speaker_recognition=use_speaker_recognition, exact_variant=True,
+                            include_optional_card=False,
                         )
                         merged_llm_status = (merged_snapshot or {}).get("llm_status") or {}
                         if calibration_status is None:

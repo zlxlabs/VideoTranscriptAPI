@@ -41,7 +41,7 @@ class _RecordingCacheManager:
         self.saved = []
 
     def get_cache_strict(
-        self, platform=None, media_id=None, url=None, use_speaker_recognition=None, *, exact_variant=False
+        self, platform=None, media_id=None, url=None, use_speaker_recognition=None, *, exact_variant=False, include_optional_card=True
     ):
         return None
 

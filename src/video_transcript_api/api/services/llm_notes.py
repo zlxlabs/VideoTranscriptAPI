@@ -194,6 +194,7 @@ def _handle_notes_generation(
         platform,
         media_id,
         use_speaker_recognition=use_speaker_recognition, exact_variant=True,
+        include_optional_card=False,
     )
     for layer_name, old_language, new_language in language_mismatched_generation_layers(
         notes_status_snapshot,
@@ -269,6 +270,7 @@ def _handle_notes_generation(
                 platform,
                 media_id,
                 use_speaker_recognition=use_speaker_recognition, exact_variant=True,
+                include_optional_card=False,
             )
             if not cache_manager.save_llm_result(
                 platform=platform,

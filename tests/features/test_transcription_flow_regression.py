@@ -42,7 +42,7 @@ class DummyCacheManager:
         self.tasks = {}
         self._outbox = {}
 
-    def get_cache_strict(self, platform, media_id, use_speaker_recognition, *, exact_variant=False):
+    def get_cache_strict(self, platform, media_id, use_speaker_recognition, *, exact_variant=False, include_optional_card=True):
         return self.cache_data
 
     def save_cache(self, **kwargs):
