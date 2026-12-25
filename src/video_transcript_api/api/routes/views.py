@@ -231,7 +231,8 @@ def _read_export_content(view_data: Dict[str, Any], export_type: str) -> Optiona
         selected = view_data.get("transcript")
         return selected if isinstance(selected, str) and selected.strip() else None
     key = "transcript_raw_text" if export_type == "transcript" else f"llm_{export_type}"
-    return view_data["artifact_snapshot"].get(key)
+    snapshot = view_data.get("artifact_snapshot")
+    return snapshot.get(key) if snapshot is not None else None
 
 
 def is_notes_export_generated(
@@ -1045,7 +1046,7 @@ def _prepare_success_view(view_data: Dict[str, Any]) -> Dict[str, Any]:
     import json
     import math
 
-    snapshot = view_data["artifact_snapshot"]
+    snapshot = view_data.get("artifact_snapshot") or {}
     cache_dir = view_data.get("cache_dir")
     chapters_payload = snapshot.get("llm_chapters")
 
@@ -1431,7 +1432,7 @@ async def _render_view_transcript(
         if view_data["status"] in _CONTENT_VIEW_STATUSES:
             stats = await asyncio.to_thread(_prepare_success_view, view_data)
 
-        snapshot = view_data.get("artifact_snapshot", {})
+        snapshot = view_data.get("artifact_snapshot") or {}
         share_card = _share_card_from_snapshot(snapshot)
         og_image_url = (
             f"{get_base_url()}/og/{view_token}.png?v={snapshot['share_card_mtime_ns']}"

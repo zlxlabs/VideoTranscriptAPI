@@ -135,23 +135,25 @@ def _run_url_encoding_cases():
 
 
 def test_interrupted_raw_export_returns_body(tmp_path):
-    """Pytest entry: interrupted view_data exports like success."""
+    """An interrupted task's captured transcript exports like success."""
     from src.video_transcript_api.api.routes.views import handle_raw_export
+    from src.video_transcript_api.api.services.view_token_resolver import ViewTokenResolver
+    from src.video_transcript_api.cache.cache_manager import CacheManager
 
-    (tmp_path / "transcript_capswriter.txt").write_text(
-        "raw transcript body", encoding="utf-8"
-    )
-    response = handle_raw_export(
-        {
-            "status": "interrupted",
-            "cache_dir": str(tmp_path),
-            "title": "Interrupted Demo",
-            "platform": "bilibili",
-            "url": "https://example.com/interrupted",
-            "view_token": "view-interrupted-raw",
-        },
-        "transcript",
-    )
+    cache = CacheManager(cache_dir=str(tmp_path))
+    url = "https://example.com/interrupted"
+    try:
+        task = cache.create_task(url, platform="bilibili", media_id="interrupted")
+        cache.save_cache(
+            "bilibili", url, "interrupted", False, "raw transcript body", "capswriter",
+            title="Interrupted Demo",
+        )
+        cache.update_task_status(task["task_id"], "failed", platform="bilibili", media_id="interrupted")
+        view_data = ViewTokenResolver(cache).get_view_data_by_token(task["view_token"])
+        assert view_data["status"] == "interrupted"
+    finally:
+        cache.close()
+    response = handle_raw_export(view_data, "transcript")
     body = response.body.decode("utf-8")
     assert response.status_code == 200
     assert "raw transcript body" in body

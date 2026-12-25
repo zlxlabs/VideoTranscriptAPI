@@ -271,7 +271,6 @@ def test_raw_export_emits_stable_error_code_headers(tmp_path):
         "vt-artifact-missing": {
             "status": "success",
             "cache_dir": str(empty_cache),
-            "artifact_snapshot": {},
             "title": "NoSummary",
         },
         "vt-read-error": {
@@ -339,7 +338,18 @@ def persisted_view(tmp_path, monkeypatch):
                                '"generated_at":"2026-12-01T00:00:00+00:00"}',
     }.items():
         (directory / filename).write_bytes(content.encode("utf-8"))
-    (directory / "og_card.zh-CN.png").write_bytes(b"cached card")
+    # Fault recovery can regenerate the PNG; use the same bundled test fonts
+    # as the OG route tests instead of the deployment fonts from config.
+    fonts = Path(__file__).resolve().parents[1] / "og_card" / "fonts"
+    config = views.get_config()
+    monkeypatch.setattr(views, "get_config", lambda: {
+        **config,
+        "web": {
+            **config.get("web", {}),
+            "og_font_path": str(fonts / "NotoSansSC-Regular-subset.ttf"),
+            "og_font_bold_path": str(fonts / "NotoSansSC-Bold-subset.ttf"),
+        },
+    })
     monkeypatch.setattr(views, "cache_manager", cache)
     monkeypatch.setattr(audit, "get_cache_manager", lambda: cache)
     monkeypatch.setattr(audit, "audit_logger", audit_log)

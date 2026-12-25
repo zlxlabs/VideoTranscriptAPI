@@ -935,19 +935,27 @@ async def get_task_summary(
     is_upload = view_token.startswith("upload_")
 
     def missing_view_token() -> ApiError:
-        error = ApiError(404, "task_not_found_or_share_closed" if is_upload else "task_not_found")
+        error = (
+            ApiError(404, "task_not_found_or_share_closed")
+            if is_upload else ApiError(404, "task_not_found")
+        )
         error.headers = {"X-VTA-Error-Code": "view_token_not_found"}
         return error
+
+    def summary_storage_error(exc: StorageReadError) -> ApiError:
+        if exc.retryable:
+            return ApiError(503, "service_unavailable")
+        return ApiError(500, "summary_fetch_failed", error=str(exc))
 
     try:
         lookup = (ViewTokenResolver(cache_manager)._local_upload_task_info
                   if is_upload else cache_manager.get_task_by_view_token)
         task_info = await asyncio.to_thread(lookup, view_token)
     except StorageReadError as exc:
-        raise ApiError(exc.status_code, "summary_fetch_failed", error=str(exc)) from exc
+        raise summary_storage_error(exc) from exc
     except (OSError, sqlite3.Error) as exc:
         logger.error("STORAGE_READ_FAILED summary task lookup: {}", exc)
-        raise ApiError(503, "summary_fetch_failed", error="STORAGE_READ_FAILED") from exc
+        raise ApiError(503, "service_unavailable") from exc
     if not task_info:
         raise missing_view_token()
 
@@ -1036,7 +1044,7 @@ async def get_task_summary(
             },
         )
     except StorageReadError as exc:
-        raise ApiError(exc.status_code, "summary_fetch_failed", error=str(exc)) from exc
+        raise summary_storage_error(exc) from exc
     except ApiError:
         raise
     except Exception as exc:
