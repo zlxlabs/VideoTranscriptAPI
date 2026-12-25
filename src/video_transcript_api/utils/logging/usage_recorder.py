@@ -124,7 +124,7 @@ class UsageRecorder:
                 "total": {同上字段的汇总},
                 "days": days,
             }
-            查询异常会记录日志并向上抛出。
+            查询异常时返回全 0 的空结构，不抛出。
         """
         try:
             cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).strftime(
@@ -169,7 +169,7 @@ class UsageRecorder:
             return {"by_stage": by_stage, "total": total, "days": days}
         except Exception as exc:
             logger.error(f"LLM usage 统计查询失败: {exc}")
-            raise
+            return {"by_stage": [], "total": dict(_EMPTY_TOTAL), "days": days}
 
 
 _usage_recorder: Optional[UsageRecorder] = None

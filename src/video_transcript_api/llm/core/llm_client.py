@@ -49,9 +49,10 @@ def _usage_from_snapshots(
     if not known:
         return LLMUsage(usage_missing=True)
 
+    last = known[-1]
     return LLMUsage(
         prompt_tokens=sum(snapshot.prompt_tokens or 0 for snapshot in known),
-        completion_tokens=sum(snapshot.completion_tokens or 0 for snapshot in known),
+        completion_tokens=last.completion_tokens,
         total_tokens=sum(snapshot.total_tokens or 0 for snapshot in known),
         usage_missing=len(known) < len(snapshots),
     )
