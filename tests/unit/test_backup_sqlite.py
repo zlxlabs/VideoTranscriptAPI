@@ -368,6 +368,7 @@ def test_long_source_name_stays_within_filename_limit(tmp_path):
 
 
 def test_lock_serializes_snapshot_through_retention(tmp_path, monkeypatch):
+    import fcntl
     import os
     import threading
 
@@ -385,24 +386,36 @@ def test_lock_serializes_snapshot_through_retention(tmp_path, monkeypatch):
     spec.loader.exec_module(module)
 
     real_open_readonly = module.open_readonly
+    real_flock = fcntl.flock
     resolved_source = source.resolve()
     prefix = "cache-" + hashlib.sha256(os.fsencode(resolved_source)).hexdigest() + "-"
+    lock_path = output / f".{prefix}.lock"
 
-    t1_snapshotted = threading.Event()
-    allow_t1_publish = threading.Event()
-    t2_entered_open = threading.Event()
+    entered_event = threading.Event()
+    release_event = threading.Event()
+    t2_reached_lock = threading.Event()
+    t1_left_backup = threading.Event()
+    t2_started_backup = threading.Event()
     role = threading.local()
     errors = []
 
-    class DelayedBackupConnection:
-        def __init__(self, conn):
+    class HookedBackupConnection:
+        def __init__(self, conn, name):
             self._conn = conn
+            self._name = name
 
         def backup(self, dst):
+            if self._name == "t1":
+                entered_event.set()
+                if not release_event.wait(timeout=10):
+                    raise TimeoutError("timed out waiting to release first backup")
+                self._conn.backup(dst)
+                t1_left_backup.set()
+                return
+            if not release_event.is_set() or not t1_left_backup.is_set():
+                raise RuntimeError("t2 entered src.backup before t1 released the backup")
+            t2_started_backup.set()
             self._conn.backup(dst)
-            t1_snapshotted.set()
-            if not allow_t1_publish.wait(timeout=5):
-                raise TimeoutError("timed out waiting to release first backup")
 
         def close(self):
             self._conn.close()
@@ -411,41 +424,55 @@ def test_lock_serializes_snapshot_through_retention(tmp_path, monkeypatch):
         conn = real_open_readonly(path)
         if Path(path).resolve() == resolved_source:
             current = getattr(role, "name", None)
-            if current == "t1":
-                return DelayedBackupConnection(conn)
-            if current == "t2":
-                t2_entered_open.set()
+            if current in ("t1", "t2"):
+                return HookedBackupConnection(conn, current)
         return conn
 
+    def wrapped_flock(fd, operation):
+        if getattr(role, "name", None) == "t2" and operation == fcntl.LOCK_EX:
+            t2_reached_lock.set()
+        return real_flock(fd, operation)
+
     monkeypatch.setattr(module, "open_readonly", wrapped_open_readonly)
+    monkeypatch.setattr(fcntl, "flock", wrapped_flock)
 
     def run_backup(name):
         role.name = name
         try:
             module.backup(resolved_source, output, 1, prefix)
         except Exception as exc:
-            errors.append((name, exc))
+            errors.append((name, type(exc).__name__, str(exc)))
 
-    t1 = threading.Thread(target=run_backup, args=("t1",))
-    t2 = threading.Thread(target=run_backup, args=("t2",))
+    t1 = threading.Thread(target=run_backup, args=("t1",), daemon=True)
+    t2 = threading.Thread(target=run_backup, args=("t2",), daemon=True)
     t1.start()
-    assert t1_snapshotted.wait(timeout=5)
+    try:
+        assert entered_event.wait(timeout=10), "t1 did not enter src.backup"
+        probe_fd = os.open(lock_path, os.O_RDONLY)
+        try:
+            with pytest.raises(BlockingIOError):
+                real_flock(probe_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(probe_fd)
 
-    with sqlite3.connect(source) as conn:
-        conn.execute("DELETE FROM items")
-        conn.execute("INSERT INTO items VALUES ('v2')")
-        conn.commit()
+        with sqlite3.connect(source) as conn:
+            conn.execute("DELETE FROM items")
+            conn.execute("INSERT INTO items VALUES ('v2')")
+            conn.commit()
 
-    t2.start()
-    t2_entered_before_release = t2_entered_open.wait(timeout=0.3)
-    allow_t1_publish.set()
-    t1.join(timeout=5)
-    t2.join(timeout=5)
+        t2.start()
+        assert t2_reached_lock.wait(timeout=10), "t2 did not reach the publish lock"
+        release_event.set()
+        t1.join(timeout=10)
+        t2.join(timeout=10)
+    finally:
+        release_event.set()
 
     assert not t1.is_alive()
     assert not t2.is_alive()
     assert errors == []
-    assert not t2_entered_before_release
+    assert t1_left_backup.is_set()
+    assert t2_started_backup.is_set()
 
     backups = list(output.glob("*.sqlite3"))
     assert len(backups) == 1

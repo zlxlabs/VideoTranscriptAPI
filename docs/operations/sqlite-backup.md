@@ -93,21 +93,27 @@ normal task reruns switch `files_loc` and immediately delete the old generation
 directory, and background cleanup runs on a 24-hour per-process cycle rather than
 a fixed calendar window.
 
-There are only two actionable ways to obtain a paired recovery point:
+Consistency has three tiers. Only the first is a strict paired recovery point.
 
-1. **Stopped-service cold backup (recommended):** stop all application and worker
-   processes that write to the databases or cache directory, run `backup_sqlite.py`
-   and archive `storage.cache_dir` in the same batch, then restart the service.
-2. **Same-volume atomic snapshot:** when `cache.db`, `audit.db`, and
-   `storage.cache_dir` reside on the same volume supporting atomic snapshots
-   (for example LVM, ZFS, Btrfs, or a consistency-grouped cloud volume snapshot),
-   take a single snapshot that captures both database files, their `-wal` and
-   `-shm` sidecars, and the transcript directory together, then export and verify
-   backups from a writable temporary copy of that snapshot. Snapshots of an active
-   volume are crash-consistent; validate pairing through regular restore drills.
-
-Daily scheduled online database backups paired with an asynchronous directory sync
-are **best-effort** only, not a strict point-in-time paired recovery point.
+1. **Stopped-service cold backup — the only strict paired recovery point.**
+   Stop every application and worker process that writes the databases or
+   `storage.cache_dir`, and confirm those processes have exited. In that same
+   quiescent batch, run `backup_sqlite.py` and archive the `storage.cache_dir`
+   tree, or take the volume snapshot only after the writers have stopped.
+   Then restart the service.
+2. **Active-volume atomic snapshot — crash-consistent only, not a strict
+   paired recovery point.** Taking an LVM, ZFS, Btrfs, or cloud snapshot of a
+   live volume that holds `cache.db`, `audit.db`, their `-wal` and `-shm`
+   sidecars, and `storage.cache_dir` captures one filesystem instant. It does
+   **not** mean in-flight application operations have finished (writing a new
+   generation, updating `video_cache`, or deleting an old generation). Do not
+   treat that snapshot as a strict application-level paired restore point. Use
+   it only to shorten downtime, and only together with restore drills and
+   manual checks. Export and verify from a writable temporary copy.
+3. **Online SQLite hot backup plus asynchronous directory sync — best-effort.**
+   `backup_sqlite.py` keeps each SQLite file internally consistent and nothing
+   more. A later copy of `storage.cache_dir` may not be the same generation as
+   the database backup. This is not a point-in-time paired recovery point.
 
 ## Cold restore
 
