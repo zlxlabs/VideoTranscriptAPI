@@ -235,7 +235,7 @@ class TestOgShareCardRoute:
         """Route-order guard: /og must not shadow /view and vice versa."""
         client, _cache, token, cache_dir = og_client
         _write_card(cache_dir, SAMPLE_CARD)
-        assert client.get(f"/view/{token}").status_code == 200
+        assert client.get(f"/view/{token}").status_code == 202  # fixture task is queued
         assert client.get(f"/og/{token}.png").status_code == 200
 
     def test_missing_font_fails_loud(self, og_client, monkeypatch):

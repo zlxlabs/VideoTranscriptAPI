@@ -1375,16 +1375,20 @@ def test_local_upload_funasr_branch_observes_source_only_before_llm(
         cache.close()
 
 
-@pytest.mark.parametrize("page_status", ["processing", "failed", "file_cleaned"])
-def test_public_status_pages_keep_language_switch(lifecycle_client, page_status):
+@pytest.mark.parametrize(("page_status", "http_status"), [
+    ("processing", 202), ("failed", 500), ("file_cleaned", 410),
+])
+def test_public_status_pages_keep_language_switch(lifecycle_client, page_status, http_status):
     client, cache, _, _ = lifecycle_client
     upload = _make_upload(cache, include_summary=False, complete=False)
     if page_status != "processing":
-        transcript = Path(cache.get_cache(
-            platform="local_upload", media_id=upload["media_id"],
-            use_speaker_recognition=False,
-        )["file_path"]) / "transcript_capswriter.txt"
-        transcript.unlink()
+        # A failed or genuinely cleaned task has no cache row. A missing file
+        # with a surviving row is a storage fault, not the cleaned state.
+        with cache._get_cursor() as cursor:
+            cursor.execute(
+                "DELETE FROM video_cache WHERE platform = 'local_upload' AND media_id = ?",
+                (upload["media_id"],),
+            )
     root_status = "success" if page_status == "file_cleaned" else page_status
     cache.update_task_status(
         upload["root_task_id"], root_status,
@@ -1397,7 +1401,7 @@ def test_public_status_pages_keep_language_switch(lifecycle_client, page_status)
     assert "view_token" not in view_data
 
     response = client.get(f"/view/{upload['view_token']}?lang=en&source=keep")
-    assert response.status_code == 200
+    assert response.status_code == http_status
     assert f'href="/view/{upload["view_token"]}?source=keep&amp;lang=zh-CN"' in response.text
     assert f'href="/view/{upload["view_token"]}?source=keep&amp;lang=en"' in response.text
 

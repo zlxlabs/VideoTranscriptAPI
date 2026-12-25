@@ -933,12 +933,7 @@ async def get_task_summary(
         error.headers = {"X-VTA-Error-Code": "view_token_not_found"}
         raise error
 
-    # 校验归属：task_info 中暂无 user_id，通过 audit_log 反查（租户边界用
-    # user_id，不用可能碰撞的 api_key_masked，见云端 CI codex gate）。
-    # 若查不到任何关联审计记录，允许访问（兼容早期未落审计日志的旧任务）；
-    # 但查询本身抛异常（数据库锁/连接问题等）时，绝不能等同于"允许访问"——
-    # 之前的 fail-open 会让任何认证用户在审计库异常时读到不属于自己的摘要，
-    # 这里改为 fail-closed，异常时拒绝访问并返回 503（云端 CI codex gate）。
+    # 归属证据明确不足才拒绝为 403；存储故障不能回退到历史提交行，返回 503。
     #
     # 注意：条件只看 task_id，不再要求 user_id 非空（本地 codex review 追加
     # 发现）——多用户配置里缺失 user_id 字段时，_load_users_config() 只记

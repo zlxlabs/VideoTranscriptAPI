@@ -175,7 +175,9 @@ class TestViewShareCardMeta:
         _write_card(cache_dir, SAMPLE_CARD)
         shutil.rmtree(cache_dir)
         response = client.get(f"/view/{token}")
-        assert response.status_code == 200
+        assert response.status_code == 503
+        assert response.headers["x-vta-error-code"] == "storage_read_failed"
+        assert client.get(f"/og/{token}.png").status_code == 503
         soup = _soup(response)
         assert _image_metas(soup) == {}
         og_desc = _meta_content(soup, property="og:description")

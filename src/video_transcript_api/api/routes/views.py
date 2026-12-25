@@ -1656,8 +1656,9 @@ async def _render_view_transcript(
         )
 
     except Exception as exc:
-        logger.exception("查看转录页面异常: {}", exc)
         storage_failure = isinstance(exc, StorageReadError)
+        if not storage_failure:
+            logger.exception("查看转录页面异常: {}", exc)
         status = exc.status_code if storage_failure else 500
         headers = {"X-VTA-Error-Code": "storage_read_failed"} if storage_failure else None
         if raw:
