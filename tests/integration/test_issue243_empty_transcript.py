@@ -210,6 +210,27 @@ def test_youtube_api_subtitles_require_text_or_preserved_segments(
         assert queue.put.call_args.args[0]["transcript"] == expected_text
 
 
+def test_capswriter_empty_frame_fails_before_cache_and_handoff(tmp_path, monkeypatch):
+    from capswriter_asr.client import _transcript
+
+    sdk = MagicMock(return_value=_transcript({
+        "text": "", "text_accu": "", "tokens": [], "timestamps": [],
+    }))
+    monkeypatch.setattr(capswriter_client, "transcribe_file_sync", sdk)
+    output_dir = tmp_path / "output"
+    monkeypatch.setattr(transcriber_module, "get_workspace_dir", lambda: str(output_dir))
+    cache, task_id, media_id, result, queue = _process_fixture(
+        tmp_path, monkeypatch, route="main", use_speaker_recognition=False,
+    )
+    assert result["status"] == "failed"
+    assert "Transcript is empty" in cache.get_task_by_id(task_id)["error_message"]
+    assert cache.get_cache("youtube", media_id, use_speaker_recognition=False,
+                           download_url="https://example.invalid/audio") is None
+    queue.put.assert_not_called()
+    assert sdk.call_count == 1
+    assert not output_dir.exists() or not list(output_dir.rglob("*.*"))
+
+
 def test_capswriter_whitespace_token_is_rejected_after_real_file_read(tmp_path, monkeypatch):
     output_dir = tmp_path / "capswriter-output"
     audio = tmp_path / "fixture.wav"
@@ -221,7 +242,7 @@ def test_capswriter_whitespace_token_is_rejected_after_real_file_read(tmp_path, 
         capswriter_client, "transcribe_file_sync",
         lambda *_args, **_kwargs: Transcript(
             text=" ", tokens=[" "], timestamps=[0.0], duration=1.0,
-            raw={"text_accu": " ", "task_id": "issue243-whitespace"},
+            raw={"text_accu": " ", "tokens": [" "], "timestamps": [0.0], "task_id": "issue243-whitespace"},
         ),
     )
     transcriber = transcriber_module.Transcriber(

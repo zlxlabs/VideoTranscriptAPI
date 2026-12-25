@@ -49,8 +49,17 @@ def _make_client(output_dir: Path) -> CapsWriterClient:
 
 
 def _patch_sdk():
-    raw = {"task_id": "task-1", "time_start": 10.0, "time_complete": 12.5, "text_accu": "hello!"}
-    transcript = Transcript(text="hallo", tokens=list("hello!"), timestamps=[0.0, 0.1, 0.2, 0.3, 0.4, 0.5], duration=1.5, raw=raw)
+    tokens = list("hello!")
+    timestamps = [0.0, 0.1, 0.2, 0.3, 0.4, 0.5]
+    raw = {
+        "task_id": "task-1",
+        "time_start": 10.0,
+        "time_complete": 12.5,
+        "text_accu": "hello!",
+        "tokens": tokens,
+        "timestamps": timestamps,
+    }
+    transcript = Transcript(text="hallo", tokens=tokens, timestamps=timestamps, duration=1.5, raw=raw)
     return patch("video_transcript_api.transcriber.capswriter_client.transcribe_file_sync", return_value=transcript)
 
 

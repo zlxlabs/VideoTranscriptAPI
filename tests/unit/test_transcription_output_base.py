@@ -76,7 +76,12 @@ def _setup_real_capswriter_harness(tmp_path, monkeypatch, *, outcome):
             tokens=["isolated", " ", "body"],
             timestamps=[0.0, 0.2, 0.5],
             duration=1.0,
-            raw={"text_accu": "isolated body", "task_id": "cw-423"},
+            raw={
+                "text_accu": "isolated body",
+                "tokens": ["isolated", " ", "body"],
+                "timestamps": [0.0, 0.2, 0.5],
+                "task_id": "cw-423",
+            },
         )
 
     monkeypatch.setattr(cc, "transcribe_file_sync", _fake_sdk)
