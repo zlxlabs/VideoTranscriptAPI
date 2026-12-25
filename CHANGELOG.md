@@ -7,6 +7,30 @@
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-12-25
+
+### Breaking Changes
+
+- **下载器收敛**：移除已停更归档的 BBDown 二进制依赖（保留 `bbdown.cookiecloud` 配置键向后兼容），退役直连抖音/小红书下载器、TikHub 旧路径与双轨开关 `downloaders.use_media_resolver`，统一由 `MediaResolver` 承接抖音、小红书、微信视频号与 X / Twitter（含 X Space）。**迁移前置条件**：如需支持上述平台下载，升级后必须在 `config.jsonc` 中配置 `media_resolver.base_url` 与 `media_resolver.api_key`（指向可用的 [MediaResolverAPI](https://github.com/zlxlabs/MediaResolverAPI) 实例；详见 `config/config.example.jsonc`）。
+- **通知目标显式化**：移除全局 Webhook 隐式回退，通知目标改为随任务显式声明与落库（支持 `notify:none`）。**迁移前置条件**：升级前请确认在任务请求中显式传入 `wechat_webhook` 或在对应用户配置中声明通知目标，未声明目标的任务将不再自动回退到全局 Webhook。
+
+### Added
+
+- **B 站纯 Python 音频下载与平台字幕快轨**：用纯 Python WBI `playurl` 与 4 MiB 有界分段 Range 下载替代已停更归档的 BBDown 二进制，保留原 CDN 域名不改写 host，解决 PCDN/MCDN 403 问题；同步新增 B 站 WBI 平台字幕直取快轨与结构化诊断日志，有合格字幕时跳过音频转写。
+- **快轨优先级队列与后台静默补校对**：支持快速出稿优先队列与后台静默精校开关，阅读页校对文本区新增「后台精校中」提示条；总结（含分享卡）与章节目录改为双分支并行生成。
+- **阅读页与交互体验升级**：多人对话轻量逐字稿改版并新增说话人总览条、原文说明（original caption）展示、加宽阅读卡片与目录停靠；点击分享摘要直接复制结构化概览；任务查询支持长轮询等待；`generate_notes` 与 `resummarize` 升级为幂等状态收敛接口。
+- **通知与观测能力**：通知目标随任务显式落库并支持 `notify:none`，移除全局 Webhook 隐式回退；新增按环境变量可选接入的 A7s 前端/AI 爬虫统计；新增历史媒体标题回填命令。
+
+### Changed
+
+- **下载器收敛与精简**：移除 63 MB BBDown 二进制依赖，退役直连抖音/小红书与 TikHub 旧路径并统一收敛至 MediaResolver；CookieCloud 客户端支持无锁退避重试、按值失效与同机内网 HTTP 白名单（`localhost`、`host.docker.internal` 及单标签 Docker 服务名）。
+- **说话人识别与结构化输出**：说话人证据裁决与命名规则升级至 v9；统一结构化输出 Schema 与篇幅质量门禁，截断在传输层直接拒绝；章节目录取消硬语言闸改为中文约束并保留全量梗概观测。
+
+### Fixed
+
+- **下载与转写可靠性**：为通用下载设置单一字节上限与绝对超时，长度不符即失败；小宇宙下载器补齐浏览器 UA 请求头修复音频直链 403；修复短链展开边界、`download_url` 命名空间与历史通用缓存回退；隔离 CapsWriter 任务产物避免同 stem 串写；FunASR 统一总超时与外部取消语义。
+- **缓存、状态与隐私边界**：将 LLM 缓存写入、查看令牌与说话人映射绑定到发布代次与请求变体，防止降级重跑覆盖已发布校对或重总结丢失笔记状态；收紧对外 HTTP 与分享来源隐私边界；修复前端历史记录时区、暗色进度卡片、Webhook 筛选别名及上传 503 槽位释放问题。
+
 ## [1.2.0] - 2026-10-16
 
 ### Added
