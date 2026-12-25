@@ -24,60 +24,26 @@ from .variant_isolation import (
 logger = setup_logger("cache_manager")
 
 
-_OPTIONAL_CARD_FILENAME = "llm_share_card.json"
-
-
-class CacheGenerationMissingError(StorageReadError):
-    """Generation directory itself was missing at initial stat/enumeration entry."""
-
-
-class CacheGenerationCorruptError(StorageReadError):
-    """Deterministic corruption in a cache generation (bad UTF-8/JSON/schema or missing primary transcript)."""
-
-    def __init__(self, reason: str = ""):
-        super().__init__(retryable=False)
-        self.reason = reason
-
-    def __str__(self) -> str:
-        if self.reason:
-            return f"{super().__str__()}: {self.reason}"
-        return super().__str__()
-
-
-def _read_artifact_snapshot(
-    directory: Path, *, include_optional_card: bool = True
-) -> Dict[str, Any]:
+def _read_artifact_snapshot(directory: Path) -> Dict[str, Any]:
     # Enumerate once: an optional artifact is absent only if it wasn't listed.
     # Reading a listed file must raise even if it disappears before open().
-    try:
-        directory.stat()
-        entries = {path.name: path for path in directory.iterdir()}
-    except FileNotFoundError as exc:
-        raise CacheGenerationMissingError(retryable=True) from exc
+    entries = {path.name: path for path in directory.iterdir()}
     artifacts: Dict[str, Any] = {}
     for name in (
         "transcript_funasr.json", "transcript_capswriter.txt", "transcript_capswriter.json",
         "llm_calibrated.txt", "llm_summary.txt", "llm_notes.txt", "llm_status.json",
-        "llm_processed.json", "llm_chapters.json", _OPTIONAL_CARD_FILENAME,
+        "llm_processed.json", "llm_chapters.json", "llm_share_card.json",
     ):
         if name not in entries:
             continue
-        if name == _OPTIONAL_CARD_FILENAME and not include_optional_card:
-            continue
         path = entries[name]
         key = path.stem
-        raw = path.read_bytes()
-        try:
-            text = raw.decode("utf-8")
-            data = json.loads(text) if path.suffix == ".json" else text
-            if path.suffix == ".json" and not (
-                isinstance(data, dict) or (key.startswith("transcript_") and isinstance(data, list))
-            ):
-                raise ValueError(f"Unexpected JSON document in {path}")
-        except (UnicodeDecodeError, ValueError) as exc:
-            raise CacheGenerationCorruptError(
-                f"corrupt artifact {path.name}: {exc}"
-            ) from exc
+        text = path.read_bytes().decode("utf-8")
+        data = json.loads(text) if path.suffix == ".json" else text
+        if path.suffix == ".json" and not (
+            isinstance(data, dict) or (key.startswith("transcript_") and isinstance(data, list))
+        ):
+            raise ValueError(f"Unexpected JSON document in {path}")
         if key == "transcript_funasr":
             artifacts.update(transcript_type="funasr", transcript_data=data, transcript_raw_text=text)
         elif name == "transcript_capswriter.txt":
@@ -150,7 +116,6 @@ class _ArtifactStoreMixin:
         platform, media_id = resolve_media_storage_identity(
             platform, media_id, download_url=download_url
         )
-        source_generation_error = False
         try:
             with self.media_lock(platform, media_id):
                 base_path = self._get_file_path(platform, media_id)
@@ -188,10 +153,10 @@ class _ArtifactStoreMixin:
                     referenced = {row["files_loc"] for row in cache_rows}
                     for stale_generation in generation_root.iterdir():
                         if (
-                            stale_generation.relative_to(self.cache_dir).as_posix()
-                            not in referenced
-                            and stale_generation.is_dir()
+                            stale_generation.is_dir()
                             and not stale_generation.is_symlink()
+                            and stale_generation.relative_to(self.cache_dir).as_posix()
+                            not in referenced
                         ):
                             shutil.rmtree(stale_generation)
 
@@ -200,63 +165,13 @@ class _ArtifactStoreMixin:
                     self.cache_dir / Path(source_row["files_loc"])
                     if source_row is not None else None
                 )
-                quarantine_corrupt_old_path: Optional[Path] = None
                 file_path = generation_root / uuid.uuid4().hex
                 file_path.parent.mkdir(parents=True, exist_ok=True)
-                if old_file_path is None:
+                if source_row is None:
                     file_path.mkdir()
                 else:
-                    try:
-                        old_artifacts = _read_artifact_snapshot(
-                            old_file_path, include_optional_card=False
-                        )
-                        if "transcript_data" not in old_artifacts:
-                            raise CacheGenerationCorruptError(
-                                f"Missing primary transcript in {old_file_path}"
-                            )
-                    except CacheGenerationMissingError:
-                        logger.warning(
-                            "cache-generation-dir-missing-recovering: "
-                            "{}/{} missing_dir={}",
-                            platform,
-                            media_id,
-                            old_file_path,
-                        )
-                        old_file_path = None
-                        file_path.mkdir()
-                    except CacheGenerationCorruptError as corrupt_exc:
-                        logger.error(
-                            "cache-generation-corrupt-recovering: "
-                            "{}/{} corrupt_dir={} reason={}",
-                            platform,
-                            media_id,
-                            old_file_path,
-                            corrupt_exc,
-                        )
-                        quarantine_corrupt_old_path = old_file_path
-                        old_file_path = None
-                        file_path.mkdir()
-                    except OSError:
-                        source_generation_error = True
-                        raise
-                    else:
-                        try:
-                            shutil.copytree(old_file_path, file_path)
-                        except (OSError, shutil.Error) as copy_exc:
-                            source_generation_error = True
-                            try:
-                                shutil.rmtree(file_path)
-                            except FileNotFoundError:
-                                pass
-                            except OSError as cleanup_exc:
-                                logger.error(
-                                    "Failed to clean up staging dir after copytree error: "
-                                    "staging_dir={} cleanup_error={} original_error={}",
-                                    file_path,
-                                    cleanup_exc,
-                                    copy_exc,
-                                )
-                            raise
+                    source_path = self.cache_dir / Path(source_row["files_loc"])
+                    shutil.copytree(source_path, file_path)
 
                 # Each generation is immutable after the database row points to it.
                 if transcript_type == "funasr":
@@ -299,35 +214,7 @@ class _ArtifactStoreMixin:
                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
                     ''', (platform, url, title, author, description, media_id, use_speaker_recognition, files_loc))
 
-                if quarantine_corrupt_old_path and quarantine_corrupt_old_path.parent.name == generation_root.name:
-                    with self._get_cursor() as cursor:
-                        cursor.execute(
-                            "SELECT 1 FROM video_cache WHERE files_loc = ? LIMIT 1",
-                            (source_row["files_loc"],),
-                        )
-                        still_referenced = cursor.fetchone() is not None
-                    if not still_referenced:
-                        quarantine_dir = (
-                            base_path.parent
-                            / f".{base_path.name}.corrupt"
-                            / quarantine_corrupt_old_path.name
-                        )
-                        quarantine_dir.parent.mkdir(parents=True, exist_ok=True)
-                        try:
-                            shutil.move(
-                                str(quarantine_corrupt_old_path), str(quarantine_dir)
-                            )
-                        except OSError as move_exc:
-                            logger.error(
-                                "cache-generation-corrupt-quarantine-failed: "
-                                "{}/{} corrupt_dir={} quarantine_dir={} error={}",
-                                platform,
-                                media_id,
-                                quarantine_corrupt_old_path,
-                                quarantine_dir,
-                                move_exc,
-                            )
-                elif old_file_path and old_file_path.parent.name == generation_root.name:
+                if old_file_path and old_file_path.parent.name == generation_root.name:
                     with self._get_cursor() as cursor:
                         cursor.execute(
                             "SELECT 1 FROM video_cache WHERE files_loc = ? LIMIT 1",
@@ -348,8 +235,6 @@ class _ArtifactStoreMixin:
 
         except Exception as e:
             logger.error(f"保存缓存失败: {e}")
-            if source_generation_error:
-                raise
             return None
 
     def _cleanup_orphaned_artifact_files(self, file_path: Path) -> set:
@@ -406,50 +291,44 @@ class _ArtifactStoreMixin:
         )
         return failed_filenames
 
-    def _read_cache_row(
-        self, row: sqlite3.Row, *, include_optional_card: bool = True
-    ) -> Dict[str, Any]:
-        location = Path(row["files_loc"])
-        if not location.parts or location.anchor or ".." in location.parts:
-            raise ValueError("Invalid video_cache.files_loc")
-        directory = self.cache_dir / location
-        artifacts = _read_artifact_snapshot(
-            directory, include_optional_card=include_optional_card
-        )
-        if "transcript_data" not in artifacts:
-            raise CacheGenerationCorruptError(
-                f"Missing primary transcript in {directory}"
-            )
-        return {**dict(row), **artifacts, "file_path": str(directory)}
-
     def get_cache(self,
-                  platform: str = None,
+                  platform: str = None, 
                   media_id: str = None,
                   url: str = None,
                   use_speaker_recognition: Optional[bool] = None,
                   exact_variant: bool = False,
                   download_url: Optional[str] = None) -> Optional[Dict[str, Any]]:
-        """Read one cache row strictly; never delete rows or swallow failures.
-
-        Returns ``None`` only when lookup parameters are absent or no row matches.
-        Raises :class:`StorageReadError` on database, path, I/O, or JSON failures.
         """
-        platform, media_id = resolve_media_storage_identity(
-            platform, media_id, download_url=download_url
-        )
-        if platform and media_id:
-            return self.get_cache_strict(
-                platform,
-                media_id,
-                use_speaker_recognition=bool(use_speaker_recognition),
-                exact_variant=exact_variant,
-            )
-        if not url:
-            logger.warning("必须提供 platform+media_id 或 url")
-            return None
+        获取缓存
+        
+        Args:
+            platform: 平台名称
+            media_id: 媒体ID
+            url: 视频URL
+            use_speaker_recognition: 是否需要说话人识别的缓存
+            exact_variant: 是否严格匹配说话人识别变体
+            download_url: 独立下载地址（可选；提供时定位到 download_source 命名空间）
+            
+        Returns:
+            Dict: 缓存数据，包含数据库记录和文件内容
+        """
         try:
-            conditions = ["url = ? AND COALESCE(platform, '') NOT IN (?, ?)"]
-            params = [url, "local_upload", DOWNLOAD_SOURCE_NAMESPACE]
+            platform, media_id = resolve_media_storage_identity(
+                platform, media_id, download_url=download_url
+            )
+            conditions = []
+            params = []
+            if platform and media_id:
+                conditions.append("platform = ? AND media_id = ?")
+                params.extend([platform, media_id])
+            elif url:
+                conditions.append(
+                    "url = ? AND COALESCE(platform, '') NOT IN (?, ?)"
+                )
+                params.extend([url, "local_upload", DOWNLOAD_SOURCE_NAMESPACE])
+            else:
+                logger.warning("必须提供 platform+media_id 或 url")
+                return None
             if exact_variant or bool(use_speaker_recognition):
                 conditions.append("use_speaker_recognition = ?")
                 params.append(int(bool(use_speaker_recognition)))
@@ -471,21 +350,73 @@ class _ArtifactStoreMixin:
                     row = cursor.fetchone()
                 if not row:
                     return None
-                cache_data = self._read_cache_row(row)
+                cache_data = dict(row)
+                file_path = self.cache_dir / Path(cache_data["files_loc"])
+                if not file_path.exists():
+                    logger.warning(f"缓存文件夹不存在: {file_path}")
+                    with self._get_cursor() as cursor:
+                        cursor.execute("DELETE FROM video_cache WHERE id = ?", (cache_id,))
+                    return None
+
+                transcript_funasr = file_path / "transcript_funasr.json"
+                transcript_capswriter = file_path / "transcript_capswriter.txt"
+                if transcript_funasr.exists():
+                    with open(transcript_funasr, "r", encoding="utf-8") as f:
+                        cache_data["transcript_data"] = json.load(f)
+                    cache_data["transcript_type"] = "funasr"
+                elif transcript_capswriter.exists():
+                    with open(transcript_capswriter, "r", encoding="utf-8") as f:
+                        cache_data["transcript_data"] = f.read()
+                    cache_data["transcript_type"] = "capswriter"
+                else:
+                    logger.warning(f"未找到转录文件: {file_path}")
+                    with self._get_cursor() as cursor:
+                        cursor.execute("DELETE FROM video_cache WHERE id = ?", (cache_id,))
+                    logger.info(f"已删除无效的缓存记录: {cache_id}")
+                    return None
+
+                for key, filename in (
+                    ("llm_calibrated", "llm_calibrated.txt"),
+                    ("llm_summary", "llm_summary.txt"),
+                    ("llm_notes", "llm_notes.txt"),
+                ):
+                    artifact = file_path / filename
+                    if artifact.exists():
+                        cache_data[key] = artifact.read_text(encoding="utf-8")
+                for key, filename in (
+                    ("llm_status", "llm_status.json"),
+                    ("llm_processed", "llm_processed.json"),
+                    ("llm_chapters", "llm_chapters.json"),
+                ):
+                    artifact = file_path / filename
+                    if artifact.exists():
+                        try:
+                            with artifact.open("r", encoding="utf-8") as f:
+                                cache_data[key] = json.load(f)
+                        except (OSError, json.JSONDecodeError) as read_exc:
+                            logger.warning(f"读取 {filename} 失败，忽略: {read_exc}")
+                try:
+                    from video_transcript_api.transcriber.segments import load_segments
+
+                    segments = load_segments(file_path)
+                    if segments is not None:
+                        cache_data["segments"] = segments
+                except Exception as segments_exc:
+                    logger.warning(f"读取 timeline segments 失败，忽略: {segments_exc}")
+
+                cache_data["file_path"] = str(file_path)
                 logger.info(
-                    f"缓存命中: {lock_platform}/{lock_media_id}, 说话人识别: "
+                    f"缓存命中: {platform}/{media_id}, 说话人识别: "
                     f"{cache_data['use_speaker_recognition']}"
                 )
                 return cache_data
-        except (CacheGenerationMissingError, CacheGenerationCorruptError):
-            raise
-        except Exception as exc:
-            logger.error("STORAGE_READ_FAILED artifact url={}: {}", url, exc)
-            raise StorageReadError(retryable=isinstance(exc, (OSError, sqlite3.Error))) from exc
+        except Exception as e:
+            logger.error(f"获取缓存失败: {e}")
+            return None
 
     def get_cache_strict(
         self, platform: str, media_id: str, *, use_speaker_recognition: bool,
-        exact_variant: bool = False, include_optional_card: bool = True,
+        exact_variant: bool = False,
     ) -> Optional[Dict[str, Any]]:
         """Read one row and its artifact generation under the media lock; never repair it."""
         try:
@@ -500,11 +431,14 @@ class _ArtifactStoreMixin:
                     row = cursor.fetchone()
                 if row is None:
                     return None
-                return self._read_cache_row(
-                    row, include_optional_card=include_optional_card
-                )
-        except (CacheGenerationMissingError, CacheGenerationCorruptError):
-            raise
+                location = Path(row["files_loc"])
+                if not location.parts or location.anchor or ".." in location.parts:
+                    raise ValueError("Invalid video_cache.files_loc")
+                directory = self.cache_dir / location
+                artifacts = _read_artifact_snapshot(directory)
+                if "transcript_data" not in artifacts:
+                    raise FileNotFoundError(f"Missing primary transcript in {directory}")
+                return {**dict(row), **artifacts, "file_path": str(directory)}
         except Exception as exc:
             logger.error("STORAGE_READ_FAILED artifact {}/{}: {}", platform, media_id, exc)
             raise StorageReadError(retryable=isinstance(exc, (OSError, sqlite3.Error))) from exc
@@ -554,12 +488,10 @@ class _ArtifactStoreMixin:
                 不相关的变体（见 _resolve_variant_artifact_dir 文档）。
 
         Returns:
-            Dict[str, Any]: 撤销前的状态内容；状态文件不存在或找不到对应的
-                缓存目录时返回空 dict。
+            Dict[str, Any]: 撤销前的状态内容；文件不存在、内容损坏、或
+                找不到对应的缓存目录，均视为"没有旧内容"，返回空 dict。
 
         Raises:
-            StorageReadError: 状态文件存在但读取失败（OSError，retryable=True）
-                或内容不是合法 JSON 对象（retryable=False）——不删除旧状态文件。
             OSError: 状态文件确实存在但删除失败（如权限问题）——调用方
                 应据此中止整段重写，避免在一个连撤销都做不干净的目录里
                 继续写入更多产物，制造更难排查的混合态。
@@ -572,26 +504,18 @@ class _ArtifactStoreMixin:
             if artifact_dir is None:
                 return {}
             status_file = artifact_dir / "llm_status.json"
+            if not status_file.exists():
+                return {}
+            old_status: Dict[str, Any] = {}
             try:
                 with open(status_file, 'r', encoding='utf-8') as f:
-                    loaded_status = json.load(f)
-                if not isinstance(loaded_status, dict):
-                    raise ValueError(
-                        f"llm_status.json must be a JSON object: {status_file}"
-                    )
-                old_status: Dict[str, Any] = loaded_status
-            except FileNotFoundError:
-                return {}
-            except (OSError, ValueError) as read_exc:
-                logger.error(
-                    "STORAGE_READ_FAILED invalidate_llm_status {}/{}: {}",
-                    platform,
-                    media_id,
-                    read_exc,
+                    old_status = json.load(f)
+            except (OSError, json.JSONDecodeError) as read_exc:
+                logger.warning(
+                    f"撤销前读取旧 llm_status.json 失败，按无旧内容处理: "
+                    f"{platform}/{media_id}: {read_exc}"
                 )
-                raise StorageReadError(
-                    retryable=isinstance(read_exc, OSError)
-                ) from read_exc
+                old_status = {}
             try:
                 status_file.unlink()
             except FileNotFoundError:
@@ -602,7 +526,7 @@ class _ArtifactStoreMixin:
                     f"{platform}/{media_id}: {exc}"
                 )
                 raise
-            return old_status
+            return old_status if isinstance(old_status, dict) else {}
 
     def _atomic_write(self, path: Path, write_fn) -> None:
         """原子写入：先写同目录下的临时文件，写完整后再 os.replace 原地
@@ -791,27 +715,15 @@ class _ArtifactStoreMixin:
                 # 状态，包括 notes_status 与未来新增的任意顶层键。磁盘文件存在时仍以
                 # 磁盘内容为准，保持普通调用的读-改-写语义。
                 existing: Dict[str, Any] = {}
-                try:
-                    with open(status_file, 'r', encoding='utf-8') as f:
-                        loaded_status = json.load(f)
-                    if not isinstance(loaded_status, dict):
-                        raise ValueError(
-                            f"llm_status.json must be a JSON object: {status_file}"
-                        )
-                    existing = loaded_status
-                except FileNotFoundError:
-                    if base_status is not None:
-                        existing = dict(base_status)
-                except (OSError, ValueError) as read_exc:
-                    logger.error(
-                        "STORAGE_READ_FAILED save_llm_status {}/{}: {}",
-                        platform,
-                        media_id,
-                        read_exc,
-                    )
-                    raise StorageReadError(
-                        retryable=isinstance(read_exc, OSError)
-                    ) from read_exc
+                if status_file.exists():
+                    try:
+                        with open(status_file, 'r', encoding='utf-8') as f:
+                            existing = json.load(f)
+                    except (OSError, json.JSONDecodeError) as read_exc:
+                        logger.warning(f"读取旧 llm_status.json 失败，将整份重写: {read_exc}")
+                        existing = {}
+                elif base_status is not None:
+                    existing = dict(base_status)
 
                 if calibration_status is not None:
                     existing['calibration_status'] = calibration_status

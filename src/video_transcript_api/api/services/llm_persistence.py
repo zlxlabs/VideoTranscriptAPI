@@ -185,10 +185,10 @@ def _save_llm_results(
     if not (platform and media_id):
         return None
 
-    # ---- 分层缓存保护与写前严格校验，整段持媒体锁 ----
-    # 锁内无条件调用一次 get_cache_strict(..., include_optional_card=False) 校验目标代次
-    # 核心产物健康（损坏/不可读在写前即 fail-closed）；分层保护、降级保护、姓名恢复与
-    # share_card 段均复用该快照。
+    # ---- 分层缓存保护：判断本轮是否需要"已存在层不覆盖"，整段持媒体锁 ----
+    # processing_options 缺省按全流程兜底，此时 calibrate_requested/summarize_requested
+    # 均为 True，need_snapshot 恒为 False，不会发起额外的 get_cache 查询——保证本函数
+    # 现有全部调用方（包括不传 processing_options 的旧测试）行为完全不变。
     #
     # 加锁范围覆盖"判断层是否已存在 -> 写入产物 -> 合并落盘状态"整段
     # （codex-review R3 #1）：同一媒体的两个并发任务（例如任务 A 只要
@@ -207,26 +207,26 @@ def _save_llm_results(
         calibrated_exists_before = False
         summary_exists_before = False
         chapters_generated_before = False
-        # Unconditionally validate the entire target generation (excluding the
-        # optional share card) before any write-ahead invalidation or overwrite.
-        publication_snapshot = cache_manager.get_cache_strict(
-            platform,
-            media_id,
-            use_speaker_recognition=use_speaker_recognition,
-            exact_variant=True,
-            include_optional_card=False,
+        existing_snapshot = None
+        need_snapshot = (
+            (not calibrate_requested)
+            or (not summarize_requested)
+            or (not chapters_requested)
         )
-        existing_snapshot = publication_snapshot
-        if existing_snapshot:
-            calibrated_exists_before = "llm_calibrated" in existing_snapshot
-            summary_exists_before = "llm_summary" in existing_snapshot
-            prior_chapters_status = (
-                (existing_snapshot.get("llm_status") or {}).get("chapters_status")
+        if need_snapshot:
+            existing_snapshot = cache_manager.get_cache(
+                platform, media_id, use_speaker_recognition=use_speaker_recognition, exact_variant=True,
             )
-            chapters_generated_before = (
-                prior_chapters_status == ChaptersStatus.GENERATED
-                and "llm_chapters" in existing_snapshot
-            )
+            if existing_snapshot:
+                calibrated_exists_before = "llm_calibrated" in existing_snapshot
+                summary_exists_before = "llm_summary" in existing_snapshot
+                prior_chapters_status = (
+                    (existing_snapshot.get("llm_status") or {}).get("chapters_status")
+                )
+                chapters_generated_before = (
+                    prior_chapters_status == ChaptersStatus.GENERATED
+                    and "llm_chapters" in existing_snapshot
+                )
 
         # 校对层已存在、且本轮未请求（重新）校对 -> 抑制写入，保护已有的真实产物
         # 不被本轮 skip_calibration=True 产出的占位内容覆盖。
@@ -263,7 +263,11 @@ def _save_llm_results(
             and isinstance(result_dict.get("structured_data"), dict)
             and stats.get("speaker_inference_source") == "identity_fallback"
         ):
-            snapshot_for_names = publication_snapshot
+            snapshot_for_names = existing_snapshot
+            if snapshot_for_names is None:
+                snapshot_for_names = cache_manager.get_cache(
+                    platform, media_id, use_speaker_recognition=use_speaker_recognition, exact_variant=True,
+                )
             restored_structured, name_replacements = _restore_real_names_after_identity_fallback(
                 platform=platform,
                 media_id=media_id,
@@ -316,7 +320,10 @@ def _save_llm_results(
             CalibrationStatus.PARTIAL,
             CalibrationStatus.PENDING,
         ):
-            snapshot = publication_snapshot
+            snapshot = cache_manager.get_cache(
+                platform, media_id, use_speaker_recognition=use_speaker_recognition,
+                exact_variant=True,
+            )
             if isinstance(snapshot, dict) and snapshot.get("files_loc") == expected_files_loc:
                 previous = (snapshot.get("llm_status") or {}).get("calibration_status")
                 incoming = stats.get("calibration_status")
@@ -358,24 +365,6 @@ def _save_llm_results(
         # 逻辑视为未确认完成、触发一次真实重算——是可接受的保守行为（多算
         # 一次，不会返回错误产物）。并发写入则被这把 media lock 完全阻塞，
         # 不会有两个写者同时撤销/重写同一份状态文件。
-        def _validated_artifact_source(layer: str) -> Optional[dict]:
-            source = artifact_sources.get(layer)
-            if not isinstance(source, dict):
-                return None
-            fingerprint = source.get("source_fingerprint")
-            recipe_version = source.get("recipe_version")
-            if (
-                not isinstance(fingerprint, str)
-                or re.fullmatch(r"[0-9a-f]{64}", fingerprint) is None
-                or not isinstance(recipe_version, str)
-                or not recipe_version
-            ):
-                return None
-            return source
-
-        calibrated_saved = not suppress_calibration
-        # Keep invalidate_llm_status() fail-closed check as defense in depth
-        # even after the unconditional pre-write get_cache_strict() above.
         old_llm_status = cache_manager.invalidate_llm_status(
             platform, media_id, use_speaker_recognition=use_speaker_recognition, expected_files_loc=expected_files_loc,
         )
@@ -392,6 +381,7 @@ def _save_llm_results(
         )
         final_artifact_layers = dict(old_artifact_layers)
 
+        calibrated_saved = not suppress_calibration
         calibration_generation = (
             mint_calibration_generation(task_id) if calibrated_saved else None
         )
@@ -484,7 +474,10 @@ def _save_llm_results(
             # error 痕迹（task_id + 异常类型 + 信息 + traceback，loguru 的
             # exc_info 等价写法是 opt(exception=True)）。
             try:
-                artifact_cache_for_card = publication_snapshot
+                artifact_cache_for_card = cache_manager.get_cache(
+                    platform, media_id,
+                    use_speaker_recognition=use_speaker_recognition, exact_variant=True,
+                )
                 if artifact_cache_for_card and artifact_cache_for_card.get("file_path"):
                     share_card_path = (
                         Path(artifact_cache_for_card["file_path"]) / "llm_share_card.json"
@@ -675,13 +668,23 @@ def _save_llm_results(
 
         if calibrated_saved or summary_saved:
             def record_saved_artifact(layer: str, filename: str) -> Optional[dict]:
-                source = _validated_artifact_source(layer)
-                if source is None:
+                source = artifact_sources.get(layer)
+                if not isinstance(source, dict):
                     return None
-                fingerprint = source["source_fingerprint"]
-                recipe_version = source["recipe_version"]
+                fingerprint = source.get("source_fingerprint")
+                recipe_version = source.get("recipe_version")
+                if (
+                    not isinstance(fingerprint, str)
+                    or re.fullmatch(r"[0-9a-f]{64}", fingerprint) is None
+                    or not isinstance(recipe_version, str)
+                    or not recipe_version
+                ):
+                    return None
 
-                artifact_cache = publication_snapshot
+                artifact_cache = cache_manager.get_cache(
+                    platform, media_id,
+                    use_speaker_recognition=use_speaker_recognition, exact_variant=True,
+                )
                 if not artifact_cache:
                     raise FileNotFoundError(
                         f"cache record not found while hashing artifacts for {platform}/{media_id}"
@@ -750,7 +753,12 @@ def _save_llm_results(
         if chapters_saved:
             notes_removed = False
             prev_notes_status = old_llm_status.get("notes_status")
-            artifact_cache_for_notes = publication_snapshot
+            artifact_cache_for_notes = cache_manager.get_cache(
+                platform,
+                media_id,
+                use_speaker_recognition=use_speaker_recognition,
+                exact_variant=True,
+            )
             if artifact_cache_for_notes and artifact_cache_for_notes.get("file_path"):
                 resolved_files_loc = artifact_cache_for_notes.get("files_loc")
                 if expected_files_loc and resolved_files_loc != expected_files_loc:
