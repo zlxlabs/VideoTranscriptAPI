@@ -48,8 +48,8 @@
         "temp_retention_hours": 24,           // temp 兜底保留时长（小时），清理超龄孤儿文件 / Safety-net retention in hours for orphaned temp files
         "workspace_dir": "./data/workspace",  // 转录工作目录 / Transcription workspace directory
         "cache_dir": "./data/cache",          // 缓存目录（持久化存储） / Cache directory (persistent storage)
-        "cache_retention_days": 360,          // 缓存保留天数，0 表示永久保留 / Cache retention in days; 0 means keep forever
-        "task_status_retention_days": 180,    // task_status 终态记录保留天数，0 表示永久；不应短于 cache_retention_days / Retention in days for terminal task_status rows; 0 means forever; should not be shorter than cache_retention_days
+        "cache_retention_days": 360,          // 转录缓存保留天数：0 永久，3650 约十年 / Transcript cache retention: 0 forever, 3650 about 10 years
+        "task_status_retention_days": 360,    // 终态记录保留天数：0 永久，3650 约十年；不得短于缓存保留期 / Terminal status retention: 0 forever, 3650 about 10 years; no shorter than cache retention
         "audit_log_retention_days": 180,      // 审计日志保留天数，0 表示永久保留 / Audit log retention in days; 0 means keep forever
         "max_download_size_mb": 4096,         // 单文件下载大小上限（MB），0 表示不限制 / Per-file download size limit in MB; 0 means unlimited
         // 四项真实容量证明齐备前保持 null；样本/示例值不能作为生产额度
