@@ -108,6 +108,8 @@ def test_save_cache_fails_fast_on_source_dir_copytree_oserror(tmp_path, monkeypa
         old_dir = cm.cache_dir / published["files_loc"]
 
         def fail_copytree(src, dst, *args, **kwargs):
+            Path(dst).mkdir(parents=True, exist_ok=True)
+            (Path(dst) / "partial.tmp").write_text("incomplete", encoding="utf-8")
             raise error_type("I/O error while copying generation")
 
         monkeypatch.setattr(shutil, "copytree", fail_copytree)
@@ -119,6 +121,7 @@ def test_save_cache_fails_fast_on_source_dir_copytree_oserror(tmp_path, monkeypa
         assert len(rows) == 1
         assert rows[0]["files_loc"] == published["files_loc"]
         assert (old_dir / "transcript_capswriter.txt").read_text(encoding="utf-8") == "Original raw"
+        assert [p for p in old_dir.parent.iterdir()] == [old_dir]
     finally:
         cm.close()
 
@@ -296,6 +299,79 @@ def test_layered_snapshot_fails_closed_on_storage_read_error(tmp_path, monkeypat
         cm.close()
 
 
+@pytest.mark.parametrize("trigger", ["provenance", "chapters_invalidation"])
+def test_prewrite_publication_snapshot_fails_closed_preserving_bytes(
+    tmp_path, monkeypatch, trigger
+):
+    cm = CacheManager(cache_dir=str(tmp_path))
+    try:
+        published = _seed_capswriter(cm)
+        gen_dir = cm.cache_dir / published["files_loc"]
+        cm.save_llm_result(
+            platform="youtube",
+            media_id="vid1",
+            use_speaker_recognition=False,
+            llm_type="calibrated",
+            content="Existing calibration bytes",
+            expected_files_loc=published["files_loc"],
+        )
+        cm.save_llm_result(
+            platform="youtube",
+            media_id="vid1",
+            use_speaker_recognition=False,
+            llm_type="notes",
+            content="Existing notes bytes",
+            expected_files_loc=published["files_loc"],
+        )
+        status_file = gen_dir / "llm_status.json"
+        status_file.write_text("{corrupt", encoding="utf-8")
+        calibrated_file = gen_dir / "llm_calibrated.txt"
+        notes_file = gen_dir / "llm_notes.txt"
+        original_calibrated = calibrated_file.read_bytes()
+        original_notes = notes_file.read_bytes()
+        original_status = status_file.read_bytes()
+
+        monkeypatch.setattr(llm_ops, "cache_manager", cm)
+
+        result_dict = {
+            "expected_files_loc": published["files_loc"],
+            "校对文本": "Replacement calibration",
+            "内容总结": None,
+            "skip_summary": True,
+            "summary_status": SummaryStatus.DISABLED,
+            "stats": {"calibration_status": CalibrationStatus.FULL},
+            "models_used": {},
+        }
+        if trigger == "provenance":
+            result_dict["artifact_sources"] = {
+                "calibration": {
+                    "recipe_version": "calibration-v1",
+                    "source_fingerprint": "a" * 64,
+                    "generation_kind": "llm",
+                }
+            }
+        else:
+            result_dict["chapters_status"] = "generated"
+            result_dict["chapters"] = [{"title": "Ch 1", "start_seg": 0}]
+            result_dict["chapters_fingerprint"] = "fp-ch"
+
+        with pytest.raises(StorageReadError):
+            llm_ops._save_llm_results(
+                task_id=f"t-prewrite-{trigger}",
+                platform="youtube",
+                media_id="vid1",
+                use_speaker_recognition=False,
+                result_dict=result_dict,
+                calibrate_only=False,
+            )
+
+        assert calibrated_file.read_bytes() == original_calibrated
+        assert notes_file.read_bytes() == original_notes
+        assert status_file.read_bytes() == original_status
+    finally:
+        cm.close()
+
+
 def test_notes_commit_merge_fails_closed_on_storage_read_error(tmp_path, monkeypatch):
     cm = CacheManager(cache_dir=str(tmp_path))
     try:
@@ -310,6 +386,8 @@ def test_notes_commit_merge_fails_closed_on_storage_read_error(tmp_path, monkeyp
             },
         }
         status_file.write_text(json.dumps(initial_status), encoding="utf-8")
+        notes_file = gen_dir / "llm_notes.txt"
+        notes_file.write_bytes(b"Existing notes bytes")
         chapters_file = gen_dir / "llm_chapters.json"
         chapters_file.write_text(
             json.dumps({
@@ -363,6 +441,7 @@ def test_notes_commit_merge_fails_closed_on_storage_read_error(tmp_path, monkeyp
             )
 
         assert call_count == 2
+        assert notes_file.read_bytes() == b"Existing notes bytes"
         updated_status = json.loads(status_file.read_text(encoding="utf-8"))
         assert updated_status["calibration_status"] == "full"
         assert updated_status["notes_status"] == NotesStatus.FAILED

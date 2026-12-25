@@ -191,6 +191,8 @@ class _ArtifactStoreMixin:
                             shutil.copytree(old_file_path, file_path)
                         except (OSError, shutil.Error):
                             source_generation_error = True
+                            if file_path.exists():
+                                shutil.rmtree(file_path)
                             raise
 
                 # Each generation is immutable after the database row points to it.
