@@ -662,6 +662,9 @@ class _Cache:
     def __init__(self):
         self.saved = []
 
+    def get_cache_strict(self, *args, **kwargs):
+        return self.get_cache(*args, **kwargs)
+
     def get_cache(self, **kwargs):
         return None
 
