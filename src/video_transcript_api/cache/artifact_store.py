@@ -25,6 +25,16 @@ logger = setup_logger("cache_manager")
 
 
 _OPTIONAL_CARD_FILENAME = "llm_share_card.json"
+# Single source of truth for optional LLM artifacts a write action can declare.
+_ACTION_OPTIONAL_FILES = {
+    "llm_calibrated": "llm_calibrated.txt",
+    "llm_summary": "llm_summary.txt",
+    "llm_notes": "llm_notes.txt",
+    "llm_status": "llm_status.json",
+    "llm_processed": "llm_processed.json",
+    "llm_chapters": "llm_chapters.json",
+}
+_JSON_OPTIONAL_FIELDS = frozenset({"llm_status", "llm_processed", "llm_chapters"})
 
 
 class CacheGenerationMissingError(StorageReadError):
@@ -48,16 +58,9 @@ class CachePrimaryTranscriptMissingError(CacheGenerationCorruptError):
     """A generation exists but its primary transcript is absent."""
 
 
-def _read_artifact_snapshot(
-    directory: Path, *, include_optional_card: bool = True
+def _load_artifact_values(
+    entries: Dict[str, Path], *, include_optional_card: bool
 ) -> Dict[str, Any]:
-    # Enumerate once: an optional artifact is absent only if it wasn't listed.
-    # Reading a listed file must raise even if it disappears before open().
-    try:
-        directory.stat()
-        entries = {path.name: path for path in directory.iterdir()}
-    except FileNotFoundError as exc:
-        raise CacheGenerationMissingError(retryable=True) from exc
     artifacts: Dict[str, Any] = {}
     for name in (
         "transcript_funasr.json", "transcript_capswriter.txt", "transcript_capswriter.json",
@@ -93,6 +96,39 @@ def _read_artifact_snapshot(
             artifacts["segments"] = normalize_segments(data)
         if key == "llm_share_card":
             artifacts["share_card_mtime_ns"] = path.stat().st_mtime_ns
+    return artifacts
+
+
+def _read_artifact_snapshot(
+    directory: Path, *, include_optional_card: bool = True,
+    required_optional_fields: Collection[str] = (),
+) -> Dict[str, Any]:
+    # Enumerate once: an optional artifact is absent only if it wasn't listed.
+    # Reading a listed file must raise even if it disappears before open().
+    try:
+        directory.stat()
+        entries = {path.name: path for path in directory.iterdir()}
+    except FileNotFoundError as exc:
+        raise CacheGenerationMissingError(retryable=True) from exc
+    artifacts = _load_artifact_values(
+        entries, include_optional_card=include_optional_card
+    )
+    for field in required_optional_fields:
+        if field not in _ACTION_OPTIONAL_FILES:
+            raise ValueError(f"unknown required optional field: {field}")
+        filename = _ACTION_OPTIONAL_FILES[field]
+        if filename not in entries:
+            continue
+        value = artifacts.get(field)
+        if field in _JSON_OPTIONAL_FIELDS:
+            if not isinstance(value, dict):
+                raise CacheGenerationCorruptError(
+                    f"declared optional artifact omitted or mistyped: {filename}"
+                )
+        elif not isinstance(value, str):
+            raise CacheGenerationCorruptError(
+                f"declared optional artifact omitted or mistyped: {filename}"
+            )
     return artifacts
 
 
@@ -427,14 +463,16 @@ class _ArtifactStoreMixin:
         return failed_filenames
 
     def _read_cache_row(
-        self, row: sqlite3.Row, *, include_optional_card: bool = True
+        self, row: sqlite3.Row, *, include_optional_card: bool = True,
+        required_optional_fields: Collection[str] = (),
     ) -> Dict[str, Any]:
         location = Path(row["files_loc"])
         if not location.parts or location.anchor or ".." in location.parts:
             raise ValueError("Invalid video_cache.files_loc")
         directory = self.cache_dir / location
         artifacts = _read_artifact_snapshot(
-            directory, include_optional_card=include_optional_card
+            directory, include_optional_card=include_optional_card,
+            required_optional_fields=required_optional_fields,
         )
         if "transcript_data" not in artifacts:
             raise CachePrimaryTranscriptMissingError(
@@ -506,8 +544,12 @@ class _ArtifactStoreMixin:
     def get_cache_strict(
         self, platform: str, media_id: str, *, use_speaker_recognition: bool,
         exact_variant: bool = False, include_optional_card: bool = True,
+        required_optional_fields: Collection[str] = (),
     ) -> Optional[Dict[str, Any]]:
         """Read one row and its artifact generation under the media lock; never repair it."""
+        for field in required_optional_fields:
+            if field not in _ACTION_OPTIONAL_FILES:
+                raise ValueError(f"unknown required optional field: {field}")
         try:
             with self.media_lock(platform, media_id):
                 with self._get_cursor() as cursor:
@@ -521,7 +563,8 @@ class _ArtifactStoreMixin:
                 if row is None:
                     return None
                 return self._read_cache_row(
-                    row, include_optional_card=include_optional_card
+                    row, include_optional_card=include_optional_card,
+                    required_optional_fields=required_optional_fields,
                 )
         except (CacheGenerationMissingError, CacheGenerationCorruptError):
             raise

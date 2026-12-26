@@ -69,24 +69,27 @@ def seed_chapters(cache, generation, variant):
 def install_exact_read_republish_hook(cache, generation_a, monkeypatch):
     """After the resolver's exact-variant read, synchronously publish a newer generation."""
     state = {"fired": False, "generation_b": None}
-    original_get_cache = cache.get_cache
 
-    def hooked_get_cache(*args, **kwargs):
-        result = original_get_cache(*args, **kwargs)
-        if (
-            not state["fired"]
-            and kwargs.get("exact_variant") is True
-            and kwargs.get("platform") == PLATFORM
-            and kwargs.get("media_id") == MEDIA_ID
-            and not kwargs.get("use_speaker_recognition")
-            and result is not None
-            and result.get("files_loc") == generation_a
-        ):
-            state["generation_b"] = publish(cache, "transcript B")
-            state["fired"] = True
-        return result
+    def wrap(original):
+        def hooked(*args, **kwargs):
+            result = original(*args, **kwargs)
+            if (
+                not state["fired"]
+                and kwargs.get("exact_variant") is True
+                and kwargs.get("platform") == PLATFORM
+                and kwargs.get("media_id") == MEDIA_ID
+                and not kwargs.get("use_speaker_recognition")
+                and result is not None
+                and result.get("files_loc") == generation_a
+            ):
+                state["generation_b"] = publish(cache, "transcript B")
+                state["fired"] = True
+            return result
 
-    monkeypatch.setattr(cache, "get_cache", hooked_get_cache)
+        return hooked
+
+    for name in ("get_cache", "get_cache_strict"):
+        monkeypatch.setattr(cache, name, wrap(getattr(cache, name)))
     return state
 
 
