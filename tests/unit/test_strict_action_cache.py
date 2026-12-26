@@ -152,6 +152,8 @@ def test_routes_declare_required_optional_fields(cm, monkeypatch):
     assert _task_count(cm) == 1
 
 def test_corrupt_or_mistyped_declared_layer_fails_closed_without_writing(cm, monkeypatch):
+    import video_transcript_api.cache.artifact_store as artifact_store
+
     token, generation = _seed(cm)
     resolver = ViewTokenResolver(cm)
     status_path = generation / "llm_status.json"
@@ -167,16 +169,32 @@ def test_corrupt_or_mistyped_declared_layer_fails_closed_without_writing(cm, mon
     assert _task_count(cm) == 1
 
     status_path.write_text(valid_status, encoding="utf-8")
-    original = cm.get_cache_strict
+    original_load = artifact_store._load_artifact_values
 
-    def mistype(*args, **kwargs):
-        data = original(*args, **kwargs)
-        if isinstance(data, dict):
-            data = dict(data)
-            data["llm_status"] = "not-an-object"
-        return data
+    def omit_status(entries, *, include_optional_card):
+        artifacts = original_load(
+            entries, include_optional_card=include_optional_card
+        )
+        artifacts.pop("llm_status", None)
+        return artifacts
 
-    monkeypatch.setattr(cm, "get_cache_strict", mistype)
+    monkeypatch.setattr(artifact_store, "_load_artifact_values", omit_status)
+    with pytest.raises(CacheGenerationCorruptError):
+        resolver.get_cache_by_view_token_strict(
+            token, required_optional_fields=("llm_status",), exact_only=True,
+        )
+    with _client(monkeypatch, cm) as client:
+        _assert_unavailable(_post(client, "/api/recalibrate", token), generation)
+    assert _task_count(cm) == 1
+
+    def mistype_status(entries, *, include_optional_card):
+        artifacts = original_load(
+            entries, include_optional_card=include_optional_card
+        )
+        artifacts["llm_status"] = "not-an-object"
+        return artifacts
+
+    monkeypatch.setattr(artifact_store, "_load_artifact_values", mistype_status)
     with pytest.raises(CacheGenerationCorruptError):
         resolver.get_cache_by_view_token_strict(
             token, required_optional_fields=("llm_status",), exact_only=True,
@@ -185,6 +203,32 @@ def test_corrupt_or_mistyped_declared_layer_fails_closed_without_writing(cm, mon
         _assert_unavailable(_post(client, "/api/recalibrate", token), generation)
     assert _task_count(cm) == 1
     assert set(resolver.get_cache_by_view_token_strict(token)) == {"task_info"}
+
+
+def test_missing_declared_artifact_is_allowed(cm, monkeypatch):
+    import queue
+    import video_transcript_api.api.context as context_module
+
+    token, generation = _seed(cm)
+    with cm._get_cursor() as cursor:
+        cursor.execute(
+            "UPDATE task_status SET status = 'success' WHERE view_token = ?",
+            (token,),
+        )
+    (generation / "llm_status.json").unlink()
+    resolver = ViewTokenResolver(cm)
+    data = resolver.get_cache_by_view_token_strict(
+        token, required_optional_fields=("llm_status",), exact_only=True,
+    )
+    assert data is not None
+    assert "llm_status" not in data
+    assert data["transcript_data"] == "hello transcript body"
+
+    monkeypatch.setattr(context_module, "get_llm_queue", lambda: queue.Queue())
+    with _client(monkeypatch, cm) as client:
+        response = _post(client, "/api/recalibrate", token)
+        assert response.status_code != 503, response.text
+        assert response.json().get("error_code") != "service_unavailable"
 
 
 def test_missing_own_variant_ignores_corrupt_sibling(cm, monkeypatch):

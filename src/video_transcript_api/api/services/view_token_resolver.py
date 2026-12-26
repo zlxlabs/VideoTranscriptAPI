@@ -8,7 +8,6 @@ import sqlite3
 from typing import TYPE_CHECKING, Any, Callable, Collection, Dict, Optional
 
 from ..context import get_config
-from ...cache.artifact_store import CacheGenerationCorruptError
 from ...cache.variant_isolation import resolve_media_storage_identity
 from ...errors import StorageReadError
 from ...i18n import t
@@ -186,18 +185,6 @@ def build_stage_progress_display(
         "completed_header": t("web.processing.progress.completed_header"),
         "completed_items": completed_items,
     }
-
-
-# Optional artifact keys a write action can declare. Absence is allowed.
-_ACTION_OPTIONAL_FILES = {
-    "llm_calibrated": "llm_calibrated.txt",
-    "llm_summary": "llm_summary.txt",
-    "llm_notes": "llm_notes.txt",
-    "llm_status": "llm_status.json",
-    "llm_processed": "llm_processed.json",
-    "llm_chapters": "llm_chapters.json",
-}
-_JSON_OPTIONAL_FIELDS = frozenset({"llm_status", "llm_processed", "llm_chapters"})
 
 
 class ViewTokenResolver:
@@ -796,8 +783,9 @@ class ViewTokenResolver:
         """Share-card snapshot. Zero-arg keeps the view/OG contract.
 
         ``required_optional_fields`` or ``exact_only`` selects the write
-        contract: the share card is not read, and a mistyped declared optional
-        value raises CacheGenerationCorruptError. Storage errors are not swallowed.
+        contract: the share card is not read, and the locked snapshot fails
+        closed when a declared optional layer is present but omitted or mistyped.
+        Storage errors are not swallowed.
         """
         task_info = self._lookup_task_info(view_token)
         if task_info is None:
@@ -825,48 +813,16 @@ class ViewTokenResolver:
         return {**(cache_data or {}), "task_info": task_info}
 
     def _write_reader(self, required_optional_fields: Optional[Collection[str]]):
-        """Write reads skip the share card; declared fields are type-checked in memory."""
+        """Write reads skip the share card and validate declared layers in-snapshot."""
 
         def read_cache(**kwargs):
-            cache_data = self._cache_manager.get_cache_strict(
-                **kwargs, include_optional_card=False,
+            return self._cache_manager.get_cache_strict(
+                **kwargs,
+                include_optional_card=False,
+                required_optional_fields=required_optional_fields or (),
             )
-            if required_optional_fields:
-                self._require_declared_optional_fields(
-                    cache_data, required_optional_fields
-                )
-            return cache_data
 
         return read_cache
-
-    def _require_declared_optional_fields(
-        self,
-        cache_data: Optional[Dict[str, Any]],
-        required_optional_fields: Collection[str],
-    ) -> None:
-        """Reject a declared optional value that the locked snapshot mistyped.
-
-        Absence is allowed. The snapshot was already read under the media lock,
-        so this check does not list the directory again.
-        """
-        if not required_optional_fields or not cache_data:
-            return
-        for field in required_optional_fields:
-            if field not in _ACTION_OPTIONAL_FILES:
-                raise ValueError(f"unknown required optional field: {field}")
-            if field not in cache_data:
-                continue
-            value = cache_data[field]
-            filename = _ACTION_OPTIONAL_FILES[field]
-            if field in _JSON_OPTIONAL_FIELDS:
-                if not isinstance(value, dict):
-                    raise CacheGenerationCorruptError(
-                        f"required optional artifact is not an object: {filename}"
-                    )
-            elif not isinstance(value, str):
-                raise CacheGenerationCorruptError(
-                    f"required optional artifact is not text: {filename}"
-                )
 
     def get_cache_by_view_token(self, view_token: str) -> Optional[Dict[str, Any]]:
         """Return complete cache data plus task information for a view token."""
