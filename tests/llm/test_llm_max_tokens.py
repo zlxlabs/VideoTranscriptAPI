@@ -20,7 +20,10 @@ class _FakeChatResult:
 
 
 @pytest.fixture(autouse=True)
-def _init_llm_client():
+def _init_llm_client(monkeypatch):
+  import video_transcript_api.llm.llm as llm_module
+  monkeypatch.setattr(llm_module, "_default_config", llm_module._default_config)
+  monkeypatch.setattr(llm_module, "_sync_client", llm_module._sync_client)
   config = {
     "llm": {
       "api_key": "test-key",
@@ -30,6 +33,7 @@ def _init_llm_client():
   }
   set_default_config(config)
   yield
+  llm_module._sync_client.close()
 
 
 class TestMaxTokensPayload:

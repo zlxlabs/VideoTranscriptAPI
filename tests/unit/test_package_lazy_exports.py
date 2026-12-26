@@ -1,0 +1,27 @@
+"""Contracts for the top-level lazy package exports."""
+import subprocess
+import sys
+
+import pytest
+
+
+def test_cold_notification_import_does_not_load_api():
+    code = """
+import sys
+import video_transcript_api.utils.notifications
+assert 'video_transcript_api.api.server' not in sys.modules
+assert 'uvicorn' not in sys.modules
+"""
+    subprocess.run([sys.executable, "-c", code], check=True)
+
+
+def test_exports_are_real_objects_and_unknown_attribute_fails():
+    import video_transcript_api
+    from video_transcript_api import app, setup_logger
+    from video_transcript_api.api.server import app as real_app
+    from video_transcript_api.utils.logging import setup_logger as real_setup_logger
+
+    assert app is real_app
+    assert setup_logger is real_setup_logger
+    with pytest.raises(AttributeError, match="has no attribute"):
+        video_transcript_api.not_an_export

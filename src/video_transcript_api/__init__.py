@@ -6,8 +6,16 @@
 __version__ = "2.0.0"
 __author__ = "视频转录API团队"
 
-# 导出主要组件
-from .api.server import app
-from .utils.logging import setup_logger
-
 __all__ = ['app', 'setup_logger']
+
+
+def __getattr__(name):
+    if name == 'app':
+        from .api.server import app
+        globals()[name] = app
+        return app
+    if name == 'setup_logger':
+        from .utils.logging import setup_logger
+        globals()[name] = setup_logger
+        return setup_logger
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

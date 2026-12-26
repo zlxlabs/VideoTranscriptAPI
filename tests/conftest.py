@@ -9,10 +9,22 @@ pytest 全局配置文件
 import ipaddress
 import os
 import socket
+import sqlite3
 import sys
 from pathlib import Path
 
 import pytest
+
+_real_sqlite_connect = sqlite3.connect
+
+
+def _test_sqlite_connect(*args, **kwargs):
+    connection = _real_sqlite_connect(*args, **kwargs)
+    connection.execute("PRAGMA synchronous=OFF")
+    return connection
+
+
+sqlite3.connect = _test_sqlite_connect
 
 # 添加src目录到Python路径
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(__file__)), 'src'))
@@ -169,6 +181,26 @@ class _NetworkGuard:
     def connected_to(self, host: str) -> bool:
         """Return whether ``connect`` reached the real socket implementation."""
         return f"connect:{host}" in self.allowed
+
+
+@pytest.fixture(autouse=True)
+def _restore_llm_globals():
+    names = ("video_transcript_api.llm.llm", "src.video_transcript_api.llm.llm")
+    saved = {}
+    for name in names:
+        module = sys.modules.get(name)
+        if module is not None:
+            saved[name] = (module._default_config, module._sync_client)
+    yield
+    for name in names:
+        module = sys.modules.get(name)
+        if module is not None:
+            config, client = saved.get(name, (None, None))
+            current = module._sync_client
+            if current is not None and current is not client:
+                current.close()
+            module._default_config = config
+            module._sync_client = client
 
 
 @pytest.fixture(autouse=True)
