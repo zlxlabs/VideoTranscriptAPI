@@ -151,24 +151,23 @@ def test_routes_declare_required_optional_fields(cm, monkeypatch):
     ]
     assert _task_count(cm) == 1
 
-def test_omitted_declared_layer_fails_closed_without_writing(cm, monkeypatch):
-    token, _generation = _seed(cm)
-    original = cm.get_cache_strict
-
-    def drop_status(*args, **kwargs):
-        data = original(*args, **kwargs)
-        if isinstance(data, dict) and "llm_status" in data:
-            data = dict(data)
-            data.pop("llm_status")
-        return data
-
-    monkeypatch.setattr(cm, "get_cache_strict", drop_status)
+def test_corrupt_or_mistyped_declared_layer_fails_closed_without_writing(cm, monkeypatch):
+    token, generation = _seed(cm)
     resolver = ViewTokenResolver(cm)
-    omitted = resolver.get_cache_by_view_token_strict(
-        token, required_optional_fields=("llm_status",), exact_only=True,
-    )
-    assert "llm_status" not in omitted
-    assert omitted.get("transcript_data") == "hello transcript body"
+    status_path = generation / "llm_status.json"
+    valid_status = status_path.read_text(encoding="utf-8")
+
+    status_path.write_text("{broken", encoding="utf-8")
+    with pytest.raises(CacheGenerationCorruptError):
+        resolver.get_cache_by_view_token_strict(
+            token, required_optional_fields=("llm_status",), exact_only=True,
+        )
+    with _client(monkeypatch, cm) as client:
+        _assert_unavailable(_post(client, "/api/recalibrate", token), generation)
+    assert _task_count(cm) == 1
+
+    status_path.write_text(valid_status, encoding="utf-8")
+    original = cm.get_cache_strict
 
     def mistype(*args, **kwargs):
         data = original(*args, **kwargs)
@@ -183,7 +182,7 @@ def test_omitted_declared_layer_fails_closed_without_writing(cm, monkeypatch):
             token, required_optional_fields=("llm_status",), exact_only=True,
         )
     with _client(monkeypatch, cm) as client:
-        _assert_unavailable(_post(client, "/api/recalibrate", token), _generation)
+        _assert_unavailable(_post(client, "/api/recalibrate", token), generation)
     assert _task_count(cm) == 1
     assert set(resolver.get_cache_by_view_token_strict(token)) == {"task_info"}
 
