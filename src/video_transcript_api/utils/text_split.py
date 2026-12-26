@@ -14,6 +14,55 @@ import re
 from typing import List, Tuple
 
 _WHITESPACE_RUN = re.compile(r"\s+")
+_ABBREVIATION = re.compile(r"(?i)(?<![A-Za-z0-9_])(?:mr|dr|e\.g|i\.e|etc)\.$")
+_CLOSERS = frozenset("\"'”’」』）)]}》")
+
+
+def is_sentence_boundary(text: str, index: int) -> bool:
+    """Test one character in O(1); bare non-ASCII IDNs are intentionally not parsed."""
+    ch = text[index]
+    if ch in "。！？!?":
+        return True
+    if ch == "…":
+        return index + 1 == len(text) or text[index + 1] != "…"
+    if ch != ".":
+        return False
+    if index + 1 < len(text) and text[index + 1] == ".":
+        return False
+    if index > 0 and index + 1 < len(text):
+        left, right = text[index - 1], text[index + 1]
+        if left.isdigit() and right.isdigit():
+            return False
+        if left.isascii() and left.isalnum() and right.isascii() and right.isalnum():
+            return False
+    return not _ABBREVIATION.search(text[max(0, index - 16):index + 1])
+
+
+def ends_with_sentence_boundary(text: str) -> bool:
+    """Test the final punctuation after trailing whitespace and closing quotes."""
+    text = text.rstrip()
+    while text and text[-1] in _CLOSERS:
+        text = text[:-1].rstrip()
+    return bool(text) and is_sentence_boundary(text, len(text) - 1)
+
+
+def _is_cjk_char(ch: str) -> bool:
+    cp = ord(ch)
+    return (0x4E00 <= cp <= 0x9FFF or 0x3400 <= cp <= 0x4DBF
+            or 0xF900 <= cp <= 0xFAFF or 0x3000 <= cp <= 0x303F
+            or 0xFF00 <= cp <= 0xFFEF or 0x3040 <= cp <= 0x30FF
+            or 0xAC00 <= cp <= 0xD7AF or 0x20000 <= cp <= 0x2FA1F)
+
+
+def smart_join_cjk(parts: List[str]) -> str:
+    """Join parts with spaces only between non-CJK contexts."""
+    out = ""
+    for part in parts:
+        left, right = out.rstrip(), part.lstrip()
+        if left and right and not _is_cjk_char(left[-1]) and not _is_cjk_char(right[0]):
+            out += " "
+        out += part
+    return out
 
 
 def split_oversized_text(text: str, max_len: int) -> Tuple[List[str], int, int]:
