@@ -97,6 +97,9 @@ def fetch_transcript(self, video_id: str) -> Optional[str]:
 **修改方法**：`get_subtitle(url)`
 
 **核心逻辑**：
+
+> 注：现役代码已统一迁移至 `get_subtitle_result()` 与 `_get_subtitle_result_with_tikhub_api()` 返回 `SubtitleResult`；以下示例已同步替换旧的 TikHub 纯文本私有方法名。
+
 ```python
 def get_subtitle(self, url):
     video_id = self._extract_video_id(url)
@@ -111,14 +114,14 @@ def get_subtitle(self, url):
             logger.warning(f"youtube_api_server 失败，直接回退到 TikHub")
 
         # 直接回退到 TikHub（跳过本地方案）
-        return self._get_subtitle_with_tikhub_api(url)
+        return self._get_subtitle_result_with_tikhub_api(url)
 
     # 分支 B：未启用 youtube_api_server
     else:
         transcript = self._fetch_youtube_transcript(video_id)
         if transcript and transcript == "IP_BLOCKED":
-            return self._get_subtitle_with_tikhub_api(url)
-        return transcript or self._get_subtitle_with_tikhub_api(url)
+            return self._get_subtitle_result_with_tikhub_api(url)
+        return transcript or self._get_subtitle_result_with_tikhub_api(url)
 ```
 
 ### 3. 配置文件更新
