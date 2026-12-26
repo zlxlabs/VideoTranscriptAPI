@@ -6,6 +6,7 @@ pytest 全局配置文件
 用于管理测试环境的全局资源，包括企业微信通知器的单例实例。
 """
 
+import copy
 import ipaddress
 import os
 import socket
@@ -15,16 +16,22 @@ from pathlib import Path
 
 import pytest
 
-_real_sqlite_connect = sqlite3.connect
+@pytest.fixture(autouse=True)
+def _test_sqlite_connect(monkeypatch):
+    real_connect = sqlite3.connect
 
+    def connect(*args, **kwargs):
+        connection = real_connect(*args, **kwargs)
+        if "factory" in kwargs or not isinstance(connection, sqlite3.Connection):
+            return connection
+        try:
+            connection.execute("PRAGMA synchronous=OFF").close()
+        except BaseException:
+            connection.close()
+            raise
+        return connection
 
-def _test_sqlite_connect(*args, **kwargs):
-    connection = _real_sqlite_connect(*args, **kwargs)
-    connection.execute("PRAGMA synchronous=OFF")
-    return connection
-
-
-sqlite3.connect = _test_sqlite_connect
+    monkeypatch.setattr(sqlite3, "connect", connect)
 
 # 添加src目录到Python路径
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(__file__)), 'src'))
@@ -190,15 +197,15 @@ def _restore_llm_globals():
     for name in names:
         module = sys.modules.get(name)
         if module is not None:
-            saved[name] = (module._default_config, module._sync_client)
+            saved[name] = (module, copy.deepcopy(module._default_config), module._sync_client)
     yield
-    for name in names:
-        module = sys.modules.get(name)
-        if module is not None:
-            config, client = saved.get(name, (None, None))
-            current = module._sync_client
-            if current is not None and current is not client:
-                current.close()
+    for module, config, client in saved.values():
+        current = module._sync_client
+        try:
+            close = getattr(current, "close", None)
+            if current is not None and current is not client and callable(close):
+                close()
+        finally:
             module._default_config = config
             module._sync_client = client
 

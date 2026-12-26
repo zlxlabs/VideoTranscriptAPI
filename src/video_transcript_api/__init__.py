@@ -19,3 +19,8 @@ def __getattr__(name):
         globals()[name] = setup_logger
         return setup_logger
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__():
+    return sorted(set(globals()) | set(__all__))
+
