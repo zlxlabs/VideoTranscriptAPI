@@ -9,7 +9,7 @@ def test_render_raw_splitting_and_escaping_across_modes():
     import html
 
     renderer = DialogRenderer()
-    tokens = "0.9 v2.0 1.١ 1.１ https://sum.zlxlabs.com/view/abc example.com e.g."
+    tokens = "0.9 v2.0 1.١ 1.１ https://sum.zlxlabs.com/view/abc example.com e.g. lowercase"
     sensitive = "It's O'Reilly \"quoted\" &quot; <script>alert(1)</script>"
     text = "Long English text " * 8 + tokens + " " + sensitive
     expected = html.escape(tokens + " " + sensitive)
@@ -37,11 +37,16 @@ def test_url_punctuation_survives_split_and_escaping():
     url_marks = "https://example.com/a!b/v1.0/a"
     url_bracketed = "(www.example.com/a?x=1)"
     url_cjk = "https://zh.wikipedia.org/wiki/人工智能?q=1&b=2!top"
-    tokens = " ".join((url_query, url_marks, url_bracketed, url_cjk))
+    url_wiki = "https://en.wikipedia.org/wiki/Python_(language)?x=1"
+    url_long = f"https://example.com/{'a' * 520}?q=1!b/v1.0/c"
+    tokens = " ".join((url_query, url_marks, url_bracketed, url_cjk, url_wiki, url_long))
     text = "A long English sentence about links " * 4 + tokens
     assert len(text) >= 100
     raw = renderer.smart_paragraph_split(text)
-    assert all(token in raw for token in (url_query, url_marks, url_bracketed, url_cjk))
+    assert all(
+        token in raw
+        for token in (url_query, url_marks, url_bracketed, url_cjk, url_wiki, url_long)
+    )
     escaped = html.escape(tokens)
     dialog = renderer.render_dialog_html("Alice: " + text + "\nBob: hi")
     structured = renderer._render_from_structured_data(

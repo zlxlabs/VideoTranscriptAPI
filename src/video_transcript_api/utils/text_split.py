@@ -14,32 +14,45 @@ import re
 from typing import List, Tuple
 
 _WHITESPACE_RUN = re.compile(r"\s+")
-_NON_TERMINAL_ABBREVIATION = re.compile(
-    r"(?i)(?<![A-Za-z0-9_])(?:mr|dr|e\.g|i\.e)\.$"
+_HONORIFIC_ABBR = re.compile(
+    r"(?i)(?<![A-Za-z0-9_])(?:mr|mrs|ms|dr|prof|st|sr|jr|vs|fig|no|vol)\.$"
 )
-_TERMINAL_CAPABLE_ABBREVIATION = re.compile(
+_ETC_ABBR = re.compile(
     r"(?i)(?<![A-Za-z0-9_])etc\.$"
 )
-_CLOSERS = frozenset("\"'”’」』）)]}》")
-_URL_TOKEN_STOPS = frozenset(
-    "\"'”’」』）)]}》([{（【「《<>,;，；。！？…"
+_DOTTED_INITIAL_ABBR = re.compile(
+    r"(?i)(?<![A-Za-z0-9_])(?:[a-z]\.)+[a-z]\.$"
 )
+_URL_CONTINUATION_PUNCT = frozenset("=&%#/+_-~,;:@")
+_CLOSERS = frozenset("\"'”’」』）)]}》")
+
+
+def _next_non_closer_char(text: str, start: int):
+    j = start
+    while j < len(text) and (text[j].isspace() or text[j] in _CLOSERS):
+        j += 1
+    return text[j] if j < len(text) else None
 
 
 def is_sentence_boundary(text: str, index: int) -> bool:
-    """Test one character in O(1); bare non-ASCII IDNs are intentionally not parsed."""
+    """Test one character with zero-left-scan O(1) punctuation, abbreviation, and URL-continuation rules.
+
+    Intentionally does not perform full RFC 3986 URL parsing or bare non-ASCII IDN parsing.
+    """
     if not 0 <= index < len(text):
         return False
     ch = text[index]
     if ch in "。！？":
         return True
-    if ch in "!?":
-        return not _is_inside_url_token(text, index)
     if ch == "…":
         return index + 1 == len(text) or text[index + 1] != "…"
+    if ch in "!?":
+        if index + 1 < len(text):
+            nxt = text[index + 1]
+            if nxt.isascii() and (nxt.isalnum() or nxt in _URL_CONTINUATION_PUNCT):
+                return False
+        return True
     if ch != ".":
-        return False
-    if _is_inside_url_token(text, index):
         return False
     if index + 1 < len(text) and text[index + 1] == ".":
         return False
@@ -47,19 +60,16 @@ def is_sentence_boundary(text: str, index: int) -> bool:
         left, right = text[index - 1], text[index + 1]
         if left.isdigit() and right.isdigit():
             return False
-        if left.isascii() and left.isalnum() and right.isascii() and right.isalnum():
+        if right.isascii() and right.isalnum() and not left.isspace():
             return False
     window = text[max(0, index - 16):index + 1]
-    if _NON_TERMINAL_ABBREVIATION.search(window):
-        return False
-    if _TERMINAL_CAPABLE_ABBREVIATION.search(window):
-        after = index + 1
-        while after < len(text) and text[after].isspace():
-            after += 1
-        if after >= len(text) or text[after] in _CLOSERS:
-            return True
-        nxt = text[after]
-        return nxt.isupper() or _is_cjk_char(nxt)
+    after = _next_non_closer_char(text, index + 1)
+    if _HONORIFIC_ABBR.search(window):
+        return after is None
+    if _ETC_ABBR.search(window):
+        return after is None or after.isupper() or _is_cjk_char(after)
+    if _DOTTED_INITIAL_ABBR.search(window):
+        return after is not None and (after.isupper() or _is_cjk_char(after))
     return True
 
 
@@ -77,24 +87,6 @@ def _is_cjk_char(ch: str) -> bool:
             or 0xF900 <= cp <= 0xFAFF or 0x3000 <= cp <= 0x303F
             or 0xFF00 <= cp <= 0xFFEF or 0x3040 <= cp <= 0x30FF
             or 0xAC00 <= cp <= 0xD7AF or 0x20000 <= cp <= 0x2FA1F)
-
-
-def _is_inside_url_token(text: str, index: int) -> bool:
-    """Bounded scan (<=512 chars left) for URL punctuation protection."""
-    if index + 1 >= len(text):
-        return False
-    nxt = text[index + 1]
-    if nxt.isspace() or nxt in _CLOSERS or nxt in "。！？…":
-        return False
-    limit = max(0, index - 512)
-    tok_start = index
-    while tok_start > limit:
-        ch = text[tok_start - 1]
-        if ch.isspace() or ch in _URL_TOKEN_STOPS:
-            break
-        tok_start -= 1
-    prefix = text[tok_start:index]
-    return "://" in prefix or prefix.lower().startswith("www.")
 
 
 def smart_join_cjk(parts: List[str]) -> str:
