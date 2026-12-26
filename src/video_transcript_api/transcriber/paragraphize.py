@@ -7,25 +7,43 @@
 规格来源：docs/sessions/260719-0513-chapters/TASKS.md T8
 「确定性段落化算法规格（v1）」。核心语义——**长度只是预算不是闸刀**：
 累计长度达到 target 后开始寻找授权断点，授权点才真的断；一路无授权
-点时由 hard_max 逗号级/次级停顿（>=0.3s）兜底、2*hard_max 终端硬断及
-成员边界保证收敛。
+点时由 hard_max 逗号级兜底、2*hard_max 终端硬断保证收敛。
 """
 
 import math
 from typing import Any, Dict, List, Optional
 
 from ..utils.logging import setup_logger
-from ..utils.text_split import ends_with_sentence_boundary, smart_join_cjk
-
-_SECONDARY_PAUSE_THRESHOLD_SECONDS = 0.3
 
 logger = setup_logger("paragraphize")
 
+# 句末标点：CJK `。！？…` + ASCII `.!?`。
+_SENTENCE_END_CHARS = frozenset("。！？….!?")
 # 逗号级标点（hard_max 兜底时才获得授权）：`，；：、` + `,;:`。
 _COMMA_LEVEL_CHARS = frozenset("，；：、,;:")
 # 标点后允许出现的收尾引号/括号：判断句末/逗号收尾时先剥离这层字符，
 # 兼容 `。"` `！」` `."` `")` 这类写法。
 _TRAILING_CLOSERS = frozenset("\"'”’」』）)]}》")
+
+
+def _is_cjk_char(ch: str) -> bool:
+    """判断字符是否属于 CJK 语境（拼接时两侧任一则为 CJK，不加空格）。
+
+    覆盖 CJK 统一表意文字（含扩展 A/B+ 与兼容表意）、CJK 标点（`。，` 等
+    本身也按 CJK 语境处理——`。"` 后不该出现空格）、全角形式、日文假名、
+    韩文音节。
+    """
+    cp = ord(ch)
+    return (
+        0x4E00 <= cp <= 0x9FFF
+        or 0x3400 <= cp <= 0x4DBF
+        or 0xF900 <= cp <= 0xFAFF
+        or 0x3000 <= cp <= 0x303F
+        or 0xFF00 <= cp <= 0xFFEF
+        or 0x3040 <= cp <= 0x30FF
+        or 0xAC00 <= cp <= 0xD7AF
+        or 0x20000 <= cp <= 0x2FA1F
+    )
 
 
 def _ends_with_char_in(text: str, chars: frozenset) -> bool:
@@ -40,7 +58,20 @@ def _ends_with_char_in(text: str, chars: frozenset) -> bool:
     return bool(stripped) and stripped[-1] in chars
 
 
-_smart_join = smart_join_cjk
+def _smart_join(parts: List[str]) -> str:
+    """CJK 感知拼接：左文本以 CJK 结尾或右文本以 CJK 开头时不加空格，
+    否则加一个空格。成员原文逐字保留（不改文本），只在边界插入 0/1 个空格。
+    """
+    if not parts:
+        return ""
+    out = parts[0]
+    for part in parts[1:]:
+        left = out.rstrip()
+        right = part.lstrip()
+        if left and right and not _is_cjk_char(left[-1]) and not _is_cjk_char(right[0]):
+            out += " "
+        out += part
+    return out
 
 
 def _coerce_seconds(value: Any) -> Optional[float]:
@@ -74,14 +105,14 @@ def _boundary_level(
         1 = 弱授权（左成员以逗号级标点收尾，仅 hard_max 兜底时生效）；
         0 = 无授权。
     """
-    if ends_with_sentence_boundary(left["text"]):
+    if _ends_with_char_in(left["text"], _SENTENCE_END_CHARS):
         return 2
     left_end = left["end_time"]
     right_start = right["start_time"]
     if (
         left_end is not None
         and right_start is not None
-        and right_start - left_end + 1e-9 >= pause_threshold_seconds
+        and right_start - left_end >= pause_threshold_seconds
     ):
         return 2
     if _ends_with_char_in(left["text"], _COMMA_LEVEL_CHARS):
@@ -132,8 +163,7 @@ def paragraphize_segments(
         4. 硬上限兜底：cur_len >= hard_max 且组内尚无断点 → 逗号级也获得
            授权，断点取 hard_max 之前最后一个授权点（句末/停顿/逗号均可，
            回溯不再受 target 下限约束——宁可短也不腰斩语义），取不到则取
-           hard_max 之后第一个授权点；仍无授权点时在 [target_chars,
-           hard_max_chars] 内选次级停顿（>=0.3s）最大间隙边界；
+           hard_max 之后第一个授权点；
         5. 终端规则：到 2*hard_max 仍无任何授权点 → 在保持组长度
            <= 2*hard_max 的最后一个成员边界硬断并记 warning（保证收敛）；
         6. 病理兜底：单成员 len(text) > hard_max → 自成一段并记 warning，
@@ -205,34 +235,16 @@ def paragraphize_segments(
                     # 规则 1/2：句末/停顿授权（target 之后才生效）。
                     brk = i
                 elif cur_len >= hard_max_chars:
-                    if level == 1 and (cur_len <= hard_max_chars or not boundaries):
-                        # 规则 4：当前边界自身就是逗号级授权，优先取它。
-                        brk = i
-                    elif boundaries:
+                    if boundaries:
                         # 规则 4 前半：回溯到 hard_max 之前最后一个授权点。
                         brk = boundaries[-1][0]
                     elif level == 1:
                         # 规则 4 后半：hard_max 之后第一个逗号级授权点。
                         brk = i
-                    else:
-                        # 无标点/停顿授权点：先在 [target, hard_max] 内找
-                        # 最大次级停顿（>=0.3s）兜底。
-                        candidates = []
-                        length = 0
-                        for k in range(group_start, i):
-                            length += len(records[k]["text"])
-                            end = records[k]["end_time"]
-                            start = records[k + 1]["start_time"]
-                            if (target_chars <= length <= hard_max_chars
-                                    and end is not None and start is not None
-                                    and start - end + 1e-9 >= _SECONDARY_PAUSE_THRESHOLD_SECONDS):
-                                candidates.append((start - end, k + 1))
-                        if candidates:
-                            brk = max(candidates)[1]
-                        elif cur_len + text_len > 2 * hard_max_chars:
-                            # 规则 5（终端）：无任何授权点且再加就超 2*hard_max。
-                            brk = i
-                            force_break = True
+                    elif cur_len + text_len > 2 * hard_max_chars:
+                        # 规则 5（终端）：无任何授权点且再加就超 2*hard_max。
+                        brk = i
+                        force_break = True
                 if brk is None:
                     # 不断：把当前边界授权级别登记进组内记录，供后续回溯。
                     if level:
