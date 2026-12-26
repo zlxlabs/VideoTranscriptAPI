@@ -579,7 +579,8 @@ class ControlledPeer:
 
     ``("send", frame)`` pushes a frame, ``("recv", None)`` records the next
     frame the client sends, ``("stall", seconds)`` keeps the socket open and
-    silent so the client's deadline is what ends the wait.
+    silent so the client's deadline is what ends the wait, and ``("stall",
+    None)`` holds it open until the peer exits.
     """
 
     def __init__(self, script):
@@ -598,7 +599,10 @@ class ControlledPeer:
             elif action == "recv":
                 self.received.append(json.loads(await websocket.recv()))
             elif action == "stall":
-                await asyncio.sleep(payload)
+                if payload is None:
+                    await self._stop.wait()
+                else:
+                    await asyncio.sleep(payload)
 
     async def _serve(self):
         async with websockets.serve(
@@ -692,7 +696,7 @@ def test_auth_handshake_sends_managed_token_as_first_frame(monkeypatch):
 def test_auth_required_without_credential_terminates_inside_the_deadline(monkeypatch):
     """No credential means a fast, attributed refusal; a stalled auth exchange
     is still bounded by the existing total deadline."""
-    with ControlledPeer([("send", AUTH_REQUIRED), ("stall", 1.0)]) as peer:
+    with ControlledPeer([("send", AUTH_REQUIRED), ("stall", None)]) as peer:
         client = _client_for(monkeypatch, peer.port)
         deadline = time.monotonic() + 10
 
@@ -702,7 +706,7 @@ def test_auth_required_without_credential_terminates_inside_the_deadline(monkeyp
     assert peer.received == []
 
     with ControlledPeer(
-        [("send", AUTH_REQUIRED), ("recv", None), ("stall", 1.0)]
+        [("send", AUTH_REQUIRED), ("recv", None), ("stall", None)]
     ) as stalled_peer:
         stalled_client = _client_for(monkeypatch, stalled_peer.port, auth_token="test-funasr-auth-token")
         deadline = time.monotonic() + 0.3
@@ -728,7 +732,7 @@ def test_auth_rejected_terminates_before_any_business_frame(monkeypatch):
     sink_id = loguru_logger.add(_sink, level="DEBUG")
     try:
         with ControlledPeer(
-            [("send", AUTH_REQUIRED), ("recv", None), ("send", AUTH_FAILED), ("stall", 1.0)]
+            [("send", AUTH_REQUIRED), ("recv", None), ("send", AUTH_FAILED), ("stall", None)]
         ) as peer:
             client = _client_for(monkeypatch, peer.port, auth_token=token)
             deadline = time.monotonic() + 10
@@ -808,7 +812,7 @@ def test_upload_extension_contract_allows_whitelist_verbatim_and_rejects_unsuppo
             ("send", batch([{"task_id": "tc-452", "status": "completed", "result": result_payload("chunked-ok")}])),
         ]
     ) as peer:
-        client = _client_for(monkeypatch, peer.port)
+        client = _client_for(monkeypatch, peer.port, first_delay_fallback=0)
         out = asyncio.run(client.transcribe_with_speaker_recognition(str(full_chunked)))
     assert out == result_payload("chunked-ok")
     assert peer.received[0]["data"]["file_name"] == "full_chunk.M4A"
