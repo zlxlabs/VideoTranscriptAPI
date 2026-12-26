@@ -202,6 +202,26 @@ def test_corrupt_or_mistyped_declared_layer_fails_closed_without_writing(cm, mon
     with _client(monkeypatch, cm) as client:
         _assert_unavailable(_post(client, "/api/recalibrate", token), generation)
     assert _task_count(cm) == 1
+
+    monkeypatch.undo()
+    original = cm.get_cache_strict
+
+    def mistype_return(*args, **kwargs):
+        data = original(*args, **kwargs)
+        if isinstance(data, dict):
+            data = dict(data)
+            data["llm_status"] = "not-an-object"
+        return data
+
+    monkeypatch.setattr(cm, "get_cache_strict", mistype_return)
+    with pytest.raises(CacheGenerationCorruptError):
+        resolver.get_cache_by_view_token_strict(
+            token, required_optional_fields=("llm_status",), exact_only=True,
+        )
+    with _client(monkeypatch, cm) as client:
+        _assert_unavailable(_post(client, "/api/recalibrate", token), generation)
+    assert _task_count(cm) == 1
+    monkeypatch.undo()
     assert set(resolver.get_cache_by_view_token_strict(token)) == {"task_info"}
 
 
@@ -224,11 +244,16 @@ def test_missing_declared_artifact_is_allowed(cm, monkeypatch):
     assert "llm_status" not in data
     assert data["transcript_data"] == "hello transcript body"
 
-    monkeypatch.setattr(context_module, "get_llm_queue", lambda: queue.Queue())
+    llm_queue = queue.Queue()
+    monkeypatch.setattr(context_module, "get_llm_queue", lambda: llm_queue)
     with _client(monkeypatch, cm) as client:
         response = _post(client, "/api/recalibrate", token)
-        assert response.status_code != 503, response.text
-        assert response.json().get("error_code") != "service_unavailable"
+        assert response.status_code == 200, response.text
+        assert response.json().get("code") == 202
+        queued = llm_queue.get_nowait()
+        assert queued["platform"] == "youtube"
+        assert queued["media_id"] == "strict559"
+        assert queued["calibrate_only"] is True
 
 
 def test_missing_own_variant_ignores_corrupt_sibling(cm, monkeypatch):

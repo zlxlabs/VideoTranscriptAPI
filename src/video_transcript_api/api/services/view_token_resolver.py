@@ -8,6 +8,11 @@ import sqlite3
 from typing import TYPE_CHECKING, Any, Callable, Collection, Dict, Optional
 
 from ..context import get_config
+from ...cache.artifact_store import (
+    CacheGenerationCorruptError,
+    _ACTION_OPTIONAL_FILES,
+    _JSON_OPTIONAL_FIELDS,
+)
 from ...cache.variant_isolation import resolve_media_storage_identity
 from ...errors import StorageReadError
 from ...i18n import t
@@ -816,13 +821,48 @@ class ViewTokenResolver:
         """Write reads skip the share card and validate declared layers in-snapshot."""
 
         def read_cache(**kwargs):
-            return self._cache_manager.get_cache_strict(
+            cache_data = self._cache_manager.get_cache_strict(
                 **kwargs,
                 include_optional_card=False,
                 required_optional_fields=required_optional_fields or (),
             )
+            if required_optional_fields:
+                self._require_declared_optional_fields(
+                    cache_data, required_optional_fields
+                )
+            return cache_data
 
         return read_cache
+
+    def _require_declared_optional_fields(
+        self,
+        cache_data: Optional[Dict[str, Any]],
+        required_optional_fields: Collection[str],
+    ) -> None:
+        """Reject a returned declared value whose in-memory type is wrong.
+
+        The locked snapshot already rejects a present-but-omitted artifact;
+        this guards against a cache return boundary that mistyped or dropped
+        the snapshot key. Pure in-memory check, no filesystem access.
+        """
+        if not required_optional_fields or not cache_data:
+            return
+        for field in required_optional_fields:
+            if field not in _ACTION_OPTIONAL_FILES:
+                raise ValueError(f"unknown required optional field: {field}")
+            if field not in cache_data:
+                continue
+            value = cache_data[field]
+            filename = _ACTION_OPTIONAL_FILES[field]
+            if field in _JSON_OPTIONAL_FIELDS:
+                if not isinstance(value, dict):
+                    raise CacheGenerationCorruptError(
+                        f"required optional artifact is not an object: {filename}"
+                    )
+            elif not isinstance(value, str):
+                raise CacheGenerationCorruptError(
+                    f"required optional artifact is not text: {filename}"
+                )
 
     def get_cache_by_view_token(self, view_token: str) -> Optional[Dict[str, Any]]:
         """Return complete cache data plus task information for a view token."""
