@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { expect, test } from '@playwright/test';
@@ -20,7 +20,6 @@ from video_transcript_api.llm.processors.notes_processor import compute_notes_an
 root = Path(sys.argv[1])
 cache = CacheManager(str(root / "cache"))
 views.cache_manager = cache
-views.get_config = lambda: {"llm": {}, "web": {}}
 url = "https://youtu.be/chapter-time"
 media_id = "chapter-time"
 task = cache.create_task(url, platform="youtube", media_id=media_id)
@@ -63,9 +62,11 @@ test('estimated chapter times, including legacy nulls, display and jump in Chrom
   const directory = mkdtempSync(join(tmpdir(), 'vta-chapter-time-'));
   let fixture: { path: string; html: string };
   try {
+    const config = join(directory, 'config.jsonc');
+    writeFileSync(config, JSON.stringify({ language: 'en', llm: {}, web: {} }));
     execFileSync('uv', ['run', 'python', '-c', renderFixture, directory], {
       cwd: resolve('..'),
-      env: { ...process.env, PYTHONPATH: resolve('../src') },
+      env: { ...process.env, PYTHONPATH: resolve('../src'), VTAPI_CONFIG: config },
     });
     fixture = JSON.parse(readFileSync(join(directory, 'response.json'), 'utf8'));
   } finally {
