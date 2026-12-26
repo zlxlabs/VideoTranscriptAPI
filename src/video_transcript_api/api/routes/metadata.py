@@ -43,7 +43,8 @@ from ..services.metadata_editor import (
     check_media_constraints,
 )
 from ..services.transcription import verify_token
-from ..services.view_token_resolver import ViewTokenResolver
+from ..services.view_token_resolver import load_action_cache
+from ...errors import StorageReadError
 from .audit import check_view_token_ownership
 
 logger = lazy_resource(get_logger)
@@ -142,9 +143,19 @@ async def edit_metadata(
         logger.warning(f"edit_metadata 拒绝本地上传 token: {view_token}")
         raise ApiError(404, "transcript_not_found")
 
-    cache_data = await asyncio.to_thread(
-        ViewTokenResolver(cache_manager).get_cache_by_view_token, view_token
-    )
+    try:
+        cache_data = await asyncio.to_thread(
+            load_action_cache,
+            cache_manager,
+            view_token,
+            required_optional_fields=(),
+        )
+    except StorageReadError as exc:
+        logger.exception(
+            "STORAGE_READ_FAILED edit_metadata view_token={}",
+            view_token,
+        )
+        raise ApiError(503, "service_unavailable") from exc
     if not cache_data:
         logger.warning(f"view_token 对应的缓存不存在: {view_token}")
         raise ApiError(404, "transcript_not_found")

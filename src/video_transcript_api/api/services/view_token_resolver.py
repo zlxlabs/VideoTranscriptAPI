@@ -5,9 +5,13 @@ import hashlib
 import json
 import os
 import sqlite3
-from typing import TYPE_CHECKING, Any, Callable, Dict, Optional
+from typing import TYPE_CHECKING, Any, Callable, Collection, Dict, Optional
 
 from ..context import get_config
+from ...cache.artifact_store import (
+    CacheGenerationCorruptError,
+    CacheGenerationMissingError,
+)
 from ...cache.variant_isolation import resolve_media_storage_identity
 from ...errors import StorageReadError
 from ...i18n import t
@@ -185,6 +189,18 @@ def build_stage_progress_display(
         "completed_header": t("web.processing.progress.completed_header"),
         "completed_items": completed_items,
     }
+
+
+# Optional artifact keys a write action can declare. Absence is allowed.
+_ACTION_OPTIONAL_FILES = {
+    "llm_calibrated": "llm_calibrated.txt",
+    "llm_summary": "llm_summary.txt",
+    "llm_notes": "llm_notes.txt",
+    "llm_status": "llm_status.json",
+    "llm_processed": "llm_processed.json",
+    "llm_chapters": "llm_chapters.json",
+}
+_JSON_OPTIONAL_FIELDS = frozenset({"llm_status", "llm_processed", "llm_chapters"})
 
 
 class ViewTokenResolver:
@@ -759,18 +775,90 @@ class ViewTokenResolver:
             logger.error("STORAGE_READ_FAILED view data: {}", exc)
             raise StorageReadError(retryable=isinstance(exc, (OSError, sqlite3.Error))) from exc
 
-    def get_cache_by_view_token_strict(self, view_token: str) -> Optional[Dict[str, Any]]:
-        """Resolve a share-card snapshot, retaining task state when no cache row exists."""
+    def get_cache_by_view_token_strict(
+        self,
+        view_token: str,
+        *,
+        required_optional_fields: Optional[Collection[str]] = None,
+        exact_only: Optional[bool] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Share-card snapshot. Zero-arg keeps the view/OG contract.
+
+        ``required_optional_fields`` or ``exact_only`` selects the write
+        contract and does not swallow storage errors. A snapshot that drops or
+        mistypes a declared optional artifact raises CacheGenerationCorruptError.
+        """
         task_info = self._lookup_task_info(view_token)
         if task_info is None:
             return None
-        if task_info["status"] in ("queued", "processing", "calibrating"):
+        write_contract = required_optional_fields is not None or exact_only is not None
+        if (
+            not write_contract
+            and task_info["status"] in ("queued", "processing", "calibrating")
+        ):
             return {"task_info": task_info}
+        read_cache = self._cache_manager.get_cache_strict
+        if required_optional_fields:
+            read_cache = self._reader_requiring(required_optional_fields)
+        resolved_exact_only = (
+            task_info["status"] == "failed" if exact_only is None else exact_only
+        )
         _, _, cache_data = self._resolve_cache_for_task(
-            task_info, exact_only=task_info["status"] == "failed",
-            read_cache=self._cache_manager.get_cache_strict,
+            task_info,
+            exact_only=resolved_exact_only,
+            read_cache=read_cache,
         )
         return {**(cache_data or {}), "task_info": task_info}
+
+    def _reader_requiring(self, required_optional_fields: Collection[str]):
+        def read_cache(**kwargs):
+            cache_data = self._cache_manager.get_cache_strict(**kwargs)
+            self._require_declared_optional_fields(
+                cache_data, required_optional_fields
+            )
+            return cache_data
+
+        return read_cache
+
+    def _require_declared_optional_fields(
+        self,
+        cache_data: Optional[Dict[str, Any]],
+        required_optional_fields: Collection[str],
+    ) -> None:
+        """Fail closed when a declared optional artifact was dropped or mistyped."""
+        if not required_optional_fields or not cache_data:
+            return
+        for field in required_optional_fields:
+            if field not in _ACTION_OPTIONAL_FILES:
+                raise ValueError(f"unknown required optional field: {field}")
+            if field not in cache_data:
+                continue
+            value = cache_data[field]
+            filename = _ACTION_OPTIONAL_FILES[field]
+            if field in _JSON_OPTIONAL_FIELDS:
+                if not isinstance(value, dict):
+                    raise CacheGenerationCorruptError(
+                        f"required optional artifact is not an object: {filename}"
+                    )
+            elif not isinstance(value, str):
+                raise CacheGenerationCorruptError(
+                    f"required optional artifact is not text: {filename}"
+                )
+        directory = cache_data.get("file_path")
+        if not isinstance(directory, str) or not directory:
+            return
+        try:
+            present = set(os.listdir(directory))
+        except FileNotFoundError as exc:
+            raise CacheGenerationMissingError(retryable=True) from exc
+        except OSError as exc:
+            raise StorageReadError(retryable=True) from exc
+        for field in required_optional_fields:
+            filename = _ACTION_OPTIONAL_FILES[field]
+            if filename in present and field not in cache_data:
+                raise CacheGenerationCorruptError(
+                    f"required optional artifact omitted: {filename}"
+                )
 
     def get_cache_by_view_token(self, view_token: str) -> Optional[Dict[str, Any]]:
         """Return complete cache data plus task information for a view token."""
@@ -816,3 +904,18 @@ class ViewTokenResolver:
             )
             row = cursor.fetchone()
         return json.loads(row["llm_config"]) if row and row["llm_config"] else None
+
+
+def load_action_cache(
+    cache_manager: "CacheManager",
+    view_token: str,
+    *,
+    required_optional_fields: Collection[str] = (),
+    exact_only: bool = False,
+) -> Optional[Dict[str, Any]]:
+    """Strict write-route read. Empty required_optional_fields means no extra LLM layer."""
+    return ViewTokenResolver(cache_manager).get_cache_by_view_token_strict(
+        view_token,
+        required_optional_fields=required_optional_fields,
+        exact_only=exact_only,
+    )

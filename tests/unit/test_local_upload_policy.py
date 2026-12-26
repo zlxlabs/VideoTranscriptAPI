@@ -435,9 +435,7 @@ def test_upload_entrypoints_require_literal_true(cm, monkeypatch, value):
     snapshot = resolver.get_cache_by_view_token(token)
 
     # Bypass the earlier read gate only inside the task route to exercise its own admission gate.
-    monkeypatch.setattr(tasks, "ViewTokenResolver", MagicMock(return_value=MagicMock(
-        get_cache_by_view_token=lambda _: snapshot,
-    )))
+    monkeypatch.setattr(tasks, "load_action_cache", lambda *_args, **_kwargs: snapshot)
     monkeypatch.setattr(tasks, "cache_manager", cm)
     monkeypatch.setattr(tasks, "user_manager", MagicMock(check_permission=lambda *_: True))
     monkeypatch.setattr(tasks, "audit_logger", MagicMock())

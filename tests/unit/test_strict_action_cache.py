@@ -1,0 +1,172 @@
+from unittest.mock import MagicMock
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from video_transcript_api.api.services.view_token_resolver import ViewTokenResolver
+from video_transcript_api.cache.artifact_store import CacheGenerationCorruptError
+from video_transcript_api.cache.cache_manager import CacheManager
+from video_transcript_api.errors import StorageReadError
+from video_transcript_api.utils.llm_status import SummaryStatus
+
+_ENDPOINTS = (
+    "/api/recalibrate",
+    "/api/resummarize",
+    "/api/generate_notes",
+    "/api/edit_metadata",
+)
+_DECLARED_FIELDS = {
+    "/api/recalibrate": ("llm_status", "llm_summary"),
+    "/api/resummarize": ("llm_calibrated", "llm_status", "llm_processed"),
+    "/api/generate_notes": ("llm_status", "llm_chapters", "llm_calibrated"),
+    "/api/edit_metadata": (),
+}
+
+
+@pytest.fixture
+def cm(tmp_path):
+    manager = CacheManager(str(tmp_path / "cache"))
+    yield manager
+    manager.close()
+
+
+def _client(monkeypatch, cm):
+    from video_transcript_api.api.context import install_api_error_handlers
+    from video_transcript_api.api.routes import metadata as metadata_route
+    from video_transcript_api.api.routes import tasks as tasks_route
+    from video_transcript_api.api.services.transcription import verify_token
+
+    user_manager = MagicMock()
+    user_manager.check_permission.return_value = True
+    for module in (tasks_route, metadata_route):
+        monkeypatch.setattr(module, "user_manager", user_manager)
+        monkeypatch.setattr(module, "cache_manager", cm)
+        monkeypatch.setattr(module, "audit_logger", MagicMock())
+    app = FastAPI()
+    install_api_error_handlers(app)
+    app.include_router(tasks_route.router)
+    app.include_router(metadata_route.router)
+    app.dependency_overrides[verify_token] = lambda: {
+        "user_id": "owner",
+        "api_key": "sk-owner",
+        "is_legacy": False,
+    }
+    return TestClient(app)
+
+
+def _seed(cm):
+    task = cm.create_task(
+        url="https://www.youtube.com/watch?v=strict559",
+        platform="youtube",
+        media_id="strict559",
+        submitted_by="owner",
+    )
+    saved = cm.save_cache(
+        platform="youtube",
+        url="https://www.youtube.com/watch?v=strict559",
+        media_id="strict559",
+        use_speaker_recognition=False,
+        transcript_data="hello transcript body",
+        transcript_type="capswriter",
+        title="Original Title",
+        author="Original Author",
+    )
+    cm.save_llm_status(
+        platform="youtube",
+        media_id="strict559",
+        use_speaker_recognition=False,
+        expected_files_loc=saved["files_loc"],
+        summary_status=SummaryStatus.GENERATED,
+    )
+    return task["view_token"], cm.cache_dir / saved["files_loc"]
+
+
+def _post(client, path, token):
+    body = {"view_token": token}
+    if path == "/api/edit_metadata":
+        body["title"] = "Renamed"
+    return client.post(path, json=body)
+
+
+def _task_count(cm):
+    with cm._get_cursor() as cursor:
+        return cursor.execute("SELECT COUNT(*) FROM task_status").fetchone()[0]
+
+
+def _titles(cm):
+    with cm._get_cursor() as cursor:
+        return [row[0] for row in cursor.execute("SELECT title FROM video_cache ORDER BY id")]
+
+
+def _assert_unavailable(response, generation):
+    assert response.status_code == 503
+    assert response.json()["error_code"] == "service_unavailable"
+    assert str(generation) not in response.text
+    assert "STORAGE_READ_FAILED" not in response.text
+
+def test_storage_fault_is_503_and_miss_stays_404(cm, monkeypatch):
+    token, generation = _seed(cm)
+    client = _client(monkeypatch, cm)
+    tasks_before = _task_count(cm)
+    titles_before = _titles(cm)
+    (generation / "llm_status.json").write_text("{", encoding="utf-8")
+    with client:
+        for path in _ENDPOINTS:
+            _assert_unavailable(_post(client, path, token), generation)
+        assert _task_count(cm) == tasks_before
+        assert _titles(cm) == titles_before
+
+        (generation / "llm_status.json").write_text("{}", encoding="utf-8")
+        (generation / "transcript_capswriter.txt").unlink()
+        for path in _ENDPOINTS:
+            _assert_unavailable(_post(client, path, token), generation)
+        assert _task_count(cm) == tasks_before
+
+        with cm._get_cursor() as cursor:
+            cursor.execute("DELETE FROM video_cache")
+        for path in _ENDPOINTS:
+            missing = _post(client, path, token)
+            assert missing.status_code == 404
+            assert missing.json()["error_code"] == "transcript_not_found"
+        unknown = _post(client, "/api/recalibrate", "missing-token")
+        assert unknown.status_code == 404
+        assert unknown.json()["error_code"] == "transcript_not_found"
+        assert _task_count(cm) == tasks_before
+
+def test_routes_declare_required_optional_fields(cm, monkeypatch):
+    token, generation = _seed(cm)
+    seen = []
+
+    def boom(self, view_token, **kwargs):
+        seen.append(kwargs.get("required_optional_fields"))
+        raise StorageReadError(retryable=True)
+
+    monkeypatch.setattr(ViewTokenResolver, "get_cache_by_view_token_strict", boom)
+    with _client(monkeypatch, cm) as client:
+        for path in _ENDPOINTS:
+            _assert_unavailable(_post(client, path, token), generation)
+    assert seen == [_DECLARED_FIELDS[path] for path in _ENDPOINTS]
+    assert _task_count(cm) == 1
+
+def test_omitted_declared_layer_fails_closed_without_writing(cm, monkeypatch):
+    token, generation = _seed(cm)
+    original = cm.get_cache_strict
+
+    def drop_status(*args, **kwargs):
+        data = original(*args, **kwargs)
+        if isinstance(data, dict) and "llm_status" in data:
+            data = dict(data)
+            data.pop("llm_status")
+        return data
+
+    monkeypatch.setattr(cm, "get_cache_strict", drop_status)
+    with _client(monkeypatch, cm) as client:
+        _assert_unavailable(_post(client, "/api/recalibrate", token), generation)
+    assert _task_count(cm) == 1
+    resolver = ViewTokenResolver(cm)
+    with pytest.raises(CacheGenerationCorruptError):
+        resolver.get_cache_by_view_token_strict(
+            token, required_optional_fields=("llm_status", "llm_summary"), exact_only=False,
+        )
+    assert set(resolver.get_cache_by_view_token_strict(token)) == {"task_info"}
