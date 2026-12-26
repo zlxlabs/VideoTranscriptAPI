@@ -89,6 +89,33 @@ def _boundary_level(
     return 0
 
 
+def _find_secondary_pause_break(
+    records: List[Dict[str, Any]],
+    group_start: int,
+    end_idx: int,
+    target_chars: int,
+    hard_max_chars: int,
+) -> Optional[int]:
+    """在 [group_start, end_idx) 的 [target, hard_max] 长度区间找最大次级停顿边界。"""
+    candidates = []
+    length = 0
+    upper = min(end_idx, len(records) - 1)
+    for k in range(group_start, upper):
+        length += len(records[k]["text"])
+        end = records[k]["end_time"]
+        start = records[k + 1]["start_time"]
+        if (
+            target_chars <= length <= hard_max_chars
+            and end is not None
+            and start is not None
+            and start - end + 1e-9 >= _SECONDARY_PAUSE_THRESHOLD_SECONDS
+        ):
+            candidates.append((start - end, k + 1))
+    if not candidates:
+        return None
+    return max(candidates)[1]
+
+
 def _build_paragraph(members: List[Dict[str, Any]]) -> Dict[str, Any]:
     """把一组连续成员组装成一个段落 dict。
 
@@ -133,7 +160,8 @@ def paragraphize_segments(
            授权，断点取 hard_max 之前最后一个授权点（句末/停顿/逗号均可，
            回溯不再受 target 下限约束——宁可短也不腰斩语义），取不到则取
            hard_max 之后第一个授权点；仍无授权点时在 [target_chars,
-           hard_max_chars] 内选次级停顿（>=0.3s）最大间隙边界；
+           hard_max_chars] 内选次级停顿（>=0.3s）最大间隙边界；尾组收尾
+           时若末成员使尾组跨过 hard_max，同样按此规则兜底拆分；
         5. 终端规则：到 2*hard_max 仍无任何授权点 → 在保持组长度
            <= 2*hard_max 的最后一个成员边界硬断并记 warning（保证收敛）；
         6. 病理兜底：单成员 len(text) > hard_max → 自成一段并记 warning，
@@ -217,18 +245,11 @@ def paragraphize_segments(
                     else:
                         # 无标点/停顿授权点：先在 [target, hard_max] 内找
                         # 最大次级停顿（>=0.3s）兜底。
-                        candidates = []
-                        length = 0
-                        for k in range(group_start, i):
-                            length += len(records[k]["text"])
-                            end = records[k]["end_time"]
-                            start = records[k + 1]["start_time"]
-                            if (target_chars <= length <= hard_max_chars
-                                    and end is not None and start is not None
-                                    and start - end + 1e-9 >= _SECONDARY_PAUSE_THRESHOLD_SECONDS):
-                                candidates.append((start - end, k + 1))
-                        if candidates:
-                            brk = max(candidates)[1]
+                        secondary = _find_secondary_pause_break(
+                            records, group_start, i, target_chars, hard_max_chars
+                        )
+                        if secondary is not None:
+                            brk = secondary
                         elif cur_len + text_len > 2 * hard_max_chars:
                             # 规则 5（终端）：无任何授权点且再加就超 2*hard_max。
                             brk = i
@@ -254,6 +275,24 @@ def paragraphize_segments(
 
         cur_len += text_len
         i += 1
+
+    # 尾组收尾：若末成员使尾组跨过 hard_max，同样先用组内更高优先级断点或
+    # 次级停顿兜底拆开，避免末段直接越过 hard_max。
+    while group_start < n:
+        cur_len = sum(len(records[k]["text"]) for k in range(group_start, n))
+        if cur_len < hard_max_chars:
+            break
+        if boundaries and boundaries[-1][0] > group_start:
+            brk = boundaries[-1][0]
+        else:
+            brk = _find_secondary_pause_break(
+                records, group_start, n, target_chars, hard_max_chars
+            )
+        if brk is None or brk <= group_start:
+            break
+        paragraphs.append(_build_paragraph(records[group_start:brk]))
+        group_start = brk
+        boundaries = [(r, lv) for (r, lv) in boundaries if r > brk]
 
     if group_start < n:
         paragraphs.append(_build_paragraph(records[group_start:n]))

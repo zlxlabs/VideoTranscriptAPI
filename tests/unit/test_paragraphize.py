@@ -43,6 +43,17 @@ def test_fractional_pause_primary_and_secondary(end, start):
     assert secondary[1]["text"] == "b" * 10 + " " + "c" * 10
 
 
+def test_final_member_uses_secondary_pause_before_hard_max():
+    segments = [
+        _seg("a" * 40, 0.0, 1.0),
+        _seg("b" * 40, 1.2, 2.0),
+        _seg("c" * 10, 2.4, 3.0),
+        _seg("d" * 30, 3.1, 4.0),
+    ]
+    result = paragraphize_segments(segments, target_chars=50, hard_max_chars=100)
+    assert [_member_char_total(p["text"]) for p in result] == [80, 40]
+
+
 def test_no_pause_hard_cap_member_boundary(warnings_sink):
     segments = [_seg("x" * 10) for _ in range(5)]
     result = paragraphize_segments(segments, target_chars=10, hard_max_chars=20)

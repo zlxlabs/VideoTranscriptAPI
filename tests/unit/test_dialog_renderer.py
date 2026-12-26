@@ -35,11 +35,14 @@ def test_url_punctuation_survives_split_and_escaping():
     renderer = DialogRenderer()
     url_query = "https://example.com/search?q=1&b=2"
     url_marks = "https://example.com/a!b/v1.0/a"
-    text = "A long English sentence about links " * 4 + url_query + " " + url_marks
+    url_bracketed = "(www.example.com/a?x=1)"
+    url_cjk = "https://zh.wikipedia.org/wiki/人工智能?q=1&b=2!top"
+    tokens = " ".join((url_query, url_marks, url_bracketed, url_cjk))
+    text = "A long English sentence about links " * 4 + tokens
     assert len(text) >= 100
     raw = renderer.smart_paragraph_split(text)
-    assert url_query in raw and url_marks in raw
-    escaped = html.escape(url_query + " " + url_marks)
+    assert all(token in raw for token in (url_query, url_marks, url_bracketed, url_cjk))
+    escaped = html.escape(tokens)
     dialog = renderer.render_dialog_html("Alice: " + text + "\nBob: hi")
     structured = renderer._render_from_structured_data(
         "", structured_data={"dialogs": [{"text": text}]}

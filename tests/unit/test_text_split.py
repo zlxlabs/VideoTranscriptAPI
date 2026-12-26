@@ -8,7 +8,7 @@ def test_boundary_edge_cases():
     assert not is_sentence_boundary("", 0)
     assert not is_sentence_boundary(".", -1)
     assert not is_sentence_boundary(".", 1)
-    for text in ("0.9", "v2.0", "1.١", "1.１", "https://sum.zlxlabs.com/view/abc", "example.com", "e.g.", "Dr.", "etc."):
+    for text in ("0.9", "v2.0", "1.١", "1.１", "https://sum.zlxlabs.com/view/abc", "example.com", "e.g.", "Dr.", "Mr."):
         assert all(not is_sentence_boundary(text, i) for i, c in enumerate(text) if c == ".")
     for text in ("……", "wait..."):
         indices = [i for i, c in enumerate(text) if c in ".…"]
@@ -34,6 +34,24 @@ def test_sentence_boundaries_and_join():
     assert smart_join_cjk(["中文。", "中文"]) == "中文。中文"
 
 
+def test_terminal_capable_abbreviation_etc():
+    for text in (
+        "apples, etc.",
+        "apples, etc. Next sentence.",
+        "苹果等 etc. 接下来",
+    ):
+        dot_index = text.index("etc.") + 3
+        assert is_sentence_boundary(text, dot_index)
+    assert ends_with_sentence_boundary("apples, etc.")
+    for text in (
+        "apples, etc. and more",
+        "apples, etc., more",
+        "apples, etc. next sentence.",
+    ):
+        dot_index = text.index("etc.") + 3
+        assert not is_sentence_boundary(text, dot_index)
+
+
 def test_url_punctuation_is_not_a_sentence_boundary():
     url_query = "https://example.com/search?q=1&b=2"
     assert not is_sentence_boundary(url_query, url_query.index("?"))
@@ -43,6 +61,11 @@ def test_url_punctuation_is_not_a_sentence_boundary():
     assert not is_sentence_boundary(url_dot, url_dot.index(".0"))
     url_www = "www.example.com/a?b=1"
     assert not is_sentence_boundary(url_www, url_www.index("?"))
+    bracketed = "(www.example.com/a?x=1)"
+    assert not is_sentence_boundary(bracketed, bracketed.index("?"))
+    cjk_url = "https://zh.wikipedia.org/wiki/人工智能?q=1&b=2!top"
+    assert not is_sentence_boundary(cjk_url, cjk_url.index("?"))
+    assert not is_sentence_boundary(cjk_url, cjk_url.index("!"))
     trailing = "https://example.com."
     assert is_sentence_boundary(trailing, trailing.rindex("."))
     spaced = "https://example.com. Next"

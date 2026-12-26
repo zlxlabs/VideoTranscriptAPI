@@ -14,8 +14,16 @@ import re
 from typing import List, Tuple
 
 _WHITESPACE_RUN = re.compile(r"\s+")
-_ABBREVIATION = re.compile(r"(?i)(?<![A-Za-z0-9_])(?:mr|dr|e\.g|i\.e|etc)\.$")
+_NON_TERMINAL_ABBREVIATION = re.compile(
+    r"(?i)(?<![A-Za-z0-9_])(?:mr|dr|e\.g|i\.e)\.$"
+)
+_TERMINAL_CAPABLE_ABBREVIATION = re.compile(
+    r"(?i)(?<![A-Za-z0-9_])etc\.$"
+)
 _CLOSERS = frozenset("\"'”’」』）)]}》")
+_URL_TOKEN_STOPS = frozenset(
+    "\"'”’」』）)]}》([{（【「《<>,;，；。！？…"
+)
 
 
 def is_sentence_boundary(text: str, index: int) -> bool:
@@ -41,7 +49,18 @@ def is_sentence_boundary(text: str, index: int) -> bool:
             return False
         if left.isascii() and left.isalnum() and right.isascii() and right.isalnum():
             return False
-    return not _ABBREVIATION.search(text[max(0, index - 16):index + 1])
+    window = text[max(0, index - 16):index + 1]
+    if _NON_TERMINAL_ABBREVIATION.search(window):
+        return False
+    if _TERMINAL_CAPABLE_ABBREVIATION.search(window):
+        after = index + 1
+        while after < len(text) and text[after].isspace():
+            after += 1
+        if after >= len(text) or text[after] in _CLOSERS:
+            return True
+        nxt = text[after]
+        return nxt.isupper() or _is_cjk_char(nxt)
+    return True
 
 
 def ends_with_sentence_boundary(text: str) -> bool:
@@ -61,17 +80,17 @@ def _is_cjk_char(ch: str) -> bool:
 
 
 def _is_inside_url_token(text: str, index: int) -> bool:
-    """Bounded scan (<=256 chars left) for URL punctuation protection."""
+    """Bounded scan (<=512 chars left) for URL punctuation protection."""
     if index + 1 >= len(text):
         return False
     nxt = text[index + 1]
     if nxt.isspace() or nxt in _CLOSERS or nxt in "。！？…":
         return False
-    limit = max(0, index - 256)
+    limit = max(0, index - 512)
     tok_start = index
     while tok_start > limit:
         ch = text[tok_start - 1]
-        if ch.isspace() or ch in _CLOSERS or _is_cjk_char(ch):
+        if ch.isspace() or ch in _URL_TOKEN_STOPS:
             break
         tok_start -= 1
     prefix = text[tok_start:index]
