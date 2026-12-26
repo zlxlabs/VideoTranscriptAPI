@@ -9,6 +9,7 @@
 - FunASR 句子归属按时间重叠，不是声学置信度；语义矛盾仅标记不改名。保留 `dlg-{index}` 锚点及 `data-segment-id`。
 - 分层缓存提交时判定命中：重提须先失效目标层；笔记生成需原提交者且章节已生成，不能假设存在 force。
 - 部署环境若存在本地 compose 定制，禁止直接覆盖；部署以仓内公开部署文档为准，存活探针用 `/livez`；不硬编码私有代理或修改源站公共地址。
+- 真实 Chromium 浏览器回归（`ui-browser.yml`）阻断范围为非 Draft 的 Ready PR（含 `ready_for_review`）与 `main` push；Draft PR 因不可合并允许跳过以节约自托管 runner，不视为削减测试覆盖；非源码安全路径的 fail-closed 跳过同样不视为削减覆盖，但任何 `src/**` 改动不得跳过。
 
 ## 真实静默失败
 - X Space description 是参会名单，不等于主持或主讲；标题关联是推测，异名须保留证据标注。不要推广到其他平台。
