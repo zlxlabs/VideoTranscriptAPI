@@ -91,7 +91,7 @@ def _run_youtube_api_fast_path(
                 # 有平台字幕，直接使用
                 transcript = api_result["transcript"]
                 # fetch_for_transcription 在解析 SRT 时尽力保留
-                # segments；缺省时诚实降级（extra_json_data=None）
+                # segments；缺省时仍写入 source 侧车标记字幕来源
                 yt_api_segments = api_result.get("transcript_segments")
                 # 空 text + 非空 segments 兜底：纯数字字幕正文会被
                 # 文本提取逻辑当作序号行跳过，而 segments 按"文本
@@ -106,11 +106,9 @@ def _run_youtube_api_fast_path(
                         title=video_title,
                         author_name=author,
                     )
-                yt_api_extra_json = (
-                    {"segments": yt_api_segments}
-                    if yt_api_segments
-                    else None
-                )
+                yt_api_extra_json = {"source": "youtube_subtitle"}
+                if yt_api_segments:
+                    yt_api_extra_json["segments"] = yt_api_segments
                 _facade.logger.info(
                     f"[youtube-api] Using platform transcript, length={len(transcript)}, "
                     f"segments={len(yt_api_segments) if yt_api_segments else 0}"
@@ -289,9 +287,10 @@ def _run_youtube_api_fast_path(
                             title=video_title,
                             author=author,
                             description=description,
-                            extra_json_data=transcription_result.get(
-                                "funasr_json_data"
-                            ),
+                            extra_json_data={
+                                **(transcription_result.get("funasr_json_data") or {}),
+                                "source": "asr_capswriter",
+                            },
                         )
 
                 if not cache_result:
