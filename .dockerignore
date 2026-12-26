@@ -134,6 +134,7 @@
 !src/video_transcript_api/llm/segmenters/text_segmenter.py
 !src/video_transcript_api/llm/utils/__init__.py
 !src/video_transcript_api/llm/utils/language_detector.py
+!src/video_transcript_api/llm/utils/timeline_align.py
 !src/video_transcript_api/llm/validators/__init__.py
 !src/video_transcript_api/llm/validators/unified_quality_validator.py
 !src/video_transcript_api/maintenance/__init__.py
