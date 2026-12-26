@@ -6,6 +6,7 @@ risk-tier: saas
 
 verify-remote: gate.yml
 verify-remote-main: quality-main.yml
+verify-remote-evidence: quality-main.yml / quality-main :: QUALITY-MAIN-TESTED-EVIDENCE-V1 sha=(?P<sha>[0-9a-f]{40}) mode=make-test
 
 # Repository Guidelines
 
