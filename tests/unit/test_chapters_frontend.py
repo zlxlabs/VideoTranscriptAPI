@@ -369,6 +369,27 @@ class TestChaptersDataIsland:
         calibrated_html = view_data.get("calibrated_html") or ""
         assert "chapter-anchor" not in calibrated_html
 
+    def test_legacy_null_time_backfills_without_dlg_anchors(self, tmp_path: Path):
+        """Page without #dlg anchors must keep jump_ok False, but a legacy
+        null start_time still backfills from the fingerprint-matching segment."""
+        from video_transcript_api.api.routes.views import _prepare_success_view
+
+        dialogs = _sample_dialogs()
+        dialogs[2]["time_estimated"] = True
+        payload = _chapters_payload("0a4e801eddd28327df2e932a5f80dca49a94277f")
+        payload["chapters"][1].update(start_time=None, end_time=None)
+        view_data = _build_view_task(tmp_path, payload, dialogs=dialogs)
+        # The page renders calibrated text (no #dlg anchors) even though the
+        # stored fingerprint still matches the structured anchor source.
+        view_data["transcript_source"] = "calibrated"
+        _prepare_success_view(view_data)
+
+        chapter = json.loads(view_data["chapters_data"])[1]
+        assert chapter["jump_ok"] is False
+        assert (chapter["start_time"], chapter["time_estimated"]) == (10.0, True)
+        calibrated_html = view_data.get("calibrated_html") or ""
+        assert "chapter-anchor" not in calibrated_html
+
     def test_xss_payload_contained_via_view_pipeline(self, tmp_path: Path):
         from video_transcript_api.api.routes.views import _prepare_success_view
 

@@ -1215,7 +1215,9 @@ def _prepare_success_view(view_data: Dict[str, Any]) -> Dict[str, Any]:
                             time_estimated = ch.get("time_estimated") is True
                             jump_ok = fingerprint_ok and start_seg is not None
                             # Legacy chapter artifacts discarded times from estimated segments.
-                            if start_time is None and jump_ok and 0 <= start_seg < len(current_segments):
+                            if start_time is None and fingerprint_match and (
+                                start_seg is not None and 0 <= start_seg < len(current_segments)
+                            ):
                                 segment = current_segments[start_seg]
                                 if isinstance(segment, dict):
                                     raw_start = segment.get("start_time")
