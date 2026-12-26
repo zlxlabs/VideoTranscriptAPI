@@ -46,7 +46,6 @@ for name, payload in {
     },
 }.items():
     (chapter_file / name).write_text(json.dumps(payload), encoding="utf-8")
-(chapter_file / "llm_calibrated.txt").write_text("Calibrated transcript", encoding="utf-8")
 
 path = "/view/" + task["view_token"]
 app = FastAPI()
@@ -80,8 +79,6 @@ test('estimated chapter times, including legacy nulls, display and jump in Chrom
   await page.route(`**${fixture.path}`, route => route.fulfill({ contentType: 'text/html', body: fixture.html }));
   await page.goto(fixture.path);
   const toc = page.locator('#floating-toc');
-  await toc.hover();
-  await page.locator('#toc-pin-btn').click();
 
   for (const [index, title, time] of [[0, 'Legacy', '~01:05'], [1, 'Current', '~02:15']] as const) {
     const anchor = page.locator(`#chapter-anchor-${index}`);
