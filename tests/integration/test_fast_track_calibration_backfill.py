@@ -170,8 +170,18 @@ def _install_llm_double(coordinator, seen_task_types, *, fail_calibrate=False):
             if fail_calibrate:
                 raise RuntimeError("simulated calibration outage")
             if task_type in ("calibrate_segment", "calibrate_segment_retry"):
+                prompt = kwargs.get("user_prompt", "")
+                if "<transcript>\n" in prompt:
+                    body = prompt.split("<transcript>\n", 1)[1].rsplit("\n</transcript>", 1)[0]
+                    sentences = [s for s in re.split(r"(?<=[.!?。！？])\s*", body) if s]
+                    paras = [" ".join(sentences[i : i + 2]) for i in range(0, len(sentences), 2)]
+                    return SimpleNamespace(
+                        text="\n\n".join(paras) or body,
+                        structured_output=None,
+                        usage=None,
+                    )
                 return SimpleNamespace(
-                    text=kwargs.get("user_prompt", ""),
+                    text=prompt,
                     structured_output=None,
                     usage=None,
                 )
@@ -544,7 +554,7 @@ class TestPlainStructuredFastTrackBackfill:
         assert backfill_task["recompute_chapters_on_backfill"] is True
         assert backfill_task["processing_options"]["chapters"] is True
 
-        # Phase 2: real chunk calibration + chapters recomputed on the new
+        # Phase 2: real prose calibration + chapters recomputed on the new
         # paragraph anchors (both produced by this backfill round).
         _run_phase(cm, llm_queue, backfill_task, router=router,
                   config_llm={
@@ -552,7 +562,8 @@ class TestPlainStructuredFastTrackBackfill:
                       "structured_calibration_for_plain": True,
                   }, already_queued=True)
 
-        assert "calibrate_chunk" in seen
+        assert "calibrate_segment" in seen
+        assert "calibrate_chunk" not in seen
         assert _count(seen, "summary") == 1
         assert _count(seen, "chapters") == 2
         cache_dir = _cache_dir(cm, use_speaker_recognition=False)
@@ -1244,7 +1255,8 @@ class TestSpeakerBackfillChaptersAndNotesConsistency:
             },
             already_queued=True,
         )
-        assert "calibrate_chunk" in plain_seen
+        assert "calibrate_segment" in plain_seen
+        assert "calibrate_chunk" not in plain_seen
         assert _count(plain_seen, "chapters") == 0
         assert _read_llm_status(cm, use_speaker_recognition=False)["calibration_status"] == "full"
         assert _read_llm_status(cm, use_speaker_recognition=False)["chapters_status"] == "disabled"

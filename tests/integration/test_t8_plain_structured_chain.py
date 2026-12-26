@@ -123,11 +123,10 @@ def _install_llm_double(coordinator, seen_task_types):
     """Deterministic LLM double dispatched on task_type.
 
     - key_info: empty structured output (valid KeyInfo default).
-    - calibrate_chunk: identity echo -- parse "[id][time]: text" lines and
-      return {id, text} without the prefix (_valid_correction_text rejects
-      text that still starts with "[id]..."), so every chunk passes as FULL.
-    - calibrate_segment(_retry): identity echo of the whole transcript
-      (plain-text route is a single segment at this length).
+    - calibrate_segment(_retry): when user_prompt contains <transcript> (either
+      plain-structured prose mode or legacy plain-text route), return
+      punctuated multi-paragraph prose for plain-structured or identity echo for
+      legacy plain-text.
     - summary: fixed summary text.
     - chapters: two chapters anchored at the first/last "[i]" indices found
       in the prompt, which are valid surviving original indices for BOTH the
@@ -147,6 +146,14 @@ def _install_llm_double(coordinator, seen_task_types):
                     corrections.append({"id": int(m.group(1)), "text": m.group(2)})
             return SimpleNamespace(text="", structured_output={"corrections": corrections})
         if task_type in ("calibrate_segment", "calibrate_segment_retry"):
+            if "Video title:" in kwargs["user_prompt"] or "视频标题：" in kwargs["user_prompt"]:
+                body = kwargs["user_prompt"].split("<transcript>\n", 1)[1].rsplit("\n</transcript>", 1)[0]
+                # Group punctuated sentences into multi-paragraph prose when
+                # running in plain_structured mode (no newlines in joined prose).
+                if "\n" not in body:
+                    sentences = [s for s in re.split(r"(?<=[。！？])", body) if s]
+                    paras = ["".join(sentences[i : i + 2]) for i in range(0, len(sentences), 2)]
+                    return SimpleNamespace(text="\n\n".join(paras), structured_output=None)
             return SimpleNamespace(text=TRANSCRIPT, structured_output=None)
         if task_type == "summary":
             return SimpleNamespace(text="Deterministic summary.", structured_output=None)

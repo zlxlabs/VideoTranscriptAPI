@@ -251,30 +251,20 @@ class TestSpeakerAwareProcessorStats(unittest.TestCase):
         for d in out_dialogs:
             self.assertFalse(any(k.startswith("_") for k in d))
 
-    def test_no_speaker_oversized_segment_preserves_time_estimated_after_paragraphize(self):
-        import re
-
+    def test_no_speaker_low_match_preserves_time_estimated_flag(self):
         config = LLMConfig(
             api_key="k",
             base_url="http://localhost",
             calibrate_model="test-model",
             summary_model="test-model",
-            plain_structured_preferred_chunk_length=80,
-            plain_structured_max_chunk_length=150,
-            paragraphization_target_chars=60,
-            paragraphization_hard_max_chars=120,
         )
 
-        def _echo_calibrate(**kwargs):
-            corrections = []
-            for line in kwargs["user_prompt"].splitlines():
-                m = re.match(r"^\[(\d+)\](?:\[[^\]]*\])*:\s*(.*)$", line.strip())
-                if m:
-                    corrections.append({"id": int(m.group(1)), "text": m.group(2)})
-            return _make_calibration_response(corrections)
+        response = MagicMock()
+        response.text = "Completely rewritten paragraph one.\n\nCompletely rewritten paragraph two."
+        response.structured_output = None
 
         llm_client = MagicMock()
-        llm_client.call = MagicMock(side_effect=_echo_calibrate)
+        llm_client.call = MagicMock(return_value=response)
         key_info_extractor = MagicMock()
         key_info_extractor.extract = MagicMock(
             return_value=KeyInfo([], [], [], [], [], [], [])
@@ -289,20 +279,20 @@ class TestSpeakerAwareProcessorStats(unittest.TestCase):
 
         dialogs = [
             {
-                "text": "word " * 60,
+                "text": "Original unrelated transcript content about distributed systems.",
                 "start_time": 0.0,
                 "end_time": 100.0,
             }
         ]
         result = processor.process(
             dialogs=dialogs,
-            title="Plain Oversized",
+            title="Plain Low Match",
             has_speaker=False,
             expected_files_loc=None,
             use_speaker_recognition=False,
         )
         out_dialogs = result["structured_data"]["dialogs"]
-        self.assertGreater(len(out_dialogs), 1)
+        self.assertEqual(len(out_dialogs), 2)
         self.assertTrue(all(d.get("time_estimated") is True for d in out_dialogs))
 
     def test_no_speaker_paragraphize_handles_long_list_without_recursion_error(self):

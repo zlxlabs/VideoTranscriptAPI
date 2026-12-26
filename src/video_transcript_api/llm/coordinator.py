@@ -133,6 +133,7 @@ class LLMCoordinator:
             key_info_extractor=self.key_info_extractor,
             speaker_inferencer=self.speaker_inferencer,
             quality_validator=self.quality_validator,
+            plain_text_processor=self.plain_text_processor,
         )
 
         # 创建总结处理器

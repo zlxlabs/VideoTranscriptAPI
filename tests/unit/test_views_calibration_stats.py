@@ -698,6 +698,8 @@ def test_two_round_recalibrate_uses_new_calibrated_across_view_and_exports(
             usage_recorder=_UsageRecorderMock(),
         )
 
+        round_state = {"num": 1}
+
         def _fake_llm_call(**kwargs):
             task_type = kwargs.get("task_type")
             if task_type == "key_info":
@@ -719,6 +721,11 @@ def test_two_round_recalibrate_uses_new_calibrated_across_view_and_exports(
                     text="", structured_output={"corrections": corrections}
                 )
             if task_type in ("calibrate_segment", "calibrate_segment_retry"):
+                if not use_speaker and round_state["num"] == 1:
+                    return SimpleNamespace(
+                        text=f"{round1_first}\n\n{round1_second}",
+                        structured_output=None,
+                    )
                 return SimpleNamespace(text=round2_calibrated, structured_output=None)
             raise AssertionError(f"unexpected LLM call: task_type={task_type!r}")
 
@@ -814,6 +821,7 @@ def test_two_round_recalibrate_uses_new_calibrated_across_view_and_exports(
         assert 'id="dlg-0"' in page1.text
 
         # Round 2: calibrate-only plain-text round; leaves round 1 llm_processed.json on disk
+        round_state["num"] = 2
         task2 = cm.create_task(
             url=url,
             platform=platform,

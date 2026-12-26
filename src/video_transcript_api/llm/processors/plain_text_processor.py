@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 import concurrent.futures
 import re
 
+from ...transcriber.paragraphize import paragraphize_segments
 from ...utils.logging import setup_logger
 from ...utils.llm_status import CalibrationStatus, derive_calibration_status
 from ..core.config import LLMConfig
@@ -21,6 +22,15 @@ from ..prompts import (
     build_calibrate_user_prompt,
 )
 from ..utils.language_detector import detect_language
+from ..utils.timeline_align import (
+    align_paragraphs_to_cues,
+    chunk_cues_for_prose,
+    coerce_cue_time,
+    has_unpunctuated_wall,
+    join_cues_text,
+    normalize_for_align,
+    split_overlong_paragraph,
+)
 
 logger = setup_logger(__name__)
 
@@ -179,6 +189,410 @@ class PlainTextProcessor:
             }
         }
 
+    @staticmethod
+    def _format_timestamp(seconds: Optional[float]) -> Optional[str]:
+        """Format float seconds as HH:MM:SS, preserving None."""
+        if seconds is None:
+            return None
+        total = int(seconds)
+        return f"{total // 3600:02d}:{(total % 3600) // 60:02d}:{total % 60:02d}"
+
+    @staticmethod
+    def _content_ratio(original: str, calibrated: str) -> float:
+        """Content retention ratio after stripping punctuation and whitespace."""
+        orig_len = len(normalize_for_align(original))
+        if orig_len > 0:
+            return len(normalize_for_align(calibrated)) / orig_len
+        return len(calibrated) / len(original) if original else 0.0
+
+    def _prepare_calibration_context(
+        self,
+        sample_texts: List[str],
+        key_info: KeyInfo,
+        title: str,
+        description: str,
+        language: str,
+    ) -> tuple:
+        """Build key_info prompt text (with terminology DB) and system prompt."""
+        key_info_text = key_info.format_for_prompt()
+        try:
+            from ...terminology import get_terminology_db
+            term_db = get_terminology_db()
+            sample_text = f"{title} {description} {' '.join(s[:200] for s in sample_texts[:5])}"
+            term_prompt = term_db.format_matched_for_prompt(sample_text)
+            if term_prompt:
+                key_info_text += f"\n- 专有名词对照表（请使用正确写法）:\n{term_prompt}"
+                logger.debug("Injected terminology corrections into prompt")
+        except Exception as e:
+            logger.warning(f"Failed to load terminology DB: {e}")
+        system_prompt = CALIBRATE_SYSTEM_PROMPT_EN if language == "en" else CALIBRATE_SYSTEM_PROMPT
+        return key_info_text, system_prompt
+
+    def _calibrate_single_text(
+        self,
+        index: int,
+        original: str,
+        *,
+        key_info_text: str,
+        system_prompt: str,
+        model: str,
+        reasoning_effort: Optional[str],
+        title: str,
+        description: str,
+        selected_models: Optional[Dict],
+        language: str,
+        check_unpunctuated: bool,
+    ) -> tuple:
+        """Calibrate one text chunk with stripped-ratio, punctuation wall, and retry gates."""
+        try:
+            original_length = len(original)
+            pass_ratio = self.config.segmentation_pass_ratio
+            force_retry_ratio = self.config.segmentation_force_retry_ratio
+            fallback_strategy = self.config.segmentation_fallback_strategy
+
+            user_prompt = build_calibrate_user_prompt(
+                transcript=original,
+                video_title=title,
+                description=description,
+                key_info=key_info_text,
+                language=language,
+            )
+            response = self.llm_client.call(
+                model=model,
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                reasoning_effort=reasoning_effort,
+                task_type="calibrate_segment",
+            )
+            calibrated_text = response.text or ""
+            ratio = self._content_ratio(original, calibrated_text)
+            unpunctuated = check_unpunctuated and has_unpunctuated_wall(
+                calibrated_text, language=language
+            )
+
+            if ratio >= pass_ratio and not unpunctuated:
+                return calibrated_text, "success"
+
+            if ratio < force_retry_ratio or unpunctuated:
+                hints = []
+                if ratio < force_retry_ratio:
+                    if language == "en":
+                        hints.append(
+                            f"Previous proofread result was too short (content ratio {ratio:.2f}). "
+                            f"Please preserve all substantive content without condensing."
+                        )
+                    else:
+                        hints.append(
+                            f"上一次校对结果过短（去标点内容保留率 {ratio:.2f}）。"
+                            f"请确保保留所有实质性内容，不要大段删减。"
+                        )
+                if unpunctuated:
+                    if language == "en":
+                        hints.append(
+                            "Previous output still lacked sentence punctuation and paragraph breaks. "
+                            "You MUST restore complete punctuation and separate natural paragraphs with blank lines."
+                        )
+                    else:
+                        hints.append(
+                            "上一次输出仍缺少标点符号或自然分段。"
+                            "必须完整恢复句末与句内标点，并使用空行分隔自然段落。"
+                        )
+                logger.warning(
+                    f"Segment {index + 1} rejected (ratio={ratio:.2f}, unpunctuated={unpunctuated}), retrying..."
+                )
+                retry_prompt = build_calibrate_user_prompt(
+                    transcript=original,
+                    video_title=title,
+                    description=description,
+                    key_info=key_info_text,
+                    retry_hint=" ".join(hints),
+                    language=language,
+                )
+                response_retry = self.llm_client.call(
+                    model=model,
+                    system_prompt=system_prompt,
+                    user_prompt=retry_prompt,
+                    reasoning_effort=reasoning_effort,
+                    task_type="calibrate_segment_retry",
+                )
+                calibrated_retry = response_retry.text or ""
+                retry_ratio = self._content_ratio(original, calibrated_retry)
+                retry_unpunctuated = check_unpunctuated and has_unpunctuated_wall(
+                    calibrated_retry, language=language
+                )
+
+                if retry_ratio >= pass_ratio and not retry_unpunctuated:
+                    return calibrated_retry, "success"
+                if retry_unpunctuated:
+                    logger.warning(
+                        f"Segment {index + 1} retry still unpunctuated (ratio={retry_ratio:.2f}), falling back"
+                    )
+                    return None, "fallback"
+                if retry_ratio < force_retry_ratio:
+                    fallback_text = self._fallback_plain_text(
+                        original, calibrated_text, calibrated_retry, fallback_strategy
+                    )
+                    status = self._classify_fallback_result(original, fallback_text)
+                    logger.warning(
+                        f"Segment {index + 1} retry too short: {retry_ratio:.2f} < {force_retry_ratio}, "
+                        f"fallback={fallback_strategy}, status={status}"
+                    )
+                    return fallback_text, status
+                candidate = calibrated_retry
+                first_for_fb = calibrated_text
+                second_for_fb = candidate
+            else:
+                candidate = calibrated_text
+                first_for_fb = calibrated_text
+                second_for_fb = None
+
+            if self.config.segmentation_validation_enabled:
+                with set_context(stage="validation"):
+                    validation_result = self.quality_validator.validate(
+                        original=original,
+                        calibrated=candidate,
+                        context={"title": title, "author": "", "description": description},
+                        selected_models=selected_models,
+                    )
+                if validation_result.get("passed"):
+                    return candidate, "success"
+                fallback_text = self._fallback_plain_text(
+                    original, first_for_fb, second_for_fb, fallback_strategy, validation_result
+                )
+                return fallback_text, self._classify_fallback_result(original, fallback_text)
+            return candidate, "success"
+        except Exception as e:
+            logger.error(f"Segment {index + 1} calibration failed: {e}")
+            return None, "exception"
+
+    def process_with_segments(
+        self,
+        segments: List[Dict],
+        title: str,
+        author: str = "",
+        description: str = "",
+        platform: str = "",
+        media_id: str = "",
+        selected_models: Optional[Dict] = None,
+        skip_calibration: bool = False,
+        publication_guard=nullcontext,
+    ) -> Dict:
+        """Proofread speaker-less cued transcript as prose chunks and align timestamps."""
+        cues: List[Dict] = []
+        for seg in segments or []:
+            if not isinstance(seg, dict):
+                continue
+            text = seg.get("text")
+            if text in (None, ""):
+                continue
+            start_raw = seg.get("start_time") if seg.get("start_time") is not None else seg.get("start")
+            end_raw = seg.get("end_time") if seg.get("end_time") is not None else seg.get("end")
+            cue = {
+                "text": str(text),
+                "start_time": coerce_cue_time(start_raw),
+                "end_time": coerce_cue_time(end_raw),
+                "original_text": str(seg.get("original_text", text)),
+            }
+            if seg.get("duration") is not None:
+                cue["duration"] = seg.get("duration")
+            cues.append(cue)
+
+        def _format_dialogs(items: List[Dict]) -> List[Dict]:
+            out: List[Dict] = []
+            for item in items:
+                dialog: Dict = {
+                    "start_time": self._format_timestamp(item.get("start_time")),
+                    "end_time": self._format_timestamp(item.get("end_time")),
+                    "text": item["text"],
+                }
+                if "duration" in item:
+                    dialog["duration"] = item["duration"]
+                if "original_text" in item:
+                    dialog["original_text"] = item["original_text"]
+                if item.get("time_estimated"):
+                    dialog["time_estimated"] = True
+                out.append(dialog)
+            return out
+
+        def _fallback_dialogs(raw_cues: List[Dict]) -> List[Dict]:
+            if not raw_cues:
+                return []
+            paragraphs = paragraphize_segments(
+                raw_cues,
+                target_chars=self.config.paragraphization_target_chars,
+                hard_max_chars=self.config.paragraphization_hard_max_chars,
+                pause_threshold_seconds=self.config.paragraphization_pause_threshold_seconds,
+            )
+            return _format_dialogs(paragraphs)
+
+        note_meta = {"note": "input has no speaker labels; speaker inference skipped"}
+        original_text = "\n\n".join(c["text"] for c in cues)
+
+        if skip_calibration or not cues:
+            dialogs = _fallback_dialogs(cues) if skip_calibration else []
+            calibrated_text = "\n\n".join(d["text"] for d in dialogs)
+            status = CalibrationStatus.DISABLED if skip_calibration else CalibrationStatus.NONE
+            return {
+                "calibrated_text": calibrated_text,
+                "structured_data": {
+                    "dialogs": dialogs,
+                    "speaker_mapping": {},
+                    "speaker_inference_meta": note_meta,
+                    "segment_overrides": {},
+                    "speaker_risk_flags": [],
+                },
+                "key_info": KeyInfo([], [], [], [], [], [], []).to_dict(),
+                "stats": {
+                    "original_length": len(original_text),
+                    "calibrated_length": len(calibrated_text),
+                    "dialog_count": len(dialogs),
+                    "chunk_count": 0,
+                    "calibration_stats": {
+                        "total_chunks": 0,
+                        "success_count": 0,
+                        "partial_count": 0,
+                        "fallback_count": 0,
+                        "failed_count": 0,
+                        "dialog_counts": {
+                            "applied": 0,
+                            "kept_original": len(cues) if skip_calibration else 0,
+                            "unknown_id": 0,
+                            "duplicate_id": 0,
+                            "malformed": 0,
+                        },
+                        "calibration_status": status,
+                    },
+                    "speaker_inference": note_meta,
+                    "speaker_inference_source": "identity_fallback",
+                    "speaker_risk_flags": [],
+                    "contradiction_scan_status": "skipped",
+                },
+            }
+
+        detected_language = detect_language(" ".join(c["text"] for c in cues[:50])) or "zh"
+        key_info = self.key_info_extractor.extract(
+            title=title, author=author, description=description
+        )
+        cue_chunks = chunk_cues_for_prose(cues)
+        chunk_texts = [join_cues_text(ch) for ch in cue_chunks]
+        model = selected_models["calibrate_model"] if selected_models else self.config.calibrate_model
+        reasoning_effort = (
+            selected_models.get("calibrate_reasoning_effort")
+            if selected_models
+            else self.config.calibrate_reasoning_effort
+        )
+        key_info_text, system_prompt = self._prepare_calibration_context(
+            chunk_texts, key_info, title, description, detected_language
+        )
+
+        chunk_results: List[tuple] = [("", "fallback")] * len(cue_chunks)
+        max_workers = max(1, min(len(cue_chunks), self.config.concurrent_workers))
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            futures = {
+                executor.submit(
+                    contextvars.copy_context().run,
+                    self._calibrate_single_text,
+                    i,
+                    chunk_text,
+                    key_info_text=key_info_text,
+                    system_prompt=system_prompt,
+                    model=model,
+                    reasoning_effort=reasoning_effort,
+                    title=title,
+                    description=description,
+                    selected_models=selected_models,
+                    language=detected_language,
+                    check_unpunctuated=True,
+                ): i
+                for i, chunk_text in enumerate(chunk_texts)
+            }
+            for future in concurrent.futures.as_completed(futures):
+                chunk_results[futures[future]] = future.result()
+
+        all_dialogs: List[Dict] = []
+        chunk_statuses: List[str] = []
+        applied = 0
+        kept_original = 0
+        for chunk_cues, raw_text, (cal_text, seg_status) in zip(
+            cue_chunks, chunk_texts, chunk_results
+        ):
+            if seg_status in ("fallback", "exception") or not cal_text or (
+                seg_status == "low_quality" and cal_text == self._format_plain_text(raw_text)
+            ):
+                fb_dialogs = _fallback_dialogs(chunk_cues)
+                all_dialogs.extend(fb_dialogs)
+                kept_original += len(fb_dialogs)
+                chunk_statuses.append("failed" if seg_status == "exception" else "fallback")
+                continue
+
+            raw_paras = [p.strip() for p in re.split(r"\r?\n\s*\r?\n", cal_text) if p.strip()]
+            paragraphs: List[str] = []
+            for p in raw_paras:
+                paragraphs.extend(split_overlong_paragraph(p, max_chars=500, target_chars=300))
+
+            aligned = align_paragraphs_to_cues(paragraphs, chunk_cues)
+            if not aligned:
+                fb_dialogs = _fallback_dialogs(chunk_cues)
+                all_dialogs.extend(fb_dialogs)
+                kept_original += len(fb_dialogs)
+                chunk_statuses.append("fallback")
+                continue
+
+            dialogs = _format_dialogs(aligned)
+            all_dialogs.extend(dialogs)
+            applied += len(dialogs)
+            chunk_statuses.append("partial" if seg_status == "low_quality" else "success")
+
+        total = len(chunk_statuses)
+        success_count = chunk_statuses.count("success")
+        partial_count = chunk_statuses.count("partial")
+        fallback_count = chunk_statuses.count("fallback")
+        failed_count = chunk_statuses.count("failed")
+        calibration_status = derive_calibration_status(
+            total_units=total,
+            llm_output_units=(total - fallback_count - failed_count) if applied > 0 else 0,
+            degraded_units=fallback_count + failed_count,
+            partial_units=partial_count,
+        )
+        calibrated_text = "\n\n".join(d["text"] for d in all_dialogs)
+
+        return {
+            "calibrated_text": calibrated_text,
+            "structured_data": {
+                "dialogs": all_dialogs,
+                "speaker_mapping": {},
+                "speaker_inference_meta": note_meta,
+                "segment_overrides": {},
+                "speaker_risk_flags": [],
+            },
+            "key_info": key_info.to_dict(),
+            "stats": {
+                "original_length": len(original_text),
+                "calibrated_length": len(calibrated_text),
+                "dialog_count": len(all_dialogs),
+                "chunk_count": total,
+                "calibration_stats": {
+                    "total_chunks": total,
+                    "success_count": success_count,
+                    "partial_count": partial_count,
+                    "fallback_count": fallback_count,
+                    "failed_count": failed_count,
+                    "dialog_counts": {
+                        "applied": applied,
+                        "kept_original": kept_original,
+                        "unknown_id": 0,
+                        "duplicate_id": 0,
+                        "malformed": 0,
+                    },
+                    "calibration_status": calibration_status,
+                },
+                "speaker_inference": note_meta,
+                "speaker_inference_source": "identity_fallback",
+                "speaker_risk_flags": [],
+                "contradiction_scan_status": "skipped",
+            },
+        }
+
     def _calibrate_segments(
         self,
         segments: List[str],
@@ -188,240 +602,40 @@ class PlainTextProcessor:
         selected_models: Optional[Dict],
         language: str = "zh",
     ) -> tuple:
-        """校对分段文本（并发处理）
-
-        Args:
-            segments: 分段列表
-            key_info: 关键信息
-            title: 视频标题
-            description: 描述
-            selected_models: 选定的模型
-            language: 检测到的语言（"zh" 或 "en"）
-
-        Returns:
-            (calibrated_segments, segment_statuses) 元组:
-            - calibrated_segments: 校对后的分段文本列表
-            - segment_statuses: 每段的状态列表，取值 "success"/"low_quality"/"fallback"
-              ("success": 干净通过 pass_ratio 或验证；"low_quality": 走了降级分支但最终
-              仍采用 LLM 候选文本；"fallback": 最终采用了原文格式化，即
-              _fallback_plain_text 或异常兜底路径返回了 _format_plain_text(original))
-        """
+        """校对分段文本（并发处理）"""
         if not segments:
             return [], []
 
         model = selected_models["calibrate_model"] if selected_models else self.config.calibrate_model
         reasoning_effort = selected_models.get("calibrate_reasoning_effort") if selected_models else self.config.calibrate_reasoning_effort
-
-        # 格式化关键信息
-        key_info_text = key_info.format_for_prompt()
-
-        # 注入专有名词库匹配结果
-        try:
-            from ...terminology import get_terminology_db
-            term_db = get_terminology_db()
-            # 从标题、描述和前1000字转录文本中匹配专有名词
-            sample_text = f"{title} {description} {' '.join(s[:200] for s in segments[:5])}"
-            term_prompt = term_db.format_matched_for_prompt(sample_text)
-            if term_prompt:
-                key_info_text += f"\n- 专有名词对照表（请使用正确写法）:\n{term_prompt}"
-                logger.debug(f"Injected terminology corrections into prompt")
-        except Exception as e:
-            logger.warning(f"Failed to load terminology DB: {e}")
-
-        # 根据语言选择 system prompt
-        system_prompt = CALIBRATE_SYSTEM_PROMPT_EN if language == "en" else CALIBRATE_SYSTEM_PROMPT
+        key_info_text, system_prompt = self._prepare_calibration_context(
+            segments, key_info, title, description, language
+        )
 
         calibrated_segments = [None] * len(segments)
-        # 与 calibrated_segments 一一对应的状态标记，供 process() 汇总诚实状态统计
         segment_statuses = [None] * len(segments)
 
         def calibrate_single_segment(index: int, segment: str):
-            """校对单个分段（含长度检查 + 质量验证 + 二次校对）"""
-            try:
-                original_length = len(segment)
-                logger.debug(f"Calibrating segment {index + 1}/{len(segments)}, length: {original_length}")
-
-                # 第一次校对
-                user_prompt = build_calibrate_user_prompt(
-                    transcript=segment,
-                    video_title=title,
-                    description=description,
-                    key_info=key_info_text,
-                    language=language,
-                )
-
-                response = self.llm_client.call(
-                    model=model,
-                    system_prompt=system_prompt,
-                    user_prompt=user_prompt,
-                    reasoning_effort=reasoning_effort,
-                    task_type="calibrate_segment",
-                )
-
-                calibrated_text = response.text
-                calibrated_length = len(calibrated_text)
-
-                pass_ratio = self.config.segmentation_pass_ratio
-                force_retry_ratio = self.config.segmentation_force_retry_ratio
-                fallback_strategy = self.config.segmentation_fallback_strategy
-
-                ratio = calibrated_length / original_length if original_length > 0 else 0.0
-
-                # 绿灯区：直接通过
-                if ratio >= pass_ratio:
-                    calibrated_segments[index] = calibrated_text
-                    segment_statuses[index] = "success"
-                    logger.debug(
-                        f"Segment {index + 1} passed length ratio: "
-                        f"{ratio:.2f} >= {pass_ratio}"
-                    )
-                    return
-
-                # 红灯区：触发重试
-                if ratio < force_retry_ratio:
-                    logger.warning(
-                        f"Segment {index + 1} too short: ratio {ratio:.2f} < {force_retry_ratio}, retrying..."
-                    )
-
-                    if language == "en":
-                        retry_hint = (
-                            f"Previous proofread result was too short ({calibrated_length} chars), "
-                            f"while the original has {original_length} chars. "
-                            f"Please ensure all substantive content is preserved, do not condense."
-                        )
-                    else:
-                        retry_hint = (
-                            f"上一次校对结果过短（{calibrated_length} 字符），"
-                            f"而原文有 {original_length} 字符。"
-                            f"请确保保留所有实质性内容，不要大段删减。"
-                        )
-
-                    user_prompt_retry = build_calibrate_user_prompt(
-                        transcript=segment,
-                        video_title=title,
-                        description=description,
-                        key_info=key_info_text,
-                        retry_hint=retry_hint,
-                        language=language,
-                    )
-
-                    response_retry = self.llm_client.call(
-                        model=model,
-                        system_prompt=system_prompt,
-                        user_prompt=user_prompt_retry,
-                        reasoning_effort=reasoning_effort,
-                        task_type="calibrate_segment_retry",
-                    )
-
-                    calibrated_text_retry = response_retry.text
-                    calibrated_length_retry = len(calibrated_text_retry)
-                    retry_ratio = calibrated_length_retry / original_length if original_length > 0 else 0.0
-
-                    if retry_ratio >= pass_ratio:
-                        calibrated_segments[index] = calibrated_text_retry
-                        segment_statuses[index] = "success"
-                        logger.info(
-                            f"Segment {index + 1} retry passed length ratio: "
-                            f"{retry_ratio:.2f} >= {pass_ratio}"
-                        )
-                        return
-
-                    if retry_ratio < force_retry_ratio:
-                        # 仍在红灯区
-                        fallback_text = self._fallback_plain_text(
-                            segment,
-                            calibrated_text,
-                            calibrated_text_retry,
-                            fallback_strategy,
-                        )
-                        calibrated_segments[index] = fallback_text
-                        segment_statuses[index] = self._classify_fallback_result(
-                            segment, fallback_text
-                        )
-                        logger.warning(
-                            f"Segment {index + 1} retry still too short: "
-                            f"{retry_ratio:.2f} < {force_retry_ratio}, fallback={fallback_strategy}, "
-                            f"status={segment_statuses[index]}"
-                        )
-                        return
-
-                    # 黄灯区：进入质量验证或直接接受
-                    candidate = calibrated_text_retry
-                    if self.config.segmentation_validation_enabled:
-                        # 细化 stage=validation，仅覆盖本次质量验证调用的审计标签，
-                        # 退出 with 块后自动恢复为外层的 calibration
-                        with set_context(stage="validation"):
-                            validation_result = self.quality_validator.validate(
-                                original=segment,
-                                calibrated=candidate,
-                                context={"title": title, "author": "", "description": description},
-                                selected_models=selected_models,
-                            )
-                        if validation_result.get("passed"):
-                            calibrated_segments[index] = candidate
-                            segment_statuses[index] = "success"
-                            return
-
-                        fallback_text = self._fallback_plain_text(
-                            segment,
-                            calibrated_text,
-                            candidate,
-                            fallback_strategy,
-                            validation_result,
-                        )
-                        calibrated_segments[index] = fallback_text
-                        segment_statuses[index] = self._classify_fallback_result(
-                            segment, fallback_text
-                        )
-                        return
-
-                    calibrated_segments[index] = candidate
-                    segment_statuses[index] = "success"
-                    return
-
-                # 黄灯区：触发质量验证（或直接通过）
-                if self.config.segmentation_validation_enabled:
-                    # 细化 stage=validation，仅覆盖本次质量验证调用的审计标签，
-                    # 退出 with 块后自动恢复为外层的 calibration
-                    with set_context(stage="validation"):
-                        validation_result = self.quality_validator.validate(
-                            original=segment,
-                            calibrated=calibrated_text,
-                            context={"title": title, "author": "", "description": description},
-                            selected_models=selected_models,
-                        )
-                    if validation_result.get("passed"):
-                        calibrated_segments[index] = calibrated_text
-                        segment_statuses[index] = "success"
-                        return
-
-                    fallback_text = self._fallback_plain_text(
-                        segment,
-                        calibrated_text,
-                        None,
-                        fallback_strategy,
-                        validation_result,
-                    )
-                    calibrated_segments[index] = fallback_text
-                    segment_statuses[index] = self._classify_fallback_result(
-                        segment, fallback_text
-                    )
-                    return
-
-                calibrated_segments[index] = calibrated_text
-                segment_statuses[index] = "success"
-
-            except Exception as e:
-                logger.error(f"Segment {index + 1} calibration failed: {e}")
-                # 降级到原文（格式化处理）——异常兜底路径必然使用原文格式化，直接记为 fallback
-                formatted_segment = self._format_plain_text(segment)
-                calibrated_segments[index] = formatted_segment
+            text_out, status = self._calibrate_single_text(
+                index,
+                segment,
+                key_info_text=key_info_text,
+                system_prompt=system_prompt,
+                model=model,
+                reasoning_effort=reasoning_effort,
+                title=title,
+                description=description,
+                selected_models=selected_models,
+                language=language,
+                check_unpunctuated=False,
+            )
+            if status in ("exception", "fallback") and text_out is None:
+                calibrated_segments[index] = self._format_plain_text(segment)
                 segment_statuses[index] = "fallback"
+            else:
+                calibrated_segments[index] = text_out
+                segment_statuses[index] = status
 
-        # 并发处理
-        # 注意：ThreadPoolExecutor worker 线程不会自动继承主线程的 contextvars
-        # （task_id/stage 审计上下文），必须显式 contextvars.copy_context().run
-        # 传播，否则 worker 线程内的 LLM 调用会被记成 task_id='unknown'
         max_workers = min(len(segments), self.config.concurrent_workers)
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
             futures = [
@@ -430,9 +644,8 @@ class PlainTextProcessor:
                 )
                 for i, seg in enumerate(segments)
             ]
-
             for future in concurrent.futures.as_completed(futures):
-                future.result()  # 等待完成
+                future.result()
 
         return calibrated_segments, segment_statuses
 

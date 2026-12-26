@@ -23,6 +23,7 @@ from ..core.speaker_inferencer import SpeakerInferencer
 from ..core.speaker_inferencer import build_speaker_risk_flags
 from ..core.usage_context import set_context
 from ..validators.unified_quality_validator import UnifiedQualityValidator
+from .plain_text_processor import PlainTextProcessor
 from .chapters_processor import has_usable_chapter_anchors
 from ..segmenters.dialog_segmenter import DialogSegmenter
 from ..prompts import (
@@ -55,6 +56,7 @@ class SpeakerAwareProcessor:
         speaker_inferencer: SpeakerInferencer,
         quality_validator: UnifiedQualityValidator,
         contradiction_scanner: Optional[ContradictionScanner] = None,
+        plain_text_processor: Optional[PlainTextProcessor] = None,
     ):
         """初始化有说话人文本处理器
 
@@ -70,6 +72,7 @@ class SpeakerAwareProcessor:
         self.key_info_extractor = key_info_extractor
         self.speaker_inferencer = speaker_inferencer
         self.quality_validator = quality_validator
+        self.plain_text_processor = plain_text_processor
         self.segmenter = DialogSegmenter(config)
         self.contradiction_scanner = contradiction_scanner or ContradictionScanner(
             llm_client=llm_client,
@@ -141,6 +144,25 @@ class SpeakerAwareProcessor:
             )
 
         base_dialogs = self._coerce_dialogs(dialogs, has_speaker=has_speaker)
+        if not has_speaker and not skip_calibration:
+            prose_processor = self.plain_text_processor or PlainTextProcessor(
+                config=self.config,
+                llm_client=self.llm_client,
+                key_info_extractor=self.key_info_extractor,
+                quality_validator=self.quality_validator,
+            )
+            return prose_processor.process_with_segments(
+                segments=base_dialogs,
+                title=title,
+                author=author,
+                description=description,
+                platform=platform,
+                media_id=media_id,
+                selected_models=selected_models,
+                skip_calibration=False,
+                publication_guard=publication_guard,
+            )
+
         total_length = sum(len(d.get("text", "")) for d in base_dialogs)
         logger.info(
             f"Start processing speaker-aware text: {title}, dialog count: {len(base_dialogs)}, "
