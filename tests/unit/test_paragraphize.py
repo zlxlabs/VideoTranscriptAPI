@@ -423,3 +423,59 @@ class TestDeterminismAndEdges:
         produced = "".join(p["text"].replace(" ", "") for p in result)
         expected = "".join(s["text"] for s in segs)
         assert produced == expected
+
+
+# ---------------------------------------------------------------------------
+# secondary pause fallback (no punctuation / no primary pause)
+# ---------------------------------------------------------------------------
+
+class TestSecondaryPauseFallback:
+    def test_secondary_pause_splits_no_punctuation_stream_in_target_hard_max_window(
+        self, warnings_sink
+    ):
+        segs = [
+            _seg("w" * 30, i * 1.4, i * 1.4 + 1.0) for i in range(6)
+        ]  # gap 0.4s (< 2.0s primary, >= 0.3s secondary), total 180 chars
+        result = paragraphize_segments(
+            segs, target_chars=50, hard_max_chars=100, pause_threshold_seconds=2.0
+        )
+        assert [_member_char_total(p["text"]) for p in result] == [90, 90]
+        assert not any("force" in m.lower() for m in warnings_sink)
+
+    def test_secondary_pause_uses_float_epsilon_at_exact_threshold(self):
+        # 2.3 - 2.0 == 0.2999999999999998 in IEEE 754 float64 (< 0.3 without epsilon).
+        segs = [
+            _seg("w" * 30, 0.0, 1.0),
+            _seg("w" * 30, 1.0, 2.0),
+            _seg("w" * 30, 2.3, 3.3),
+            _seg("w" * 30, 3.3, 4.3),
+        ]
+        result = paragraphize_segments(
+            segs, target_chars=50, hard_max_chars=100, pause_threshold_seconds=2.0
+        )
+        assert [_member_char_total(p["text"]) for p in result] == [60, 60]
+
+    def test_secondary_pause_flushes_prefix_group_before_oversize_member(
+        self, warnings_sink
+    ):
+        # Rule 6: prefix group (4 x 30 = 120 chars >= hard_max 100) has 0.4s gaps;
+        # _flush_group must split the prefix at idx=3 (90 chars) before the 150-char member.
+        segs = [
+            _seg("w" * 30, i * 1.4, i * 1.4 + 1.0) for i in range(4)
+        ] + [_seg("x" * 150, 5.7, 10.0)]
+        result = paragraphize_segments(
+            segs, target_chars=50, hard_max_chars=100, pause_threshold_seconds=2.0
+        )
+        assert [_member_char_total(p["text"]) for p in result] == [90, 30, 150]
+        assert any("exceeds" in m.lower() for m in warnings_sink)
+
+    def test_main_pause_uses_float_epsilon_at_exact_threshold(self):
+        # 2.3 - 0.3 == 1.9999999999999998 in IEEE 754 float64 (< 2.0 without epsilon).
+        segs = [
+            _seg("w" * 60, 0.0, 0.3),
+            _seg("w" * 30, 2.3, 3.3),
+        ]
+        result = paragraphize_segments(
+            segs, target_chars=50, hard_max_chars=1000, pause_threshold_seconds=2.0
+        )
+        assert [_member_char_total(p["text"]) for p in result] == [60, 30]
