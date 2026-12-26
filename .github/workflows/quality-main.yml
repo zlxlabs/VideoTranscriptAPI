@@ -41,4 +41,6 @@ jobs:
       - name: Install dependencies
         run: uv sync --frozen
       - name: Tests
-        run: make test
+        run: |
+          make test
+          echo "QUALITY-MAIN-TESTED-EVIDENCE-V1 sha=${GITHUB_SHA} mode=make-test"
