@@ -192,6 +192,42 @@ def build_stage_progress_display(
     }
 
 
+def resolve_transcript_provenance(
+    snapshot: Dict[str, Any],
+    platform: Optional[str],
+    use_speaker_recognition: Any,
+) -> Optional[str]:
+    """Map generation transcript sidecar facts to a user-facing provenance code."""
+    if not isinstance(snapshot, dict):
+        return None
+    raw_meta = snapshot.get("transcript_meta")
+    meta = raw_meta if isinstance(raw_meta, dict) else {}
+    source = meta.get("source")
+    if source in ("bilibili_wbi", "bilibili_subtitle"):
+        return (
+            "bilibili_ai_subtitle"
+            if meta.get("subtitle_is_ai") is True
+            else "bilibili_subtitle"
+        )
+    if source == "youtube_subtitle":
+        return "youtube_subtitle"
+    if source == "asr_capswriter":
+        return "asr"
+    if source == "asr_funasr":
+        return "asr_speaker"
+    if "source" in meta:
+        return None
+
+    transcript_type = snapshot.get("transcript_type")
+    if transcript_type == "funasr" or use_speaker_recognition is True:
+        return "asr_speaker"
+    if meta.get("has_capswriter_signature") is True:
+        return "asr"
+    if platform == "local_upload":
+        return "asr"
+    return None
+
+
 class ViewTokenResolver:
     """Resolve view-token data without owning cache connections or state."""
 
@@ -627,6 +663,16 @@ class ViewTokenResolver:
             "notes_state": notes_state,
             "transcript": transcript,
             "transcript_source": transcript_source,
+            "transcript_provenance": resolve_transcript_provenance(
+                cache_data,
+                cache_data.get("platform") or task_info.get("platform"),
+                bool(
+                    cache_data.get(
+                        "use_speaker_recognition",
+                        task_info.get("use_speaker_recognition", False),
+                    )
+                ),
+            ),
             "transcript_structured": transcript_structured,
             "use_speaker_recognition": cache_data.get(
                 "use_speaker_recognition", False

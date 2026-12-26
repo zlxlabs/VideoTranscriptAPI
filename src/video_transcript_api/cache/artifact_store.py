@@ -92,6 +92,18 @@ def _load_artifact_values(
                 artifacts.update(transcript_type="capswriter", transcript_data=text, transcript_raw_text=text)
         elif key != "transcript_capswriter":
             artifacts[key] = data
+        if key in ("transcript_funasr", "transcript_capswriter") and isinstance(data, dict):
+            meta = {
+                field: data[field]
+                for field in ("source", "subtitle_is_ai", "subtitle_lan")
+                if field in data
+            }
+            meta["has_capswriter_signature"] = (
+                key == "transcript_capswriter"
+                and "task_id" in data
+                and "file_name" in data
+            )
+            artifacts["transcript_meta"] = meta
         if key.startswith("transcript_") and path.suffix == ".json" and not artifacts.get("segments"):
             artifacts["segments"] = normalize_segments(data)
         if key == "llm_share_card":

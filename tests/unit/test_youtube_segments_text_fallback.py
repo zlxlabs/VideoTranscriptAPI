@@ -119,7 +119,7 @@ def _assert_subtitle_content_everywhere(result, cache, queue):
     assert saved["transcript_type"] == "capswriter"
     assert "2024" in saved["transcript_data"]
     assert "hello world" in saved["transcript_data"]
-    assert saved["extra_json_data"] == {"segments": _SEGMENTS}
+    assert saved["extra_json_data"] == {"segments": _SEGMENTS, "source": "youtube_subtitle"}
 
     # LLM handoff payload carries the subtitle content.
     assert len(queue.items) == 1
