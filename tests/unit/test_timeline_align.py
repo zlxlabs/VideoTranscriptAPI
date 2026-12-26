@@ -40,6 +40,7 @@ from src.video_transcript_api.llm.prompts import (
 )
 from src.video_transcript_api.llm.utils.timeline_align import (
     align_paragraphs_to_cues,
+    align_paragraphs_to_cues_with_meta,
     chunk_cues_for_prose,
     has_unpunctuated_wall,
     join_cues_text,
@@ -126,14 +127,36 @@ class TestChunkCuesForProse:
         assert len(chunks) == 2
         assert len(chunks[0]) == 2
 
-    def test_oversized_single_cue_stays_alone(self):
+    def test_oversized_single_cue_is_split_within_hard_max(self):
         cues = [
             {"text": "x" * 100, "start": 0.0, "end": 1.0},
             {"text": "y" * 500, "start": 1.0, "end": 5.0},
             {"text": "z" * 100, "start": 5.0, "end": 6.0},
         ]
         chunks = chunk_cues_for_prose(cues, target_chars=200, hard_max_chars=300)
-        assert [len(c) for c in chunks] == [1, 1, 1]
+        assert len(chunks) >= 2
+        for chunk in chunks:
+            assert sum(len(c["text"]) for c in chunk) <= 300
+        # Split sub-cues from the 500-char cue carry time_estimated=True and
+        # preserve full original text.
+        rejoined = "".join(c["text"] for chunk in chunks for c in chunk)
+        assert rejoined == "x" * 100 + "y" * 500 + "z" * 100
+        y_cues = [c for chunk in chunks for c in chunk if "y" in c["text"]]
+        assert len(y_cues) == 2
+        assert all(c.get("time_estimated") is True for c in y_cues)
+        assert y_cues[0]["start_time"] == pytest.approx(1.0)
+        assert y_cues[-1]["end_time"] == pytest.approx(5.0)
+
+    def test_oversized_cue_missing_endpoint_stays_none(self):
+        cues = [{"text": "w" * 400, "start_time": 10.0, "end_time": None}]
+        chunks = chunk_cues_for_prose(cues, target_chars=150, hard_max_chars=200)
+        flat = [c for chunk in chunks for c in chunk]
+        assert len(flat) == 2
+        assert flat[0]["start_time"] == 10.0
+        assert flat[0]["end_time"] is None
+        assert flat[1]["start_time"] is None
+        assert flat[1]["end_time"] is None
+        assert all(c.get("time_estimated") is True for c in flat)
 
     def test_remaining_under_hard_max_kept_together(self):
         cues = [
@@ -210,6 +233,83 @@ class TestAlignParagraphsToCues:
             assert item["start_time"] is None
             assert item["end_time"] is None
             assert "duration" not in item
+
+    def test_missing_single_endpoint_never_fabricated(self):
+        # High match: start present, end missing -> end_time stays None.
+        cues_no_end = [
+            {"text": "第一段仅有开始时间没有结束时间", "start": 10.0, "end": None},
+            {"text": "第二段同样仅有开始时间没有结束", "start": 20.0, "end": None},
+        ]
+        aligned, meta = align_paragraphs_to_cues_with_meta(
+            ["第一段仅有开始时间没有结束时间。", "第二段同样仅有开始时间没有结束。"],
+            cues_no_end,
+        )
+        assert meta["low_match"] is False
+        assert aligned[0]["start_time"] == 10.0
+        assert aligned[0]["end_time"] is None
+        assert "duration" not in aligned[0]
+        assert aligned[1]["start_time"] == 20.0
+        assert aligned[1]["end_time"] is None
+
+        # High match: end present, start missing -> start_time stays None.
+        cues_no_start = [
+            {"text": "第一段仅有结束时间没有开始时间", "start": None, "end": 15.0},
+        ]
+        aligned2, _ = align_paragraphs_to_cues_with_meta(
+            ["第一段仅有结束时间没有开始时间。"],
+            cues_no_start,
+        )
+        assert aligned2[0]["start_time"] is None
+        assert aligned2[0]["end_time"] == 15.0
+        assert "duration" not in aligned2[0]
+
+        # Low match fallback: missing chunk_end must NOT be fabricated from start_time.
+        aligned_fb, fb_meta = align_paragraphs_to_cues_with_meta(
+            ["Completely unrelated rewritten text one."],
+            cues_no_end,
+        )
+        assert fb_meta["low_match"] is True
+        assert aligned_fb[0]["start_time"] == 10.0
+        assert aligned_fb[0]["end_time"] is None
+        assert "duration" not in aligned_fb[0]
+
+    def test_intra_cue_interpolation_marks_time_estimated_and_inherits_cue_flag(self):
+        # Single cue split into 2 paragraphs -> interpolated midpoint marked estimated.
+        cues = [{"text": "前半段讲解核心原理后半段总结实践经验", "start": 0.0, "end": 10.0}]
+        aligned, meta = align_paragraphs_to_cues_with_meta(
+            ["前半段讲解核心原理。", "后半段总结实践经验。"],
+            cues,
+        )
+        assert meta["low_match"] is False
+        assert len(aligned) == 2
+        assert aligned[0]["start_time"] == 0.0
+        assert aligned[0]["end_time"] == pytest.approx(5.0, abs=0.2)
+        assert aligned[0].get("time_estimated") is True
+        assert aligned[1]["start_time"] == pytest.approx(5.0, abs=0.2)
+        assert aligned[1]["end_time"] == 10.0
+        assert aligned[1].get("time_estimated") is True
+
+        # Exact cue boundaries without estimated source cue stay unmarked.
+        exact_cues = [
+            {"text": "第一条完整字幕内容没有内插", "start": 0.0, "end": 4.0},
+            {"text": "第二条完整字幕内容同样精确", "start": 4.5, "end": 9.0},
+        ]
+        exact_aligned, _ = align_paragraphs_to_cues_with_meta(
+            ["第一条完整字幕内容没有内插。", "第二条完整字幕内容同样精确。"],
+            exact_cues,
+        )
+        assert not exact_aligned[0].get("time_estimated")
+        assert not exact_aligned[1].get("time_estimated")
+
+        # Source cue with time_estimated=True propagates even on exact boundaries.
+        est_cues = [
+            {"text": "来自超长切分的子字幕内容", "start": 0.0, "end": 5.0, "time_estimated": True},
+        ]
+        est_aligned, _ = align_paragraphs_to_cues_with_meta(
+            ["来自超长切分的子字幕内容。"],
+            est_cues,
+        )
+        assert est_aligned[0].get("time_estimated") is True
 
     def test_low_match_coverage_logs_marker_and_marks_time_estimated(self):
         cues = [
@@ -553,3 +653,136 @@ class TestProseCalibrationBehavior:
             == CalibrationStatus.DISABLED
         )
         assert len(result["structured_data"]["dialogs"]) >= 1
+
+    def test_process_with_segments_rejects_low_match_hallucination_and_degrades(self):
+        cues = [
+            {"text": "今天我们讨论分布式系统的一致性算法", "start": 0.0, "end": 5.0},
+            {"text": "包括日志复制领导者选举与成员变更", "start": 5.5, "end": 10.0},
+        ]
+        processor, llm_client = _make_processor()
+        hallucinated = (
+            "Today we cook fresh pasta with garlic olive oil.\n\n"
+            "Then we hike steep alpine trails at sunrise."
+        )
+        llm_client.call = MagicMock(
+            return_value=SimpleNamespace(text=hallucinated, structured_output=None)
+        )
+
+        result = processor.process_with_segments(segments=cues, title="Hallucination")
+        dialogs = result["structured_data"]["dialogs"]
+        assert "pasta" not in result["calibrated_text"]
+        assert any("分布式系统" in d["text"] for d in dialogs)
+        cal_stats = result["stats"]["calibration_stats"]
+        assert cal_stats["fallback_count"] == 1
+        assert cal_stats["dialog_counts"]["applied"] == 0
+        assert cal_stats["dialog_counts"]["kept_original"] == len(dialogs)
+        assert cal_stats["calibration_status"] == CalibrationStatus.NONE
+        assert derive_calibration_status_from_stats(cal_stats) == CalibrationStatus.NONE
+
+    def test_unpunctuated_first_attempt_not_restored_on_short_retry(self):
+        cues = [
+            {
+                "text": "这是一段没有标点符号的连续字幕演示内容片段",
+                "start": float(i * 2),
+                "end": float(i * 2 + 1.8),
+            }
+            for i in range(15)
+        ]
+        raw_wall = join_cues_text(cues)
+        assert len(raw_wall) >= 200
+        processor, llm_client = _make_processor(
+            segmentation_fallback_strategy="best_quality",
+            segmentation_force_retry_ratio=0.5,
+        )
+        responses = [
+            SimpleNamespace(text=raw_wall, structured_output=None),
+            SimpleNamespace(text="太短了。", structured_output=None),
+        ]
+        llm_client.call = MagicMock(side_effect=responses)
+
+        result = processor.process_with_segments(segments=cues, title="Retry Short")
+        assert llm_client.call.call_count == 2
+        cal_stats = result["stats"]["calibration_stats"]
+        assert cal_stats["fallback_count"] == 1
+        assert cal_stats["calibration_status"] == CalibrationStatus.NONE
+        assert cal_stats["dialog_counts"]["applied"] == 0
+
+    def test_unpunctuated_first_attempt_not_restored_on_validation_failure(self):
+        cues = [
+            {
+                "text": "这是一段用来验证标点门禁与校验失败不回退长墙的内容",
+                "start": float(i * 2),
+                "end": float(i * 2 + 1.8),
+            }
+            for i in range(12)
+        ]
+        raw_wall = join_cues_text(cues)
+        # Yellow-zone retry (~60% length, punctuated) so validation runs and fails.
+        punct_short = ("这是一段用来验证标点门禁，与校验失败的内容。" * 8)[: int(len(raw_wall) * 0.62)]
+        processor, llm_client = _make_processor(
+            segmentation_fallback_strategy="best_quality",
+            segmentation_pass_ratio=0.8,
+            segmentation_force_retry_ratio=0.5,
+            segmentation_validation_enabled=True,
+        )
+        processor.quality_validator.validate = MagicMock(
+            return_value={"passed": False, "overall_score": 4.0}
+        )
+        llm_client.call = MagicMock(
+            side_effect=[
+                SimpleNamespace(text=raw_wall, structured_output=None),
+                SimpleNamespace(text=punct_short, structured_output=None),
+            ]
+        )
+
+        text_out, status = processor._calibrate_single_text(
+            0,
+            raw_wall,
+            key_info_text="",
+            system_prompt=CALIBRATE_SYSTEM_PROMPT,
+            model="test-model",
+            reasoning_effort=None,
+            title="Val Fail",
+            description="",
+            selected_models=None,
+            language="zh",
+            check_unpunctuated=True,
+        )
+        assert text_out != raw_wall
+        assert text_out == punct_short
+        assert status == "low_quality"
+
+    def test_process_with_segments_uses_calibration_concurrent_limit(self):
+        import threading
+        import time
+
+        cues = [
+            {"text": f"句{i:03d}。", "start": float(i * 2), "end": float(i * 2 + 1.8)}
+            for i in range(120)
+        ]
+        processor, llm_client = _make_processor(
+            concurrent_workers=10,
+            calibration_concurrent_limit=1,
+            plain_structured_preferred_chunk_length=150,
+            plain_structured_max_chunk_length=200,
+        )
+        lock = threading.Lock()
+        active = 0
+        peak = 0
+
+        def _slow_echo(**kwargs):
+            nonlocal active, peak
+            with lock:
+                active += 1
+                peak = max(peak, active)
+            time.sleep(0.02)
+            prompt = kwargs["user_prompt"]
+            body = prompt.split("<transcript>\n", 1)[1].rsplit("\n</transcript>", 1)[0]
+            with lock:
+                active -= 1
+            return SimpleNamespace(text=body, structured_output=None)
+
+        llm_client.call = MagicMock(side_effect=_slow_echo)
+        processor.process_with_segments(segments=cues, title="Concurrency")
+        assert llm_client.call.call_count >= 2
+        assert peak == 1

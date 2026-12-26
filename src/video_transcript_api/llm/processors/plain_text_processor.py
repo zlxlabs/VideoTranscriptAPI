@@ -23,7 +23,7 @@ from ..prompts import (
 )
 from ..utils.language_detector import detect_language
 from ..utils.timeline_align import (
-    align_paragraphs_to_cues,
+    align_paragraphs_to_cues_with_meta,
     chunk_cues_for_prose,
     coerce_cue_time,
     has_unpunctuated_wall,
@@ -329,6 +329,12 @@ class PlainTextProcessor:
                     )
                     return None, "fallback"
                 if retry_ratio < force_retry_ratio:
+                    if unpunctuated:
+                        logger.warning(
+                            f"Segment {index + 1} retry too short after unpunctuated first attempt "
+                            f"(ratio={retry_ratio:.2f} < {force_retry_ratio}), falling back"
+                        )
+                        return None, "fallback"
                     fallback_text = self._fallback_plain_text(
                         original, calibrated_text, calibrated_retry, fallback_strategy
                     )
@@ -339,7 +345,7 @@ class PlainTextProcessor:
                     )
                     return fallback_text, status
                 candidate = calibrated_retry
-                first_for_fb = calibrated_text
+                first_for_fb = None if unpunctuated else calibrated_text
                 second_for_fb = candidate
             else:
                 candidate = calibrated_text
@@ -473,7 +479,18 @@ class PlainTextProcessor:
         key_info = self.key_info_extractor.extract(
             title=title, author=author, description=description
         )
-        cue_chunks = chunk_cues_for_prose(cues)
+        hard_max_chars = min(
+            int(getattr(self.config, "plain_structured_max_chunk_length", 3000) or 3000),
+            3000,
+        )
+        target_chars = min(
+            int(getattr(self.config, "plain_structured_preferred_chunk_length", 2200) or 2200),
+            2500,
+            hard_max_chars,
+        )
+        cue_chunks = chunk_cues_for_prose(
+            cues, target_chars=target_chars, hard_max_chars=hard_max_chars
+        )
         chunk_texts = [join_cues_text(ch) for ch in cue_chunks]
         model = selected_models["calibrate_model"] if selected_models else self.config.calibrate_model
         reasoning_effort = (
@@ -486,7 +503,7 @@ class PlainTextProcessor:
         )
 
         chunk_results: List[tuple] = [("", "fallback")] * len(cue_chunks)
-        max_workers = max(1, min(len(cue_chunks), self.config.concurrent_workers))
+        max_workers = max(1, min(len(cue_chunks), self.config.calibration_concurrent_limit))
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
             futures = {
                 executor.submit(
@@ -513,8 +530,8 @@ class PlainTextProcessor:
         chunk_statuses: List[str] = []
         applied = 0
         kept_original = 0
-        for chunk_cues, raw_text, (cal_text, seg_status) in zip(
-            cue_chunks, chunk_texts, chunk_results
+        for chunk_idx, (chunk_cues, raw_text, (cal_text, seg_status)) in enumerate(
+            zip(cue_chunks, chunk_texts, chunk_results)
         ):
             if seg_status in ("fallback", "exception") or not cal_text or (
                 seg_status == "low_quality" and cal_text == self._format_plain_text(raw_text)
@@ -530,8 +547,13 @@ class PlainTextProcessor:
             for p in raw_paras:
                 paragraphs.extend(split_overlong_paragraph(p, max_chars=500, target_chars=300))
 
-            aligned = align_paragraphs_to_cues(paragraphs, chunk_cues)
-            if not aligned:
+            aligned, align_meta = align_paragraphs_to_cues_with_meta(paragraphs, chunk_cues)
+            if not aligned or align_meta.get("low_match"):
+                logger.warning(
+                    f"Chunk {chunk_idx + 1}/{len(cue_chunks)} calibration rejected due to "
+                    f"low alignment coverage (reason={align_meta.get('reason')}, "
+                    f"coverage={align_meta.get('coverage', 0.0):.3f}); falling back to original cues"
+                )
                 fb_dialogs = _fallback_dialogs(chunk_cues)
                 all_dialogs.extend(fb_dialogs)
                 kept_original += len(fb_dialogs)

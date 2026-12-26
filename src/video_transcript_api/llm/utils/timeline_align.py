@@ -31,6 +31,99 @@ _EN_SENTENCE_END_RE = re.compile(r"[.!?]+(?=\s|$|[\"'”’)\]}])")
 _OVERLONG_SPLIT_RE = re.compile(
     r'(?:[。！？]+["\'”’」』）)\]\}》]*|[.!?]+["\'”’」』）)\]\}》]*(?=\s|$))'
 )
+_CLAUSE_SPLIT_RE = re.compile(r"[，；：、,;:]+")
+
+
+def _split_oversized_cue(
+    cue: Dict[str, Any],
+    *,
+    target_chars: int,
+    hard_max_chars: int,
+) -> List[Dict[str, Any]]:
+    """Split a single cue longer than ``hard_max_chars`` into bounded sub-cues.
+
+    Prefers sentence-end punctuation, then clause punctuation, then whitespace,
+    and finally hard-cuts at ``hard_max_chars``. When both original endpoints
+    exist, interpolates sub-cue timestamps by character share; missing endpoints
+    stay ``None`` (never fabricated). All sub-cues carry ``time_estimated=True``.
+    """
+    text = str(cue.get("text", ""))
+    total_len = len(text)
+    if total_len <= hard_max_chars:
+        return [cue]
+
+    orig_start = _cue_start(cue)
+    orig_end = _cue_end(cue)
+    has_both_times = orig_start is not None and orig_end is not None
+    span = max(0.0, orig_end - orig_start) if has_both_times else 0.0
+
+    preferred = max(1, min(target_chars, hard_max_chars))
+    spans: List[Tuple[int, int]] = []
+    pos = 0
+    while pos < total_len:
+        if total_len - pos <= hard_max_chars:
+            piece = text[pos:total_len]
+            if piece.strip():
+                spans.append((pos, total_len))
+            break
+
+        limit = pos + hard_max_chars
+        window = text[pos:limit]
+        min_rel = max(1, hard_max_chars // 2)
+        cut_rel: Optional[int] = None
+
+        # 1. Sentence-end boundary in [min_rel, hard_max_chars] (closest to preferred).
+        sent_ends = [m.end() for m in _OVERLONG_SPLIT_RE.finditer(window) if m.end() >= min_rel]
+        if sent_ends:
+            cut_rel = min(sent_ends, key=lambda idx: abs(idx - preferred))
+        # 2. Clause punctuation boundary.
+        if cut_rel is None:
+            clause_ends = [m.end() for m in _CLAUSE_SPLIT_RE.finditer(window) if m.end() >= min_rel]
+            if clause_ends:
+                cut_rel = min(clause_ends, key=lambda idx: abs(idx - preferred))
+        # 3. Whitespace boundary.
+        if cut_rel is None:
+            ws_pos = max((i + 1 for i, ch in enumerate(window) if ch.isspace() and i + 1 >= min_rel), default=0)
+            if ws_pos > 0:
+                cut_rel = ws_pos
+        # 4. Hard cut fallback.
+        if cut_rel is None or cut_rel <= 0:
+            cut_rel = hard_max_chars
+
+        end_pos = min(total_len, pos + cut_rel)
+        if text[pos:end_pos].strip():
+            spans.append((pos, end_pos))
+        pos = end_pos
+
+    if not spans:
+        return []
+
+    sub_cues: List[Dict[str, Any]] = []
+    last_idx = len(spans) - 1
+    for idx, (s_off, e_off) in enumerate(spans):
+        sub_text = text[s_off:e_off]
+        if has_both_times:
+            s_time: Optional[float] = round(orig_start + span * (s_off / total_len), 3)
+            e_time: Optional[float] = round(orig_start + span * (e_off / total_len), 3)
+        else:
+            s_time = orig_start if idx == 0 else None
+            e_time = orig_end if idx == last_idx else None
+
+        sub: Dict[str, Any] = {
+            k: v
+            for k, v in cue.items()
+            if k not in ("text", "start", "end", "start_time", "end_time", "duration", "original_text")
+        }
+        sub["text"] = sub_text
+        sub["start_time"] = s_time
+        sub["end_time"] = e_time
+        sub["original_text"] = sub_text
+        sub["time_estimated"] = True
+        if s_time is not None and e_time is not None:
+            sub["duration"] = round(max(0.0, e_time - s_time), 3)
+        sub_cues.append(sub)
+
+    return sub_cues
 
 
 def normalize_for_align(text: str) -> str:
@@ -114,12 +207,17 @@ def chunk_cues_for_prose(
     3. The cue boundary closest to ``target_chars``.
 
     If the remaining cues fit within ``hard_max_chars``, they stay together as
-    the final chunk. A single cue longer than ``hard_max_chars`` becomes its
-    own chunk.
+    the final chunk. Any single cue longer than ``hard_max_chars`` is first
+    split into bounded sub-cues (with ``time_estimated=True``) so every output
+    chunk respects ``hard_max_chars``.
     """
-    valid_cues = [
-        c for c in (cues or []) if isinstance(c, dict) and str(c.get("text") or "").strip()
-    ]
+    valid_cues: List[Dict[str, Any]] = []
+    for c in cues or []:
+        if not isinstance(c, dict) or not str(c.get("text") or "").strip():
+            continue
+        valid_cues.extend(
+            _split_oversized_cue(c, target_chars=target_chars, hard_max_chars=hard_max_chars)
+        )
     if not valid_cues:
         return []
 
@@ -328,45 +426,27 @@ def _cue_time_at(
     cue_idx: int,
     frac: float,
     *,
-    bound_start: int,
-    bound_end: int,
     is_end: bool,
-) -> Optional[float]:
-    """Resolve timestamp at ``(cue_idx, frac)`` without fabricating missing times."""
+) -> Tuple[Optional[float], bool]:
+    """Resolve ``(timestamp, is_estimated)`` without fabricating missing endpoints.
+
+    When both endpoints exist, interpolates by ``frac`` and marks estimated
+    whenever ``0 < frac < 1`` on a non-zero span or when the cue itself carries
+    ``time_estimated=True``. When an endpoint is missing, returns ``(None, False)``
+    instead of borrowing the opposite endpoint or another cue's timestamp.
+    """
     rec = non_empty_cues[cue_idx]
     start = rec["start_time"]
     end = rec["end_time"]
+    cue_estimated = bool(rec.get("time_estimated"))
     if start is not None and end is not None:
         if end < start:
             end = start
-        return start + (end - start) * frac
+        is_interp = end > start and 0.0 < frac < 1.0
+        return start + (end - start) * frac, (cue_estimated or is_interp)
     if is_end:
-        if end is not None:
-            return end
-        if start is not None:
-            return start
-        for k in range(bound_end, bound_start - 1, -1):
-            candidate = non_empty_cues[k]["end_time"]
-            if candidate is not None:
-                return candidate
-        for k in range(bound_end, bound_start - 1, -1):
-            candidate = non_empty_cues[k]["start_time"]
-            if candidate is not None:
-                return candidate
-        return None
-    if start is not None:
-        return start
-    if end is not None:
-        return end
-    for k in range(bound_start, bound_end + 1):
-        candidate = non_empty_cues[k]["start_time"]
-        if candidate is not None:
-            return candidate
-    for k in range(bound_start, bound_end + 1):
-        candidate = non_empty_cues[k]["end_time"]
-        if candidate is not None:
-            return candidate
-    return None
+        return (end, cue_estimated) if end is not None else (None, False)
+    return (start, cue_estimated) if start is not None else (None, False)
 
 
 def _proportional_fallback(
@@ -394,11 +474,6 @@ def _proportional_fallback(
         if rec["end_time"] is not None:
             chunk_end = rec["end_time"]
             break
-    if chunk_end is None:
-        for rec in reversed(cue_records):
-            if rec["start_time"] is not None:
-                chunk_end = rec["start_time"]
-                break
     if chunk_start is not None and chunk_end is not None and chunk_end < chunk_start:
         chunk_end = chunk_start
 
@@ -451,25 +526,24 @@ def _proportional_fallback(
     return results
 
 
-def align_paragraphs_to_cues(
+def align_paragraphs_to_cues_with_meta(
     paragraphs: List[str],
     cues: List[Dict[str, Any]],
     *,
     min_match_ratio: float = 0.55,
     min_block_size: int = 3,
-) -> List[Dict[str, Any]]:
-    """Align proofread paragraphs monotonically onto a chunk's timeline cues.
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """Align proofread paragraphs monotonically onto cues and report match meta.
 
-    Each returned dict contains ``text`` (untouched input paragraph),
-    ``start_time`` / ``end_time`` (float seconds or ``None``), ``original_text``,
-    and ``duration`` (when both endpoints exist). When anchor coverage falls
-    below ``min_match_ratio``, logs ``PLAIN-TIMELINE-ALIGN-LOW-MATCH``,
-    allocates time proportionally within the chunk, and sets
-    ``time_estimated: True``.
+    Returns ``(aligned_items, meta)`` where ``meta`` contains:
+    - ``low_match``: ``True`` when normalized text is empty or anchor coverage
+      falls below ``min_match_ratio``;
+    - ``coverage``: float in ``[0.0, 1.0]``;
+    - ``reason``: ``None`` on high match, else failure reason tag.
     """
     clean_paras = [p.strip() for p in (paragraphs or []) if isinstance(p, str) and p.strip()]
     if not clean_paras:
-        return []
+        return [], {"low_match": False, "coverage": 0.0, "reason": "empty_paragraphs"}
 
     cue_records: List[Dict[str, Any]] = []
     non_empty_cues: List[Dict[str, Any]] = []
@@ -489,6 +563,7 @@ def align_paragraphs_to_cues(
             "offset_end": raw_cursor + len(norm),
             "start_time": _cue_start(cue),
             "end_time": _cue_end(cue),
+            "time_estimated": bool(cue.get("time_estimated")),
         }
         cue_records.append(rec)
         if norm:
@@ -502,7 +577,7 @@ def align_paragraphs_to_cues(
     cal_norm = "".join(para_norms)
 
     if not raw_norm or not cal_norm:
-        return _proportional_fallback(
+        items = _proportional_fallback(
             clean_paras,
             para_norms,
             cue_records,
@@ -510,6 +585,7 @@ def align_paragraphs_to_cues(
             coverage=0.0,
             min_match_ratio=min_match_ratio,
         )
+        return items, {"low_match": True, "coverage": 0.0, "reason": "empty_normalized_text"}
 
     effective_min_block = (
         1 if min(len(raw_norm), len(cal_norm)) < min_block_size else min_block_size
@@ -520,7 +596,7 @@ def align_paragraphs_to_cues(
     coverage = matched_chars / max(len(raw_norm), len(cal_norm))
 
     if not blocks or coverage < min_match_ratio:
-        return _proportional_fallback(
+        items = _proportional_fallback(
             clean_paras,
             para_norms,
             cue_records,
@@ -528,6 +604,7 @@ def align_paragraphs_to_cues(
             coverage=coverage,
             min_match_ratio=min_match_ratio,
         )
+        return items, {"low_match": True, "coverage": coverage, "reason": "low_match_coverage"}
 
     anchors: List[Tuple[int, int]] = [(0, 0)]
     for block in blocks:
@@ -565,21 +642,11 @@ def align_paragraphs_to_cues(
             last_cue_idx = first_cue_idx
             last_frac = first_frac
 
-        s_time = _cue_time_at(
-            non_empty_cues,
-            first_cue_idx,
-            first_frac,
-            bound_start=first_cue_idx,
-            bound_end=last_cue_idx,
-            is_end=False,
+        s_time, s_est = _cue_time_at(
+            non_empty_cues, first_cue_idx, first_frac, is_end=False
         )
-        e_time = _cue_time_at(
-            non_empty_cues,
-            last_cue_idx,
-            last_frac,
-            bound_start=first_cue_idx,
-            bound_end=last_cue_idx,
-            is_end=True,
+        e_time, e_est = _cue_time_at(
+            non_empty_cues, last_cue_idx, last_frac, is_end=True
         )
 
         if s_time is not None:
@@ -606,6 +673,29 @@ def align_paragraphs_to_cues(
         }
         if s_time is not None and e_time is not None:
             item["duration"] = round(max(0.0, e_time - s_time), 3)
+        if s_est or e_est:
+            item["time_estimated"] = True
         results.append(item)
 
-    return results
+    return results, {"low_match": False, "coverage": coverage, "reason": None}
+
+
+def align_paragraphs_to_cues(
+    paragraphs: List[str],
+    cues: List[Dict[str, Any]],
+    *,
+    min_match_ratio: float = 0.55,
+    min_block_size: int = 3,
+) -> List[Dict[str, Any]]:
+    """Align proofread paragraphs monotonically onto a chunk's timeline cues.
+
+    Wrapper around ``align_paragraphs_to_cues_with_meta`` preserving the
+    ``List[Dict]`` return shape.
+    """
+    items, _ = align_paragraphs_to_cues_with_meta(
+        paragraphs,
+        cues,
+        min_match_ratio=min_match_ratio,
+        min_block_size=min_block_size,
+    )
+    return items

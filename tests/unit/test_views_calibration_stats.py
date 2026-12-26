@@ -659,12 +659,12 @@ def test_two_round_recalibrate_uses_new_calibrated_across_view_and_exports(
         else:
             raw_segments = [
                 {
-                    "text": "Raw plain opening sentence.",
+                    "text": "first round structured opening paragraph",
                     "start": 0.0,
                     "end": 4.0,
                 },
                 {
-                    "text": "Raw plain closing sentence.",
+                    "text": "first round structured closing paragraph",
                     "start": 7.0,
                     "end": 11.0,
                 },
