@@ -95,6 +95,25 @@ def test_chinese_prompt_module_matches_base_except_speaker_evidence_definitions(
             "- 以 Markdown 语法来强化全文的结构，提升可读性\n- 多使用emoji增加可读性\n- 只返回按照格式要求的内容，不要返回无关信息",
             "- 以 Markdown 语法来强化全文的结构，提升可读性\n- # 标题层级请控制在二级-四级之间\n- 多使用emoji增加可读性\n- 只返回按照格式要求的内容，不要返回无关信息",
         ),
+        # #573：无说话人带时间轴校对改为大窗口连续正文校对，中文 CALIBRATE_SYSTEM_PROMPT
+        # 规则 1/3 要求字幕断行/无标点输入必须重组自然段（空行分隔）并完整恢复标点。
+        (
+            "1. **分段处理**：适当分段使文本结构更清晰。每当话题转换、时间跳跃或逻辑转折时应该分段。每个自然段落应该是一个完整的思想单元。",
+            "1. **分段处理**：适当分段使文本结构更清晰，段落之间以空行 `\\n\\n` 分隔。若输入是字幕断行片段或缺少分段，必须按语义重新组织自然段落（每段为完整思想单元，以 `\\n\\n` 分隔）。",
+        ),
+        (
+            "3. **标点调整**：调整标点符号的使用，确保其正确性和一致性。",
+            "3. **标点调整**：调整标点符号的使用，确保其正确性和一致性。若输入缺少标点（如自动生成的字幕），必须完整恢复句末标点与句内标点（逗号、句号、问号、感叹号等）。",
+        ),
+        # #573：同上，CALIBRATE_SYSTEM_PROMPT_EN 规则 1/3 的对称改动。
+        (
+            "1. **Paragraph structuring**: Break text into appropriate paragraphs for clarity. Start a new paragraph when the topic shifts, there is a time jump, or a logical transition occurs. Each paragraph should be a complete unit of thought.",
+            "1. **Paragraph structuring**: Break text into appropriate natural paragraphs separated by blank lines (`\\n\\n`). If the input consists of fragmented subtitle lines or lacks paragraph breaks, reorganize it into coherent semantic paragraphs separated by `\\n\\n`.",
+        ),
+        (
+            "3. **Punctuation adjustment**: Adjust punctuation for correctness and consistency.",
+            "3. **Punctuation adjustment**: Adjust punctuation for correctness and consistency. If the input lacks punctuation (such as auto-generated captions), you MUST restore complete sentence-end and clause-level punctuation.",
+        ),
     )
     for old, new in changes:
         assert baseline.count(old.encode()) == 1
