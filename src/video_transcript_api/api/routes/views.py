@@ -25,7 +25,7 @@ from ...cache.artifact_store import CachePrimaryTranscriptMissingError
 from ...errors import StorageReadError
 from ...llm.processors.share_card_processor import _overview_or_reason, _validate_card
 from ...llm.prompts.schemas.share_card import SHARE_CARD_FORMAT_VERSION
-from ...transcriber.segments import normalize_segments
+from ...transcriber.segments import normalize_segments, parse_time_to_seconds
 from ...utils.rendering import (
     get_base_url,
     render_calibrated_content_smart,
@@ -959,9 +959,9 @@ def _normalize_notes_heading_text(value: str) -> str:
     return re.sub(r"\s+", " ", unescape(without_tags)).strip()
 
 
-# Match only the complete ``[HH:MM:SS - HH:MM:SS]`` prefix.
+# Match a complete bracketed timestamp or range, optionally estimated.
 _NOTES_HEADING_TIME_PREFIX_RE = re.compile(
-    r"^\[\d{2}:\d{2}:\d{2} - \d{2}:\d{2}:\d{2}\]\s*"
+    r"^\[~?\d{2,}:\d{2}:\d{2}(?: - ~?\d{2,}:\d{2}:\d{2})?\]\s*"
 )
 
 
@@ -1212,6 +1212,17 @@ def _prepare_success_view(view_data: Dict[str, Any]) -> Dict[str, Any]:
                             title = ch.get("title")
                             gist = ch.get("gist")
                             start_time = ch.get("start_time")
+                            time_estimated = ch.get("time_estimated") is True
+                            jump_ok = fingerprint_ok and start_seg is not None
+                            # Legacy chapter artifacts discarded times from estimated segments.
+                            if start_time is None and jump_ok and 0 <= start_seg < len(current_segments):
+                                segment = current_segments[start_seg]
+                                if isinstance(segment, dict):
+                                    raw_start = segment.get("start_time")
+                                    if raw_start is None:
+                                        raw_start = segment.get("start")
+                                    start_time = parse_time_to_seconds(raw_start)
+                                    time_estimated = bool(segment.get("time_estimated"))
                             if not (
                                 isinstance(start_time, (int, float))
                                 and math.isfinite(start_time)  # NaN/inf guard
@@ -1224,9 +1235,8 @@ def _prepare_success_view(view_data: Dict[str, Any]) -> Dict[str, Any]:
                                     "gist": "" if gist is None else str(gist),
                                     "start_time": start_time,
                                     "start_seg": start_seg,
-                                    "jump_ok": bool(
-                                        fingerprint_ok and start_seg is not None
-                                    ),
+                                    "jump_ok": jump_ok,
+                                    **({"time_estimated": True} if time_estimated else {}),
                                 }
                             )
                     if chapters_for_view:

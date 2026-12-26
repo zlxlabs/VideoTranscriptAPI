@@ -35,7 +35,7 @@ logger = setup_logger(__name__)
 
 _NOTES_HEADING_PATTERN = re.compile(r"^(#{1,2})\s+(.*)$")
 _NOTES_TIMESTAMP_PREFIX_PATTERN = re.compile(
-    r"^\[\d{1,2}:\d{2}:\d{2}(?:\s*-\s*\d{1,2}:\d{2}:\d{2})?\]\s*"
+    r"^\[~?\d+:\d{2}:\d{2}(?:\s*-\s*~?\d+:\d{2}:\d{2})?\]\s*"
 )
 _NOTES_DENSITY_RETRY_PROMPT = (
     "警告：你上一次的输出篇幅接近原文，这是誊抄不是笔记。请严格执行 40%-60% 篇幅预算，应用'必须丢弃'清单。"
@@ -189,10 +189,9 @@ def _chapter_time(
 ) -> Optional[float]:
     if segments:
         target = segments[0 if field == "start_time" else -1]
-        if not target.get("time_estimated"):
-            candidate = _segment_time(target, field)
-            if candidate is not None:
-                return candidate
+        candidate = _segment_time(target, field)
+        if candidate is not None:
+            return candidate
     return parse_time_to_seconds(chapter_value)
 
 
@@ -420,10 +419,18 @@ def _notes_slice_body_length(segments: Sequence[Mapping[str, Any]]) -> int:
 
 
 def _format_chapter_heading(chapter: NotesChapterSlice) -> str:
-    start = _format_notes_timestamp(chapter.start_time)
-    end = _format_notes_timestamp(chapter.end_time)
-    if start and end:
-        return f"## [{start} - {end}] {chapter.title}"
+    labels = []
+    for field, seconds, segment in (
+        ("start_time", chapter.start_time, chapter.segments[0]),
+        ("end_time", chapter.end_time, chapter.segments[-1]),
+    ):
+        label = _format_notes_timestamp(seconds)
+        if label:
+            if segment.get("time_estimated") and _segment_time(segment, field) is not None:
+                label = "~" + label
+            labels.append(label)
+    if labels:
+        return f"## [{' - '.join(labels)}] {chapter.title}"
     return f"## {chapter.title}"
 
 

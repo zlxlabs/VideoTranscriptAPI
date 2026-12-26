@@ -274,7 +274,7 @@ class TestAlignParagraphsToCues:
         assert "duration" not in aligned_fb[0]
 
     def test_intra_cue_interpolation_marks_time_estimated_and_inherits_cue_flag(self):
-        # Single cue split into 2 paragraphs -> interpolated midpoint marked estimated.
+        # At the 10-second boundary interpolation is not a coarse estimate.
         cues = [{"text": "前半段讲解核心原理后半段总结实践经验", "start": 0.0, "end": 10.0}]
         aligned, meta = align_paragraphs_to_cues_with_meta(
             ["前半段讲解核心原理。", "后半段总结实践经验。"],
@@ -284,10 +284,19 @@ class TestAlignParagraphsToCues:
         assert len(aligned) == 2
         assert aligned[0]["start_time"] == 0.0
         assert aligned[0]["end_time"] == pytest.approx(5.0, abs=0.2)
-        assert aligned[0].get("time_estimated") is True
+        assert aligned[0].get("time_estimated", False) is False
         assert aligned[1]["start_time"] == pytest.approx(5.0, abs=0.2)
         assert aligned[1]["end_time"] == 10.0
-        assert aligned[1].get("time_estimated") is True
+        assert aligned[1].get("time_estimated", False) is False
+
+        # Just above the cutoff, both paragraphs have an estimated endpoint.
+        long_aligned, long_meta = align_paragraphs_to_cues_with_meta(
+            ["前半段讲解核心原理。", "后半段总结实践经验。"],
+            [{**cues[0], "end": 10.001}],
+        )
+        assert long_meta["low_match"] is False
+        assert len(long_aligned) == 2
+        assert all(item["time_estimated"] is True for item in long_aligned)
 
         # Exact cue boundaries without estimated source cue stay unmarked.
         exact_cues = [

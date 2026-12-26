@@ -6,7 +6,7 @@
  * - Builds one directory tree containing summary headings, a chapter axis,
  *   detailed notes, and calibrated transcript full-text leaves
  * - Chapters are read from the #chapters-data JSON island
- *   (items: {index,title,gist,start_time,start_seg,jump_ok}); a chapter row
+ *   (items: {index,title,gist,start_time,time_estimated?,start_seg,jump_ok}); a chapter row
  *   shows time + title + full gist. Its jump target is chosen at click time:
  *   while the calibrated section is in the upper viewport half, calibrated
  *   anchor/dialog targets win; otherwise notes win before calibrated targets.
@@ -126,10 +126,10 @@
     }
 
     /**
-     * Format chapter start seconds as mm:ss (or h:mm:ss), matching the
+     * Format chapter start seconds as mm:ss (or hh:mm:ss), matching the
      * server-side _format_chapter_seconds. Empty string when unknown.
      */
-    function formatChapterSeconds(seconds) {
+    function formatChapterSeconds(seconds, estimated) {
         if (typeof seconds !== 'number' || !isFinite(seconds) || seconds < 0) {
             return '';
         }
@@ -139,7 +139,8 @@
         const secs = total % 60;
         const mm = String(minutes).padStart(2, '0');
         const ss = String(secs).padStart(2, '0');
-        return hours > 0 ? (hours + ':' + mm + ':' + ss) : (mm + ':' + ss);
+        const label = hours > 0 ? (String(hours).padStart(2, '0') + ':' + mm + ':' + ss) : (mm + ':' + ss);
+        return estimated === true ? '~' + label : label;
     }
 
     /**
@@ -390,7 +391,7 @@
                 index: index,
                 title: title,
                 gist: gist,
-                timeLabel: formatChapterSeconds(ch.start_time),
+                timeLabel: formatChapterSeconds(ch.start_time, ch.time_estimated),
                 startSeg: startSeg,
                 jumpOk: jumpOk,
                 anchorId: anchorId,
