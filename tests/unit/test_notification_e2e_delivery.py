@@ -9,6 +9,7 @@ import json
 import re
 import sqlite3
 import threading
+import time
 import uuid
 from unittest.mock import MagicMock
 
@@ -16,6 +17,11 @@ import pytest
 from wecom_notifier import FeishuNotifier, WeComNotifier
 from wecom_notifier.platforms.feishu import sender as feishu_sender
 from wecom_notifier.platforms.wecom import sender as wecom_sender
+
+from tests.unit.notifications._fast_queue import (
+    assert_fast_queues,
+    patch_notifier_queues,
+)
 
 from src.video_transcript_api.api.services import transcription
 from src.video_transcript_api.api.services.terminal_status import (
@@ -110,6 +116,7 @@ def delivery(monkeypatch):
     monkeypatch.setattr(f"{WECHAT_MODULE}.load_config", lambda: config)
     monkeypatch.setattr(f"{RENDERING_MODULE}.get_base_url", lambda: BASE_URL)
 
+    patch_notifier_queues(monkeypatch)
     wecom_notifier = WeComNotifier(max_retries=0)
     feishu_notifier = FeishuNotifier(max_retries=0)
     monkeypatch.setattr(f"{WECHAT_MODULE}._get_global_notifier", lambda: wecom_notifier)
@@ -129,6 +136,7 @@ def delivery(monkeypatch):
         "feishu_notifier": feishu_notifier,
     }
 
+    assert_fast_queues(wecom_notifier, feishu_notifier)
     for manager in wecom_notifier.webhook_managers.values():
         manager._stop_flag.set()
         manager.worker_thread.join(timeout=5)
@@ -166,9 +174,20 @@ def _persist_pending_success(cm, url):
     return task_id, created["view_token"]
 
 
-def _wait_payloads(delivery, count):
-    assert delivery["wait_for_payloads"](count), delivery["records"]
+def _wait_payloads(delivery, count, timeout=5):
+    deadline = time.monotonic() + timeout
+    assert delivery["wait_for_payloads"](count, timeout=timeout), delivery["records"]
+    managers = (
+        *list(delivery["wecom_notifier"].webhook_managers.values()),
+        *list(delivery["feishu_notifier"]._managers.values()),
+    )
+    for manager in managers:
+        for result in list(manager.results.values()):
+            assert result.wait(timeout=max(0, deadline - time.monotonic())), (
+                f"Queued HTTP send did not finish: {manager.webhook_url}"
+            )
     with delivery["condition"]:
+        assert len(delivery["records"]) == count, delivery["records"]
         return list(delivery["records"])
 
 

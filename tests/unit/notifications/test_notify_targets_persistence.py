@@ -11,6 +11,11 @@ from wecom_notifier import FeishuNotifier, WeComNotifier
 from wecom_notifier.platforms.feishu import sender as feishu_sender
 from wecom_notifier.platforms.wecom import sender as wecom_sender
 
+from tests.unit.notifications._fast_queue import (
+    assert_fast_queues,
+    patch_notifier_queues,
+)
+
 from video_transcript_api.cache.cache_manager import CacheManager
 
 
@@ -215,6 +220,7 @@ def http_boundary(monkeypatch, assert_webhook_posts):
     monkeypatch.setattr(wechat, "load_config", lambda: config)
     monkeypatch.setattr(rendering, "get_base_url", lambda: _BASE_URL)
 
+    patch_notifier_queues(monkeypatch)
     wecom_notifier = WeComNotifier(max_retries=0)
     feishu_notifier = FeishuNotifier(max_retries=0)
     monkeypatch.setattr(wechat, "_get_global_notifier", lambda: wecom_notifier)
@@ -229,6 +235,7 @@ def http_boundary(monkeypatch, assert_webhook_posts):
         ),
     }
 
+    assert_fast_queues(wecom_notifier, feishu_notifier)
     for manager in wecom_notifier.webhook_managers.values():
         manager._stop_flag.set()
         manager.worker_thread.join(timeout=5)

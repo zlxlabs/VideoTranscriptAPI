@@ -141,7 +141,7 @@ headers = {
 
 ### 测试用例
 
-**测试文件**：`tests/platforms/test_bilibili_metadata.py`
+**测试文件**：`tests/unit/test_bilibili_metadata.py`
 
 **测试项目**：
 
@@ -159,12 +159,6 @@ headers = {
 - **作者**: "差评君"
 - **简介**: "从VA到VLA，为什么加入了语言（L）部分，智驾的体验就能大幅度提升？\n今天我们想跟大家聊聊的是：语言模型是如何改变智驾的？"
 - **时长**: 704 秒（11 分 44 秒）
-
-### 演示脚本
-
-**文件**：`tests/platforms/demo_bilibili_metadata.py`
-
-运行演示可查看完整的元数据获取效果。
 
 ## 性能影响
 

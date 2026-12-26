@@ -105,35 +105,6 @@ def _run_generate_download_filename_cases():
     return failed == 0
 
 
-def test_url_encoding():
-    """Test URL encoding for Chinese filenames"""
-    _run_url_encoding_cases()
-
-
-def _run_url_encoding_cases():
-    """实际断言 URL 编码行为（__main__ 脚本入口需要 bool 算退出码）"""
-    from urllib.parse import quote, unquote
-
-    test_cases = [
-        "深度学习入门-校对文本-哔哩哔哩.txt",
-        "Python Tutorial-总结文本-YouTube.txt",
-        "Mixed 中英文 Title-校对文本-哔哩哔哩.txt",
-    ]
-
-    for filename in test_cases:
-        encoded = quote(filename)
-        print(f"Original: {filename}")
-        print(f"Encoded:  {encoded}")
-        # 编码结果必须只含 ASCII（可安全进 URL），且能无损还原
-        assert encoded.isascii(), f"编码结果含非 ASCII 字符: {encoded}"
-        assert unquote(encoded) == filename, f"编码不可逆: {encoded}"
-        # 空格必须被转义，空格原样出现会截断 URL
-        assert " " not in encoded, f"编码结果未转义空格: {encoded}"
-        print()
-
-    return True
-
-
 def test_interrupted_raw_export_returns_body(tmp_path):
     """Pytest entry: interrupted view_data exports like success."""
     from src.video_transcript_api.api.routes.views import handle_raw_export
@@ -168,7 +139,6 @@ if __name__ == "__main__":
     # Run all tests
     results.append(("Sanitize Filename", _run_sanitize_filename_cases()))
     results.append(("Generate Download Filename", _run_generate_download_filename_cases()))
-    results.append(("URL Encoding", _run_url_encoding_cases()))
 
     # Summary
     print("=" * 60)

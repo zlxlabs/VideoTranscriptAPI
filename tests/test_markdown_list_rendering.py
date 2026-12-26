@@ -192,8 +192,8 @@ def test_irregular_indent():
     # Irregular indent should align to nearest 4x
     # 3 -> 4, 5 -> 8
     lines = result.split('\n')
-    print(f"Line 1: '{lines[1]}' (should have 4 spaces)")
-    print(f"Line 2: '{lines[2]}' (should have 8 spaces)")
+    assert lines[1] == "    * Level 2 (3 spaces - irregular)"
+    assert lines[2] == "        * Level 3 (5 spaces - irregular)"
     print("PASSED: Irregular indent handled")
 
 
