@@ -303,7 +303,8 @@ def test_notes_sanitizer_demotes_h1_h2_and_removes_duplicate_chapter_title():
     )
 
 
-def test_estimated_segment_times_are_kept_in_notes_headings():
+def test_estimated_segment_times_are_kept_in_notes_headings(monkeypatch):
+    _set_english_output_language(monkeypatch)
     segments, payload = _chapter_batch(2)
     segments[0]["time_estimated"] = segments[1]["time_estimated"] = True
     del segments[1]["end_time"]
