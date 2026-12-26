@@ -573,3 +573,48 @@ def test_smart_paragraph_split_handles_raw_quotes_without_suppressing_breaks():
     zh_paragraphs = zh_out.split("\n\n")
     assert len(zh_paragraphs) >= 2
     assert zh_paragraphs[0].endswith("\u7b2c\u56db\u53e5\u3002")
+
+
+def test_smart_paragraph_split_preserves_dot_closer_inside_url_paths():
+    """URLs containing '.)' or \"'.\" followed by path characters must stay intact,
+    while '(See example.com.) Next sentence.' must still split after the closer."""
+    renderer = DialogRenderer()
+    urls = [
+        "https://example.com/foo.)bar",
+        "https://en.wikipedia.org/wiki/Foo_(bar.)/baz",
+        "https://example.com/a.'b",
+    ]
+    text = (
+        "Check https://example.com/foo.)bar and "
+        "https://en.wikipedia.org/wiki/Foo_(bar.)/baz and "
+        "https://example.com/a.'b right now. "
+        "(See example.com.) Next sentence continues here. "
+        "Another sentence pushes length past the threshold cleanly."
+    )
+    assert len(text) >= 100
+
+    out = renderer.smart_paragraph_split(text)
+    assert "\n\n" in out
+    for url in urls:
+        assert url in out, f"url broken by smart_paragraph_split: {url}"
+    assert "(See example.com.)" in out
+    paragraphs = out.split("\n\n")
+    assert paragraphs[0].endswith("(See example.com.)")
+
+
+def test_smart_paragraph_split_does_not_insert_space_after_closing_quote():
+    """When sentences joined into the same paragraph had no space after a closing
+    ASCII quote in raw text, smart_paragraph_split must not synthesize one."""
+    renderer = DialogRenderer()
+    text = (
+        '\u4ed6\u8bf4"\u5b8c\u6210\u4e86\u3002"Next. '
+        'He said "OK!"next. '
+        + "\u8fd9\u662f\u4e00\u6bb5\u8865\u5145\u5185\u5bb9\u7528\u4e8e\u8d85\u8fc7\u4e00\u767e\u5b57\u7b26\u9608\u503c\u3002" * 5
+    )
+    assert len(text) >= 100
+
+    out = renderer.smart_paragraph_split(text)
+    assert '\u4ed6\u8bf4"\u5b8c\u6210\u4e86\u3002"Next.' in out
+    assert 'He said "OK!"next.' in out
+    assert '"\u5b8c\u6210\u4e86\u3002" Next.' not in out
+    assert '"OK!" next.' not in out

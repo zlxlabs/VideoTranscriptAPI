@@ -3,7 +3,6 @@ import re
 import json
 import os
 from typing import List, Dict, Optional, Any
-from ...transcriber import paragraphize
 from ...transcriber.segments import parse_time_to_seconds
 from ..logging import setup_logger
 from ...i18n import t
@@ -188,16 +187,15 @@ class DialogRenderer:
 
             # 检查是否是句子结束符
             if char in sentence_endings:
-                # O(1) 标准英文句界：ASCII '.' 后紧跟非空白且非闭引号/闭括号时视为句中点
-                # （保护 0.9、3.14、v2.0、example.com、example.中国、https://...、... 等）
-                if (
-                    char == "."
-                    and i + 1 < len(text)
-                    and not text[i + 1].isspace()
-                    and text[i + 1] not in _CLOSING_QUOTE_BRACKETS
-                ):
-                    i += 1
-                    continue
+                # O(1) 标准英文句界：ASCII '.' 后跳过连续闭引号/闭括号，若仍非空白或行尾则视为句中点
+                # （保护 0.9、3.14、v2.0、example.com、example.中国、... 及含 .)/.' 的 URL 路径）
+                if char == ".":
+                    j = i + 1
+                    while j < len(text) and text[j] in _CLOSING_QUOTE_BRACKETS:
+                        j += 1
+                    if j < len(text) and not text[j].isspace():
+                        i += 1
+                        continue
                 # 将紧随句末标点的连续闭引号/闭括号并入当前句末
                 while i + 1 < len(text) and text[i + 1] in _CLOSING_QUOTE_BRACKETS:
                     i += 1
@@ -226,10 +224,7 @@ class DialogRenderer:
                 return ""
             out, prev_had_space = items[0]
             for sent, had_space in items[1:]:
-                if prev_had_space:
-                    out = f"{out} {sent}"
-                else:
-                    out = paragraphize._smart_join([out, sent])
+                out = f"{out} {sent}" if prev_had_space else f"{out}{sent}"
                 prev_had_space = had_space
             return out.strip()
 
