@@ -615,7 +615,9 @@ def align_paragraphs_to_cues_with_meta(
         p_start = cal_check_cursor
         p_end = cal_check_cursor + len(p_norm)
         cal_check_cursor = p_end
-        if _count_units(p_norm) < _MIN_PARAGRAPH_UNITS:
+        # English words count as one unit each, so a whole hallucinated English
+        # sentence can stay under the unit floor; gate on normalized chars too.
+        if _count_units(p_norm) < _MIN_PARAGRAPH_UNITS and len(p_norm) < 16:
             continue
         p_matched = 0
         for block in blocks:
@@ -633,10 +635,12 @@ def align_paragraphs_to_cues_with_meta(
 
     prev_b = 0
     for block in blocks:
-        if _count_units(cal_norm[prev_b:block.b]) >= _MAX_UNMATCHED_SPAN_UNITS:
+        span = cal_norm[prev_b:block.b]
+        if _count_units(span) >= _MAX_UNMATCHED_SPAN_UNITS or len(span) >= 24:
             return _unmatched_span_fallback(clean_paras, para_norms, cue_records, coverage, min_match_ratio)
         prev_b = block.b + block.size
-    if _count_units(cal_norm[prev_b:]) >= _MAX_UNMATCHED_SPAN_UNITS:
+    span = cal_norm[prev_b:]
+    if _count_units(span) >= _MAX_UNMATCHED_SPAN_UNITS or len(span) >= 24:
         return _unmatched_span_fallback(clean_paras, para_norms, cue_records, coverage, min_match_ratio)
 
     anchors: List[Tuple[int, int]] = [(0, 0)]

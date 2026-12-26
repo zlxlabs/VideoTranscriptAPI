@@ -1031,6 +1031,45 @@ class TestProseCalibrationBehavior:
         assert meta["reason"] == "unmatched_span"
         assert all(item["time_estimated"] is True for item in items)
 
+    def test_short_english_hallucinated_paragraph_rejected_as_low_paragraph_match(self):
+        # 5 English words = 5 units (< 8) but >= 16 normalized chars: the
+        # char floor must still route it through the paragraph coverage gate.
+        cues = [
+            {"text": "今天我们首先介绍分布式存储系统的整体架构和核心组件划分思路。", "start": 0.0, "end": 5.0},
+            {"text": "接着讲解数据分片策略以及副本一致性协议在生产环境的落地。", "start": 5.5, "end": 10.0},
+            {"text": "然后分析监控告警体系与容量规划在集群扩容中的关键作用。", "start": 10.5, "end": 15.0},
+            {"text": "进一步探讨跨区域容灾演练流程以及常见故障的恢复步骤。", "start": 15.5, "end": 20.0},
+            {"text": "最后分享性能调优经验包括缓存策略与查询链路优化手段。", "start": 20.5, "end": 25.0},
+            {"text": "同时补充安全加固方案涵盖身份认证与权限审计的具体实施要点。", "start": 25.5, "end": 30.0},
+            {"text": "并且梳理成本优化路径包括资源弹性伸缩与闲置实例回收机制。", "start": 30.5, "end": 35.0},
+            {"text": "末尾总结本次分享要点并回答听众提出的若干典型线上问题。", "start": 35.5, "end": 40.0},
+        ]
+        hallucinated = "Completely unrelated hallucinated sentence about cooking"
+        paras = [c["text"] for c in cues[:-1]] + [hallucinated]
+        _, meta = align_paragraphs_to_cues_with_meta(paras, cues)
+        assert meta["low_match"] is True
+        assert meta["reason"] == "low_paragraph_match"
+
+    def test_english_hallucination_appended_to_paragraph_rejected_as_unmatched_span(self):
+        cues = [
+            {"text": "今天我们首先介绍分布式存储系统的整体架构和核心组件划分思路。", "start": 0.0, "end": 5.0},
+            {"text": "接着讲解数据分片策略以及副本一致性协议在生产环境的落地。", "start": 5.5, "end": 10.0},
+            {"text": "然后分析监控告警体系与容量规划在集群扩容中的关键作用。", "start": 10.5, "end": 15.0},
+            {"text": "进一步探讨跨区域容灾演练流程以及常见故障的恢复步骤。", "start": 15.5, "end": 20.0},
+            {"text": "最后分享性能调优经验包括缓存策略与查询链路优化手段。", "start": 20.5, "end": 25.0},
+            {"text": "同时补充安全加固方案涵盖身份认证与权限审计的具体实施要点。", "start": 25.5, "end": 30.0},
+            {"text": "并且梳理成本优化路径包括资源弹性伸缩与闲置实例回收机制。", "start": 30.5, "end": 35.0},
+        ]
+        # 25 normalized chars but only 3 units: appended to a long paragraph it
+        # keeps paragraph coverage >= 0.50, so only the char floor on the
+        # unmatched span can catch it.
+        hallucinated = "invented unrelated sentence"
+        paras = [c["text"] for c in cues]
+        paras[-1] = paras[-1] + " " + hallucinated
+        _, meta = align_paragraphs_to_cues_with_meta(paras, cues)
+        assert meta["low_match"] is True
+        assert meta["reason"] == "unmatched_span"
+
     def test_single_cue_split_original_text_is_partitioned_without_duplication(self):
         custom_orig = "RAW_PREFIX 原始字幕前半部分内容 原始字幕后半部分内容 RAW_SUFFIX"
         cues = [

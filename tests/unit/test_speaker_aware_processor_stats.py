@@ -481,6 +481,42 @@ def test_no_speaker_fallback_marks_time_estimated_only_for_split_cue_paragraphs(
     assert all(d.get("time_estimated") is True for d in out[1:])
 
 
+def test_no_speaker_routing_preserves_original_text_and_source_time_estimated():
+    # Calibration is rejected, so the fallback paragraphs are built from the
+    # caller's cues: custom original_text and an input time_estimated flag
+    # must survive the SpeakerAwareProcessor -> process_with_segments routing.
+    processor = SpeakerAwareProcessor(
+        config=_make_config(),
+        llm_client=MagicMock(),
+        key_info_extractor=MagicMock(),
+        speaker_inferencer=MagicMock(),
+        quality_validator=MagicMock(),
+    )
+    processor.key_info_extractor.extract = MagicMock(
+        return_value=KeyInfo([], [], [], [], [], [], [])
+    )
+    processor.llm_client.call = MagicMock(
+        return_value=MagicMock(text="毫不相关的意大利面食谱内容。", structured_output=None)
+    )
+    custom_orig = "RAW 原始转写文本 RAW"
+    dialogs = [
+        {"text": "Hello world this is a precise line.", "start_time": 0.0, "end_time": 2.0},
+        {"text": "Second precise line here.", "start_time": 3.0, "end_time": 5.0, "original_text": custom_orig},
+        {"text": "Third precise line goes here.", "start_time": 6.0, "end_time": 8.0, "time_estimated": True},
+    ]
+    result = processor.process(
+        dialogs=dialogs,
+        title="No Speaker Metadata",
+        has_speaker=False,
+        expected_files_loc=None,
+        use_speaker_recognition=False,
+    )
+    out = result["structured_data"]["dialogs"]
+    # Short cues merge into one paragraph, so the metadata is carried on it.
+    assert len(out) == 1
+    assert custom_orig in out[0]["original_text"]
+    assert out[0]["time_estimated"] is True
+
 if __name__ == "__main__":
     unittest.main()
 

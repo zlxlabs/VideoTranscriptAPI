@@ -403,6 +403,8 @@ class PlainTextProcessor:
             }
             if seg.get("duration") is not None:
                 cue["duration"] = seg.get("duration")
+            if seg.get("time_estimated"):
+                cue["time_estimated"] = True
             cues.append(cue)
 
         def _format_dialogs(items: List[Dict]) -> List[Dict]:

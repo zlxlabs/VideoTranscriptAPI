@@ -564,7 +564,7 @@ class SpeakerAwareProcessor:
                 "end_time": dialog.get("end_time", dialog.get("end")),
                 "duration": dialog.get("duration"),
             }
-            for field in ("segment_id", "assignment_source"):
+            for field in ("segment_id", "assignment_source", "original_text", "time_estimated"):
                 if field in dialog:
                     normalized[field] = dialog[field]
             coerced.append(normalized)
