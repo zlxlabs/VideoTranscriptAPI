@@ -45,7 +45,7 @@ uv run pytest tests/deployment
 ```
 
 `make test` 是 CI 和本地的全量自动测试入口：执行 `uv sync --frozen`，再运行
-`uv run --frozen pytest -q tests`。pytest 配置会排除 `tests/manual/`；根目录的
+`uv run --frozen pytest -q -n 4 --dist loadfile tests`。pytest 配置会排除 `tests/manual/`；根目录的
 `tests/test_*.py` 和各自动测试目录都会被发现。
 
 默认门禁会阻断指向非 loopback 地址的 AF_INET/AF_INET6 出站连接；DNS 解析、

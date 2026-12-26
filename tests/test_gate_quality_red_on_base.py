@@ -160,7 +160,7 @@ def test_normal_mode_without_red_on_base_env_matches_make_test(tmp_path):
     assert proc.returncode == 0, proc.stderr
     assert calls == [
         ["sync", "--frozen"],
-        ["run", "--frozen", "pytest", "-q", "tests"],
+        ["run", "--frozen", "pytest", "-q", "-n", "4", "--dist", "loadfile", "tests"],
     ]
     assert cwd_events == [{"config_jsonc": True}]
     assert not (tmp_path / "config" / "config.jsonc").exists()
@@ -176,7 +176,7 @@ def test_normal_mode_preserves_preexisting_config(tmp_path):
     assert proc.returncode == 0, proc.stderr
     assert calls == [
         ["sync", "--frozen"],
-        ["run", "--frozen", "pytest", "-q", "tests"],
+        ["run", "--frozen", "pytest", "-q", "-n", "4", "--dist", "loadfile", "tests"],
     ]
     assert cwd_events == [{"config_jsonc": True}]
     assert config.read_text(encoding="utf-8") == '{"pre": true}'
