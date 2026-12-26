@@ -22,7 +22,11 @@ def _test_sqlite_connect(monkeypatch):
 
     def connect(*args, **kwargs):
         connection = real_connect(*args, **kwargs)
-        if "factory" in kwargs or not isinstance(connection, sqlite3.Connection):
+        has_custom_factory = (
+            ("factory" in kwargs and kwargs["factory"] is not sqlite3.Connection)
+            or (len(args) >= 6 and args[5] is not sqlite3.Connection)
+        )
+        if has_custom_factory or type(connection) is not sqlite3.Connection:
             return connection
         try:
             connection.execute("PRAGMA synchronous=OFF").close()
@@ -199,8 +203,15 @@ def _restore_llm_globals():
         if module is not None:
             saved[name] = (module, copy.deepcopy(module._default_config), module._sync_client)
     yield
-    for module, config, client in saved.values():
-        current = module._sync_client
+    for name in names:
+        if name in saved:
+            module, config, client = saved[name]
+        else:
+            module = sys.modules.get(name)
+            if module is None:
+                continue
+            config, client = None, None
+        current = getattr(module, "_sync_client", None)
         try:
             close = getattr(current, "close", None)
             if current is not None and current is not client and callable(close):
