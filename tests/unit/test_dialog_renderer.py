@@ -29,6 +29,25 @@ def test_render_raw_splitting_and_escaping_across_modes():
         assert "。 中文" not in output
 
 
+def test_url_punctuation_survives_split_and_escaping():
+    import html
+
+    renderer = DialogRenderer()
+    url_query = "https://example.com/search?q=1&b=2"
+    url_marks = "https://example.com/a!b/v1.0/a"
+    text = "A long English sentence about links " * 4 + url_query + " " + url_marks
+    assert len(text) >= 100
+    raw = renderer.smart_paragraph_split(text)
+    assert url_query in raw and url_marks in raw
+    escaped = html.escape(url_query + " " + url_marks)
+    dialog = renderer.render_dialog_html("Alice: " + text + "\nBob: hi")
+    structured = renderer._render_from_structured_data(
+        "", structured_data={"dialogs": [{"text": text}]}
+    )
+    for output in (dialog, structured):
+        assert escaped in output
+
+
 def test_plain_structured_keeps_newlines_without_resplitting(monkeypatch):
     renderer = DialogRenderer()
     def fail_split(text):

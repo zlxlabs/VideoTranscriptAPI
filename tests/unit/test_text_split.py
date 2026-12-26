@@ -34,6 +34,21 @@ def test_sentence_boundaries_and_join():
     assert smart_join_cjk(["中文。", "中文"]) == "中文。中文"
 
 
+def test_url_punctuation_is_not_a_sentence_boundary():
+    url_query = "https://example.com/search?q=1&b=2"
+    assert not is_sentence_boundary(url_query, url_query.index("?"))
+    url_bang = "https://example.com/a!b"
+    assert not is_sentence_boundary(url_bang, url_bang.index("!"))
+    url_dot = "https://example.com/v1.0/a"
+    assert not is_sentence_boundary(url_dot, url_dot.index(".0"))
+    url_www = "www.example.com/a?b=1"
+    assert not is_sentence_boundary(url_www, url_www.index("?"))
+    trailing = "https://example.com."
+    assert is_sentence_boundary(trailing, trailing.rindex("."))
+    spaced = "https://example.com. Next"
+    assert is_sentence_boundary(spaced, spaced.index(". "))
+
+
 def test_render_escape_and_plain_mode():
     renderer = DialogRenderer()
     text = "A long sentence " * 8 + "It's O'Reilly &quot; <script>alert(1)</script>"

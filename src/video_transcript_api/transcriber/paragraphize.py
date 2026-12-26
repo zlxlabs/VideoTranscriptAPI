@@ -7,7 +7,8 @@
 规格来源：docs/sessions/260719-0513-chapters/TASKS.md T8
 「确定性段落化算法规格（v1）」。核心语义——**长度只是预算不是闸刀**：
 累计长度达到 target 后开始寻找授权断点，授权点才真的断；一路无授权
-点时由 hard_max 逗号级或次级停顿及成员边界兜底保证收敛。
+点时由 hard_max 逗号级/次级停顿（>=0.3s）兜底、2*hard_max 终端硬断及
+成员边界保证收敛。
 """
 
 import math
@@ -128,8 +129,13 @@ def paragraphize_segments(
         2. 停顿授权：cur_len >= target 且两侧时间均可用、gap >=
            pause_threshold → 断（无需句末标点）；
         3. target 之前任何授权点都不提前断；
-        4. 硬上限兜底：优先回溯授权点，否则选择目标长度后的最大次级停顿；
-           没有停顿则在成员边界硬断并记录 warning。
+        4. 硬上限兜底：cur_len >= hard_max 且组内尚无断点 → 逗号级也获得
+           授权，断点取 hard_max 之前最后一个授权点（句末/停顿/逗号均可，
+           回溯不再受 target 下限约束——宁可短也不腰斩语义），取不到则取
+           hard_max 之后第一个授权点；仍无授权点时在 [target_chars,
+           hard_max_chars] 内选次级停顿（>=0.3s）最大间隙边界；
+        5. 终端规则：到 2*hard_max 仍无任何授权点 → 在保持组长度
+           <= 2*hard_max 的最后一个成员边界硬断并记 warning（保证收敛）；
         6. 病理兜底：单成员 len(text) > hard_max → 自成一段并记 warning，
            不影响相邻段；
         7. 时间缺失：任一侧时间为 None → 该边界停顿信号不可用，仅用标点。
@@ -198,25 +204,33 @@ def paragraphize_segments(
                 if cur_len >= target_chars and level == 2:
                     # 规则 1/2：句末/停顿授权（target 之后才生效）。
                     brk = i
-                elif cur_len >= hard_max_chars or cur_len + text_len > hard_max_chars:
-                    if boundaries:
+                elif cur_len >= hard_max_chars:
+                    if level == 1 and (cur_len <= hard_max_chars or not boundaries):
+                        # 规则 4：当前边界自身就是逗号级授权，优先取它。
+                        brk = i
+                    elif boundaries:
+                        # 规则 4 前半：回溯到 hard_max 之前最后一个授权点。
                         brk = boundaries[-1][0]
-                    elif level:
+                    elif level == 1:
+                        # 规则 4 后半：hard_max 之后第一个逗号级授权点。
                         brk = i
                     else:
+                        # 无标点/停顿授权点：先在 [target, hard_max] 内找
+                        # 最大次级停顿（>=0.3s）兜底。
                         candidates = []
                         length = 0
                         for k in range(group_start, i):
                             length += len(records[k]["text"])
                             end = records[k]["end_time"]
                             start = records[k + 1]["start_time"]
-                            if (target_chars <= length <= hard_max_chars and end is not None
-                                    and start is not None
+                            if (target_chars <= length <= hard_max_chars
+                                    and end is not None and start is not None
                                     and start - end + 1e-9 >= _SECONDARY_PAUSE_THRESHOLD_SECONDS):
                                 candidates.append((start - end, k + 1))
                         if candidates:
                             brk = max(candidates)[1]
-                        else:
+                        elif cur_len + text_len > 2 * hard_max_chars:
+                            # 规则 5（终端）：无任何授权点且再加就超 2*hard_max。
                             brk = i
                             force_break = True
                 if brk is None:
@@ -227,7 +241,7 @@ def paragraphize_segments(
                 if force_break:
                     logger.warning(
                         f"paragraphize: no authorized breakpoint before "
-                        f"hard_max_chars ({hard_max_chars}), force break "
+                        f"2x hard_max_chars ({2 * hard_max_chars}), force break "
                         f"at segment boundary (group_chars={cur_len})"
                     )
                 paragraphs.append(_build_paragraph(records[group_start:brk]))

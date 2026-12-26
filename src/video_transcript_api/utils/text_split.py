@@ -23,11 +23,15 @@ def is_sentence_boundary(text: str, index: int) -> bool:
     if not 0 <= index < len(text):
         return False
     ch = text[index]
-    if ch in "。！？!?":
+    if ch in "。！？":
         return True
+    if ch in "!?":
+        return not _is_inside_url_token(text, index)
     if ch == "…":
         return index + 1 == len(text) or text[index + 1] != "…"
     if ch != ".":
+        return False
+    if _is_inside_url_token(text, index):
         return False
     if index + 1 < len(text) and text[index + 1] == ".":
         return False
@@ -54,6 +58,24 @@ def _is_cjk_char(ch: str) -> bool:
             or 0xF900 <= cp <= 0xFAFF or 0x3000 <= cp <= 0x303F
             or 0xFF00 <= cp <= 0xFFEF or 0x3040 <= cp <= 0x30FF
             or 0xAC00 <= cp <= 0xD7AF or 0x20000 <= cp <= 0x2FA1F)
+
+
+def _is_inside_url_token(text: str, index: int) -> bool:
+    """Bounded scan (<=256 chars left) for URL punctuation protection."""
+    if index + 1 >= len(text):
+        return False
+    nxt = text[index + 1]
+    if nxt.isspace() or nxt in _CLOSERS or nxt in "。！？…":
+        return False
+    limit = max(0, index - 256)
+    tok_start = index
+    while tok_start > limit:
+        ch = text[tok_start - 1]
+        if ch.isspace() or ch in _CLOSERS or _is_cjk_char(ch):
+            break
+        tok_start -= 1
+    prefix = text[tok_start:index]
+    return "://" in prefix or prefix.lower().startswith("www.")
 
 
 def smart_join_cjk(parts: List[str]) -> str:
