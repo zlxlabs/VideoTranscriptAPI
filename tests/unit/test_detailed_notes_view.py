@@ -26,7 +26,7 @@ TEMPLATES_DIR = PROJECT_ROOT / "src" / "web" / "templates"
 def test_prepare_success_view_renders_notes_with_chapter_anchors(tmp_path):
     (tmp_path / "llm_notes.txt").write_text(
         "## [00:00:00 - 00:01:00] Intro\n- **Key claim**\n\n"
-        "## [00:01:00 - 00:02:00] Detail\n- Fact",
+        "## [~00:01:00] Detail\n- Fact",
         encoding="utf-8",
     )
     (tmp_path / "llm_status.json").write_text(
@@ -65,7 +65,7 @@ def test_prepare_success_view_renders_notes_with_chapter_anchors(tmp_path):
         "summary": None,
         "notes": (
             "## [00:00:00 - 00:01:00] Intro\n- **Key claim**\n\n"
-            "## [00:01:00 - 00:02:00] Detail\n- Fact"
+            "## [~00:01:00] Detail\n- Fact"
         ),
         "notes_state": "generated",
     }

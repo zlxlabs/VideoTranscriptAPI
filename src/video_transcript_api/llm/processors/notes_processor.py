@@ -15,7 +15,11 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 from ...i18n import get_language
-from ...transcriber.segments import load_segments, parse_time_to_seconds
+from ...transcriber.segments import (
+    load_segments,
+    parse_time_to_seconds,
+    sanitize_time_pair,
+)
 from ...utils.logging import setup_logger
 from ...utils.llm_status import NotesStatus
 from ..core.config import LLMConfig
@@ -35,7 +39,7 @@ logger = setup_logger(__name__)
 
 _NOTES_HEADING_PATTERN = re.compile(r"^(#{1,2})\s+(.*)$")
 _NOTES_TIMESTAMP_PREFIX_PATTERN = re.compile(
-    r"^\[\d{1,2}:\d{2}:\d{2}(?:\s*-\s*\d{1,2}:\d{2}:\d{2})?\]\s*"
+    r"^\[~?\d+:\d{2}:\d{2}(?:\s*-\s*~?\d+:\d{2}:\d{2})?\]\s*"
 )
 _NOTES_DENSITY_RETRY_PROMPT = (
     "警告：你上一次的输出篇幅接近原文，这是誊抄不是笔记。请严格执行 40%-60% 篇幅预算，应用'必须丢弃'清单。"
@@ -54,6 +58,7 @@ class NotesChapterSlice:
     segments: Tuple[Mapping[str, Any], ...]
     start_time: Optional[float]
     end_time: Optional[float]
+    start_time_estimated: bool = False
 
 
 @dataclass(frozen=True)
@@ -189,10 +194,9 @@ def _chapter_time(
 ) -> Optional[float]:
     if segments:
         target = segments[0 if field == "start_time" else -1]
-        if not target.get("time_estimated"):
-            candidate = _segment_time(target, field)
-            if candidate is not None:
-                return candidate
+        candidate = _segment_time(target, field)
+        if candidate is not None:
+            return candidate
     return parse_time_to_seconds(chapter_value)
 
 
@@ -299,6 +303,27 @@ def map_notes_chapter_slices(
                 error=f"chapters[{chapter_index}] has no usable segments",
             )
 
+        chapter_start_time = _chapter_time(
+            chapter_segments,
+            "start_time",
+            chapter.get("start_time"),
+        )
+        chapter_end_time = _chapter_time(
+            chapter_segments,
+            "end_time",
+            chapter.get("end_time"),
+        )
+        last_segment = chapter_segments[-1]
+        last_segment_start = _segment_time(last_segment, "start_time")
+        last_segment_end = _segment_time(last_segment, "end_time")
+        if (
+            last_segment_start is not None
+            and last_segment_end is not None
+            and last_segment_end < last_segment_start
+        ):
+            chapter_end_time = None
+        _, chapter_end_time = sanitize_time_pair(chapter_start_time, chapter_end_time)
+
         mapped.append(
             NotesChapterSlice(
                 index=chapter_index,
@@ -307,15 +332,12 @@ def map_notes_chapter_slices(
                 start_seg=start_seg,
                 end_seg=end_seg,
                 segments=chapter_segments,
-                start_time=_chapter_time(
-                    chapter_segments,
-                    "start_time",
-                    chapter.get("start_time"),
-                ),
-                end_time=_chapter_time(
-                    chapter_segments,
-                    "end_time",
-                    chapter.get("end_time"),
+                start_time=chapter_start_time,
+                end_time=chapter_end_time,
+                start_time_estimated=bool(
+                    chapter.get("time_estimated")
+                    if _segment_time(chapter_segments[0], "start_time") is None
+                    else chapter_segments[0].get("time_estimated")
                 ),
             )
         )
@@ -420,11 +442,21 @@ def _notes_slice_body_length(segments: Sequence[Mapping[str, Any]]) -> int:
 
 
 def _format_chapter_heading(chapter: NotesChapterSlice) -> str:
-    start = _format_notes_timestamp(chapter.start_time)
-    end = _format_notes_timestamp(chapter.end_time)
-    if start and end:
-        return f"## [{start} - {end}] {chapter.title}"
-    return f"## {chapter.title}"
+    start_label = _format_notes_timestamp(chapter.start_time)
+    if not start_label:
+        return f"## {chapter.title}"
+    if chapter.start_time_estimated:
+        start_label = "~" + start_label
+
+    end_label = _format_notes_timestamp(chapter.end_time)
+    if not end_label:
+        return f"## [{start_label}] {chapter.title}"
+    last_segment = chapter.segments[-1]
+    if last_segment.get("time_estimated") and _segment_time(
+        last_segment, "end_time"
+    ) is not None:
+        end_label = "~" + end_label
+    return f"## [{start_label} - {end_label}] {chapter.title}"
 
 
 class NotesProcessor:

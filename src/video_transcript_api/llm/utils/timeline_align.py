@@ -29,6 +29,9 @@ _CLAUSE_SPLIT_RE = re.compile(r"[，；：、,;:]+")
 _ALIGN_UNIT_RE = re.compile(r"[a-z0-9]+|[^a-z0-9]")
 _MIN_PARAGRAPH_UNITS = 8
 _MAX_UNMATCHED_SPAN_UNITS = 12
+# Interpolation within cues of at most 10s stays within a 10s error bound for
+# reading and chapter navigation, so it is not marked estimated. Refs #594
+_ESTIMATED_INTERP_SPAN_SECONDS = 10.0
 
 
 def _count_units(norm_text: str) -> int:
@@ -428,8 +431,8 @@ def _locate_cue(non_empty_cues: List[Dict[str, Any]], end_offsets: List[int], ra
 def _cue_time_at(non_empty_cues: List[Dict[str, Any]], cue_idx: int, frac: float, *, is_end: bool) -> Tuple[Optional[float], bool]:
     """Resolve ``(timestamp, is_estimated)`` without fabricating missing endpoints.
 
-    With both endpoints, interpolate by ``frac``; estimated when ``0 < frac < 1``
-    on a non-zero span or the cue carries ``time_estimated=True``. With one
+    With both endpoints, interpolate by ``frac``; interior points are estimated
+    only on spans over 10 seconds, or when the cue itself is estimated. With one
     endpoint missing, only exact cue boundaries resolve, else ``(None, False)``.
     """
     rec = non_empty_cues[cue_idx]
@@ -437,10 +440,9 @@ def _cue_time_at(non_empty_cues: List[Dict[str, Any]], cue_idx: int, frac: float
     end = rec["end_time"]
     cue_estimated = bool(rec.get("time_estimated"))
     if start is not None and end is not None:
-        if end < start:
-            end = start
-        is_interp = end > start and 0.0 < frac < 1.0
-        return start + (end - start) * frac, (cue_estimated or is_interp)
+        span = max(0.0, end - start)
+        coarse_interp = span > _ESTIMATED_INTERP_SPAN_SECONDS and 0.0 < frac < 1.0
+        return start + span * frac, (cue_estimated or coarse_interp)
     if is_end:
         if frac == 1.0 and end is not None:
             return end, cue_estimated

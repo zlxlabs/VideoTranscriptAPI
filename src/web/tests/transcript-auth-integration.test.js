@@ -197,6 +197,25 @@ describe('transcript protected action page adapter', () => {
     ]);
   });
 
+  it('marks estimated chapter times in the notes skeleton', async () => {
+    const fixture = createFixture({ chaptersData: JSON.stringify([
+      { title: 'Estimated', start_time: 65, time_estimated: true },
+      { title: 'Exact', start_time: 120 },
+      { title: 'Missing', start_time: null, time_estimated: true },
+    ]) });
+    fixture.controller.runProtectedAction.mockImplementationOnce((_name, _token, callbacks) => {
+      callbacks.onAccepted({ code: 202, data: { task_id: 'notes-task' } });
+      return new Promise(() => {});
+    });
+    fixture.dom.window.document.querySelector('#generateNotesBtn').click();
+    await Promise.resolve();
+    const content = fixture.dom.window.document.querySelector('#notes-generation-content');
+    expect(content.textContent).toContain('~01:05');
+    expect(content.textContent).toContain('02:00');
+    expect(content.textContent).not.toContain('~02:00');
+    expect(content.textContent.match(/~/g)).toHaveLength(1);
+  });
+
   it('renders notes skeleton progress and restores the original HTML after failure', async () => {
     const fixture = createFixture();
     let callbacks;

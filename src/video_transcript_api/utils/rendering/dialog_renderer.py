@@ -818,7 +818,7 @@ class DialogRenderer:
 
 
 def _format_chapter_seconds(seconds: Optional[float]) -> str:
-    """Format chapter start/end seconds as mm:ss (or h:mm:ss). Empty if unknown."""
+    """Format chapter start/end seconds as mm:ss (or hh:mm:ss). Empty if unknown."""
     if seconds is None:
         return ""
     try:
@@ -831,7 +831,7 @@ def _format_chapter_seconds(seconds: Optional[float]) -> str:
     hours, remainder = divmod(total_i, 3600)
     minutes, secs = divmod(remainder, 60)
     if hours > 0:
-        return f"{hours}:{minutes:02d}:{secs:02d}"
+        return f"{hours:02d}:{minutes:02d}:{secs:02d}"
     return f"{minutes:02d}:{secs:02d}"
 
 
@@ -889,7 +889,9 @@ def _render_chapter_anchor(chapter: Optional[Dict]) -> str:
         index = 0
     raw_title = chapter.get("title")
     safe_title = html.escape("" if raw_title is None else str(raw_title))
-    safe_time = html.escape(_format_chapter_seconds(chapter.get("start_time")))
+    time_label = _format_chapter_seconds(chapter.get("start_time"))
+    if time_label and chapter.get("time_estimated"):
+        time_label = "~" + time_label
     raw_gist = chapter.get("gist")
     safe_gist = html.escape("" if raw_gist is None else str(raw_gist))
     gist_html = (
@@ -898,7 +900,7 @@ def _render_chapter_anchor(chapter: Optional[Dict]) -> str:
     return (
         f'<div class="chapter-anchor" id="chapter-anchor-{index}" '
         f'data-chapter-index="{index}">'
-        f'<span class="chapter-anchor-time">{safe_time}</span>'
+        f'<span class="chapter-anchor-time">{html.escape(time_label)}</span>'
         f'<span class="chapter-anchor-title">{safe_title}</span>'
         f"{gist_html}"
         f"</div>"

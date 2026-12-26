@@ -912,8 +912,8 @@ class TestSingleSpeakerNoCalibrationTimeline:
 
         raw_segments = [
             {"speaker": "Speaker1", "start_time": 0.0, "end_time": 60.0, "text": "Welcome to part one of this single speaker lecture."},
-            {"speaker": "Speaker1", "start_time": 60.0, "end_time": 120.0, "text": "Now let us move into part two with concrete details."},
-            {"speaker": "Speaker1", "start_time": 120.0, "end_time": 180.0, "text": "Finally part three wraps up all remaining points."},
+            {"speaker": "Speaker1", "start_time": 60.0, "end_time": 120.0, "text": "Now let us move into part two with concrete details.", "time_estimated": True},
+            {"speaker": "Speaker1", "start_time": 120.0, "end_time": 180.0, "text": "Finally part three wraps up all remaining points.", "time_estimated": True},
         ]
         cm, published, _, seed_kind, coord_result = self._run_single_speaker_no_calibration(
             tmp_path, monkeypatch, "single-spk-1", raw_segments
@@ -938,6 +938,10 @@ class TestSingleSpeakerNoCalibrationTimeline:
         assert chapters_on_disk["source"]["fingerprint"] == compute_notes_anchor_fingerprint(
             processed_on_disk["dialogs"]
         )
+
+        first, second = chapters_on_disk["chapters"]
+        assert (first["start_time"], first["end_time"], first["time_estimated"]) == (0.0, 60.0, False)
+        assert (second["start_time"], second["end_time"], second["time_estimated"]) == (60.0, 180.0, True)
 
         view_chapters = [
             {**ch, "jump_ok": views_module._compute_anchor_fingerprint(processed_on_disk["dialogs"]) == chapters_on_disk["source"]["fingerprint"]}
@@ -1021,11 +1025,13 @@ class TestSingleSpeakerNoCalibrationTimeline:
         res_mixed = proc.process(mixed, title="Mixed")
         assert res_mixed.status == ChaptersStatus.GENERATED
         sent_prompt = llm_client.call.call_args.kwargs["user_prompt"]
-        assert "[1] 00:40" not in sent_prompt
+        assert "[1] ~00:40 Estimated middle segment." in sent_prompt
         assert res_mixed.chapters[0].start_time == 0.0
         assert res_mixed.chapters[0].end_time == 10.0
-        assert res_mixed.chapters[1].start_time is None
+        assert res_mixed.chapters[0].time_estimated is False
+        assert res_mixed.chapters[1].start_time == 40.0
         assert res_mixed.chapters[1].end_time == 120.0
+        assert res_mixed.chapters[1].time_estimated is True
 
 
 def test_unusable_persisted_timeline_does_not_fall_back_to_memory(tmp_path):

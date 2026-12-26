@@ -12,9 +12,11 @@ from video_transcript_api.llm.core.config import LLMConfig
 from video_transcript_api.llm.core.usage_context import get_context, set_context
 from video_transcript_api.llm.processors.notes_processor import (
     NotesProcessor,
+    _format_chapter_heading,
     compute_notes_anchor_fingerprint,
     detect_notes_speaker_labels,
     load_notes_source_segments,
+    map_notes_chapter_slices,
     sanitize_notes_chapter_output,
 )
 from video_transcript_api.llm.prompts import (
@@ -301,6 +303,100 @@ def test_notes_sanitizer_demotes_h1_h2_and_removes_duplicate_chapter_title():
         "### [00:00:30] 已有三级标题\n"
         "- 内容"
     )
+
+
+def test_estimated_segment_times_are_kept_in_notes_headings(monkeypatch):
+    _set_english_output_language(monkeypatch)
+    segments, payload = _chapter_batch(2)
+    segments[0]["time_estimated"] = segments[1]["time_estimated"] = True
+    del segments[1]["end_time"]
+    payload["source"]["fingerprint"] = compute_notes_anchor_fingerprint(segments)
+    for chapter in payload["chapters"]:
+        chapter.update(start_time=None, end_time=None)
+    client = FakeNotesClient(["## [~00:00:00] Chapter 0\n- First claim", "- Second claim"])
+    processor = NotesProcessor(client, _config(notes_concurrency=1))
+
+    result = processor.process(chapters=payload, source_segments=segments)
+
+    assert result.status is NotesStatus.GENERATED
+    assert result.text == (
+        "## [~00:00:00 - ~00:00:10] Chapter 0\n- First claim\n\n"
+        "## [~00:00:10] Chapter 1\n- Second claim"
+    )
+
+
+def test_estimated_chapter_start_fallback_is_marked_in_heading():
+    segments = [{"text": "Source text", "end_time": 90}]
+    payload = _single_chapter_payload(segments)
+    payload["chapters"][0].update(start_time=60, time_estimated=True)
+
+    mapping = map_notes_chapter_slices(payload, segments)
+
+    assert mapping.is_valid
+    assert _format_chapter_heading(mapping.slices[0]) == "## [~00:01:00 - 00:01:30] 单章"
+
+
+@pytest.mark.parametrize(
+    ("segments", "expected_heading"),
+    [
+        (
+            [
+                {
+                    "start_time": 240,
+                    "end_time": 200,
+                    "text": "这一段正文足够长以避免触发篇幅密度重试机制。",
+                }
+            ],
+            "## [00:04:00] 单章",
+        ),
+        (
+            [
+                {
+                    "start_time": 0,
+                    "end_time": 10,
+                    "text": "这一段正文足够长以避免触发篇幅密度重试机制。",
+                },
+                {
+                    "start_time": 240,
+                    "end_time": 200,
+                    "text": "这一段末段正文同样足够长以避免篇幅密度重试。",
+                },
+            ],
+            "## [00:00:00] 单章",
+        ),
+    ],
+)
+def test_notes_chapter_discards_inverted_end_time(segments, expected_heading):
+    payload = _single_chapter_payload(segments)
+    mapping = map_notes_chapter_slices(payload, segments)
+
+    assert mapping.is_valid
+    assert mapping.slices[0].end_time is None
+
+    client = FakeNotesClient(["- note"])
+    result = NotesProcessor(client, _config()).process(
+        chapters=payload,
+        source_segments=segments,
+    )
+
+    assert result.status is NotesStatus.GENERATED
+    assert result.text == f"{expected_heading}\n- note"
+
+
+def test_chapter_heading_omits_end_time_when_start_time_missing():
+    segments = [
+        {
+            "end_time": 120.0,
+            "text": "这一段仅含结束时间的正文足够长以避免密度重试。",
+        }
+    ]
+    mapping = map_notes_chapter_slices(_single_chapter_payload(segments), segments)
+
+    assert mapping.is_valid
+    chapter = mapping.slices[0]
+    assert chapter.start_time is None
+    assert chapter.end_time == 120.0
+    assert _format_chapter_heading(chapter) == "## 单章"
 
 
 def test_notes_process_removes_duplicate_model_chapter_heading():

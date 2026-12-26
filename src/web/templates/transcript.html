@@ -978,6 +978,7 @@ body.toc-pinned-margin .container {
                 var time = document.createElement('div');
                 time.className = 'notes-generation-placeholder-time';
                 time.textContent = formatChapterStartTime(chapter.start_time);
+                if (time.textContent && chapter.time_estimated === true) time.textContent = '~' + time.textContent;
                 var line = document.createElement('span');
                 line.className = 'notes-generation-placeholder-line';
                 var shortLine = document.createElement('span');

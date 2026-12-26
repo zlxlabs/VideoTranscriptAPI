@@ -131,6 +131,7 @@ class Chapter:
 
     start_time/end_time 是按 start_seg/end_seg 这两个原始下标反查对应 segment
     的时间戳后转换出的秒数，上游缺失时间信息时可能为 None。
+    time_estimated 标记章节起始时间来自估算段，用于展示目录时间。
 
     若推导出 end_time < start_time（segments 时间乱序/脏数据导致），end_time
     会被诚实降级为 None，绝不产出非法区间；不改变 start_seg/end_seg 的顺序
@@ -148,6 +149,7 @@ class Chapter:
     end_seg: int
     start_time: Optional[float]
     end_time: Optional[float]
+    time_estimated: bool = False
 
 
 @dataclass(frozen=True)
@@ -504,11 +506,9 @@ def _build_segment_lines(indexed_segments: List[Tuple[int, Dict[str, Any]]]) -> 
     lines = []
     for i, seg in indexed_segments:
         text = _flatten_for_prompt(seg.get("text") or "")
-        timestamp = (
-            ""
-            if seg.get("time_estimated")
-            else _format_timestamp(_to_seconds(seg.get("start_time")))
-        )
+        timestamp = _format_timestamp(_to_seconds(seg.get("start_time")))
+        if timestamp and seg.get("time_estimated"):
+            timestamp = "~" + timestamp
         speaker = seg.get("speaker")
 
         prefix = f"[{i}]"
@@ -684,16 +684,9 @@ def _derive_times(
     for chapter in chapters:
         start_seg_data = segment_by_index[chapter["start_seg"]]
         end_seg_data = segment_by_index[chapter["end_seg"]]
-        chapter["start_time"] = (
-            None
-            if start_seg_data.get("time_estimated")
-            else _to_seconds(start_seg_data.get("start_time"))
-        )
-        chapter["end_time"] = (
-            None
-            if end_seg_data.get("time_estimated")
-            else _to_seconds(end_seg_data.get("end_time"))
-        )
+        chapter["start_time"] = _to_seconds(start_seg_data.get("start_time"))
+        chapter["end_time"] = _to_seconds(end_seg_data.get("end_time"))
+        chapter["time_estimated"] = bool(start_seg_data.get("time_estimated"))
 
 
 def _sanitize_end_time(
@@ -1199,6 +1192,7 @@ class ChaptersProcessor:
                 end_seg=chapter["end_seg"],
                 start_time=chapter["start_time"],
                 end_time=_sanitize_end_time(chapter["start_time"], chapter["end_time"], i),
+                time_estimated=chapter["time_estimated"],
             )
             for i, chapter in enumerate(merged)
         ]

@@ -140,8 +140,9 @@ def _write_status(cache_dir: Path, chapters_status: str):
     )
 
 
-def _build_view_task(cache_dir: Path, payload: dict, status: str = ChaptersStatus.GENERATED):
-    dialogs = _sample_dialogs()
+def _build_view_task(cache_dir: Path, payload: dict, status: str = ChaptersStatus.GENERATED, *, dialogs=None):
+    if dialogs is None:
+        dialogs = _sample_dialogs()
     (cache_dir / "transcript_capswriter.txt").write_text("orig", encoding="utf-8")
     (cache_dir / "llm_calibrated.txt").write_text("cal", encoding="utf-8")
     _write_structured_cache(cache_dir, dialogs)
@@ -281,17 +282,37 @@ class TestChaptersDataIsland:
         assert by_title["neg_inf"]["start_time"] is None
         assert by_title["nan"]["start_time"] is None
         assert by_title["finite"]["start_time"] == 12.5
-        assert by_title["missing"]["start_time"] is None
+        assert by_title["missing"]["start_time"] == 0.0
+
+    def test_legacy_null_time_backfills_from_matching_estimated_segment(self, tmp_path: Path):
+        from video_transcript_api.api.routes.views import _prepare_success_view
+
+        dialogs = _sample_dialogs()
+        dialogs[2]["time_estimated"] = True
+        # Fingerprint of this source in the legacy artifact, including the `te` key.
+        payload = _chapters_payload("0a4e801eddd28327df2e932a5f80dca49a94277f")
+        payload["chapters"][1].update(start_time=None, end_time=None)
+        view_data = _build_view_task(tmp_path, payload, dialogs=dialogs)
+        _prepare_success_view(view_data)
+
+        chapter = json.loads(view_data["chapters_data"])[1]
+        assert (chapter["jump_ok"], chapter["start_seg"]) == (True, 2)
+        assert (chapter["start_time"], chapter["time_estimated"]) == (10.0, True)
+        assert '<span class="chapter-anchor-time">~00:10</span>' in view_data["calibrated_html"]
+        assert json.loads((tmp_path / "llm_chapters.json").read_text(encoding="utf-8")) == payload
 
     def test_mismatched_fingerprint_marks_jump_not_ok(self, tmp_path: Path):
         from video_transcript_api.api.routes.views import _prepare_success_view
 
-        view_data = _build_view_task(tmp_path, _chapters_payload("stale-fingerprint"))
+        payload = _chapters_payload("stale-fingerprint")
+        payload["chapters"][0]["start_time"] = None
+        view_data = _build_view_task(tmp_path, payload)
         _prepare_success_view(view_data)
 
         chapters = json.loads(view_data["chapters_data"])
         assert len(chapters) == 2
         assert all(ch["jump_ok"] is False for ch in chapters)
+        assert chapters[0]["start_time"] is None
         # Titles still visible in the data island.
         assert chapters[0]["title"] == "Intro"
         # No inline anchors without jump ability.
@@ -345,6 +366,27 @@ class TestChaptersDataIsland:
         chapters = json.loads(view_data["chapters_data"])
         assert len(chapters) == 2
         assert all(ch["jump_ok"] is False for ch in chapters)
+        calibrated_html = view_data.get("calibrated_html") or ""
+        assert "chapter-anchor" not in calibrated_html
+
+    def test_legacy_null_time_backfills_without_dlg_anchors(self, tmp_path: Path):
+        """Page without #dlg anchors must keep jump_ok False, but a legacy
+        null start_time still backfills from the fingerprint-matching segment."""
+        from video_transcript_api.api.routes.views import _prepare_success_view
+
+        dialogs = _sample_dialogs()
+        dialogs[2]["time_estimated"] = True
+        payload = _chapters_payload("0a4e801eddd28327df2e932a5f80dca49a94277f")
+        payload["chapters"][1].update(start_time=None, end_time=None)
+        view_data = _build_view_task(tmp_path, payload, dialogs=dialogs)
+        # The page renders calibrated text (no #dlg anchors) even though the
+        # stored fingerprint still matches the structured anchor source.
+        view_data["transcript_source"] = "calibrated"
+        _prepare_success_view(view_data)
+
+        chapter = json.loads(view_data["chapters_data"])[1]
+        assert chapter["jump_ok"] is False
+        assert (chapter["start_time"], chapter["time_estimated"]) == (10.0, True)
         calibrated_html = view_data.get("calibrated_html") or ""
         assert "chapter-anchor" not in calibrated_html
 

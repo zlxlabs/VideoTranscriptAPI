@@ -131,6 +131,20 @@ function passedEntry(target, { isIntersecting = true, top = 0 } = {}) {
 describe('floating chapter-axis TOC', () => {
   beforeEach(() => vi.restoreAllMocks());
 
+  it('shows estimated times without marking exact or inventing unknown times', () => {
+    const { dom } = createFixture({
+      chapters: [
+        { index: 0, title: 'Estimated', start_time: 3605, time_estimated: true, start_seg: 0, jump_ok: true },
+        { index: 1, title: 'Exact', start_time: 0, start_seg: 1, jump_ok: true },
+        { index: 2, title: 'Unknown', start_time: null, time_estimated: true, start_seg: 2, jump_ok: true },
+      ],
+      calibrated: [0, 1, 2],
+    });
+    expect(pcChapter(dom, 0).querySelector('.toc-chapter-time').textContent).toBe('~01:00:05');
+    expect(pcChapter(dom, 1).querySelector('.toc-chapter-time').textContent).toBe('00:00');
+    expect(pcChapter(dom, 2).querySelector('.toc-chapter-time')).toBeNull();
+  });
+
   it('prefers the calibrated anchor in the calibrated viewport zone', () => {
     const { dom } = createFixture({
       chapters: [{ index: 0, title: '第一章', gist: 'gist', start_time: 65, start_seg: 0, jump_ok: true }],
