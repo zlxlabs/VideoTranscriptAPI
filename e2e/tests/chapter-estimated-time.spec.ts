@@ -63,7 +63,10 @@ test('estimated chapter times, including legacy nulls, display and jump in Chrom
   const directory = mkdtempSync(join(tmpdir(), 'vta-chapter-time-'));
   let fixture: { path: string; html: string };
   try {
-    execFileSync('uv', ['run', 'python', '-c', renderFixture, directory], { cwd: resolve('..') });
+    execFileSync('uv', ['run', 'python', '-c', renderFixture, directory], {
+      cwd: resolve('..'),
+      env: { ...process.env, PYTHONPATH: resolve('../src') },
+    });
     fixture = JSON.parse(readFileSync(join(directory, 'response.json'), 'utf8'));
   } finally {
     rmSync(directory, { recursive: true, force: true });
