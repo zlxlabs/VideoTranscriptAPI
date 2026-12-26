@@ -30,10 +30,10 @@ def _seg(text, start=None, end=None, **extra):
     return seg
 
 
-def test_fractional_pause_primary_and_secondary():
-    assert 1.3 - 1.0 < 0.3
-    segments = [_seg("a" * 10, 0, 1.0), _seg("b" * 10, 1.3, 2.0),
-                _seg("c" * 10, 2.0, 3.0)]
+@pytest.mark.parametrize("end,start", [(1.0, 1.3), (2.0, 2.3)])
+def test_fractional_pause_primary_and_secondary(end, start):
+    segments = [_seg("a" * 10, 0, end), _seg("b" * 10, start, 3.0),
+                _seg("c" * 10, 3.0, 4.0)]
     primary = paragraphize_segments(segments, target_chars=10, hard_max_chars=20,
                                     pause_threshold_seconds=0.3)
     assert primary[0]["text"] == "a" * 10
