@@ -273,31 +273,37 @@ class TestAlignParagraphsToCues:
         assert aligned_fb[0]["end_time"] is None
         assert "duration" not in aligned_fb[0]
 
-    def test_intra_cue_interpolation_marks_time_estimated_and_inherits_cue_flag(self):
-        # At the 10-second boundary interpolation is not a coarse estimate.
-        cues = [{"text": "前半段讲解核心原理后半段总结实践经验", "start": 0.0, "end": 10.0}]
+    def test_short_cue_interpolation_is_not_estimated(self):
+        cues = [{"text": "前半段讲解核心原理后半段总结实践经验", "start": 0.0, "end": 2.58}]
         aligned, meta = align_paragraphs_to_cues_with_meta(
-            ["前半段讲解核心原理。", "后半段总结实践经验。"],
-            cues,
+            ["前半段讲解核心原理。", "后半段总结实践经验。"], cues
         )
         assert meta["low_match"] is False
         assert len(aligned) == 2
         assert aligned[0]["start_time"] == 0.0
-        assert aligned[0]["end_time"] == pytest.approx(5.0, abs=0.2)
-        assert aligned[0].get("time_estimated", False) is False
-        assert aligned[1]["start_time"] == pytest.approx(5.0, abs=0.2)
-        assert aligned[1]["end_time"] == 10.0
-        assert aligned[1].get("time_estimated", False) is False
+        assert aligned[0]["end_time"] == pytest.approx(1.29, abs=0.2)
+        assert aligned[1]["start_time"] == pytest.approx(1.29, abs=0.2)
+        assert aligned[1]["end_time"] == 2.58
+        assert all("time_estimated" not in item for item in aligned)
 
-        # Just above the cutoff, both paragraphs have an estimated endpoint.
-        long_aligned, long_meta = align_paragraphs_to_cues_with_meta(
-            ["前半段讲解核心原理。", "后半段总结实践经验。"],
-            [{**cues[0], "end": 10.001}],
+    @pytest.mark.parametrize("span, estimated", [(9.999, False), (10.0, False), (10.001, True), (30.0, True)])
+    def test_coarse_span_threshold_is_ten_seconds(self, span, estimated):
+        cues = [{"text": "前半段讲解核心原理后半段总结实践经验", "start": 0.0, "end": span}]
+        aligned, meta = align_paragraphs_to_cues_with_meta(
+            ["前半段讲解核心原理。", "后半段总结实践经验。"], cues
         )
-        assert long_meta["low_match"] is False
-        assert len(long_aligned) == 2
-        assert all(item["time_estimated"] is True for item in long_aligned)
+        assert meta["low_match"] is False
+        assert len(aligned) == 2
+        assert aligned[0]["start_time"] == 0.0
+        assert aligned[0]["end_time"] == pytest.approx(span / 2, abs=0.2)
+        assert aligned[1]["start_time"] == pytest.approx(span / 2, abs=0.2)
+        assert aligned[1]["end_time"] == span
+        if estimated:
+            assert all(item["time_estimated"] is True for item in aligned)
+        else:
+            assert all("time_estimated" not in item for item in aligned)
 
+    def test_cue_estimated_flag_inherited_on_exact_boundaries(self):
         # Exact cue boundaries without estimated source cue stay unmarked.
         exact_cues = [
             {"text": "第一条完整字幕内容没有内插", "start": 0.0, "end": 4.0},

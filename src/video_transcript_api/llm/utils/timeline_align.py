@@ -29,6 +29,8 @@ _CLAUSE_SPLIT_RE = re.compile(r"[，；：、,;:]+")
 _ALIGN_UNIT_RE = re.compile(r"[a-z0-9]+|[^a-z0-9]")
 _MIN_PARAGRAPH_UNITS = 8
 _MAX_UNMATCHED_SPAN_UNITS = 12
+# Interpolation within cues of at most 10s stays within a 10s error bound for
+# reading and chapter navigation, so it is not marked estimated. Refs #594
 _ESTIMATED_INTERP_SPAN_SECONDS = 10.0
 
 
