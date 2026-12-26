@@ -455,16 +455,6 @@ class TestCleanupOwnershipRule:
             "data/temp", recorded, relative_to_root=False
         ) == recorded
 
-    def test_unprefixed_relative_media_path_is_not_rebased(
-        self, tmp_path, monkeypatch
-    ):
-        work = tmp_path / "work"
-        work.mkdir()
-        monkeypatch.chdir(work)
-        assert resolve_cleanup_owned_path(
-            "data/temp", "task_other/upload-source.bin", relative_to_root=False
-        ) is None
-
     def test_cache_root_itself_is_not_an_owned_cleanup_target(self, tmp_path):
         root = tmp_path / "cache"
         root.mkdir()

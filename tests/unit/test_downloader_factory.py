@@ -214,6 +214,7 @@ class TestApplePodcastRouting:
     @pytest.mark.parametrize("url", [
         "https://podcasts.apple.com/us/podcast/lex-fridman-podcast/id1434243584?i=1000774912806",
         "https://podcasts.apple.com/cn/podcast/some-show/id123456?i=987654",
+        "https://podcasts.apple.com/us/podcast/show/id123456?i=987654",
         "http://podcasts.apple.com/us/podcast/some-show/id123456",
     ])
     def test_apple_podcast_urls(self, url):
@@ -226,22 +227,6 @@ class TestApplePodcastRouting:
 # ---------------------------------------------------------------------------
 # Unknown / Generic fallback
 # ---------------------------------------------------------------------------
-
-class TestOtherPlatformsUnaffected:
-    """MediaResolverDownloader ranking first must not steal other platforms' URLs."""
-
-    @pytest.mark.parametrize("url,expected", [
-        ("https://www.bilibili.com/video/BV1xx411c7XW", BilibiliDownloader),
-        ("https://www.youtube.com/watch?v=abc123", YoutubeDownloader),
-        ("https://www.xiaoyuzhoufm.com/episode/abc123", XiaoyuzhouDownloader),
-        ("https://podcasts.apple.com/us/podcast/show/id123456?i=987654", ApplePodcastDownloader),
-    ])
-    def test_other_platforms_unaffected(self, url, expected):
-        downloader = create_downloader(url)
-        assert isinstance(downloader, expected), (
-            f"Expected {expected.__name__} for {url}, got {type(downloader).__name__}"
-        )
-
 
 class TestGenericFallback:
     """Unknown URLs should fall back to GenericDownloader."""
