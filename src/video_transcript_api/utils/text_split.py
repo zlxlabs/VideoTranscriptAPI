@@ -20,6 +20,8 @@ _CLOSERS = frozenset("\"'”’」』）)]}》")
 
 def is_sentence_boundary(text: str, index: int) -> bool:
     """Test one character in O(1); bare non-ASCII IDNs are intentionally not parsed."""
+    if not 0 <= index < len(text):
+        return False
     ch = text[index]
     if ch in "。！？!?":
         return True

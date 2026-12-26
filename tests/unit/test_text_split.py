@@ -1,6 +1,25 @@
+from src.video_transcript_api.utils.text_split import ends_with_sentence_boundary
 from src.video_transcript_api.utils.text_split import is_sentence_boundary, smart_join_cjk
 from src.video_transcript_api.utils.rendering.dialog_renderer import DialogRenderer
 from src.video_transcript_api.transcriber.paragraphize import paragraphize_segments
+
+
+def test_boundary_edge_cases():
+    assert not is_sentence_boundary("", 0)
+    assert not is_sentence_boundary(".", -1)
+    assert not is_sentence_boundary(".", 1)
+    for text in ("0.9", "v2.0", "1.١", "1.１", "https://sum.zlxlabs.com/view/abc", "example.com", "e.g.", "Dr.", "etc."):
+        assert all(not is_sentence_boundary(text, i) for i, c in enumerate(text) if c == ".")
+    for text in ("……", "wait..."):
+        indices = [i for i, c in enumerate(text) if c in ".…"]
+        assert [is_sentence_boundary(text, i) for i in indices] == [False] * (len(indices) - 1) + [True]
+    for text in ("https://example.com.", "Hello.你好", "Hello.ｶﾀｶﾅ", "中文.中文"):
+        assert is_sentence_boundary(text, text.rindex("."))
+    assert ends_with_sentence_boundary('Done!\")  ')
+    assert ends_with_sentence_boundary('中文。）」')
+    assert not ends_with_sentence_boundary('Dr.\")')
+    assert smart_join_cjk(["Hello", "世界。", "你好", "world"]) == "Hello世界。你好world"
+    assert smart_join_cjk(["hello", "world"]) == "hello world"
 
 
 def test_sentence_boundaries_and_join():

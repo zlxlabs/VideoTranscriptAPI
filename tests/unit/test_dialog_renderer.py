@@ -5,6 +5,41 @@ import os
 
 from src.video_transcript_api.utils.rendering import DialogRenderer, render_transcript_content
 
+def test_render_raw_splitting_and_escaping_across_modes():
+    import html
+
+    renderer = DialogRenderer()
+    tokens = "0.9 v2.0 1.١ 1.１ https://sum.zlxlabs.com/view/abc example.com e.g."
+    sensitive = "It's O'Reilly \"quoted\" &quot; <script>alert(1)</script>"
+    text = "Long English text " * 8 + tokens + " " + sensitive
+    expected = html.escape(tokens + " " + sensitive)
+    raw = renderer.smart_paragraph_split(text)
+    assert tokens in raw and sensitive in raw
+    dialog = renderer.render_dialog_html("Alice: " + text + "\nBob: Hi")
+    structured = renderer._render_from_structured_data("", structured_data={"dialogs": [{"text": text}]})
+    plain = renderer._render_from_structured_data("", structured_data={"mode": "plain_structured", "dialogs": [{"text": text}]})
+    for output in (dialog, structured, plain):
+        assert expected in output
+        assert "<script>alert(1)</script>" not in output
+        assert "&amp;quot;" in output
+    chinese = "中文句子。" * 30
+    assert renderer.smart_paragraph_split(chinese).replace("\n\n", "") == chinese
+    for output in (renderer.render_dialog_html("Alice: " + chinese + "\nBob: hi"),
+                   renderer._render_from_structured_data("", structured_data={"dialogs": [{"text": chinese}]})):
+        assert "。 中文" not in output
+
+
+def test_plain_structured_keeps_newlines_without_resplitting(monkeypatch):
+    renderer = DialogRenderer()
+    def fail_split(text):
+        raise AssertionError("unexpected split")
+    monkeypatch.setattr(renderer, "smart_paragraph_split", fail_split)
+    output = renderer._render_from_structured_data("", structured_data={
+        "mode": "plain_structured", "dialogs": [{"text": "first\nsecond\n\nthird <script>"}]
+    })
+    assert 'first<br>second</p><p class="paragraph-break">third &lt;script&gt;' in output
+
+
 def test_dialog_detection():
     """测试对话检测功能"""
     renderer = DialogRenderer()

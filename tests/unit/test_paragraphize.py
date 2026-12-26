@@ -30,6 +30,26 @@ def _seg(text, start=None, end=None, **extra):
     return seg
 
 
+def test_fractional_pause_primary_and_secondary():
+    assert 1.3 - 1.0 < 0.3
+    segments = [_seg("a" * 10, 0, 1.0), _seg("b" * 10, 1.3, 2.0),
+                _seg("c" * 10, 2.0, 3.0)]
+    primary = paragraphize_segments(segments, target_chars=10, hard_max_chars=20,
+                                    pause_threshold_seconds=0.3)
+    assert primary[0]["text"] == "a" * 10
+    secondary = paragraphize_segments(segments, target_chars=10, hard_max_chars=20,
+                                      pause_threshold_seconds=2.0)
+    assert secondary[0]["text"] == "a" * 10
+    assert secondary[1]["text"] == "b" * 10 + " " + "c" * 10
+
+
+def test_no_pause_hard_cap_member_boundary(warnings_sink):
+    segments = [_seg("x" * 10) for _ in range(5)]
+    result = paragraphize_segments(segments, target_chars=10, hard_max_chars=20)
+    assert [_member_char_total(p["text"]) for p in result] == [20, 20, 10]
+    assert any("force break" in message for message in warnings_sink)
+
+
 def _member_char_total(paragraph_text):
     """Total characters ignoring join spaces -- for coverage assertions."""
     return len(paragraph_text.replace(" ", ""))
