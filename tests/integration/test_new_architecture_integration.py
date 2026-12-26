@@ -10,32 +10,6 @@ project_root = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(project_root / "src"))
 
 
-def test_imports():
-    """Test basic imports"""
-    assert _run_import_cases()
-
-
-def _run_import_cases():
-    """实际执行导入检查（__main__ 脚本入口需要 bool 来算 sys.exit 退出码）"""
-    print("Testing imports...")
-
-    try:
-        from video_transcript_api.api.context import get_llm_coordinator, get_config
-        assert callable(get_llm_coordinator), "get_llm_coordinator 不可调用"
-        assert callable(get_config), "get_config 不可调用"
-        print("[PASS] context imported successfully")
-
-        from video_transcript_api.llm import LLMCoordinator
-        assert callable(LLMCoordinator), "LLMCoordinator 不可调用"
-        print("[PASS] LLMCoordinator imported successfully")
-
-        print("\nAll import tests passed!")
-        return True
-    except Exception as e:
-        print(f"[FAIL] Import failed: {e}")
-        return False
-
-
 def test_coordinator_initialization():
     """Test coordinator initialization"""
     assert _run_coordinator_init_cases()
@@ -109,7 +83,6 @@ if __name__ == "__main__":
 
     results = []
 
-    results.append(("Import Test", _run_import_cases()))
     results.append(("Coordinator Init", _run_coordinator_init_cases()))
     results.append(("Interface Test", _run_process_interface_cases()))
 

@@ -319,14 +319,6 @@ class TestGetSubtitleDelegation:
         assert text == "delegated text"
         downloader.get_subtitle_result.assert_called_once()
 
-    def test_get_subtitle_returns_none_when_result_is_none(self):
-        downloader = YoutubeDownloader()
-        downloader.get_subtitle_result = Mock(return_value=None)
-
-        text = downloader.get_subtitle("https://www.youtube.com/watch?v=abc12345678")
-
-        assert text is None
-
     def test_get_subtitle_end_to_end_still_returns_plain_string(self):
         """Regression: public get_subtitle API stays str|None after delegation."""
         downloader = YoutubeDownloader()

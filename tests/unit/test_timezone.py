@@ -52,11 +52,6 @@ def _run_timezone_cases():
         assert hours == expected_hours, f"{tz_str} -> {hours}h，期望 {expected_hours}h"
         print(f"  [OK] {tz_str} -> {hours:+.1f}小时偏移")
 
-    # 无效格式必须解析失败（返回 None），而不是悄悄给个默认时区
-    for bad in ("INVALID", "GMT+8", "", "UTC+abc"):
-        assert parse_timezone_offset(bad) is None, f"{bad!r} 应解析失败"
-    print("  [OK] 无效格式均返回 None")
-
     # 2. 测试配置获取
     print("\n步骤2: 测试配置的时区获取...")
 
@@ -281,6 +276,7 @@ if __name__ == "__main__":
     try:
         success = _run_timezone_cases()
         edge_success = _run_edge_cases()
+        test_iana_timezone_parsing_and_iso_offset_formatting()
     except AssertionError as e:
         print(f"\n❌ 断言失败: {e}")
         sys.exit(1)

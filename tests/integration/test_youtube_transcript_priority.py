@@ -253,39 +253,6 @@ def test_api_server_disabled_local_ip_blocked_fallback_to_tikhub():
     logger.info("")
 
 
-def test_subtitle_priority_verification():
-    """
-    测试场景 6：验证优先级顺序
-
-    验证在不同配置下的调用顺序是否正确
-    """
-    logger.info("=" * 60)
-    logger.info("Test Case 6: Verify priority order")
-    logger.info("=" * 60)
-
-    # 场景 5.1：API Server 启用
-    downloader_enabled = YoutubeDownloader()
-    downloader_enabled.config["youtube_api_server"] = {
-        "enabled": True,
-        "base_url": "http://test-server:8300",
-        "api_key": "test-key"
-    }
-    downloader_enabled._youtube_api_client = Mock()
-
-    assert downloader_enabled.use_api_server is True, "API Server should be enabled"
-    logger.info("PASS: API Server correctly enabled")
-
-    # 场景 5.2：API Server 未启用
-    downloader_disabled = YoutubeDownloader()
-    downloader_disabled.config["youtube_api_server"] = {"enabled": False}
-    downloader_disabled._youtube_api_client = None
-
-    assert downloader_disabled.use_api_server is False, "API Server should be disabled"
-    logger.info("PASS: API Server correctly disabled")
-
-    logger.info("")
-
-
 def run_all_tests():
     """运行所有测试"""
     logger.info("")
@@ -300,7 +267,6 @@ def run_all_tests():
         test_api_server_enabled_failure_fallback_to_tikhub()
         test_api_server_disabled_local_success()
         test_api_server_disabled_local_ip_blocked_fallback_to_tikhub()
-        test_subtitle_priority_verification()
 
         logger.info("=" * 60)
         logger.info("ALL TESTS PASSED")

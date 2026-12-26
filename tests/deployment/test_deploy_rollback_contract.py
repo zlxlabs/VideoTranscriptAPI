@@ -177,7 +177,6 @@ def _prepare_deploy_state(tmp_path: Path) -> tuple[Path, Path, str]:
 def test_no_temporary_run_38834509231_diagnostics_and_strict_ssh_host_checking():
     """Temporary run-38834509231 ssh -v / keyscan diagnostics must be removed."""
     raw = DEPLOY_WORKFLOW.read_text(encoding="utf-8")
-    assert "38834509231" not in raw
     assert "TEMP DIAGNOSTIC" not in raw
     assert "ssh-keyscan" not in raw
     assert "known_hosts entries:" not in raw

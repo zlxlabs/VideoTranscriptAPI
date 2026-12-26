@@ -186,6 +186,10 @@ class TestURLParserBasic:
         assert result.platform == "douyin"
         assert result.video_id == "7123456789012345678"
 
+        note = parser.parse("https://www.douyin.com/note/7123456789012345678")
+        assert note.platform == "douyin"
+        assert note.video_id == "7123456789012345678"
+
     def test_xiaohongshu_url(self):
         """Test Xiaohongshu URL"""
         parser = URLParser()
@@ -201,6 +205,12 @@ class TestURLParserBasic:
 
         assert result.platform == "xiaoyuzhou"
         assert result.video_id == "687893e0a12f9ff06a98a597"
+
+        with_query = parser.parse(
+            "https://www.xiaoyuzhoufm.com/episode/687893e0a12f9ff06a98a597?utm_source=copy"
+        )
+        assert with_query.platform == "xiaoyuzhou"
+        assert with_query.video_id == "687893e0a12f9ff06a98a597"
 
     def test_apple_podcast_episode_url(self):
         """Test Apple Podcast episode URL (video_id is the episode id)"""

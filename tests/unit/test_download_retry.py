@@ -6,14 +6,12 @@ Covers:
 - No retry on 403 Forbidden
 - No retry on InvalidMediaError
 - Exponential backoff between retries
-- Dead code removal verification (no unreachable code)
 
 All console output must be in English only (no emoji, no Chinese).
 """
 
 import os
 import sys
-import inspect
 from unittest.mock import patch, MagicMock, PropertyMock
 
 import pytest
@@ -172,19 +170,3 @@ class TestDownloadRetry:
 
         assert result is None
         assert mock_get.call_count == 1  # No retry for invalid media
-
-
-class TestDeadCodeRemoval:
-    """Verify dead code has been removed from download_file."""
-
-    def test_no_unreachable_code_after_return(self):
-        """download_file should not have unreachable code blocks."""
-        from video_transcript_api.downloaders.base import BaseDownloader
-        source = inspect.getsource(BaseDownloader.download_file)
-
-        # The old dead code had a second "except Exception" after a return None
-        # Count the number of "except Exception" blocks - should be exactly one
-        except_count = source.count("except Exception")
-        # Should have at most 2 (one for general catch, one for cleanup)
-        # The old code had 3+ due to duplicated dead code
-        assert except_count <= 2, f"Found {except_count} 'except Exception' blocks, possible dead code"

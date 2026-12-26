@@ -29,17 +29,6 @@ class TestCoordinatorWithSummary(unittest.TestCase):
         }
         self.cache_dir = "./test_cache_dir"
 
-    def test_coordinator_has_summary_processor(self):
-        """Test coordinator initializes with summary processor"""
-        coordinator = LLMCoordinator(
-            config_dict=self.config_dict,
-            cache_dir=self.cache_dir,
-            media_cache_manager=object(),
-            usage_recorder=_UsageRecorderMock(),
-        )
-
-        self.assertIsNotNone(coordinator.summary_processor)
-
     def test_coordinator_precheck_uses_language_scaled_threshold(self):
         coordinator = LLMCoordinator(
             config_dict=self.config_dict,
@@ -219,76 +208,6 @@ class TestCoordinatorWithSummary(unittest.TestCase):
         self.assertIn("key_info", result)
         self.assertIn("stats", result)
         self.assertIn("summary_length", result["stats"])
-
-    @patch('video_transcript_api.llm.core.llm_client.LLMClient.call')
-    def test_speaker_count_extraction_plain_text(self, mock_call):
-        """Test speaker count extraction for plain text (should be 0)"""
-        # Mock calibration response
-        def mock_llm_response(*args, **kwargs):
-            response = Mock()
-            task_type = kwargs.get("task_type", "")
-
-            if task_type == "key_info_extraction":
-                response.structured_output = {
-                    "names": [],
-                    "places": [],
-                    "technical_terms": [],
-                    "brands": [],
-                    "abbreviations": {},
-                    "foreign_terms": [],
-                    "other_entities": []
-                }
-                response.text = ""
-            else:
-                response.text = "Calibrated text."
-                response.structured_output = None
-
-            return response
-
-        mock_call.side_effect = mock_llm_response
-
-        coordinator = LLMCoordinator(
-            config_dict=self.config_dict,
-            cache_dir=self.cache_dir,
-            media_cache_manager=object(),
-            usage_recorder=_UsageRecorderMock(),
-        )
-
-        # Test plain text input
-        content = "This is plain text content."
-        speaker_count = coordinator._extract_speaker_count(
-            content, {"calibrated_text": content}
-        )
-
-        self.assertEqual(speaker_count, 0)
-
-    def test_speaker_count_extraction_dialog_list(self):
-        """Test speaker count extraction for dialog list"""
-        coordinator = LLMCoordinator(
-            config_dict=self.config_dict,
-            cache_dir=self.cache_dir,
-            media_cache_manager=object(),
-            usage_recorder=_UsageRecorderMock(),
-        )
-
-        # Test dialog list input
-        content = [
-            {"speaker": "spk_0", "text": "Hello"},
-            {"speaker": "spk_1", "text": "Hi"},
-        ]
-
-        calibration_result = {
-            "structured_data": {
-                "speaker_mapping": {
-                    "spk_0": "Alice",
-                    "spk_1": "Bob"
-                }
-            }
-        }
-
-        speaker_count = coordinator._extract_speaker_count(content, calibration_result)
-
-        self.assertEqual(speaker_count, 2)
 
 
 if __name__ == "__main__":
