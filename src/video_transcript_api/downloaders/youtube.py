@@ -63,7 +63,7 @@ class YoutubeDownloader(BaseDownloader):
 
         # 🆕 实例级缓存（生命周期 = 任务生命周期）
         # 用途：避免同一任务内的重复 TikHub API 请求
-        # 场景：get_video_info() 和 _get_subtitle_with_tikhub_api() 复用同一次 API 响应
+        # 场景：get_video_info() 和 _get_subtitle_result_with_tikhub_api() 复用同一次 API 响应
         self._cached_video_info: dict[str, dict] = {}
 
     @property
@@ -815,22 +815,11 @@ class YoutubeDownloader(BaseDownloader):
 
         return SubtitleResult(text=text, segments=segments)
 
-    def _get_subtitle_with_tikhub_api(self, url):
-        """
-        使用原有的 TikHub API 获取字幕作为备用方案（向后兼容的纯文本入口）
-
-        内部委托给 _get_subtitle_result_with_tikhub_api()，只取其中的纯文本
-        部分，保持历史返回值（str | None）不变。
-        """
-        result = self._get_subtitle_result_with_tikhub_api(url)
-        return result.text if result else None
-
     def _get_subtitle_result_with_tikhub_api(self, url):
         """
         使用原有的 TikHub API 获取字幕作为备用方案，保留时间戳分段信息
 
-        _get_subtitle_with_tikhub_api() 的完整版：那个方法只返回纯文本，这里
-        额外携带 SubtitleResult 中的 segments，供 get_subtitle_result() 使用。
+        返回携带 text 与 segments 的 SubtitleResult，供 get_subtitle_result() 使用。
 
         🆕 优化：复用实例缓存的 video_info，避免重复 TikHub API 请求
         （在同一任务内，get_video_info 通常已被调用）

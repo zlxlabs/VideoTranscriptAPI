@@ -6,13 +6,36 @@ pytest 全局配置文件
 用于管理测试环境的全局资源，包括企业微信通知器的单例实例。
 """
 
+import copy
 import ipaddress
 import os
 import socket
+import sqlite3
 import sys
 from pathlib import Path
 
 import pytest
+
+@pytest.fixture(autouse=True)
+def _test_sqlite_connect(monkeypatch):
+    real_connect = sqlite3.connect
+
+    def connect(*args, **kwargs):
+        connection = real_connect(*args, **kwargs)
+        has_custom_factory = (
+            ("factory" in kwargs and kwargs["factory"] is not sqlite3.Connection)
+            or (len(args) >= 6 and args[5] is not sqlite3.Connection)
+        )
+        if has_custom_factory or type(connection) is not sqlite3.Connection:
+            return connection
+        try:
+            connection.execute("PRAGMA synchronous=OFF").close()
+        except BaseException:
+            connection.close()
+            raise
+        return connection
+
+    monkeypatch.setattr(sqlite3, "connect", connect)
 
 # 添加src目录到Python路径
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(__file__)), 'src'))
@@ -169,6 +192,33 @@ class _NetworkGuard:
     def connected_to(self, host: str) -> bool:
         """Return whether ``connect`` reached the real socket implementation."""
         return f"connect:{host}" in self.allowed
+
+
+@pytest.fixture(autouse=True)
+def _restore_llm_globals():
+    names = ("video_transcript_api.llm.llm", "src.video_transcript_api.llm.llm")
+    saved = {}
+    for name in names:
+        module = sys.modules.get(name)
+        if module is not None:
+            saved[name] = (module, copy.deepcopy(module._default_config), module._sync_client)
+    yield
+    for name in names:
+        if name in saved:
+            module, config, client = saved[name]
+        else:
+            module = sys.modules.get(name)
+            if module is None:
+                continue
+            config, client = None, None
+        current = getattr(module, "_sync_client", None)
+        try:
+            close = getattr(current, "close", None)
+            if current is not None and current is not client and callable(close):
+                close()
+        finally:
+            module._default_config = config
+            module._sync_client = client
 
 
 @pytest.fixture(autouse=True)

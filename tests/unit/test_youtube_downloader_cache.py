@@ -4,22 +4,27 @@ Unit tests for YouTube downloader instance-level cache
 Test coverage:
 - Instance cache initialization
 - get_video_info() caching behavior
-- _get_subtitle_with_tikhub_api() cache reuse
+- _get_subtitle_result_with_tikhub_api() cache reuse
 - Cache isolation between instances
 
 All console output must be in English only (no emoji, no Chinese).
 """
 
-import os
 import pytest
-from unittest.mock import patch, Mock, MagicMock
+from unittest.mock import patch, Mock
+from video_transcript_api.downloaders.subtitle_types import SubtitleResult
 from video_transcript_api.downloaders.youtube import YoutubeDownloader
 
 
 @pytest.fixture(autouse=True)
-def ensure_debug_dir():
-    """Ensure debug directory exists for youtube downloader debug logging."""
-    os.makedirs("./data/logs/debug", exist_ok=True)
+def ensure_debug_dir(tmp_path, monkeypatch):
+    """Redirect youtube downloader debug output into tmp_path."""
+    debug_dir = tmp_path / "debug"
+    debug_dir.mkdir(exist_ok=True)
+    monkeypatch.setattr(
+        "video_transcript_api.downloaders.youtube.DEBUG_DIR",
+        str(debug_dir),
+    )
 
 
 class TestYoutubeDownloaderCache:
@@ -128,7 +133,7 @@ class TestYoutubeDownloaderCache:
             assert result1 == result2
 
     def test_get_subtitle_reuses_cache(self, downloader):
-        """Test _get_subtitle_with_tikhub_api reuses cached video_info"""
+        """Test _get_subtitle_result_with_tikhub_api reuses cached video_info"""
         url = "https://www.youtube.com/watch?v=test1234567"
         video_id = "test1234567"
 
@@ -152,17 +157,18 @@ class TestYoutubeDownloaderCache:
 
         with patch('requests.get', return_value=mock_response):
             with patch.object(downloader, 'get_video_info') as mock_get_video_info:
-                result = downloader._get_subtitle_with_tikhub_api(url)
+                result = downloader._get_subtitle_result_with_tikhub_api(url)
 
                 # Verify get_video_info was NOT called (cache reused)
                 mock_get_video_info.assert_not_called()
 
-                # Verify subtitle was parsed
-                assert result is not None
-                assert "Test subtitle" in result
+                # Verify subtitle was parsed into SubtitleResult
+                assert isinstance(result, SubtitleResult)
+                assert result.text.strip()
+                assert "Test subtitle" in result.text
 
     def test_get_subtitle_calls_get_video_info_when_cache_miss(self, downloader):
-        """Test _get_subtitle_with_tikhub_api calls get_video_info when cache is empty"""
+        """Test _get_subtitle_result_with_tikhub_api calls get_video_info when cache is empty"""
         url = "https://www.youtube.com/watch?v=test1234567"
         video_id = "test1234567"
 
@@ -185,14 +191,15 @@ class TestYoutubeDownloaderCache:
 
         with patch.object(downloader, 'get_video_info', return_value=video_info_result) as mock_get_video_info:
             with patch('requests.get', return_value=mock_response):
-                result = downloader._get_subtitle_with_tikhub_api(url)
+                result = downloader._get_subtitle_result_with_tikhub_api(url)
 
                 # Verify get_video_info WAS called
                 mock_get_video_info.assert_called_once_with(url)
 
-                # Verify subtitle was parsed
-                assert result is not None
-                assert "Test subtitle" in result
+                # Verify subtitle was parsed into SubtitleResult
+                assert isinstance(result, SubtitleResult)
+                assert result.text.strip()
+                assert "Test subtitle" in result.text
 
     def test_cache_isolation_between_instances(self, mock_config):
         """Test that cache is isolated between different instances"""
