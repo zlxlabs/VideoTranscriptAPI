@@ -386,3 +386,135 @@ def test_chapter_timestamps_override_in_range_raw_index_and_shared_boundary(tmp_
     html = DialogRenderer()._render_from_structured_data(str(tmp_path), chapters=chapters)
     assert -1 < html.find('id="chapter-anchor-0"') < html.find('id="dlg-0"')
     assert html.find('id="dlg-0"') < html.find('id="chapter-anchor-1"') < html.find('id="dlg-1"')
+
+
+def test_smart_paragraph_split_preserves_decimal_numbers():
+    """#573: decimal points between digits must not trigger sentence breaks."""
+    renderer = DialogRenderer()
+    text = (
+        "这里是一段超过一百个字的中文测试文本用于验证小数点不会被误判为英文句号"
+        "从而导致段落被错误拆开，具体数值是0.9以及圆周率3.14还有版本号v2.0"
+        "以及全角数字1.\uff11，这些数字的交通行为学意义使行人的脆弱性非常清晰。"
+    )
+    out = renderer.smart_paragraph_split(text)
+    for token in ("0.9", "3.14", "v2.0", "1.\uff11"):
+        assert token in out
+
+    html_out = renderer._render_from_structured_data(
+        "",
+        structured_data={
+            "dialogs": [
+                {
+                    "speaker": "Host",
+                    "start_time": "00:00:00",
+                    "text": text,
+                }
+            ]
+        },
+    )
+    for token in ("0.9", "3.14", "v2.0", "1.\uff11"):
+        assert token in html_out
+
+
+def test_smart_paragraph_split_preserves_literal_html_entity_semicolon():
+    """#573: pause-mark splitting must not cut at the semicolon closing a literal HTML entity."""
+    renderer = DialogRenderer()
+    prefix = "This is a deliberately long English sentence to push the cursor past eighty characters "
+    text = (
+        prefix
+        + "with &quot;quoted&quot; and It&#x27;s continuing without splitting inside the entity "
+        "until the very end of this sentence."
+    )
+    out = renderer.smart_paragraph_split(text)
+    assert "&quot;quoted&quot;" in out
+    assert "It&#x27;s" in out
+
+
+def test_render_dialog_html_escapes_after_split_without_splitting_entities():
+    """#573: render_dialog_html must split raw text first and escape afterwards."""
+    renderer = DialogRenderer()
+    prefix = "This is a deliberately long English sentence to push the cursor past eighty characters "
+    long_line = (
+        prefix
+        + "It's O'Reilly \"quoted\" &quot; and <script>alert(1)</script> "
+        "continuing smoothly until the very end of this very long sentence."
+    )
+    dialog_text = f"Alice: {long_line}\nBob: Short reply."
+    html_out = renderer.render_dialog_html(dialog_text)
+    assert "It&#x27;s" in html_out
+    assert "O&#x27;Reilly" in html_out
+    assert "&quot;quoted&quot;" in html_out
+    assert "&amp;quot;" in html_out
+    assert "<script>" not in html_out
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html_out
+
+
+def test_structured_render_escapes_after_split_without_splitting_entities():
+    """#573: _render_from_structured_data must split raw text first and escape afterwards."""
+    renderer = DialogRenderer()
+    prefix = "This is a deliberately long English sentence to push the cursor past eighty characters "
+    long_line = (
+        prefix
+        + "It's O'Reilly \"quoted\" &quot; and <script>alert(1)</script> "
+        "continuing smoothly until the very end of this very long sentence."
+    )
+    html_out = renderer._render_from_structured_data(
+        "",
+        structured_data={
+            "dialogs": [
+                {
+                    "speaker": "Alice",
+                    "start_time": "00:00:00",
+                    "text": long_line,
+                }
+            ]
+        },
+    )
+    assert "It&#x27;s" in html_out
+    assert "O&#x27;Reilly" in html_out
+    assert "&quot;quoted&quot;" in html_out
+    assert "&amp;quot;" in html_out
+    assert "<script>" not in html_out
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html_out
+
+
+def test_smart_paragraph_split_chinese_sentences_no_extra_ascii_space():
+    """#573: CJK sentences joined into a paragraph must not get extra ASCII spaces."""
+    renderer = DialogRenderer()
+    text = (
+        "第一句话在这里完整地表达了一个核心观点。"
+        "第二句话进一步补充了这个观点的背景和前提条件。"
+        "第三句话给出具体的例子来说明这个现象在现实中如何发生。"
+        "第四句话总结前面的内容并引出下一段的讨论。"
+    )
+    out = renderer.smart_paragraph_split(text)
+    assert "。 " not in out
+
+
+def test_plain_structured_skips_smart_paragraph_split_and_preserves_newlines():
+    """#573: mode=='plain_structured' must bypass smart_paragraph_split and keep line breaks."""
+    renderer = DialogRenderer()
+    first_para = (
+        "这里是一段超过一百个字的中文测试文本用于验证无说话人结构化段落不会被二次拆段。"
+        "第二句话包含数值0.9并且继续展开说明交通行为学意义。"
+        "第三句话故意写得更长一些以确保如果走二次拆段就一定会触发分段逻辑。"
+    )
+    text = f"{first_para}\n单换行保留。<script>alert(1)</script>\n\n第二段内容在这里。"
+    html_out = renderer._render_from_structured_data(
+        "",
+        structured_data={
+            "mode": "plain_structured",
+            "dialogs": [
+                {
+                    "start_time": "00:00:00",
+                    "text": text,
+                }
+            ],
+        },
+    )
+    assert html_out.count('class="paragraph-break"') == 1
+    assert "单换行保留。" in html_out
+    assert "<br>单换行保留。" in html_out
+    assert "0.9" in html_out
+    assert "<script>" not in html_out
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html_out

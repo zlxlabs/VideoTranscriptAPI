@@ -423,3 +423,98 @@ class TestDeterminismAndEdges:
         produced = "".join(p["text"].replace(" ", "") for p in result)
         expected = "".join(s["text"] for s in segs)
         assert produced == expected
+
+
+# ---------------------------------------------------------------------------
+# secondary pause fallback and float tolerance (#573)
+# ---------------------------------------------------------------------------
+
+class TestSecondaryPauseFallback:
+    def test_secondary_pause_breaks_without_punctuation_or_primary_pause(self):
+        segs = [
+            _seg(
+                "NoPunctuationChunk" * 3,
+                i * 3.0,
+                i * 3.0 + (2.4 if i == 8 else 2.9),
+            )
+            for i in range(25)
+        ]
+        result = paragraphize_segments(
+            segs, target_chars=300, hard_max_chars=600, pause_threshold_seconds=2.0
+        )
+        assert len(result) >= 2
+        assert _member_char_total(result[0]["text"]) == 9 * 54
+        assert _member_char_total(result[0]["text"]) <= 600
+
+    def test_secondary_pause_float_rounding_at_threshold(self):
+        # IEEE 754: 2.3 - 2.0 == 0.2999999999999998 (< 0.3 without tolerance).
+        assert 2.3 - 2.0 < 0.3
+        segs = []
+        for i in range(14):
+            if i < 8:
+                start = i * 0.2
+                end = start + 0.15
+            elif i == 8:
+                start = 1.6
+                end = 2.0
+            else:
+                start = 2.3 + (i - 9) * 0.2
+                end = start + 0.15
+            segs.append(_seg("a" * 50, start, end))
+        result = paragraphize_segments(
+            segs, target_chars=300, hard_max_chars=600, pause_threshold_seconds=2.0
+        )
+        assert len(result) == 2
+        assert _member_char_total(result[0]["text"]) == 9 * 50
+        assert _member_char_total(result[1]["text"]) == 5 * 50
+
+    def test_primary_pause_float_rounding_at_threshold(self):
+        # IEEE 754: 3.3 - 1.3 == 1.9999999999999998 (< 2.0 without tolerance).
+        assert 3.3 - 1.3 < 2.0
+        segs = [
+            _seg("a" * 30, 0.0, 0.5),
+            _seg("a" * 30, 0.5, 1.3),
+            _seg("a" * 30, 3.3, 4.0),
+        ]
+        result = paragraphize_segments(
+            segs, target_chars=50, hard_max_chars=1000, pause_threshold_seconds=2.0
+        )
+        assert len(result) == 2
+        assert _member_char_total(result[0]["text"]) == 60
+        assert _member_char_total(result[1]["text"]) == 30
+
+    def test_tail_group_crossing_hard_max_uses_secondary_pause(self):
+        # 10 x 60 chars = 600 chars: last member pushes cur_len from 540 to 600
+        # as the loop finishes; gap of 0.4s sits at boundary 7 (prefix 420).
+        segs = [
+            _seg(
+                "a" * 60,
+                i * 3.0,
+                i * 3.0 + (2.6 if i == 6 else 2.9),
+            )
+            for i in range(10)
+        ]
+        result = paragraphize_segments(
+            segs, target_chars=300, hard_max_chars=600, pause_threshold_seconds=2.0
+        )
+        assert len(result) == 2
+        assert _member_char_total(result[0]["text"]) == 420
+        assert _member_char_total(result[1]["text"]) == 180
+
+    def test_tail_group_crossing_hard_max_prefers_existing_boundary(self):
+        # Last member pushes cur_len from 150 (< hard_max=200) to 220 (>= 200).
+        # Existing comma boundary at index 3 (prefix 150) must beat earlier
+        # secondary pause at index 2 (prefix 100).
+        segs = [
+            _seg("a" * 50, 0.0, 1.0),
+            _seg("a" * 50, 1.0, 2.0),
+            _seg("a" * 49 + ",", 2.5, 3.5),
+            _seg("a" * 70, 3.5, 4.5),
+        ]
+        result = paragraphize_segments(
+            segs, target_chars=100, hard_max_chars=200, pause_threshold_seconds=2.0
+        )
+        assert len(result) == 2
+        assert _member_char_total(result[0]["text"]) == 150
+        assert result[0]["text"].rstrip().endswith(",")
+        assert _member_char_total(result[1]["text"]) == 70

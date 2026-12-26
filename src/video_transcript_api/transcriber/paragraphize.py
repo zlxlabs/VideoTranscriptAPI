@@ -24,6 +24,8 @@ _COMMA_LEVEL_CHARS = frozenset("，；：、,;:")
 # 标点后允许出现的收尾引号/括号：判断句末/逗号收尾时先剥离这层字符，
 # 兼容 `。"` `！」` `."` `")` 这类写法。
 _TRAILING_CLOSERS = frozenset("\"'”’」』）)]}》")
+# 无标点/无主停顿授权时，hard_max 兜底允许使用的次级停顿阈值（秒）。
+_SECONDARY_PAUSE_THRESHOLD_SECONDS = 0.3
 
 
 def _is_cjk_char(ch: str) -> bool:
@@ -112,12 +114,39 @@ def _boundary_level(
     if (
         left_end is not None
         and right_start is not None
-        and right_start - left_end >= pause_threshold_seconds
+        and right_start - left_end + 1e-9 >= pause_threshold_seconds
     ):
         return 2
     if _ends_with_char_in(left["text"], _COMMA_LEVEL_CHARS):
         return 1
     return 0
+
+
+def _find_secondary_pause_break(
+    records: List[Dict[str, Any]],
+    group_start: int,
+    end_idx: int,
+    target_chars: int,
+    hard_max_chars: int,
+) -> Optional[int]:
+    """在 [target_chars, hard_max_chars] 区间内查找最后一个次级停顿断点。"""
+    best: Optional[int] = None
+    prefix_len = 0
+    for idx in range(group_start, end_idx - 1):
+        prefix_len += len(records[idx]["text"])
+        if prefix_len > hard_max_chars:
+            break
+        if prefix_len < target_chars:
+            continue
+        left_end = records[idx]["end_time"]
+        right_start = records[idx + 1]["start_time"]
+        if (
+            left_end is not None
+            and right_start is not None
+            and right_start - left_end + 1e-9 >= _SECONDARY_PAUSE_THRESHOLD_SECONDS
+        ):
+            best = idx + 1
+    return best
 
 
 def _build_paragraph(members: List[Dict[str, Any]]) -> Dict[str, Any]:
@@ -241,10 +270,16 @@ def paragraphize_segments(
                     elif level == 1:
                         # 规则 4 后半：hard_max 之后第一个逗号级授权点。
                         brk = i
-                    elif cur_len + text_len > 2 * hard_max_chars:
-                        # 规则 5（终端）：无任何授权点且再加就超 2*hard_max。
-                        brk = i
-                        force_break = True
+                    else:
+                        secondary_brk = _find_secondary_pause_break(
+                            records, group_start, i, target_chars, hard_max_chars
+                        )
+                        if secondary_brk is not None:
+                            brk = secondary_brk
+                        elif cur_len + text_len > 2 * hard_max_chars:
+                            # 规则 5（终端）：无任何授权点且再加就超 2*hard_max。
+                            brk = i
+                            force_break = True
                 if brk is None:
                     # 不断：把当前边界授权级别登记进组内记录，供后续回溯。
                     if level:
@@ -266,6 +301,20 @@ def paragraphize_segments(
 
         cur_len += text_len
         i += 1
+
+    while group_start < n and cur_len >= hard_max_chars:
+        if boundaries:
+            tail_brk: Optional[int] = boundaries[-1][0]
+        else:
+            tail_brk = _find_secondary_pause_break(
+                records, group_start, n, target_chars, hard_max_chars
+            )
+        if tail_brk is None:
+            break
+        paragraphs.append(_build_paragraph(records[group_start:tail_brk]))
+        group_start = tail_brk
+        cur_len = sum(len(records[k]["text"]) for k in range(group_start, n))
+        boundaries = [(r, lv) for (r, lv) in boundaries if r > tail_brk]
 
     if group_start < n:
         paragraphs.append(_build_paragraph(records[group_start:n]))
