@@ -704,7 +704,7 @@ def test_auth_required_without_credential_terminates_inside_the_deadline(monkeyp
     with ControlledPeer(
         [("send", AUTH_REQUIRED), ("recv", None), ("stall", 1.0)]
     ) as stalled_peer:
-        stalled_client = _client_for(monkeypatch, stalled_peer.port, auth_token="{{SECRET_zz8cq2lr}}")
+        stalled_client = _client_for(monkeypatch, stalled_peer.port, auth_token="test-funasr-auth-token")
         deadline = time.monotonic() + 0.3
 
         with pytest.raises(FunASRTimeout):
