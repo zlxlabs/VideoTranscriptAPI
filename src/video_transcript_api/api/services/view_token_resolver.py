@@ -5,9 +5,14 @@ import hashlib
 import json
 import os
 import sqlite3
-from typing import TYPE_CHECKING, Any, Callable, Dict, Optional
+from typing import TYPE_CHECKING, Any, Callable, Collection, Dict, Optional
 
 from ..context import get_config
+from ...cache.artifact_store import (
+    CacheGenerationCorruptError,
+    _ACTION_OPTIONAL_FILES,
+    _JSON_OPTIONAL_FIELDS,
+)
 from ...cache.variant_isolation import resolve_media_storage_identity
 from ...errors import StorageReadError
 from ...i18n import t
@@ -233,8 +238,13 @@ class ViewTokenResolver:
     def _resolve_cache_for_task(
         self, task_info: Dict[str, Any], *, exact_only: bool = False,
         read_cache: Optional[Callable[..., Optional[Dict[str, Any]]]] = None,
+        preserve_unusable: bool = False,
     ) -> tuple[Optional[str], Optional[str], Optional[Dict[str, Any]]]:
-        """Resolve storage identity and look up cache with legacy generic fallback."""
+        """Resolve storage identity and look up cache with legacy generic fallback.
+
+        ``preserve_unusable`` keeps an exact row whose transcript the route
+        itself must reject. View reads still drop that row.
+        """
         raw_platform, raw_media_id = task_info.get("platform"), task_info.get("media_id")
         platform, media_id = resolve_media_storage_identity(
             raw_platform, raw_media_id, download_url=task_info.get("download_url")
@@ -246,7 +256,12 @@ class ViewTokenResolver:
             read_cache = self._cache_manager.get_cache
         use_speaker = task_info.get("use_speaker_recognition", False)
         cache_data = self._resolve_task_cache(read_cache, platform, media_id, use_speaker, exact_only=exact_only)
-        if exact_only and cache_data is not None and not self._cache_has_usable_payload(cache_data):
+        if (
+            exact_only
+            and not preserve_unusable
+            and cache_data is not None
+            and not self._cache_has_usable_payload(cache_data)
+        ):
             cache_data = None
         # Only historical generic rows with an explicit non-empty media_id and
         # matching source URL may fall back to legacy ("generic", raw_media_id).
@@ -266,7 +281,11 @@ class ViewTokenResolver:
                         f"task_id={task_info.get('task_id')} raw_media_id={raw_media_id}"
                     )
                     return platform, media_id, None
-                if exact_only and not self._cache_has_usable_payload(fallback):
+                if (
+                    exact_only
+                    and not preserve_unusable
+                    and not self._cache_has_usable_payload(fallback)
+                ):
                     return platform, media_id, None
                 logger.info(
                     "legacy-generic-download-url-view-fallback: "
@@ -759,18 +778,91 @@ class ViewTokenResolver:
             logger.error("STORAGE_READ_FAILED view data: {}", exc)
             raise StorageReadError(retryable=isinstance(exc, (OSError, sqlite3.Error))) from exc
 
-    def get_cache_by_view_token_strict(self, view_token: str) -> Optional[Dict[str, Any]]:
-        """Resolve a share-card snapshot, retaining task state when no cache row exists."""
+    def get_cache_by_view_token_strict(
+        self,
+        view_token: str,
+        *,
+        required_optional_fields: Optional[Collection[str]] = None,
+        exact_only: Optional[bool] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Share-card snapshot. Zero-arg keeps the view/OG contract.
+
+        ``required_optional_fields`` or ``exact_only`` selects the write
+        contract: the share card is not read, and the locked snapshot fails
+        closed when a declared optional layer is present but omitted or mistyped.
+        Storage errors are not swallowed.
+        """
         task_info = self._lookup_task_info(view_token)
         if task_info is None:
             return None
-        if task_info["status"] in ("queued", "processing", "calibrating"):
+        write_contract = required_optional_fields is not None or exact_only is not None
+        if (
+            not write_contract
+            and task_info["status"] in ("queued", "processing", "calibrating")
+        ):
             return {"task_info": task_info}
+        read_cache = (
+            self._write_reader(required_optional_fields)
+            if write_contract
+            else self._cache_manager.get_cache_strict
+        )
+        resolved_exact_only = (
+            task_info["status"] == "failed" if exact_only is None else exact_only
+        )
         _, _, cache_data = self._resolve_cache_for_task(
-            task_info, exact_only=task_info["status"] == "failed",
-            read_cache=self._cache_manager.get_cache_strict,
+            task_info,
+            exact_only=resolved_exact_only,
+            read_cache=read_cache,
+            preserve_unusable=write_contract,
         )
         return {**(cache_data or {}), "task_info": task_info}
+
+    def _write_reader(self, required_optional_fields: Optional[Collection[str]]):
+        """Write reads skip the share card and validate declared layers in-snapshot."""
+
+        def read_cache(**kwargs):
+            cache_data = self._cache_manager.get_cache_strict(
+                **kwargs,
+                include_optional_card=False,
+                required_optional_fields=required_optional_fields or (),
+            )
+            if required_optional_fields:
+                self._require_declared_optional_fields(
+                    cache_data, required_optional_fields
+                )
+            return cache_data
+
+        return read_cache
+
+    def _require_declared_optional_fields(
+        self,
+        cache_data: Optional[Dict[str, Any]],
+        required_optional_fields: Collection[str],
+    ) -> None:
+        """Reject a returned declared value whose in-memory type is wrong.
+
+        The locked snapshot already rejects a present-but-omitted artifact;
+        this guards against a cache return boundary that mistyped or dropped
+        the snapshot key. Pure in-memory check, no filesystem access.
+        """
+        if not required_optional_fields or not cache_data:
+            return
+        for field in required_optional_fields:
+            if field not in _ACTION_OPTIONAL_FILES:
+                raise ValueError(f"unknown required optional field: {field}")
+            if field not in cache_data:
+                continue
+            value = cache_data[field]
+            filename = _ACTION_OPTIONAL_FILES[field]
+            if field in _JSON_OPTIONAL_FIELDS:
+                if not isinstance(value, dict):
+                    raise CacheGenerationCorruptError(
+                        f"required optional artifact is not an object: {filename}"
+                    )
+            elif not isinstance(value, str):
+                raise CacheGenerationCorruptError(
+                    f"required optional artifact is not text: {filename}"
+                )
 
     def get_cache_by_view_token(self, view_token: str) -> Optional[Dict[str, Any]]:
         """Return complete cache data plus task information for a view token."""
@@ -816,3 +908,18 @@ class ViewTokenResolver:
             )
             row = cursor.fetchone()
         return json.loads(row["llm_config"]) if row and row["llm_config"] else None
+
+
+def load_action_cache(
+    cache_manager: "CacheManager",
+    view_token: str,
+    *,
+    required_optional_fields: Collection[str] = (),
+    exact_only: bool = False,
+) -> Optional[Dict[str, Any]]:
+    """Strict write-route read. Empty required_optional_fields means no extra LLM layer."""
+    return ViewTokenResolver(cache_manager).get_cache_by_view_token_strict(
+        view_token,
+        required_optional_fields=required_optional_fields,
+        exact_only=exact_only,
+    )
