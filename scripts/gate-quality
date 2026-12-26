@@ -53,4 +53,4 @@ if [ "${GATE_RED_ON_BASE_PYTEST_FILES+x}" = x ]; then
 fi
 
 # 常规模式:uv sync --frozen 已执行,跑全量 tests。
-uv run --frozen pytest -q tests
+uv run --frozen pytest -q -n 4 --dist loadfile tests
