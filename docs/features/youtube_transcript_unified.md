@@ -94,34 +94,43 @@ def fetch_transcript(self, video_id: str) -> Optional[str]:
 
 **文件**：`src/video_transcript_api/downloaders/youtube.py`
 
-**修改方法**：`get_subtitle(url)`
+**修改方法**：`get_subtitle_result(url)` / `get_subtitle(url)`
 
 **核心逻辑**：
 
-> 注：现役代码已统一迁移至 `get_subtitle_result()` 与 `_get_subtitle_result_with_tikhub_api()` 返回 `SubtitleResult`；以下示例已同步替换旧的 TikHub 纯文本私有方法名。
+> 注：现役代码已统一迁移至 `get_subtitle_result()` 与 `_get_subtitle_result_with_tikhub_api()` 返回 `SubtitleResult | None`；`get_subtitle()` 仅作薄委托并统一返回 `str | None`（无字幕时为 `None`）。
 
 ```python
 def get_subtitle(self, url):
+    result = self.get_subtitle_result(url)
+    return result.text if result else None
+
+def get_subtitle_result(self, url):
     video_id = self._extract_video_id(url)
 
     # 分支 A：启用了 youtube_api_server
     if self.use_api_server:
         try:
-            transcript = self._youtube_api_client.fetch_transcript(video_id)
-            if transcript:
-                return transcript
+            subtitle_result = self._youtube_api_client.fetch_transcript_result(video_id)
+            if subtitle_result and (subtitle_result.text.strip() or subtitle_result.segments):
+                return subtitle_result
+            return None
         except Exception as e:
             logger.warning(f"youtube_api_server 失败，直接回退到 TikHub")
-
-        # 直接回退到 TikHub（跳过本地方案）
-        return self._get_subtitle_result_with_tikhub_api(url)
+            return self._get_subtitle_result_with_tikhub_api(url)
 
     # 分支 B：未启用 youtube_api_server
     else:
-        transcript = self._fetch_youtube_transcript(video_id)
-        if transcript and transcript == "IP_BLOCKED":
+        transcript_result = self._fetch_youtube_transcript_result(video_id)
+        if transcript_result == "IP_BLOCKED":
             return self._get_subtitle_result_with_tikhub_api(url)
-        return transcript or self._get_subtitle_result_with_tikhub_api(url)
+        if transcript_result == "TRANSCRIPTS_DISABLED":
+            return None
+        if isinstance(transcript_result, SubtitleResult) and (
+            transcript_result.text.strip() or transcript_result.segments
+        ):
+            return transcript_result
+        return self._get_subtitle_result_with_tikhub_api(url)
 ```
 
 ### 3. 配置文件更新
