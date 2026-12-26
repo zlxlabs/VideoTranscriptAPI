@@ -129,6 +129,10 @@ def _run_standard_download_and_asr(
                         if subtitle_extra_json is None:
                             subtitle_extra_json = {}
                         subtitle_extra_json[key] = source_metadata[key]
+                if platform == "youtube":
+                    if subtitle_extra_json is None:
+                        subtitle_extra_json = {}
+                    subtitle_extra_json["source"] = "youtube_subtitle"
                 _facade.logger.info(
                     f"Platform subtitle result: "
                     f"text_len={len(subtitle)}, "
@@ -445,9 +449,10 @@ def _run_standard_download_and_asr(
                             title=video_title,
                             author=author,
                             description=description,
-                            extra_json_data=transcription_result.get(
-                                "funasr_json_data"
-                            ),
+                            extra_json_data={
+                                **(transcription_result.get("funasr_json_data") or {}),
+                                "source": "asr_capswriter",
+                            },
                         )
 
                         if not cache_result:

@@ -558,15 +558,21 @@ body.toc-pinned-margin .container {
     {% endif %}
     {% endif %}
 
-    <!-- 模型配置信息（折叠展示） -->
-    {% if llm_config %}
+    <!-- 转录信源与模型配置信息（折叠展示） -->
+    {% if llm_config or transcript_provenance %}
     <details class="llm-config-details">
         <summary>
             <span class="config-icon">⚙️</span>
             <span class="config-label">{{ t('web.transcript.config_label') }}</span>
-            {% if llm_config.has_risk %}<span class="risk-badge">{{ t('web.transcript.risk_badge') }}</span>{% endif %}
+            {% if llm_config and llm_config.has_risk %}<span class="risk-badge">{{ t('web.transcript.risk_badge') }}</span>{% endif %}
         </summary>
         <div class="llm-config-grid">
+            {% if transcript_provenance %}
+            <div class="config-item">
+                <span class="config-key">{{ t('web.transcript.provenance_label') }}</span>
+                <span class="config-value">{{ t('web.transcript.provenance_' + transcript_provenance) }}</span>
+            </div>
+            {% endif %}
             {% if llm_config.calibrate_model %}
             <div class="config-item">
                 <span class="config-key">{{ t('web.transcript.model_calibrate') }}</span>
