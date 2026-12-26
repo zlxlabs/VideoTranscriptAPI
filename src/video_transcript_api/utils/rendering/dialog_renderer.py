@@ -176,7 +176,7 @@ class DialogRenderer:
         # 逗号、分号等暂停符号（用于较长句子的断点）
         pause_marks = ["，", "；", ",", ";"]
 
-        # 分割成句子
+        # 分割成句子，记录 (sentence, followed_by_space) 以保留原文句间空白
         sentences = []
         current_sentence = ""
 
@@ -187,40 +187,66 @@ class DialogRenderer:
 
             # 检查是否是句子结束符
             if char in sentence_endings:
-                # 数字间小数点（如 0.9、3.14、v2.0、1.１）不视作句末
-                if (
-                    char == "."
-                    and i > 0
-                    and i + 1 < len(text)
-                    and text[i - 1].isdigit()
-                    and text[i + 1].isdigit()
+                # 保护小数点（0.9、1.１）、省略号内部点（...）与 ASCII 点号 token（example.com、sum.zlxlabs.com、v2.0）
+                if char == "." and (
+                    (i + 1 < len(text) and text[i + 1] == ".")
+                    or (
+                        i > 0
+                        and i + 1 < len(text)
+                        and (
+                            (text[i - 1].isdigit() and text[i + 1].isdigit())
+                            or (
+                                text[i - 1].isascii()
+                                and text[i - 1].isalnum()
+                                and text[i + 1].isascii()
+                                and text[i + 1].isalnum()
+                            )
+                        )
+                    )
                 ):
                     i += 1
                     continue
                 # 检查下一个字符是否是引号、括号等
                 next_chars = text[i + 1 : i + 3] if i + 1 < len(text) else ""
                 if not next_chars or not any(c in '"（）】"' for c in next_chars):
-                    sentences.append(current_sentence.strip())
+                    sentence = current_sentence.strip()
+                    if sentence:
+                        followed_by_space = i + 1 < len(text) and text[i + 1].isspace()
+                        sentences.append((sentence, followed_by_space))
                     current_sentence = ""
             # 对于很长的句子，在逗号等处强制断句（跳过结束字面 HTML 实体的分号）
             elif char in pause_marks and len(current_sentence) > 80:
                 if not (char == ";" and _HTML_ENTITY_END_RE.search(current_sentence)):
-                    sentences.append(current_sentence.strip())
+                    sentence = current_sentence.strip()
+                    if sentence:
+                        followed_by_space = i + 1 < len(text) and text[i + 1].isspace()
+                        sentences.append((sentence, followed_by_space))
                     current_sentence = ""
 
             i += 1
 
         # 添加最后的未完成句子
         if current_sentence.strip():
-            sentences.append(current_sentence.strip())
+            sentences.append((current_sentence.strip(), False))
+
+        def _join_paragraph(items):
+            out = items[0][0]
+            prev_spaced = items[0][1]
+            for sent, followed_by_space in items[1:]:
+                if prev_spaced:
+                    out = f"{out} {sent}"
+                else:
+                    out = _smart_join([out, sent])
+                prev_spaced = followed_by_space
+            return out.strip()
 
         # 将句子组合成段落（2-4个句子为一段）
         paragraphs = []
         current_paragraph = []
         current_length = 0
 
-        for sentence in sentences:
-            current_paragraph.append(sentence)
+        for sentence, followed_by_space in sentences:
+            current_paragraph.append((sentence, followed_by_space))
             current_length += len(sentence)
 
             # 条件：达到2-4个句子且长度合适，或者单个句子太长
@@ -229,13 +255,13 @@ class DialogRenderer:
                 or (len(current_paragraph) >= 4)
                 or (len(sentence) > 150)
             ):  # 单个长句独立成段
-                paragraphs.append(_smart_join(current_paragraph))
+                paragraphs.append(_join_paragraph(current_paragraph))
                 current_paragraph = []
                 current_length = 0
 
         # 添加剩余的句子
         if current_paragraph:
-            paragraphs.append(_smart_join(current_paragraph))
+            paragraphs.append(_join_paragraph(current_paragraph))
 
         return "\n\n".join(paragraphs)
 

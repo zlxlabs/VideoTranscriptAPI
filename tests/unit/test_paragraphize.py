@@ -518,3 +518,26 @@ class TestSecondaryPauseFallback:
         assert _member_char_total(result[0]["text"]) == 150
         assert result[0]["text"].rstrip().endswith(",")
         assert _member_char_total(result[1]["text"]) == 70
+
+    def test_preceding_group_before_oversize_member_uses_secondary_pause(self, warnings_sink):
+        # 10 x 60 chars = 600 (== hard_max_chars) with a 0.4s secondary pause
+        # at boundary 7 (prefix 420), immediately followed by an oversize segment.
+        segs = [
+            _seg(
+                "a" * 60,
+                i * 3.0,
+                i * 3.0 + (2.6 if i == 6 else 2.9),
+            )
+            for i in range(10)
+        ]
+        segs.append(_seg("x" * 650, 30.0, 35.0))
+        segs.append(_seg("y" * 20, 35.1, 36.0))
+        result = paragraphize_segments(
+            segs, target_chars=300, hard_max_chars=600, pause_threshold_seconds=2.0
+        )
+        assert len(result) == 4
+        assert _member_char_total(result[0]["text"]) == 420
+        assert _member_char_total(result[1]["text"]) == 180
+        assert _member_char_total(result[2]["text"]) == 650
+        assert _member_char_total(result[3]["text"]) == 20
+        assert any("exceeds" in m.lower() for m in warnings_sink)

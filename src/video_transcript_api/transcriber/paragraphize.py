@@ -149,6 +149,35 @@ def _find_secondary_pause_break(
     return best
 
 
+def _flush_group(
+    records: List[Dict[str, Any]],
+    paragraphs: List[Dict[str, Any]],
+    group_start: int,
+    end_idx: int,
+    cur_len: int,
+    boundaries: List[tuple],
+    target_chars: int,
+    hard_max_chars: int,
+) -> None:
+    """冲刷 [group_start, end_idx)：若达 hard_max_chars 则优先按既有授权点或次级停顿切分。"""
+    while group_start < end_idx and cur_len >= hard_max_chars:
+        if boundaries:
+            tail_brk: Optional[int] = boundaries[-1][0]
+        else:
+            tail_brk = _find_secondary_pause_break(
+                records, group_start, end_idx, target_chars, hard_max_chars
+            )
+        if tail_brk is None:
+            break
+        paragraphs.append(_build_paragraph(records[group_start:tail_brk]))
+        group_start = tail_brk
+        cur_len = sum(len(records[k]["text"]) for k in range(group_start, end_idx))
+        boundaries = [(r, lv) for (r, lv) in boundaries if r > tail_brk]
+
+    if group_start < end_idx:
+        paragraphs.append(_build_paragraph(records[group_start:end_idx]))
+
+
 def _build_paragraph(members: List[Dict[str, Any]]) -> Dict[str, Any]:
     """把一组连续成员组装成一个段落 dict。
 
@@ -241,7 +270,16 @@ def paragraphize_segments(
         # 规则 6（病理兜底）：单成员超 hard_max → 自成一段，相邻组照常输出。
         if text_len > hard_max_chars:
             if cur_len > 0:
-                paragraphs.append(_build_paragraph(records[group_start:i]))
+                _flush_group(
+                    records,
+                    paragraphs,
+                    group_start,
+                    i,
+                    cur_len,
+                    boundaries,
+                    target_chars,
+                    hard_max_chars,
+                )
             paragraphs.append(_build_paragraph(records[i : i + 1]))
             logger.warning(
                 f"paragraphize: single segment length {text_len} exceeds "
@@ -302,21 +340,15 @@ def paragraphize_segments(
         cur_len += text_len
         i += 1
 
-    while group_start < n and cur_len >= hard_max_chars:
-        if boundaries:
-            tail_brk: Optional[int] = boundaries[-1][0]
-        else:
-            tail_brk = _find_secondary_pause_break(
-                records, group_start, n, target_chars, hard_max_chars
-            )
-        if tail_brk is None:
-            break
-        paragraphs.append(_build_paragraph(records[group_start:tail_brk]))
-        group_start = tail_brk
-        cur_len = sum(len(records[k]["text"]) for k in range(group_start, n))
-        boundaries = [(r, lv) for (r, lv) in boundaries if r > tail_brk]
-
-    if group_start < n:
-        paragraphs.append(_build_paragraph(records[group_start:n]))
+    _flush_group(
+        records,
+        paragraphs,
+        group_start,
+        n,
+        cur_len,
+        boundaries,
+        target_chars,
+        hard_max_chars,
+    )
 
     return paragraphs

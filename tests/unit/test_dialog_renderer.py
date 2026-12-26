@@ -518,3 +518,46 @@ def test_plain_structured_skips_smart_paragraph_split_and_preserves_newlines():
     assert "0.9" in html_out
     assert "<script>" not in html_out
     assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html_out
+
+
+def test_smart_paragraph_split_preserves_domains_and_ellipsis():
+    """#573: ASCII dotted tokens (domains/filenames) and internal ellipsis dots must not split."""
+    renderer = DialogRenderer()
+    text = (
+        "这里是一段超过一百个字的中文测试文本用于验证域名和省略号不会被拆开，"
+        "访问 example.com 或 sum.zlxlabs.com 查看详情... 后面继续补充足够长度的说明内容"
+        "以确保智能分段逻辑完整触发并且不会把域名或省略号内部劈开。"
+    )
+    out = renderer.smart_paragraph_split(text)
+    for token in ("example.com", "sum.zlxlabs.com", "..."):
+        assert token in out
+
+    html_out = renderer._render_from_structured_data(
+        "",
+        structured_data={
+            "dialogs": [
+                {
+                    "speaker": "Host",
+                    "start_time": "00:00:00",
+                    "text": text,
+                }
+            ]
+        },
+    )
+    for token in ("example.com", "sum.zlxlabs.com", "..."):
+        assert token in html_out
+
+
+def test_smart_paragraph_split_preserves_source_space_before_cjk_and_no_extra_cjk_space():
+    """#573: existing space between sentences (e.g. 'Hello. 你好。') must stay; CJK-to-CJK stays tight."""
+    renderer = DialogRenderer()
+    text = (
+        "Hello. 你好。"
+        "第一句。第二句。"
+        "这里继续补充一段足够长的中文内容以确保文本总长度超过一百个字符从而触发智能分段逻辑，"
+        "同时验证中英混排的原有空格被完整保留而纯中文句号后没有多余空格。"
+    )
+    out = renderer.smart_paragraph_split(text)
+    assert "Hello. 你好。" in out
+    assert "第一句。第二句。" in out
+    assert "。 " not in out
