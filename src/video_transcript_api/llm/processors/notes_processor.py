@@ -58,6 +58,7 @@ class NotesChapterSlice:
     segments: Tuple[Mapping[str, Any], ...]
     start_time: Optional[float]
     end_time: Optional[float]
+    start_time_estimated: bool = False
 
 
 @dataclass(frozen=True)
@@ -333,6 +334,11 @@ def map_notes_chapter_slices(
                 segments=chapter_segments,
                 start_time=chapter_start_time,
                 end_time=chapter_end_time,
+                start_time_estimated=bool(
+                    chapter.get("time_estimated")
+                    if _segment_time(chapter_segments[0], "start_time") is None
+                    else chapter_segments[0].get("time_estimated")
+                ),
             )
         )
 
@@ -439,10 +445,7 @@ def _format_chapter_heading(chapter: NotesChapterSlice) -> str:
     start_label = _format_notes_timestamp(chapter.start_time)
     if not start_label:
         return f"## {chapter.title}"
-    first_segment = chapter.segments[0]
-    if first_segment.get("time_estimated") and _segment_time(
-        first_segment, "start_time"
-    ) is not None:
+    if chapter.start_time_estimated:
         start_label = "~" + start_label
 
     end_label = _format_notes_timestamp(chapter.end_time)

@@ -325,6 +325,17 @@ def test_estimated_segment_times_are_kept_in_notes_headings(monkeypatch):
     )
 
 
+def test_estimated_chapter_start_fallback_is_marked_in_heading():
+    segments = [{"text": "Source text", "end_time": 90}]
+    payload = _single_chapter_payload(segments)
+    payload["chapters"][0].update(start_time=60, time_estimated=True)
+
+    mapping = map_notes_chapter_slices(payload, segments)
+
+    assert mapping.is_valid
+    assert _format_chapter_heading(mapping.slices[0]) == "## [~00:01:00 - 00:01:30] 单章"
+
+
 @pytest.mark.parametrize(
     ("segments", "expected_heading"),
     [
