@@ -12,6 +12,7 @@ permissions:
 
 jobs:
   scope:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: [self-hosted, ci]
     timeout-minutes: 5
     outputs:
@@ -52,8 +53,6 @@ jobs:
                   else:
                       prefixes = (
                           'docs/', 'skill/', 'scripts/ops/', 'scripts/perf/',
-                          'src/video_transcript_api/downloaders/',
-                          'src/video_transcript_api/transcriber/',
                           'tests/unit/downloaders/', 'tests/unit/transcriber/',
                           'tests/unit/skill/', 'tests/unit/ops/', 'tests/manual/',
                       )
@@ -77,7 +76,7 @@ jobs:
 
   chromium-regression:
     needs: scope
-    if: needs.scope.outputs.run_browser == 'true'
+    if: always() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) && (needs.scope.result != 'success' || needs.scope.outputs.run_browser == 'true')
     runs-on: [self-hosted, ci]
     timeout-minutes: 15
     steps:
@@ -116,7 +115,7 @@ jobs:
           include-hidden-files: true
 
   browser-regression-status:
-    if: always()
+    if: always() && (github.event_name != 'pull_request' || !github.event.pull_request.draft)
     needs: [scope, chromium-regression]
     runs-on: [self-hosted, ci]
     timeout-minutes: 5
