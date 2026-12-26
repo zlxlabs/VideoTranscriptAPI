@@ -86,9 +86,11 @@ class TestResolveTranscriptProvenance:
             ({"transcript_type": "funasr"}, "bilibili", False, "asr_speaker"),
             ({"transcript_type": "capswriter"}, "bilibili", True, "asr_speaker"),
             ({"transcript_type": "capswriter", "transcript_meta": {"has_capswriter_signature": True}}, "youtube", False, "asr"),
-            ({"transcript_type": "capswriter"}, "xiaoyuzhou", False, "asr"),
-            ({"transcript_type": "capswriter"}, "generic", False, "asr"),
+            ({"transcript_type": "capswriter"}, "local_upload", False, "asr"),
             # Undistinguishable early history: no source and no structural signature.
+            ({"transcript_type": "capswriter"}, "generic", False, None),
+            ({"transcript_type": "capswriter"}, "douyin", False, None),
+            ({"transcript_type": "capswriter"}, "xiaoyuzhou", False, None),
             ({"transcript_type": "capswriter"}, "bilibili", False, None),
             ({"transcript_type": "capswriter"}, "youtube", False, None),
             ({"transcript_type": "capswriter", "transcript_meta": {"has_capswriter_signature": False}}, "youtube", False, None),

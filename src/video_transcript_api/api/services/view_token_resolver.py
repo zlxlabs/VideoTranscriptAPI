@@ -223,9 +223,7 @@ def resolve_transcript_provenance(
         return "asr_speaker"
     if meta.get("has_capswriter_signature") is True:
         return "asr"
-    if transcript_type == "capswriter" and platform not in (
-        "bilibili", "youtube", "", None
-    ):
+    if platform == "local_upload":
         return "asr"
     return None
 
