@@ -786,3 +786,165 @@ class TestProseCalibrationBehavior:
         processor.process_with_segments(segments=cues, title="Concurrency")
         assert llm_client.call.call_count >= 2
         assert peak == 1
+
+    def test_partial_hallucination_rejected_by_per_paragraph_and_chunk_threshold(self):
+        # 3 cues totaling ~72 normalized chars: first two match verbatim (~48 chars),
+        # third paragraph (~24 chars) is 100% hallucinated.
+        # Overall coverage = 48/72 = 0.667 (< 0.70 new default AND para 3 = 0.0 < 0.50).
+        cues = [
+            {"text": "今天我们详细讨论分布式系统一致性算法的核心原理。", "start": 0.0, "end": 5.0},
+            {"text": "包括日志复制机制与领导者选举流程的具体实现。", "start": 5.5, "end": 10.0},
+            {"text": "最后总结生产环境中常见的网络分区故障排查方法。", "start": 10.5, "end": 15.0},
+        ]
+        paras = [
+            "今天我们详细讨论分布式系统一致性算法的核心原理。",
+            "包括日志复制机制与领导者选举流程的具体实现。",
+            "完全无关的意大利面食谱大蒜橄榄油番茄酱与烘焙技巧。",
+        ]
+        _, meta = align_paragraphs_to_cues_with_meta(paras, cues)
+        assert meta["low_match"] is True
+
+        # Even if caller lowers overall min_match_ratio to 0.50, the single
+        # 100%-hallucinated paragraph (>= 20 norm chars) MUST still trigger
+        # low_paragraph_match!
+        _, meta2 = align_paragraphs_to_cues_with_meta(paras, cues, min_match_ratio=0.50)
+        assert meta2["low_match"] is True
+        assert meta2["reason"] == "low_paragraph_match"
+
+        # End-to-end via process_with_segments: hallucinated chunk rejected and raw cues kept.
+        processor, llm_client = _make_processor()
+        llm_client.call = MagicMock(
+            return_value=SimpleNamespace(text="\n\n".join(paras), structured_output=None)
+        )
+        result = processor.process_with_segments(segments=cues, title="Partial Hallucination")
+        assert "意大利面" not in result["calibrated_text"]
+        assert "网络分区" in result["calibrated_text"]
+        assert result["stats"]["calibration_stats"]["fallback_count"] == 1
+        assert result["stats"]["calibration_stats"]["calibration_status"] == CalibrationStatus.NONE
+
+    def test_missing_endpoint_inside_cue_returns_none_not_opposite_endpoint(self):
+        # Single cue with start=10.0, end=None split into 2 paragraphs:
+        # - para 0 start lands at frac=0.0 (exact start) -> 10.0
+        # - para 0 end lands at frac=0.5 (missing end, inside cue) -> None
+        # - para 1 start lands at frac=0.5 (inside cue, end missing so cannot interpolate) -> None
+        # - para 1 end lands at frac=1.0 (end missing) -> None
+        cues_no_end = [{"text": "前半段讨论系统架构设计后半段介绍运维实践", "start": 10.0, "end": None}]
+        aligned_no_end, meta = align_paragraphs_to_cues_with_meta(
+            ["前半段讨论系统架构设计。", "后半段介绍运维实践。"],
+            cues_no_end,
+        )
+        assert meta["low_match"] is False
+        assert aligned_no_end[0]["start_time"] == 10.0
+        assert aligned_no_end[0]["end_time"] is None
+        assert aligned_no_end[1]["start_time"] is None
+        assert aligned_no_end[1]["end_time"] is None
+
+        # Symmetric case: start=None, end=20.0 split into 2 paragraphs:
+        # - para 0 end lands at frac=0.5 (inside cue, start missing so cannot interpolate) -> None
+        # - para 1 end lands at frac=1.0 (exact end) -> 20.0
+        cues_no_start = [{"text": "前半段讨论系统架构设计后半段介绍运维实践", "start": None, "end": 20.0}]
+        aligned_no_start, meta2 = align_paragraphs_to_cues_with_meta(
+            ["前半段讨论系统架构设计。", "后半段介绍运维实践。"],
+            cues_no_start,
+        )
+        assert meta2["low_match"] is False
+        assert aligned_no_start[0]["start_time"] is None
+        assert aligned_no_start[0]["end_time"] is None
+        assert aligned_no_start[1]["start_time"] is None
+        assert aligned_no_start[1]["end_time"] == 20.0
+
+    def test_oversized_cue_preserves_custom_original_text_metadata(self):
+        orig_text = "CUSTOM_RAW_PREFIX:" + "raw_token_" * 40 + ":CUSTOM_RAW_SUFFIX"
+        cur_text = "word " * 80  # 400 chars > hard_max_chars=200
+        cues = [
+            {
+                "text": cur_text,
+                "original_text": orig_text,
+                "start_time": 0.0,
+                "end_time": 40.0,
+            }
+        ]
+        chunks = chunk_cues_for_prose(cues, target_chars=150, hard_max_chars=200)
+        flat = [c for ch in chunks for c in ch]
+        assert len(flat) >= 2
+        assert "".join(c["original_text"] for c in flat) == orig_text
+        assert flat[0]["original_text"].startswith("CUSTOM_RAW_PREFIX:")
+        assert flat[-1]["original_text"].endswith(":CUSTOM_RAW_SUFFIX")
+
+    def test_english_short_cues_joined_length_respects_hard_max_chars(self):
+        cues = [
+            {"text": f"word{i:03d}", "start": float(i), "end": float(i + 0.9)}
+            for i in range(60)
+        ]
+        chunks = chunk_cues_for_prose(cues, target_chars=80, hard_max_chars=100)
+        assert len(chunks) >= 3
+        for chunk in chunks:
+            joined = join_cues_text(chunk)
+            assert len(joined) <= 100, f"joined length {len(joined)} exceeded 100: {joined!r}"
+
+    @pytest.mark.parametrize("bad_value", [0, -1, -100])
+    def test_non_positive_chunk_limits_raise_value_error(self, bad_value):
+        cues = [{"text": "hello world", "start": 0.0, "end": 1.0}]
+        with pytest.raises(ValueError, match="must be positive"):
+            chunk_cues_for_prose(cues, target_chars=100, hard_max_chars=bad_value)
+        with pytest.raises(ValueError, match="must be positive"):
+            chunk_cues_for_prose(cues, target_chars=bad_value, hard_max_chars=100)
+
+        processor, _ = _make_processor(plain_structured_max_chunk_length=bad_value)
+        with pytest.raises(ValueError, match="plain_structured_max_chunk_length"):
+            processor.process_with_segments(segments=cues, title="Bad Limit")
+
+        processor2, _ = _make_processor(plain_structured_preferred_chunk_length=bad_value)
+        with pytest.raises(ValueError, match="plain_structured_preferred_chunk_length"):
+            processor2.process_with_segments(segments=cues, title="Bad Pref")
+
+    def test_plain_structured_renderer_preserves_paragraph_boundaries_and_decimals(self, tmp_path):
+        import json
+        from src.video_transcript_api.utils.rendering.dialog_renderer import DialogRenderer
+
+        cues = [
+            {
+                "text": (
+                    "First paragraph explains version 0.9 and ratio 3.14 in great detail. "
+                    "We verified every metric across multiple real workloads. "
+                    "Everything stayed accurate and stable."
+                ),
+                "start": 0.0,
+                "end": 10.0,
+            },
+            {
+                "text": (
+                    "Second paragraph concludes with release metrics and final notes. "
+                    "All benchmarks cleared the latency budget."
+                ),
+                "start": 10.5,
+                "end": 18.0,
+            },
+        ]
+        calibrated_prose = f"{cues[0]['text']}\n\n{cues[1]['text']}"
+        processor, llm_client = _make_processor()
+        llm_client.call = MagicMock(
+            return_value=SimpleNamespace(text=calibrated_prose, structured_output=None)
+        )
+        result = processor.process_with_segments(segments=cues, title="Render Check")
+        dialogs = result["structured_data"]["dialogs"]
+        assert len(dialogs) == 2
+
+        processed_path = tmp_path / "llm_processed.json"
+        processed_path.write_text(
+            json.dumps({"mode": "plain_structured", "dialogs": dialogs}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        renderer = DialogRenderer()
+        html_out = renderer.render_with_cache_analysis(
+            str(tmp_path),
+            fallback_text=result["calibrated_text"],
+            plain_structured_enabled=True,
+        )
+        assert 'id="dlg-0"' in html_out
+        assert 'id="dlg-1"' in html_out
+        assert 'id="dlg-2"' not in html_out
+        assert "version 0.9 and ratio 3.14 in great detail." in html_out
+        assert "Everything stayed accurate and stable." in html_out
+        assert "All benchmarks cleared the latency budget." in html_out
+        assert html_out.count('id="dlg-') == 2

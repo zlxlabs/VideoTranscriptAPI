@@ -352,6 +352,16 @@ class TestSpeakerAwareProcessorStats(unittest.TestCase):
         self.assertEqual(cal_stats["dialog_counts"]["kept_original"], 1)
         self.assertNotEqual(cal_stats["calibration_status"], "full")
 
+    def test_no_speaker_oversized_cue_keeps_custom_original_text(self):
+        from video_transcript_api.llm.utils.timeline_align import chunk_cues_for_prose
+
+        orig = "ORIG-" + "meta-" * 50 + "END"
+        cues = [{"text": "body " * 60, "original_text": orig, "start_time": 0.0, "end_time": 60.0}]
+        chunks = chunk_cues_for_prose(cues, target_chars=100, hard_max_chars=150)
+        flat = [c for ch in chunks for c in ch]
+        self.assertGreater(len(flat), 1)
+        self.assertEqual("".join(c["original_text"] for c in flat), orig)
+
     def test_no_speaker_paragraphize_handles_long_list_without_recursion_error(self):
         config = LLMConfig(
             api_key="k",

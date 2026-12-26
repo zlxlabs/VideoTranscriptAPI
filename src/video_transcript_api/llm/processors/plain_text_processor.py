@@ -479,15 +479,18 @@ class PlainTextProcessor:
         key_info = self.key_info_extractor.extract(
             title=title, author=author, description=description
         )
-        hard_max_chars = min(
-            int(getattr(self.config, "plain_structured_max_chunk_length", 3000) or 3000),
-            3000,
-        )
-        target_chars = min(
-            int(getattr(self.config, "plain_structured_preferred_chunk_length", 2200) or 2200),
-            2500,
-            hard_max_chars,
-        )
+        raw_max = getattr(self.config, "plain_structured_max_chunk_length", 3000)
+        raw_max = 3000 if raw_max is None else int(raw_max)
+        if raw_max <= 0:
+            raise ValueError(f"plain_structured_max_chunk_length must be positive, got {raw_max}")
+        raw_pref = getattr(self.config, "plain_structured_preferred_chunk_length", 2200)
+        raw_pref = 2200 if raw_pref is None else int(raw_pref)
+        if raw_pref <= 0:
+            raise ValueError(
+                f"plain_structured_preferred_chunk_length must be positive, got {raw_pref}"
+            )
+        hard_max_chars = min(raw_max, 3000)
+        target_chars = min(raw_pref, 2500, hard_max_chars)
         cue_chunks = chunk_cues_for_prose(
             cues, target_chars=target_chars, hard_max_chars=hard_max_chars
         )

@@ -18,7 +18,7 @@ import re
 from typing import Any, Dict, List, Optional, Tuple
 import unicodedata
 
-from ...transcriber.paragraphize import _ends_with_char_in, _smart_join
+from ...transcriber.paragraphize import _ends_with_char_in, _is_cjk_char, _smart_join
 from ...utils.logging import setup_logger
 
 logger = setup_logger(__name__)
@@ -47,6 +47,10 @@ def _split_oversized_cue(
     exist, interpolates sub-cue timestamps by character share; missing endpoints
     stay ``None`` (never fabricated). All sub-cues carry ``time_estimated=True``.
     """
+    if hard_max_chars <= 0 or target_chars <= 0:
+        raise ValueError(
+            f"chunk limits must be positive: target_chars={target_chars}, hard_max_chars={hard_max_chars}"
+        )
     text = str(cue.get("text", ""))
     total_len = len(text)
     if total_len <= hard_max_chars:
@@ -98,6 +102,15 @@ def _split_oversized_cue(
     if not spans:
         return []
 
+    has_custom_orig = (
+        "original_text" in cue
+        and cue["original_text"] is not None
+        and str(cue["original_text"]) != text
+    )
+    orig_str = str(cue["original_text"]) if has_custom_orig else ""
+    orig_total = len(orig_str)
+    prev_o_end = 0
+
     sub_cues: List[Dict[str, Any]] = []
     last_idx = len(spans) - 1
     for idx, (s_off, e_off) in enumerate(spans):
@@ -117,7 +130,17 @@ def _split_oversized_cue(
         sub["text"] = sub_text
         sub["start_time"] = s_time
         sub["end_time"] = e_time
-        sub["original_text"] = sub_text
+        if has_custom_orig:
+            o_start = prev_o_end
+            o_end = (
+                orig_total
+                if idx == last_idx
+                else max(o_start, int(round(orig_total * (e_off / total_len))))
+            )
+            sub["original_text"] = orig_str[o_start:o_end]
+            prev_o_end = o_end
+        else:
+            sub["original_text"] = sub_text
         sub["time_estimated"] = True
         if s_time is not None and e_time is not None:
             sub["duration"] = round(max(0.0, e_time - s_time), 3)
@@ -185,6 +208,15 @@ def _cue_end(cue: Dict[str, Any]) -> Optional[float]:
     return coerce_cue_time(raw)
 
 
+def _join_gap_len(prev_text: str, next_text: str) -> int:
+    """Return 1 if ``_smart_join`` inserts a space between adjacent cues, else 0."""
+    left = prev_text.rstrip()
+    right = next_text.lstrip()
+    if left and right and not _is_cjk_char(left[-1]) and not _is_cjk_char(right[0]):
+        return 1
+    return 0
+
+
 def join_cues_text(cues: List[Dict[str, Any]]) -> str:
     """Join cue texts using CJK-aware spacing from ``paragraphize._smart_join``."""
     parts = [str(c.get("text", "")) for c in cues if str(c.get("text", ""))]
@@ -209,8 +241,13 @@ def chunk_cues_for_prose(
     If the remaining cues fit within ``hard_max_chars``, they stay together as
     the final chunk. Any single cue longer than ``hard_max_chars`` is first
     split into bounded sub-cues (with ``time_estimated=True``) so every output
-    chunk respects ``hard_max_chars``.
+    chunk respects ``hard_max_chars`` including ``_smart_join`` spaces.
     """
+    if hard_max_chars <= 0 or target_chars <= 0:
+        raise ValueError(
+            f"chunk limits must be positive: target_chars={target_chars}, hard_max_chars={hard_max_chars}"
+        )
+
     valid_cues: List[Dict[str, Any]] = []
     for c in cues or []:
         if not isinstance(c, dict) or not str(c.get("text") or "").strip():
@@ -221,7 +258,9 @@ def chunk_cues_for_prose(
     if not valid_cues:
         return []
 
-    lengths = [len(str(c.get("text", ""))) for c in valid_cues]
+    texts = [str(c.get("text", "")) for c in valid_cues]
+    lengths = [len(t) for t in texts]
+    join_gaps = [0] + [_join_gap_len(texts[i - 1], texts[i]) for i in range(1, len(texts))]
     starts = [_cue_start(c) for c in valid_cues]
     ends = [_cue_end(c) for c in valid_cues]
     n = len(valid_cues)
@@ -232,7 +271,7 @@ def chunk_cues_for_prose(
     chunks: List[List[Dict[str, Any]]] = []
     start_idx = 0
     while start_idx < n:
-        remaining = sum(lengths[start_idx:])
+        remaining = sum(lengths[start_idx:]) + sum(join_gaps[start_idx + 1 :])
         if remaining <= hard_max_chars:
             chunks.append(valid_cues[start_idx:])
             break
@@ -244,14 +283,15 @@ def chunk_cues_for_prose(
         fallback_candidates: List[Tuple[int, int]] = []  # (-abs_dist, end_idx)
 
         for end_idx in range(start_idx + 1, n):
-            cum_len += lengths[end_idx - 1]
+            added_gap = join_gaps[end_idx - 1] if end_idx - 1 > start_idx else 0
+            cum_len += lengths[end_idx - 1] + added_gap
             if cum_len > hard_max_chars:
                 break
             last_under_hard = end_idx
             if win_min <= cum_len <= win_max:
                 dist = abs(cum_len - target_chars)
                 fallback_candidates.append((-dist, end_idx))
-                left_text = str(valid_cues[end_idx - 1].get("text", ""))
+                left_text = texts[end_idx - 1]
                 if _ends_with_char_in(left_text, _CHUNK_SENTENCE_END_CHARS):
                     sent_candidates.append((-dist, end_idx))
                 left_end = ends[end_idx - 1]
@@ -445,8 +485,12 @@ def _cue_time_at(
         is_interp = end > start and 0.0 < frac < 1.0
         return start + (end - start) * frac, (cue_estimated or is_interp)
     if is_end:
-        return (end, cue_estimated) if end is not None else (None, False)
-    return (start, cue_estimated) if start is not None else (None, False)
+        if frac == 1.0 and end is not None:
+            return end, cue_estimated
+        return None, False
+    if frac == 0.0 and start is not None:
+        return start, cue_estimated
+    return None, False
 
 
 def _proportional_fallback(
@@ -530,7 +574,7 @@ def align_paragraphs_to_cues_with_meta(
     paragraphs: List[str],
     cues: List[Dict[str, Any]],
     *,
-    min_match_ratio: float = 0.55,
+    min_match_ratio: float = 0.70,
     min_block_size: int = 3,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """Align proofread paragraphs monotonically onto cues and report match meta.
@@ -605,6 +649,35 @@ def align_paragraphs_to_cues_with_meta(
             min_match_ratio=min_match_ratio,
         )
         return items, {"low_match": True, "coverage": coverage, "reason": "low_match_coverage"}
+
+    cal_check_cursor = 0
+    for p_norm in para_norms:
+        p_start = cal_check_cursor
+        p_end = cal_check_cursor + len(p_norm)
+        cal_check_cursor = p_end
+        if len(p_norm) < 20:
+            continue
+        p_matched = 0
+        for block in blocks:
+            ov_start = max(p_start, block.b)
+            ov_end = min(p_end, block.b + block.size)
+            if ov_end > ov_start:
+                p_matched += ov_end - ov_start
+        para_coverage = p_matched / len(p_norm)
+        if para_coverage < 0.50:
+            items = _proportional_fallback(
+                clean_paras,
+                para_norms,
+                cue_records,
+                reason="low_paragraph_match",
+                coverage=para_coverage,
+                min_match_ratio=0.50,
+            )
+            return items, {
+                "low_match": True,
+                "coverage": para_coverage,
+                "reason": "low_paragraph_match",
+            }
 
     anchors: List[Tuple[int, int]] = [(0, 0)]
     for block in blocks:
@@ -684,7 +757,7 @@ def align_paragraphs_to_cues(
     paragraphs: List[str],
     cues: List[Dict[str, Any]],
     *,
-    min_match_ratio: float = 0.55,
+    min_match_ratio: float = 0.70,
     min_block_size: int = 3,
 ) -> List[Dict[str, Any]]:
     """Align proofread paragraphs monotonically onto a chunk's timeline cues.
