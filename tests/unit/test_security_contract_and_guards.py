@@ -12,8 +12,8 @@ ROOT = Path(__file__).resolve().parents[2]
 ROOT_EXEMPT = {
     '.devcontainer', '.file-size-exceptions.json', '.gitattributes',
     '.python-version', 'AGENTS.md', 'BBDown', 'CHANGELOG.md', 'CLAUDE.md',
-    'GOALS.md', 'LICENSE', 'README.en.md', 'README.md', 'REVIEW.md', 'TODOS.md', 'docs',
-    'e2e', 'goals', 'test_cache_dir', 'tests',
+    'LICENSE', 'README.en.md', 'README.md', 'REVIEW.md', 'TODOS.md', 'docs',
+    'e2e', 'test_cache_dir', 'tests',
 }
 ROOT_INPUTS = ('pyproject.toml', 'uv.lock', 'main.py')
 # The single exception granted after a trailing exclusion.
