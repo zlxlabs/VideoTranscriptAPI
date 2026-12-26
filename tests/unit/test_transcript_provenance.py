@@ -101,6 +101,17 @@ class TestResolveTranscriptProvenance:
     def test_mapping(self, snapshot, platform, speaker, expected):
         assert resolve_transcript_provenance(snapshot, platform, speaker) == expected
 
+    @pytest.mark.parametrize(
+        "snapshot,platform,speaker",
+        [
+            ({"transcript_type": "capswriter", "transcript_meta": {"source": "platform_subtitle"}}, "generic", False),
+            ({"transcript_type": "capswriter", "transcript_meta": {"source": "platform_subtitle"}}, "xiaoyuzhou", True),
+            ({"transcript_type": "funasr", "transcript_meta": {"source": "unknown_explicit"}}, "bilibili", True),
+        ],
+    )
+    def test_unknown_explicit_source_never_falls_through_to_asr(self, snapshot, platform, speaker):
+        assert resolve_transcript_provenance(snapshot, platform, speaker) is None
+
 
 class TestArtifactStoreTranscriptMeta:
     def test_source_only_sidecar_survives_and_reads_back(self, cm):
@@ -392,4 +403,22 @@ class TestRunnerProvenanceWrite:
         fun_cache = cm.get_cache_strict("generic", "funstd1", use_speaker_recognition=True)
         assert fun_cache["transcript_type"] == "funasr"
         assert resolve_transcript_provenance(fun_cache, "generic", True) == "asr_speaker"
+
+    def test_generic_youtube_subtitle_and_unknown_platform_subtitle_not_asr(self, monkeypatch, cm, tmp_path):
+        _, task_dir = _patch_asr_common(monkeypatch, cm, tmp_path)
+        yt_cls = type("YoutubeDownloader", (), {
+            "get_subtitle_result": lambda self, u: SubtitleResult(text="yt sub via generic", segments=None),
+        })
+        out = self._run_standard("generic", "gentyt1", task_dir, metadata_downloader=yt_cls())
+        assert out["status"] == "success"
+        yt_cache = cm.get_cache_strict("generic", "gentyt1", use_speaker_recognition=False)
+        assert yt_cache["transcript_meta"]["source"] == "youtube_subtitle"
+        assert resolve_transcript_provenance(yt_cache, "generic", False) == "youtube_subtitle"
+
+        other_dl = SimpleNamespace(get_subtitle_result=lambda u: SubtitleResult(text="other sub", segments=None))
+        out2 = self._run_standard("douyin", "dysub1", task_dir, metadata_downloader=other_dl)
+        assert out2["status"] == "success"
+        other_cache = cm.get_cache_strict("douyin", "dysub1", use_speaker_recognition=False)
+        assert other_cache["transcript_meta"]["source"] == "platform_subtitle"
+        assert resolve_transcript_provenance(other_cache, "douyin", False) is None
 

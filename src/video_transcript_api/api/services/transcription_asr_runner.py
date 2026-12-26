@@ -129,10 +129,13 @@ def _run_standard_download_and_asr(
                         if subtitle_extra_json is None:
                             subtitle_extra_json = {}
                         subtitle_extra_json[key] = source_metadata[key]
-                if platform == "youtube":
-                    if subtitle_extra_json is None:
-                        subtitle_extra_json = {}
-                    subtitle_extra_json["source"] = "youtube_subtitle"
+                if subtitle_extra_json is None:
+                    subtitle_extra_json = {}
+                if "source" not in subtitle_extra_json:
+                    if platform == "youtube" or "youtube" in type(subtitle_downloader).__name__.lower():
+                        subtitle_extra_json["source"] = "youtube_subtitle"
+                    else:
+                        subtitle_extra_json["source"] = "platform_subtitle"
                 _facade.logger.info(
                     f"Platform subtitle result: "
                     f"text_len={len(subtitle)}, "

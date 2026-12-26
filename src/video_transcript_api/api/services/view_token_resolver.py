@@ -215,6 +215,8 @@ def resolve_transcript_provenance(
         return "asr"
     if source == "asr_funasr":
         return "asr_speaker"
+    if "source" in meta:
+        return None
 
     transcript_type = snapshot.get("transcript_type")
     if transcript_type == "funasr" or use_speaker_recognition is True:

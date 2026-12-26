@@ -179,13 +179,18 @@ test.beforeAll(async () => {
     let buffer = '';
     const onData = (chunk: Buffer) => {
       buffer += chunk.toString('utf-8');
-      const line = buffer.split('\n').find((l) => l.startsWith('FIXTURE_JSON='));
-      if (line) {
-        clearTimeout(timer);
-        const payload = JSON.parse(line.slice('FIXTURE_JSON='.length));
-        serverOrigin = `http://127.0.0.1:${payload.port}`;
-        tokens = payload.tokens;
-        resolve();
+      let newlineIndex: number;
+      while ((newlineIndex = buffer.indexOf('\n')) !== -1) {
+        const line = buffer.slice(0, newlineIndex);
+        buffer = buffer.slice(newlineIndex + 1);
+        if (line.startsWith('FIXTURE_JSON=')) {
+          clearTimeout(timer);
+          const payload = JSON.parse(line.slice('FIXTURE_JSON='.length));
+          serverOrigin = `http://127.0.0.1:${payload.port}`;
+          tokens = payload.tokens;
+          resolve();
+          return;
+        }
       }
     };
     serverProc.stdout?.on('data', onData);
