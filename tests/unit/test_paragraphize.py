@@ -479,3 +479,30 @@ class TestSecondaryPauseFallback:
             segs, target_chars=50, hard_max_chars=1000, pause_threshold_seconds=2.0
         )
         assert [_member_char_total(p["text"]) for p in result] == [60, 30]
+
+    def test_secondary_pause_scanned_once_per_group_when_none_available(self):
+        from unittest.mock import patch
+
+        from video_transcript_api.transcriber import paragraphize as mod
+
+        segs = [_seg("w" * 30, float(i), float(i + 1)) for i in range(6)]
+        with patch.object(
+            mod, "_find_secondary_pause_break", wraps=mod._find_secondary_pause_break
+        ) as mock_find:
+            result = paragraphize_segments(
+                segs, target_chars=50, hard_max_chars=100, pause_threshold_seconds=2.0
+            )
+        assert [_member_char_total(p["text"]) for p in result] == [180]
+        assert mock_find.call_count == 1
+
+    def test_secondary_pause_finds_gap_at_exact_hard_max_boundary(self):
+        segs = [
+            _seg("w" * 50, 0.0, 2.0),
+            _seg("w" * 50, 2.0, 4.0),
+            _seg("w" * 20, 4.4, 6.4),  # gap 0.4s at cum_len == hard_max (100)
+            _seg("w" * 20, 6.4, 8.4),
+        ]
+        result = paragraphize_segments(
+            segs, target_chars=50, hard_max_chars=100, pause_threshold_seconds=2.0
+        )
+        assert [_member_char_total(p["text"]) for p in result] == [100, 40]

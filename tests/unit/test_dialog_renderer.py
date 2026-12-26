@@ -490,3 +490,86 @@ def test_smart_paragraph_split_cjk_join_and_preserves_original_space():
     mixed_result = renderer.smart_paragraph_split(mixed_text)
     assert "Hello. \u4f60\u597d\u3002" in mixed_result
     assert "\u3002 " not in mixed_result
+
+
+def test_smart_paragraph_split_and_non_plain_structured_preserve_inline_dots(tmp_path):
+    """ASCII '.' followed by non-space non-closer must not split decimals, versions,
+    domains, URLs, or ellipses in either smart_paragraph_split or structured rendering."""
+    import json
+
+    tokens = [
+        "0.9",
+        "3.14",
+        "v2.0",
+        "example.com",
+        "EXAMPLE.COM",
+        "README.MD",
+        "example.\u4e2d\u56fd",
+        "https://example.\u4e2d\u56fd/path",
+        "wait...",
+    ]
+    text = (
+        "Check values 0.9 and 3.14 and v2.0 right now. "
+        "Visit example.com or EXAMPLE.COM and read README.MD today. "
+        "Also check example.\u4e2d\u56fd and https://example.\u4e2d\u56fd/path please. "
+        "Hold on wait... Final sentence completes the block."
+    )
+    assert len(text) >= 100
+
+    renderer = DialogRenderer()
+    split_out = renderer.smart_paragraph_split(text)
+    assert "\n\n" in split_out
+    for token in tokens:
+        assert token in split_out, f"token broken by smart_paragraph_split: {token}"
+
+    processed = {
+        "dialogs": [
+            {
+                "speaker": "Alice",
+                "start_time": "00:00:00",
+                "end_time": "00:00:20",
+                "text": text,
+            }
+        ]
+    }
+    (tmp_path / "llm_processed.json").write_text(
+        json.dumps(processed, ensure_ascii=False), encoding="utf-8"
+    )
+    html_out = renderer._render_from_structured_data(str(tmp_path))
+    assert "paragraph-break" in html_out
+    for token in tokens:
+        assert token in html_out, f"token broken by structured render: {token}"
+
+
+def test_smart_paragraph_split_handles_raw_quotes_without_suppressing_breaks():
+    """Raw English and Chinese closing quotes/brackets after sentence-end marks must
+    stay attached to their sentence and must not suppress paragraph splitting."""
+    renderer = DialogRenderer()
+
+    english_quoted = (
+        'He said "done." Next sentence continues smoothly. '
+        '"Another quote." Fourth sentence ends cleanly. '
+        'Fifth sentence wraps up the first block. Sixth sentence finishes.'
+    )
+    assert len(english_quoted) >= 100
+    eng_out = renderer.smart_paragraph_split(english_quoted)
+    assert "\n\n" in eng_out
+    assert 'He said "done."' in eng_out
+    assert '"Another quote."' in eng_out
+    eng_paragraphs = eng_out.split("\n\n")
+    assert len(eng_paragraphs) >= 2
+    assert eng_paragraphs[0].endswith('Fourth sentence ends cleanly.')
+
+    chinese_quoted = (
+        "\u4ed6\u8bf4\u201c\u5b8c\u6210\u4e86\u3002\u201d\u4e0b\u4e00\u53e5\u3002"
+        "\u5979\u56de\u7b54\u201c\u597d\u7684\u3002\u201d\u7b2c\u56db\u53e5\u3002"
+        + "\u7b2c\u4e94\u53e5\u7ee7\u7eed\u8bf4\u660e\u5185\u5bb9\u5e76\u8d85\u8fc7\u957f\u5ea6\u9608\u503c\u3002" * 5
+    )
+    assert len(chinese_quoted) >= 100
+    zh_out = renderer.smart_paragraph_split(chinese_quoted)
+    assert "\n\n" in zh_out
+    assert "\u5b8c\u6210\u4e86\u3002\u201d\u4e0b\u4e00\u53e5\u3002" in zh_out
+    assert "\u597d\u7684\u3002\u201d\u7b2c\u56db\u53e5\u3002" in zh_out
+    zh_paragraphs = zh_out.split("\n\n")
+    assert len(zh_paragraphs) >= 2
+    assert zh_paragraphs[0].endswith("\u7b2c\u56db\u53e5\u3002")

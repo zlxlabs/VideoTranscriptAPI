@@ -164,10 +164,11 @@ def _flush_group(
     boundaries: List[tuple],
     target_chars: int,
     hard_max_chars: int,
+    secondary_exhausted: bool = False,
 ) -> None:
     """冲刷当前组 [group_start, end_idx)；若越过 hard_max 且无授权点，尝试次级停顿切分。"""
     while group_start < end_idx:
-        if cur_len >= hard_max_chars and not boundaries:
+        if cur_len >= hard_max_chars and not boundaries and not secondary_exhausted:
             sec_brk = _find_secondary_pause_break(
                 records, group_start, end_idx, target_chars, hard_max_chars
             )
@@ -178,6 +179,7 @@ def _flush_group(
                     len(records[k]["text"]) for k in range(group_start, end_idx)
                 )
                 boundaries = [(r, lv) for (r, lv) in boundaries if r > sec_brk]
+                secondary_exhausted = False
                 continue
         paragraphs.append(_build_paragraph(records[group_start:end_idx]))
         break
@@ -266,6 +268,8 @@ def paragraphize_segments(
     # 组内已见的授权边界：(右成员下标, 级别 2/1)。全部记录（含 target 之前
     # 的），供 hard_max 回溯取"最后一个授权点"。
     boundaries: List[tuple] = []
+    # 当前分组越过 hard_max 后若次级停顿扫描返回 None，置位避免重复 O(N^2) 扫描。
+    secondary_exhausted = False
 
     i = 0
     while i < n:
@@ -284,6 +288,7 @@ def paragraphize_segments(
                     boundaries,
                     target_chars,
                     hard_max_chars,
+                    secondary_exhausted=secondary_exhausted,
                 )
             paragraphs.append(_build_paragraph(records[i : i + 1]))
             logger.warning(
@@ -294,6 +299,7 @@ def paragraphize_segments(
             group_start = i
             cur_len = 0
             boundaries = []
+            secondary_exhausted = False
             continue
 
         if cur_len > 0:
@@ -313,15 +319,18 @@ def paragraphize_segments(
                     elif level == 1:
                         # 规则 4 后半：hard_max 之后第一个逗号级授权点。
                         brk = i
-                    elif (
-                        sec_brk := _find_secondary_pause_break(
+                    elif not secondary_exhausted and cur_len > hard_max_chars:
+                        # 次级停顿兜底：无标点/无主停顿授权且已越过 hard_max 时，
+                        # 在 [target, hard_max] 区间内按 >= 0.3s 停顿切分；
+                        # 此时组内所有候选边界均已落定，未找到则置位避免重复扫描。
+                        sec_brk = _find_secondary_pause_break(
                             records, group_start, i, target_chars, hard_max_chars
                         )
-                    ) is not None:
-                        # 次级停顿兜底：无标点/无主停顿授权时在 [target, hard_max]
-                        # 区间内按 >= 0.3s 停顿切分。
-                        brk = sec_brk
-                    elif cur_len + text_len > 2 * hard_max_chars:
+                        if sec_brk is not None:
+                            brk = sec_brk
+                        else:
+                            secondary_exhausted = True
+                    if brk is None and cur_len + text_len > 2 * hard_max_chars:
                         # 规则 5（终端）：无任何授权点且再加就超 2*hard_max。
                         brk = i
                         force_break = True
@@ -340,6 +349,7 @@ def paragraphize_segments(
                 group_start = brk
                 cur_len = sum(len(records[k]["text"]) for k in range(brk, i))
                 boundaries = [(r, lv) for (r, lv) in boundaries if r > brk]
+                secondary_exhausted = False
                 if brk == i:
                     # 断在当前边界：新组为空，直接落成员 i。
                     break
@@ -357,6 +367,7 @@ def paragraphize_segments(
             boundaries,
             target_chars,
             hard_max_chars,
+            secondary_exhausted=secondary_exhausted,
         )
 
     return paragraphs

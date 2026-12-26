@@ -15,6 +15,7 @@ logger = setup_logger("dialog_renderer")
 _HTML_ENTITY_END_RE = re.compile(
     r"&(?:#[0-9]+|#[xX][0-9A-Fa-f]+|[A-Za-z][A-Za-z0-9]*);$"
 )
+_CLOSING_QUOTE_BRACKETS = "\"'”’)]）】"
 
 class DialogRenderer:
     """
@@ -187,12 +188,23 @@ class DialogRenderer:
 
             # 检查是否是句子结束符
             if char in sentence_endings:
-                # 检查下一个字符是否是引号、括号等
-                next_chars = text[i + 1 : i + 3] if i + 1 < len(text) else ""
-                if not next_chars or not any(c in '"（）】"' for c in next_chars):
-                    followed_by_space = i + 1 < len(text) and text[i + 1].isspace()
-                    sentences.append((current_sentence.strip(), followed_by_space))
-                    current_sentence = ""
+                # O(1) 标准英文句界：ASCII '.' 后紧跟非空白且非闭引号/闭括号时视为句中点
+                # （保护 0.9、3.14、v2.0、example.com、example.中国、https://...、... 等）
+                if (
+                    char == "."
+                    and i + 1 < len(text)
+                    and not text[i + 1].isspace()
+                    and text[i + 1] not in _CLOSING_QUOTE_BRACKETS
+                ):
+                    i += 1
+                    continue
+                # 将紧随句末标点的连续闭引号/闭括号并入当前句末
+                while i + 1 < len(text) and text[i + 1] in _CLOSING_QUOTE_BRACKETS:
+                    i += 1
+                    current_sentence += text[i]
+                followed_by_space = i + 1 < len(text) and text[i + 1].isspace()
+                sentences.append((current_sentence.strip(), followed_by_space))
+                current_sentence = ""
             # 对于很长的句子，在逗号等处强制断句（跳过字面 HTML 实体末尾的 ';'）
             elif (
                 char in pause_marks
