@@ -26,6 +26,7 @@ from video_transcript_api.llm.processors.speaker_aware_processor import (
     SpeakerAwareProcessor,
 )
 from video_transcript_api.llm.prompts import (
+    CALIBRATE_SYSTEM_PROMPT,
     STRUCTURED_CALIBRATE_NO_SPEAKER_SYSTEM_PROMPT,
     STRUCTURED_CALIBRATE_SYSTEM_PROMPT,
 )
@@ -63,12 +64,19 @@ def _empty_key_info():
 
 
 def _calibrate_side_effect(**kwargs):
-    """按 user_prompt 里的 [id] 行生成全覆盖 corrections（合法非空文本）。
-
-    coverage=1.0 → 每个 chunk 干净成功，不走重试/降级，产物结构完全由
-    _apply_corrections_by_id 决定。
-    """
+    """Return structured corrections for calibrate_chunk or continuous prose for
+    calibrate_segment(_retry) so both paths pass calibration cleanly."""
     user_prompt = kwargs["user_prompt"]
+    task_type = kwargs.get("task_type")
+    response = MagicMock()
+    if task_type in ("calibrate_segment", "calibrate_segment_retry"):
+        if "<transcript>\n" in user_prompt:
+            body = user_prompt.split("<transcript>\n", 1)[1].rsplit("\n</transcript>", 1)[0]
+            response.text = body
+        else:
+            response.text = user_prompt
+        response.structured_output = None
+        return response
     corrections = []
     for line in user_prompt.splitlines():
         m = re.match(r"^\[(\d+)\]", line.strip())
@@ -76,7 +84,6 @@ def _calibrate_side_effect(**kwargs):
             corrections.append(
                 {"id": int(m.group(1)), "text": f"校准文本{m.group(1)}。"}
             )
-    response = MagicMock()
     response.structured_output = {"corrections": corrections}
     return response
 
@@ -283,9 +290,8 @@ class TestInferAndKeyInfo:
 
 class TestNoMergingBeforeCalibration:
     def test_dialogs_not_collapsed_into_one_before_calibration(self):
-        """无 speaker 的多条输入在校准 prompt 里必须各占一行（[0]/[1]/[2]）。
-        若 _normalize_and_merge_dialogs 按 speaker_id==None 合并，全文会
-        塌缩成一条，prompt 里只剩 [0] 一行。"""
+        """No-speaker prose calibration sends all cues in order inside one
+        <transcript> window without [id] or speaker prefixes."""
         processor, llm_client, _, _ = _make_processor()
         dialogs = [
             {"text": "第一段。", "start_time": 0.0, "end_time": 1.0},
@@ -296,12 +302,11 @@ class TestNoMergingBeforeCalibration:
         processor.process(dialogs=dialogs, title="Test", expected_files_loc=None, use_speaker_recognition=False)
 
         llm_client.call.assert_called_once()
+        assert llm_client.call.call_args.kwargs["task_type"] == "calibrate_segment"
         user_prompt = llm_client.call.call_args.kwargs["user_prompt"]
-        id_lines = _prompt_id_lines(user_prompt)
-        assert len(id_lines) == 3
-        assert id_lines[0].startswith("[0]")
-        assert id_lines[1].startswith("[1]")
-        assert id_lines[2].startswith("[2]")
+        assert "第一段。第二段。第三段。" in user_prompt
+        assert "[0]" not in user_prompt
+        assert "unknown" not in user_prompt
 
 
 # ----------------------------------------------------------------------
@@ -384,9 +389,12 @@ class TestParagraphizationIntegration:
         assert len(result["structured_data"]["dialogs"]) == 2
 
     def test_calibrated_branch_also_paragraphizes(self):
-        """校准分支同样段落化：段落 text 来自校准后文本，并携带
-        original_text（原文拼接）与 duration。"""
+        """Calibrated prose aligns back to cues with original_text and duration."""
         processor, llm_client, _, _ = _make_processor()
+        response = MagicMock()
+        response.text = "校准第一段内容。校准第二段内容。"
+        response.structured_output = None
+        llm_client.call = MagicMock(return_value=response)
         dialogs = [
             {"text": "第一段内容。", "start_time": 0.0, "end_time": 5.0, "duration": 5.0},
             {"text": "第二段内容。", "start_time": 5.0, "end_time": 10.0, "duration": 5.0},
@@ -397,8 +405,8 @@ class TestParagraphizationIntegration:
 
         llm_client.call.assert_called_once()
         out = result["structured_data"]["dialogs"]
-        assert len(out) == 1  # 总长度未到 target=10 之后的授权点之外，合成一段
-        assert out[0]["text"] == "校准文本0。校准文本1。"
+        assert len(out) == 1
+        assert out[0]["text"] == "校准第一段内容。校准第二段内容。"
         assert out[0]["original_text"] == "第一段内容。第二段内容。"
         assert out[0]["duration"] == 10.0
 
@@ -463,16 +471,16 @@ class TestPromptFormat:
         assert out == "[0][00:00:01][S0]: 你好"
 
     def test_calibrate_uses_no_speaker_system_prompt(self):
-        """无说话人模式校准选用 NO_SPEAKER system prompt（行格式描述与
-        实际行生成一致）。"""
+        """No-speaker mode with timeline uses continuous prose CALIBRATE_SYSTEM_PROMPT."""
         processor, llm_client, _, _ = _make_processor()
         dialogs = [{"text": "内容。", "start_time": 0.0, "end_time": 1.0}]
 
         processor.process(dialogs=dialogs, title="Test", expected_files_loc=None, use_speaker_recognition=False)
 
         system_prompt = llm_client.call.call_args.kwargs["system_prompt"]
-        assert system_prompt == STRUCTURED_CALIBRATE_NO_SPEAKER_SYSTEM_PROMPT
+        assert system_prompt == CALIBRATE_SYSTEM_PROMPT
         assert system_prompt != STRUCTURED_CALIBRATE_SYSTEM_PROMPT
+        assert system_prompt != STRUCTURED_CALIBRATE_NO_SPEAKER_SYSTEM_PROMPT
 
     def test_echo_rejection_covers_no_speaker_line_format(self):
         """echo 拒绝正则同时覆盖两种行格式的回吐：

@@ -252,8 +252,6 @@ class TestSpeakerAwareProcessorStats(unittest.TestCase):
             self.assertFalse(any(k.startswith("_") for k in d))
 
     def test_no_speaker_oversized_segment_preserves_time_estimated_after_paragraphize(self):
-        import re
-
         config = LLMConfig(
             api_key="k",
             base_url="http://localhost",
@@ -265,16 +263,16 @@ class TestSpeakerAwareProcessorStats(unittest.TestCase):
             paragraphization_hard_max_chars=120,
         )
 
-        def _echo_calibrate(**kwargs):
-            corrections = []
-            for line in kwargs["user_prompt"].splitlines():
-                m = re.match(r"^\[(\d+)\](?:\[[^\]]*\])*:\s*(.*)$", line.strip())
-                if m:
-                    corrections.append({"id": int(m.group(1)), "text": m.group(2)})
-            return _make_calibration_response(corrections)
+        def _punctuate_echo(**kwargs):
+            prompt = kwargs["user_prompt"]
+            body = prompt.split("<transcript>\n", 1)[1].rsplit("\n</transcript>", 1)[0]
+            resp = MagicMock()
+            resp.text = body.strip() + "."
+            resp.structured_output = None
+            return resp
 
         llm_client = MagicMock()
-        llm_client.call = MagicMock(side_effect=_echo_calibrate)
+        llm_client.call = MagicMock(side_effect=_punctuate_echo)
         key_info_extractor = MagicMock()
         key_info_extractor.extract = MagicMock(
             return_value=KeyInfo([], [], [], [], [], [], [])
@@ -304,6 +302,65 @@ class TestSpeakerAwareProcessorStats(unittest.TestCase):
         out_dialogs = result["structured_data"]["dialogs"]
         self.assertGreater(len(out_dialogs), 1)
         self.assertTrue(all(d.get("time_estimated") is True for d in out_dialogs))
+
+    def test_no_speaker_low_match_rejects_unrelated_calibration(self):
+        config = LLMConfig(
+            api_key="k",
+            base_url="http://localhost",
+            calibrate_model="test-model",
+            summary_model="test-model",
+        )
+
+        response = MagicMock()
+        response.text = "Completely rewritten paragraph one.\n\nCompletely rewritten paragraph two."
+        response.structured_output = None
+
+        llm_client = MagicMock()
+        llm_client.call = MagicMock(return_value=response)
+        key_info_extractor = MagicMock()
+        key_info_extractor.extract = MagicMock(
+            return_value=KeyInfo([], [], [], [], [], [], [])
+        )
+        processor = SpeakerAwareProcessor(
+            config=config,
+            llm_client=llm_client,
+            key_info_extractor=key_info_extractor,
+            speaker_inferencer=MagicMock(),
+            quality_validator=MagicMock(),
+        )
+
+        dialogs = [
+            {
+                "text": "Original unrelated transcript content about distributed systems.",
+                "start_time": 0.0,
+                "end_time": 100.0,
+            }
+        ]
+        result = processor.process(
+            dialogs=dialogs,
+            title="Plain Low Match",
+            has_speaker=False,
+            expected_files_loc=None,
+            use_speaker_recognition=False,
+        )
+        out_dialogs = result["structured_data"]["dialogs"]
+        self.assertEqual(len(out_dialogs), 1)
+        self.assertEqual(out_dialogs[0]["text"], dialogs[0]["text"])
+        cal_stats = result["stats"]["calibration_stats"]
+        self.assertEqual(cal_stats["fallback_count"], 1)
+        self.assertEqual(cal_stats["dialog_counts"]["applied"], 0)
+        self.assertEqual(cal_stats["dialog_counts"]["kept_original"], 1)
+        self.assertNotEqual(cal_stats["calibration_status"], "full")
+
+    def test_no_speaker_oversized_cue_keeps_custom_original_text(self):
+        from video_transcript_api.llm.utils.timeline_align import chunk_cues_for_prose
+
+        orig = "ORIG-" + "meta-" * 50 + "END"
+        cues = [{"text": "body " * 60, "original_text": orig, "start_time": 0.0, "end_time": 60.0}]
+        chunks = chunk_cues_for_prose(cues, target_chars=100, hard_max_chars=150)
+        flat = [c for ch in chunks for c in ch]
+        self.assertGreater(len(flat), 1)
+        self.assertEqual("".join(c["original_text"] for c in flat), orig)
 
     def test_no_speaker_paragraphize_handles_long_list_without_recursion_error(self):
         config = LLMConfig(
@@ -378,6 +435,87 @@ class TestSpeakerAwareProcessorStats(unittest.TestCase):
         self.assertTrue(out[1].get("time_estimated"))
         self.assertFalse(out[2].get("time_estimated"))
 
+
+def test_no_speaker_fallback_marks_time_estimated_only_for_split_cue_paragraphs():
+    # A rejected calibration falls back to the chunk cues: the precise cue's
+    # paragraph stays exact, paragraphs built from oversized-cue sub-cues (from
+    # chunk_cues_for_prose) keep time_estimated=True.
+    processor = SpeakerAwareProcessor(
+        config=LLMConfig(
+            api_key="k",
+            base_url="http://localhost",
+            calibrate_model="m",
+            summary_model="m",
+            plain_structured_preferred_chunk_length=80,
+            plain_structured_max_chunk_length=150,
+            paragraphization_target_chars=60,
+            paragraphization_hard_max_chars=120,
+        ),
+        llm_client=MagicMock(),
+        key_info_extractor=MagicMock(),
+        speaker_inferencer=MagicMock(),
+        quality_validator=MagicMock(),
+    )
+    processor.key_info_extractor.extract = MagicMock(
+        return_value=KeyInfo([], [], [], [], [], [], [])
+    )
+    processor.llm_client.call = MagicMock(
+        return_value=MagicMock(text="毫不相关的意大利面食谱内容。\n\n再次完全无关。", structured_output=None)
+    )
+    dialogs = [
+        {"text": "Hello world this is a precise line.", "start_time": 0.0, "end_time": 2.0},
+        {"text": "word " * 60, "start_time": 3.0, "end_time": 100.0},
+    ]
+    result = processor.process(
+        dialogs=dialogs,
+        title="Plain Fallback Estimated",
+        has_speaker=False,
+        expected_files_loc=None,
+        use_speaker_recognition=False,
+    )
+    out = result["structured_data"]["dialogs"]
+    assert len(out) > 2
+    assert "precise line" in out[0]["text"]
+    assert not out[0].get("time_estimated")
+    assert "意大利面" not in result["calibrated_text"]
+    assert all(d.get("time_estimated") is True for d in out[1:])
+
+
+def test_no_speaker_routing_preserves_original_text_and_source_time_estimated():
+    # Calibration is rejected, so the fallback paragraphs are built from the
+    # caller's cues: custom original_text and an input time_estimated flag
+    # must survive the SpeakerAwareProcessor -> process_with_segments routing.
+    processor = SpeakerAwareProcessor(
+        config=_make_config(),
+        llm_client=MagicMock(),
+        key_info_extractor=MagicMock(),
+        speaker_inferencer=MagicMock(),
+        quality_validator=MagicMock(),
+    )
+    processor.key_info_extractor.extract = MagicMock(
+        return_value=KeyInfo([], [], [], [], [], [], [])
+    )
+    processor.llm_client.call = MagicMock(
+        return_value=MagicMock(text="毫不相关的意大利面食谱内容。", structured_output=None)
+    )
+    custom_orig = "RAW 原始转写文本 RAW"
+    dialogs = [
+        {"text": "Hello world this is a precise line.", "start_time": 0.0, "end_time": 2.0},
+        {"text": "Second precise line here.", "start_time": 3.0, "end_time": 5.0, "original_text": custom_orig},
+        {"text": "Third precise line goes here.", "start_time": 6.0, "end_time": 8.0, "time_estimated": True},
+    ]
+    result = processor.process(
+        dialogs=dialogs,
+        title="No Speaker Metadata",
+        has_speaker=False,
+        expected_files_loc=None,
+        use_speaker_recognition=False,
+    )
+    out = result["structured_data"]["dialogs"]
+    # Short cues merge into one paragraph, so the metadata is carried on it.
+    assert len(out) == 1
+    assert custom_orig in out[0]["original_text"]
+    assert out[0]["time_estimated"] is True
 
 if __name__ == "__main__":
     unittest.main()

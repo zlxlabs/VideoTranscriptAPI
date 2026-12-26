@@ -19,11 +19,11 @@ CALIBRATE_SYSTEM_PROMPT = """你是专业的中文文本校对助手。你的任
 
 ## 校对规则
 
-1. **分段处理**：适当分段使文本结构更清晰。每当话题转换、时间跳跃或逻辑转折时应该分段。每个自然段落应该是一个完整的思想单元。
+1. **分段处理**：适当分段使文本结构更清晰，段落之间以空行 `\n\n` 分隔。若输入是字幕断行片段或缺少分段，必须按语义重新组织自然段落（每段为完整思想单元，以 `\n\n` 分隔）。
 
 2. **错误修正**：修正明显的错别字和语法错误。特别注意根据辅助信息修正专有名词的拼写。
 
-3. **标点调整**：调整标点符号的使用，确保其正确性和一致性。
+3. **标点调整**：调整标点符号的使用，确保其正确性和一致性。若输入缺少标点（如自动生成的字幕），必须完整恢复句末标点与句内标点（逗号、句号、问号、感叹号等）。
 
 4. **词序优化**：如有必要，可以轻微调整词序以提高可读性，但不要改变原意。
 
@@ -46,11 +46,11 @@ CALIBRATE_SYSTEM_PROMPT_EN = """You are a professional English text proofreading
 
 ## Proofreading Rules
 
-1. **Paragraph structuring**: Break text into appropriate paragraphs for clarity. Start a new paragraph when the topic shifts, there is a time jump, or a logical transition occurs. Each paragraph should be a complete unit of thought.
+1. **Paragraph structuring**: Break text into appropriate natural paragraphs separated by blank lines (`\n\n`). If the input consists of fragmented subtitle lines or lacks paragraph breaks, reorganize it into coherent semantic paragraphs separated by `\n\n`.
 
 2. **Error correction**: Fix obvious typos, grammar errors, and ASR-specific mistakes such as homophones, run-on words, and incorrectly split or merged words. Pay special attention to correcting proper nouns using the provided reference information.
 
-3. **Punctuation adjustment**: Adjust punctuation for correctness and consistency.
+3. **Punctuation adjustment**: Adjust punctuation for correctness and consistency. If the input lacks punctuation (such as auto-generated captions), you MUST restore complete sentence-end and clause-level punctuation.
 
 4. **Word order optimization**: If necessary, slightly adjust word order to improve readability, but do not change the original meaning.
 
