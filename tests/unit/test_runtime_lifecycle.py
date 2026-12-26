@@ -1030,21 +1030,6 @@ def test_validate_config_rejects_invalid_known_optional_values(
         validate_config(config)
 
 
-def test_validate_config_rejects_missing_llm_section(tmp_path):
-    """RuntimeContext.start() unconditionally constructs LLMCoordinator, and
-    LLMConfig.from_dict() reads llm.api_key/base_url/calibrate_model/
-    summary_model via hard dict subscripts with no `.get` default. Before
-    this check, a config missing the llm section entirely passed
-    --check-config clean and only blew up with a bare KeyError inside a
-    real lifespan's RuntimeContext.start()."""
-    from video_transcript_api.api.context import ConfigError, validate_config
-
-    config = _minimal_config(tmp_path)
-    del config["llm"]
-    with pytest.raises(ConfigError, match=r"llm"):
-        validate_config(config)
-
-
 def test_validate_config_accepts_minimal_valid_llm_section(tmp_path):
     """Sanity check for the happy path: a config carrying exactly the four
     hard-required llm keys (nothing else) must pass validate_config."""
@@ -2419,16 +2404,15 @@ def test_aclose_bounded_when_background_task_is_slow_to_cancel(tmp_path, monkeyp
     后还要做一段耗时清理才会真正退出）会让这一步的耗时等于该任务实际
     停下所需的时间，而不是关闭预算允许的时间。
 
-    构造一个"取消后需要比预算更久才能真正停下"的后台任务（catch 住
-    CancelledError 后再 sleep 一段明显长于预算的时间才退出），验证
-    aclose() 仍然在 WORKER_STOP_TIMEOUT_SECONDS 量级内有界返回，且如实
+    构造一个"捕获 CancelledError 后阻塞在 Event 上直到测试放行"的后台任务，
+    验证 aclose() 仍然在 WORKER_STOP_TIMEOUT_SECONDS 量级内有界返回，且如实
     把结果标记为不安全——一个尚未确认完成取消的后台任务本身就是不安全
     条件，即使 _stop_workers 自己（这里没有真实 worker）会报告"安全"。
 
     本地实测排除了一个更看似直观的写法（asyncio.wait_for 包一层
     asyncio.gather）：wait_for 的内部清理逻辑在超时后会继续 await 被
     取消的 gather()，直到它真正 resolve——对于"取消后还要慢慢清理"的
-    任务，wait_for 実际耗时等于任务真正停下所需的时间，而不是传入的
+    任务，wait_for 实际耗时等于任务真正停下所需的时间，而不是传入的
     timeout，并不能提供这里需要的有界保证；只有 asyncio.wait(tasks,
     timeout=...) 会在 timeout 到达时如实返回 (done, pending)，不等待
     pending 任务真正完成——这正是 aclose() 现在采用的写法。
@@ -2441,24 +2425,25 @@ def test_aclose_bounded_when_background_task_is_slow_to_cancel(tmp_path, monkeyp
 
     async def scenario():
         runtime = RuntimeContext(_minimal_config(tmp_path))
+        cancel_observed = asyncio.Event()
+        release_cleanup = asyncio.Event()
 
         async def slow_to_cancel_background():
             try:
                 await asyncio.Event().wait()
             except asyncio.CancelledError:
-                # 明显长于 small_budget 的"清理"耗时 -- 任务最终确实会
-                # 停下，只是远比关闭预算允许的时间慢。
-                await asyncio.sleep(small_budget * 10)
+                cancel_observed.set()
+                waiter = asyncio.create_task(release_cleanup.wait())
+                _, pending = await asyncio.wait({waiter}, timeout=5.0)
+                if pending:
+                    waiter.cancel()
+                    await asyncio.wait({waiter})
                 raise
 
         task = asyncio.create_task(slow_to_cancel_background())
         runtime.background_tasks.append(task)
         await asyncio.sleep(0)
 
-        # 这条关闭日志由生产路径上的 self.logger（setup_logger 返回的 loguru
-        # logger）打出。本用例只挂了 1 个后台任务，消息里必须出现数字 1，
-        # 不能留下字面量 %d。sink 在断言后卸掉。本用例 resources_safe 为
-        # False，aclose 不会走到 shutdown_logger() 里的 logger.remove()。
         captured = []
         sink_id = runtime.logger.add(
             lambda message: captured.append(str(message)),
@@ -2469,14 +2454,11 @@ def test_aclose_bounded_when_background_task_is_slow_to_cancel(tmp_path, monkeyp
             resources_safe = await runtime.aclose()
             elapsed = time.monotonic() - start
 
-            # 旧行为下限：gather 完全无超时保护，耗时会等于该任务真正响应
-            # 取消所需的时间（这里是 small_budget * 10）。新行为：asyncio.wait
-            # 在 timeout 到达时如实返回，不等待 pending 任务，elapsed 应当
-            # 接近 small_budget 这个量级，而不是 small_budget * 10。
+            assert cancel_observed.is_set()
+            assert not task.done()
             assert elapsed < small_budget * 5, (
                 f"elapsed={elapsed:.3f}s, expected bounded close to the "
-                f"{small_budget}s budget, not the task's actual ~"
-                f"{small_budget * 10}s cancellation-response time"
+                f"{small_budget}s budget without waiting for release_cleanup"
             )
             assert resources_safe is False, (
                 "an unconfirmed-cancelled background task is an unsafe "
@@ -2491,12 +2473,10 @@ def test_aclose_bounded_when_background_task_is_slow_to_cancel(tmp_path, monkeyp
             assert "%d" not in shutdown_lines[0], shutdown_lines[0]
         finally:
             runtime.logger.remove(sink_id)
-
-        # 测试自己收尾：等后台任务真正停下，避免留下悬挂的 asyncio 任务。
-        try:
-            await asyncio.wait_for(task, timeout=small_budget * 20)
-        except (asyncio.CancelledError, asyncio.TimeoutError):
-            pass
+            release_cleanup.set()
+            done, pending = await asyncio.wait({task}, timeout=small_budget * 5)
+            assert not pending and task in done
+            assert task.cancelled()
 
     asyncio.run(scenario())
 

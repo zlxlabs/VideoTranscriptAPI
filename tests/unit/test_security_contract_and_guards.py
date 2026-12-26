@@ -1,5 +1,6 @@
 import base64
 import fnmatch
+from functools import lru_cache
 import hashlib
 import json
 import re
@@ -84,7 +85,8 @@ def test_baseline_format():
     assert not any(Path(name).name in ('package-lock.json', 'npm-shrinkwrap.json') for name in baseline['results'])
 
 
-def docker_match(pattern, path):
+@lru_cache(maxsize=None)
+def _compile_docker_pattern(pattern):
     # Docker's ** spans directories; ordinary wildcards cannot cross '/'.
     out = ''
     i = 0
@@ -112,7 +114,11 @@ def docker_match(pattern, path):
         else:
             out += re.escape(char)
             i += 1
-    return re.fullmatch(out, path) is not None
+    return re.compile(out)
+
+
+def docker_match(pattern, path):
+    return _compile_docker_pattern(pattern).fullmatch(path) is not None
 
 
 def ignored(lines, path):
