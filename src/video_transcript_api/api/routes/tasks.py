@@ -30,7 +30,8 @@ from ..services.transcription import (
     normalize_processing_options,
     verify_token,
 )
-from ..services.view_token_resolver import ViewTokenResolver
+from ..services.view_token_resolver import load_action_cache
+from ...errors import StorageReadError
 from ...utils.llm_status import (
     CALIBRATION_PENDING_TASK_ID_KEY,
     CalibrationStatus,
@@ -481,6 +482,28 @@ async def get_webhook_status_info(
     )
 
 
+_RECALIBRATE_OPTIONAL_FIELDS = ("llm_status", "llm_summary")
+_RESUMMARIZE_OPTIONAL_FIELDS = ("llm_calibrated", "llm_status", "llm_processed")
+_GENERATE_NOTES_OPTIONAL_FIELDS = ("llm_status", "llm_chapters", "llm_calibrated")
+
+
+def _read_reprocess_cache(view_token: str, required_optional_fields: tuple[str, ...]):
+    """Load the cache for a reprocess route. Storage faults are HTTP 503, not 404."""
+    try:
+        return load_action_cache(
+            cache_manager,
+            view_token,
+            required_optional_fields=required_optional_fields,
+            exact_only=True,
+        )
+    except StorageReadError as exc:
+        logger.exception(
+            "STORAGE_READ_FAILED reprocess cache view_token={}",
+            view_token,
+        )
+        raise ApiError(503, "service_unavailable") from exc
+
+
 @router.post("/recalibrate", response_model=TranscribeResponse)
 async def recalibrate(
     request_body: RecalibrateRequest,
@@ -513,7 +536,7 @@ async def recalibrate(
         logger.warning(f"用户 {user_id} 无 recalibrate 权限")
         raise ApiError(403, "recalibration_permission_denied")
 
-    cache_data = ViewTokenResolver(cache_manager).get_cache_by_view_token(view_token)
+    cache_data = _read_reprocess_cache(view_token, _RECALIBRATE_OPTIONAL_FIELDS)
     if not (expected_files_loc := generation_from_exact_snapshot(cache_data)):
         logger.warning(f"view_token 对应的缓存不存在: {view_token}")
         raise ApiError(404, "transcript_not_found")
@@ -804,7 +827,7 @@ async def resummarize(
         logger.warning(f"用户 {user_id} 无 recalibrate 权限")
         raise ApiError(403, "resummary_permission_denied")
 
-    cache_data = ViewTokenResolver(cache_manager).get_cache_by_view_token(view_token)
+    cache_data = _read_reprocess_cache(view_token, _RESUMMARIZE_OPTIONAL_FIELDS)
     if not (expected_files_loc := generation_from_exact_snapshot(cache_data)):
         logger.warning(f"view_token 对应的缓存不存在: {view_token}")
         raise ApiError(404, "transcript_not_found")
@@ -1054,7 +1077,7 @@ async def generate_notes(
         logger.warning(f"用户 {user_id} 无 recalibrate 权限，拒绝生成详细笔记")
         raise ApiError(403, "notes_permission_denied")
 
-    cache_data = ViewTokenResolver(cache_manager).get_cache_by_view_token(view_token)
+    cache_data = _read_reprocess_cache(view_token, _GENERATE_NOTES_OPTIONAL_FIELDS)
     if not (expected_files_loc := generation_from_exact_snapshot(cache_data)):
         logger.warning(f"view_token 对应的缓存不存在，无法生成详细笔记: {view_token}")
         raise ApiError(404, "transcript_not_found")
