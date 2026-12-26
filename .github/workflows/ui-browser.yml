@@ -1,8 +1,13 @@
+# Draft PRs cannot be merged, so the heavy Chromium regression is skipped while a
+# PR is a draft to save self-hosted runner capacity. Turning the PR ready emits
+# ready_for_review, which immediately triggers the full blocking chromium-regression
+# check, and push to main keeps full coverage for every merged change, so real page
+# coverage before and after merge is unchanged.
 name: Browser regression
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
+    types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches: [main]
   workflow_dispatch:
@@ -11,20 +16,17 @@ permissions:
   contents: read
 
 jobs:
-  scope:
+  chromium-regression:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: [self-hosted, ci]
-    timeout-minutes: 5
-    outputs:
-      run_browser: ${{ steps.decide.outputs.run_browser }}
-      reason: ${{ steps.decide.outputs.reason }}
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v6
-        if: github.event_name == 'pull_request' && !github.event.pull_request.draft
         with:
           fetch-depth: 0
+
       - name: Decide browser scope
-        id: decide
+        id: scope
         env:
           EVENT_NAME: ${{ github.event_name }}
           IS_DRAFT: ${{ github.event.pull_request.draft }}
@@ -74,38 +76,38 @@ jobs:
           print(f'Browser scope: run={run}, reason={reason}')
           PY
 
-  chromium-regression:
-    needs: scope
-    if: always() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) && (needs.scope.result != 'success' || needs.scope.outputs.run_browser == 'true')
-    runs-on: [self-hosted, ci]
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v6
-
       - name: Verify runner-provided toolchain
+        if: steps.scope.outputs.run_browser == 'true'
         run: which uv && uv --version && uv cache dir && npm config get cache
       - name: Install Python dependencies
+        if: steps.scope.outputs.run_browser == 'true'
         run: uv sync --frozen
 
       - uses: actions/setup-node@v4
+        if: steps.scope.outputs.run_browser == 'true'
         with:
           node-version: "22"
       - name: Install root Node dependencies
+        if: steps.scope.outputs.run_browser == 'true'
         run: npm ci
       - name: Install browser-test dependencies
+        if: steps.scope.outputs.run_browser == 'true'
         working-directory: e2e
         run: npm ci
       - name: Install canonical Chromium browser
+        if: steps.scope.outputs.run_browser == 'true'
         working-directory: e2e
         run: npx playwright install chromium
 
       - name: Run existing Vitest web contracts
+        if: steps.scope.outputs.run_browser == 'true'
         run: npm run test:web
       - name: Run blocking Chromium regression
+        if: steps.scope.outputs.run_browser == 'true'
         run: npm run test:browser
 
       - name: Upload Playwright failure artifacts
-        if: failure()
+        if: failure() && steps.scope.outputs.run_browser == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: playwright-test-results
@@ -114,27 +116,8 @@ jobs:
           retention-days: 7
           include-hidden-files: true
 
-  browser-regression-status:
-    if: always() && (github.event_name != 'pull_request' || !github.event.pull_request.draft)
-    needs: [scope, chromium-regression]
-    runs-on: [self-hosted, ci]
-    timeout-minutes: 5
-    steps:
-      - name: Summarize browser regression
+      - name: Report skipped browser regression
+        if: steps.scope.outputs.run_browser == 'false'
         env:
-          SCOPE_RESULT: ${{ needs.scope.result }}
-          RUN_BROWSER: ${{ needs.scope.outputs.run_browser }}
-          REASON: ${{ needs.scope.outputs.reason }}
-          BROWSER_RESULT: ${{ needs.chromium-regression.result }}
-        run: |
-          if [ "$SCOPE_RESULT" != success ]; then
-            echo "Scope decision failed: $SCOPE_RESULT"
-            exit 1
-          elif [ "$RUN_BROWSER" = false ]; then
-            echo "Browser regression skipped: $REASON"
-          elif [ "$RUN_BROWSER" = true ] && [ "$BROWSER_RESULT" = success ]; then
-            echo "Browser regression passed: $REASON"
-          else
-            echo "Browser regression did not pass: $BROWSER_RESULT (run=$RUN_BROWSER)"
-            exit 1
-          fi
+          REASON: ${{ steps.scope.outputs.reason }}
+        run: 'echo "Browser regression skipped: $REASON"'
