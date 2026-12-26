@@ -4,17 +4,12 @@ import json
 import os
 from typing import List, Dict, Optional, Any
 from ...transcriber.segments import parse_time_to_seconds
-from ...transcriber.paragraphize import _smart_join
 from ..logging import setup_logger
 from ...i18n import t
 from . import speaker_roster
 from .speaker_level_badge import render_speaker_tag
 
 logger = setup_logger("dialog_renderer")
-
-_HTML_ENTITY_END_RE = re.compile(
-    r"&(?:#[0-9]+|#[xX][0-9A-Fa-f]+|[A-Za-z][A-Za-z0-9]*);$"
-)
 
 class DialogRenderer:
     """
@@ -176,7 +171,7 @@ class DialogRenderer:
         # 逗号、分号等暂停符号（用于较长句子的断点）
         pause_marks = ["，", "；", ",", ";"]
 
-        # 分割成句子，记录 (sentence, followed_by_space) 以保留原文句间空白
+        # 分割成句子
         sentences = []
         current_sentence = ""
 
@@ -187,66 +182,29 @@ class DialogRenderer:
 
             # 检查是否是句子结束符
             if char in sentence_endings:
-                # 保护小数点（0.9、1.１）、省略号内部点（...）与 ASCII 点号 token（example.com、sum.zlxlabs.com、v2.0）
-                if char == "." and (
-                    (i + 1 < len(text) and text[i + 1] == ".")
-                    or (
-                        i > 0
-                        and i + 1 < len(text)
-                        and (
-                            (text[i - 1].isdigit() and text[i + 1].isdigit())
-                            or (
-                                text[i - 1].isascii()
-                                and text[i - 1].isalnum()
-                                and text[i + 1].isascii()
-                                and text[i + 1].isalnum()
-                            )
-                        )
-                    )
-                ):
-                    i += 1
-                    continue
                 # 检查下一个字符是否是引号、括号等
                 next_chars = text[i + 1 : i + 3] if i + 1 < len(text) else ""
                 if not next_chars or not any(c in '"（）】"' for c in next_chars):
-                    sentence = current_sentence.strip()
-                    if sentence:
-                        followed_by_space = i + 1 < len(text) and text[i + 1].isspace()
-                        sentences.append((sentence, followed_by_space))
+                    sentences.append(current_sentence.strip())
                     current_sentence = ""
-            # 对于很长的句子，在逗号等处强制断句（跳过结束字面 HTML 实体的分号）
+            # 对于很长的句子，在逗号等处强制断句
             elif char in pause_marks and len(current_sentence) > 80:
-                if not (char == ";" and _HTML_ENTITY_END_RE.search(current_sentence)):
-                    sentence = current_sentence.strip()
-                    if sentence:
-                        followed_by_space = i + 1 < len(text) and text[i + 1].isspace()
-                        sentences.append((sentence, followed_by_space))
-                    current_sentence = ""
+                sentences.append(current_sentence.strip())
+                current_sentence = ""
 
             i += 1
 
         # 添加最后的未完成句子
         if current_sentence.strip():
-            sentences.append((current_sentence.strip(), False))
-
-        def _join_paragraph(items):
-            out = items[0][0]
-            prev_spaced = items[0][1]
-            for sent, followed_by_space in items[1:]:
-                if prev_spaced:
-                    out = f"{out} {sent}"
-                else:
-                    out = _smart_join([out, sent])
-                prev_spaced = followed_by_space
-            return out.strip()
+            sentences.append(current_sentence.strip())
 
         # 将句子组合成段落（2-4个句子为一段）
         paragraphs = []
         current_paragraph = []
         current_length = 0
 
-        for sentence, followed_by_space in sentences:
-            current_paragraph.append((sentence, followed_by_space))
+        for sentence in sentences:
+            current_paragraph.append(sentence)
             current_length += len(sentence)
 
             # 条件：达到2-4个句子且长度合适，或者单个句子太长
@@ -255,13 +213,13 @@ class DialogRenderer:
                 or (len(current_paragraph) >= 4)
                 or (len(sentence) > 150)
             ):  # 单个长句独立成段
-                paragraphs.append(_join_paragraph(current_paragraph))
+                paragraphs.append(" ".join(current_paragraph))
                 current_paragraph = []
                 current_length = 0
 
         # 添加剩余的句子
         if current_paragraph:
-            paragraphs.append(_join_paragraph(current_paragraph))
+            paragraphs.append(" ".join(current_paragraph))
 
         return "\n\n".join(paragraphs)
 
@@ -300,13 +258,15 @@ class DialogRenderer:
                 content = dialog.get("text", dialog.get("content", ""))
                 color = colors.get(speaker, self.SPEAKER_COLORS[0])
 
-                # 安全转义：说话人标签先转义；正文在未转义原文上分段后再转义防 XSS
+                # 安全转义：防止 XSS
                 safe_speaker = html.escape(speaker)
-                smart_content = self.smart_paragraph_split(content)
-                safe_content = html.escape(smart_content)
+                safe_content = html.escape(content)
+
+                # 智能分段处理（在转义后的文本上操作）
+                smart_content = self.smart_paragraph_split(safe_content)
 
                 # 处理内容中的换行，为段落间增加特殊样式类
-                content_html = safe_content.replace(
+                content_html = smart_content.replace(
                     "\n\n", '</p><p class="paragraph-break">'
                 ).replace("\n", "<br>")
                 if content_html and not content_html.startswith("<p>"):
@@ -543,8 +503,6 @@ class DialogRenderer:
                     html_parts.append(
                         f'<div class="speaker-risk-warning" role="alert" data-speaker-risk="{kind}">{t(key)}</div>'
                     )
-            is_plain_structured = structured_data.get("mode") == "plain_structured"
-
             # Keep dlg ids aligned with raw indexes consumed by chapter anchors.
             for dlg_index, dialog in enumerate(dialogs):
                 segment_id = dialog.get("segment_id")
@@ -553,7 +511,9 @@ class DialogRenderer:
                     override = None
                 display_speaker, speaker_key, color, safe_key = contexts[dlg_index]
                 content = dialog.get("text", dialog.get("content", ""))
-                raw_content = (
+
+                # 安全转义：防止 XSS
+                safe_content = html.escape(
                     content if isinstance(content, str) else str(content or "")
                 )
 
@@ -580,16 +540,11 @@ class DialogRenderer:
                 else:
                     time_display = ""
 
-                # plain_structured 已是上游分段产物，跳过二次拆段；其余在原文上分段后再转义防 XSS
-                smart_content = (
-                    raw_content
-                    if is_plain_structured
-                    else self.smart_paragraph_split(raw_content)
-                )
-                safe_content = html.escape(smart_content)
+                # 智能分段处理（在转义后的文本上操作）
+                smart_content = self.smart_paragraph_split(safe_content)
 
                 # 处理内容中的换行，为段落间增加特殊样式类
-                content_html = safe_content.replace(
+                content_html = smart_content.replace(
                     "\n\n", '</p><p class="paragraph-break">'
                 ).replace("\n", "<br>")
                 if content_html and not content_html.startswith("<p>"):
