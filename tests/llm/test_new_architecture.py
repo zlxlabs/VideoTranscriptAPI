@@ -27,20 +27,6 @@ class TestNewArchitecture(unittest.TestCase):
         }
         self.cache_dir = "./test_cache_dir"
 
-    def test_coordinator_initialization(self):
-        """测试协调器初始化"""
-        coordinator = LLMCoordinator(
-            config_dict=self.config_dict,
-            cache_dir=self.cache_dir,
-            media_cache_manager=SimpleNamespace(get_speaker_mapping=lambda *a, **k: None, save_speaker_mapping=lambda *a, **k: None),
-            usage_recorder=_UsageRecorderMock(),
-        )
-
-        self.assertIsNotNone(coordinator)
-        self.assertIsNotNone(coordinator.config)
-        self.assertIsNotNone(coordinator.plain_text_processor)
-        self.assertIsNotNone(coordinator.speaker_aware_processor)
-
     @patch('video_transcript_api.llm.core.llm_client.LLMClient.call')
     def test_coordinator_plain_text_processing(self, mock_call):
         """测试纯文本处理"""

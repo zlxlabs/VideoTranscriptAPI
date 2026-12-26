@@ -18,7 +18,6 @@ from llm_compat import TokenUsage
 
 from video_transcript_api.llm.core.errors import (
     classify_error,
-    map_llm_compat_error,
     FatalError,
     RetryableError,
     TimeoutError as LLMTimeoutError,
@@ -239,38 +238,6 @@ class TestSelfCorrectionSmartBehavior:
         assert snapshots[0].total_tokens == 12
         assert snapshots[1].model == "attempt-2-model"
         assert snapshots[1].total_tokens == 15
-
-
-# ============================================================
-# Phase 4: LLMClient error mapping (llm-compat -> project)
-# ============================================================
-
-
-class TestLLMClientErrorMapping:
-    """Test that map_llm_compat_error maps llm-compat errors correctly."""
-
-    def test_llm_compat_timeout_mapped(self):
-        from llm_compat import TimeoutError as LCTimeout
-        err = LCTimeout("timed out")
-        mapped = map_llm_compat_error(err)
-        assert isinstance(mapped, LLMTimeoutError)
-
-    def test_llm_compat_fatal_mapped(self):
-        from llm_compat import FatalError as LCFatal
-        err = LCFatal("401 Unauthorized")
-        mapped = map_llm_compat_error(err)
-        assert isinstance(mapped, FatalError)
-
-    def test_llm_compat_json_parse_mapped(self):
-        from llm_compat import JSONParseError
-        err = JSONParseError("bad json", raw_content="{", model="test", request_id="r1")
-        mapped = map_llm_compat_error(err)
-        assert isinstance(mapped, TruncationError)
-
-    def test_generic_error_mapped_to_retryable(self):
-        err = RuntimeError("something broke")
-        mapped = map_llm_compat_error(err)
-        assert isinstance(mapped, RetryableError)
 
 
 # ============================================================

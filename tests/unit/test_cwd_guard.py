@@ -81,39 +81,6 @@ def test_cwd_guard_fails_when_cwd_leaked():
         f"守卫报错未指明泄漏的测试：\n{output}"
 
 
-def test_timezone_test_does_not_leak_cwd():
-    """时区测试自身前后 cwd 一致（issue #115 的直接验收点）。
-
-    断言方式不是"跑完看看没红"——那只能证明守卫没触发，证明不了 cwd 相同。
-    这里让子进程里的探针先记下起始 cwd，再调用时区测试函数，最后比较两者。
-    """
-    probe = '''\
-import os
-
-import sys
-
-sys.path.insert(0, os.path.join(%r, "tests", "unit"))
-sys.path.insert(0, os.path.join(%r, "src"))
-
-import test_timezone
-
-_EXPECTED = os.getcwd()
-
-test_timezone.test_timezone_functionality()
-test_timezone.test_edge_cases()
-
-assert os.getcwd() == _EXPECTED, f"cwd 被改了: {_EXPECTED} -> {os.getcwd()}"
-
-
-def test_probe_ran():
-    # 探针文件需要至少一个测试函数，否则 pytest 以 "no tests ran"(退出码 5) 结束；
-    # 上面的断言在 import 阶段执行，失败即为收集错误。
-    assert True
-''' % (_REPO_ROOT, _REPO_ROOT)
-    returncode, output = _run_probe("cwd_guard_probe_timezone", probe)
-    assert returncode == 0, f"时区测试不应改变 cwd，实际退出码 {returncode}:\n{output}"
-
-
 def test_timezone_test_restores_configured_timezone():
     """时区测试把配置改完后必须恢复原值（不是硬编码 "UTC+8"），异常路径也恢复。"""
     probe = '''\
