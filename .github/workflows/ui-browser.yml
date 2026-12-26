@@ -3,13 +3,81 @@ name: Browser regression
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
+  push:
+    branches: [main]
   workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
+  scope:
+    runs-on: [self-hosted, ci]
+    timeout-minutes: 5
+    outputs:
+      run_browser: ${{ steps.decide.outputs.run_browser }}
+      reason: ${{ steps.decide.outputs.reason }}
+    steps:
+      - uses: actions/checkout@v6
+        if: github.event_name == 'pull_request' && !github.event.pull_request.draft
+        with:
+          fetch-depth: 0
+      - name: Decide browser scope
+        id: decide
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          IS_DRAFT: ${{ github.event.pull_request.draft }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import subprocess
+          from pathlib import PurePosixPath
+
+          event = os.environ['EVENT_NAME']
+          run, reason = True, 'non_pull_request'
+          if event == 'pull_request':
+              if os.environ['IS_DRAFT'] == 'true':
+                  run, reason = False, 'draft_pr'
+              else:
+                  result = subprocess.run(
+                      ['git', 'diff', '--name-only', '-z', '--no-renames',
+                       os.environ['BASE_SHA'] + '...' + os.environ['HEAD_SHA'], '--'],
+                      stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                  )
+                  files = result.stdout.split(b'\0')[:-1]
+                  if result.returncode or not files or len(files) > 10000:
+                      reason = 'diff_unavailable_or_unexpected'
+                  else:
+                      prefixes = (
+                          'docs/', 'skill/', 'scripts/ops/', 'scripts/perf/',
+                          'src/video_transcript_api/downloaders/',
+                          'src/video_transcript_api/transcriber/',
+                          'tests/unit/downloaders/', 'tests/unit/transcriber/',
+                          'tests/unit/skill/', 'tests/unit/ops/', 'tests/manual/',
+                      )
+                      exact = {
+                          '.github/workflows/quality-main.yml',
+                          '.github/workflows/deploy.yml', '.github/workflows/gate.yml',
+                      }
+                      def safe(raw):
+                          path = os.fsdecode(raw)
+                          name = PurePosixPath(path).name
+                          return (path.startswith(prefixes) or path in exact
+                                  or ('/' not in path and
+                                      (name.endswith('.md') or name.startswith('LICENSE'))))
+                      run = not all(safe(path) for path in files)
+                      reason = 'browser_relevant_or_unknown' if run else 'safe_paths_only'
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
+              print(f'run_browser={str(run).lower()}', file=output)
+              print(f'reason={reason}', file=output)
+          print(f'Browser scope: run={run}, reason={reason}')
+          PY
+
   chromium-regression:
+    needs: scope
+    if: needs.scope.outputs.run_browser == 'true'
     runs-on: [self-hosted, ci]
     timeout-minutes: 15
     steps:
@@ -46,3 +114,28 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
           include-hidden-files: true
+
+  browser-regression-status:
+    if: always()
+    needs: [scope, chromium-regression]
+    runs-on: [self-hosted, ci]
+    timeout-minutes: 5
+    steps:
+      - name: Summarize browser regression
+        env:
+          SCOPE_RESULT: ${{ needs.scope.result }}
+          RUN_BROWSER: ${{ needs.scope.outputs.run_browser }}
+          REASON: ${{ needs.scope.outputs.reason }}
+          BROWSER_RESULT: ${{ needs.chromium-regression.result }}
+        run: |
+          if [ "$SCOPE_RESULT" != success ]; then
+            echo "Scope decision failed: $SCOPE_RESULT"
+            exit 1
+          elif [ "$RUN_BROWSER" = false ]; then
+            echo "Browser regression skipped: $REASON"
+          elif [ "$RUN_BROWSER" = true ] && [ "$BROWSER_RESULT" = success ]; then
+            echo "Browser regression passed: $REASON"
+          else
+            echo "Browser regression did not pass: $BROWSER_RESULT (run=$RUN_BROWSER)"
+            exit 1
+          fi
