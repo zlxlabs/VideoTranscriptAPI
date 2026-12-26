@@ -436,6 +436,51 @@ class TestSpeakerAwareProcessorStats(unittest.TestCase):
         self.assertFalse(out[2].get("time_estimated"))
 
 
+def test_no_speaker_fallback_marks_time_estimated_only_for_split_cue_paragraphs():
+    # A rejected calibration falls back to the chunk cues: the precise cue's
+    # paragraph stays exact, paragraphs built from oversized-cue sub-cues (from
+    # chunk_cues_for_prose) keep time_estimated=True.
+    processor = SpeakerAwareProcessor(
+        config=LLMConfig(
+            api_key="k",
+            base_url="http://localhost",
+            calibrate_model="m",
+            summary_model="m",
+            plain_structured_preferred_chunk_length=80,
+            plain_structured_max_chunk_length=150,
+            paragraphization_target_chars=60,
+            paragraphization_hard_max_chars=120,
+        ),
+        llm_client=MagicMock(),
+        key_info_extractor=MagicMock(),
+        speaker_inferencer=MagicMock(),
+        quality_validator=MagicMock(),
+    )
+    processor.key_info_extractor.extract = MagicMock(
+        return_value=KeyInfo([], [], [], [], [], [], [])
+    )
+    processor.llm_client.call = MagicMock(
+        return_value=MagicMock(text="毫不相关的意大利面食谱内容。\n\n再次完全无关。", structured_output=None)
+    )
+    dialogs = [
+        {"text": "Hello world this is a precise line.", "start_time": 0.0, "end_time": 2.0},
+        {"text": "word " * 60, "start_time": 3.0, "end_time": 100.0},
+    ]
+    result = processor.process(
+        dialogs=dialogs,
+        title="Plain Fallback Estimated",
+        has_speaker=False,
+        expected_files_loc=None,
+        use_speaker_recognition=False,
+    )
+    out = result["structured_data"]["dialogs"]
+    assert len(out) > 2
+    assert "precise line" in out[0]["text"]
+    assert not out[0].get("time_estimated")
+    assert "意大利面" not in result["calibrated_text"]
+    assert all(d.get("time_estimated") is True for d in out[1:])
+
+
 if __name__ == "__main__":
     unittest.main()
 

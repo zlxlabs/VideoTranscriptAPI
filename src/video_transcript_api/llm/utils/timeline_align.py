@@ -32,6 +32,29 @@ _OVERLONG_SPLIT_RE = re.compile(
     r'(?:[。！？]+["\'”’」』）)\]\}》]*|[.!?]+["\'”’」』）)\]\}》]*(?=\s|$))'
 )
 _CLAUSE_SPLIT_RE = re.compile(r"[，；：、,;:]+")
+# Alignment semantic unit: one run of ASCII letters/digits, or one other char
+# (CJK etc.). Used to gate hallucination checks so short legitimate
+# replacements (e.g. "哥斯r哦" -> "Cursor") are not rejected.
+_ALIGN_UNIT_RE = re.compile(r"[a-z0-9]+|[^a-z0-9]")
+_MIN_PARAGRAPH_UNITS = 8
+_MAX_UNMATCHED_SPAN_UNITS = 12
+
+
+def _count_units(norm_text: str) -> int:
+    """Count semantic units of an alignment-normalized string."""
+    return len(_ALIGN_UNIT_RE.findall(norm_text))
+
+
+def _slice_original(orig: str, start_frac: float, end_frac: float) -> str:
+    """Slice ``orig`` proportionally by ``[start_frac, end_frac]``.
+
+    Adjacent slices ``[0, f]`` and ``[f, 1]`` share the same rounded boundary,
+    so concatenating them reproduces ``orig`` exactly (no gap, no overlap).
+    """
+    total = len(orig)
+    lo = int(round(total * min(max(start_frac, 0.0), 1.0)))
+    hi = int(round(total * min(max(end_frac, 0.0), 1.0)))
+    return orig[lo:max(lo, hi)]
 
 
 def _split_oversized_cue(
@@ -108,8 +131,7 @@ def _split_oversized_cue(
         and str(cue["original_text"]) != text
     )
     orig_str = str(cue["original_text"]) if has_custom_orig else ""
-    orig_total = len(orig_str)
-    prev_o_end = 0
+    prev_frac = 0.0
 
     sub_cues: List[Dict[str, Any]] = []
     last_idx = len(spans) - 1
@@ -131,14 +153,9 @@ def _split_oversized_cue(
         sub["start_time"] = s_time
         sub["end_time"] = e_time
         if has_custom_orig:
-            o_start = prev_o_end
-            o_end = (
-                orig_total
-                if idx == last_idx
-                else max(o_start, int(round(orig_total * (e_off / total_len))))
-            )
-            sub["original_text"] = orig_str[o_start:o_end]
-            prev_o_end = o_end
+            cur_frac = 1.0 if idx == last_idx else e_off / total_len
+            sub["original_text"] = _slice_original(orig_str, prev_frac, cur_frac)
+            prev_frac = cur_frac
         else:
             sub["original_text"] = sub_text
         sub["time_estimated"] = True
@@ -553,7 +570,9 @@ def _proportional_fallback(
         if n_cues > 0:
             c_lo = min(n_cues - 1, int(lo_frac * n_cues))
             c_hi = max(c_lo, min(n_cues - 1, int(math.ceil(hi_frac * n_cues)) - 1))
-            orig_text = _smart_join([r["text"] for r in cue_records[c_lo : c_hi + 1]])
+            orig_text = _smart_join(
+                [r["original_text"] for r in cue_records[c_lo : c_hi + 1]]
+            )
         else:
             orig_text = ""
 
@@ -570,6 +589,25 @@ def _proportional_fallback(
     return results
 
 
+def _unmatched_span_fallback(
+    paragraphs: List[str],
+    para_norms: List[str],
+    cue_records: List[Dict[str, Any]],
+    coverage: float,
+    min_match_ratio: float,
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """Reject a chunk whose calibrated text contains a long unmatched span."""
+    items = _proportional_fallback(
+        paragraphs,
+        para_norms,
+        cue_records,
+        reason="unmatched_span",
+        coverage=coverage,
+        min_match_ratio=min_match_ratio,
+    )
+    return items, {"low_match": True, "coverage": coverage, "reason": "unmatched_span"}
+
+
 def align_paragraphs_to_cues_with_meta(
     paragraphs: List[str],
     cues: List[Dict[str, Any]],
@@ -580,10 +618,22 @@ def align_paragraphs_to_cues_with_meta(
     """Align proofread paragraphs monotonically onto cues and report match meta.
 
     Returns ``(aligned_items, meta)`` where ``meta`` contains:
-    - ``low_match``: ``True`` when normalized text is empty or anchor coverage
-      falls below ``min_match_ratio``;
+    - ``low_match``: ``True`` when normalized text is empty, anchor coverage
+      falls below ``min_match_ratio``, a substantive paragraph matches too
+      little, or the calibrated text contains a long unmatched span;
     - ``coverage``: float in ``[0.0, 1.0]``;
-    - ``reason``: ``None`` on high match, else failure reason tag.
+    - ``reason``: ``None`` on high match, else one of ``empty_normalized_text``,
+      ``low_match_coverage``, ``low_paragraph_match``, ``unmatched_span``.
+
+    Hallucination gates (units = 1 CJK char or 1 ASCII letter/digit run):
+    1. Whole-chunk ``coverage >= min_match_ratio``;
+    2. Per paragraph: any paragraph with ``>= 8`` units must have ``>= 50%`` of
+       its normalized characters inside matching blocks;
+    3. Cross-paragraph: any unmatched hole in the calibrated text spanning
+       ``>= 12`` units is rejected regardless of paragraph boundaries.
+    Short legitimate replacements therefore pass: fewer than 8 units in a
+    paragraph (``哥斯r哦 -> Cursor``) or in-place fixes (``三千个 -> 3000 个``),
+    and local repairs shorter than 12 units.
     """
     clean_paras = [p.strip() for p in (paragraphs or []) if isinstance(p, str) and p.strip()]
     if not clean_paras:
@@ -599,8 +649,10 @@ def align_paragraphs_to_cues_with_meta(
             continue
         text = str(cue.get("text") or "")
         norm = normalize_for_align(text)
+        raw_original = cue.get("original_text")
         rec = {
             "text": text,
+            "original_text": str(raw_original) if raw_original is not None else text,
             "norm": norm,
             "norm_len": len(norm),
             "offset_start": raw_cursor,
@@ -655,7 +707,7 @@ def align_paragraphs_to_cues_with_meta(
         p_start = cal_check_cursor
         p_end = cal_check_cursor + len(p_norm)
         cal_check_cursor = p_end
-        if len(p_norm) < 20:
+        if _count_units(p_norm) < _MIN_PARAGRAPH_UNITS:
             continue
         p_matched = 0
         for block in blocks:
@@ -678,6 +730,18 @@ def align_paragraphs_to_cues_with_meta(
                 "coverage": para_coverage,
                 "reason": "low_paragraph_match",
             }
+
+    prev_b = 0
+    for block in blocks:
+        if _count_units(cal_norm[prev_b:block.b]) >= _MAX_UNMATCHED_SPAN_UNITS:
+            return _unmatched_span_fallback(
+                clean_paras, para_norms, cue_records, coverage, min_match_ratio
+            )
+        prev_b = block.b + block.size
+    if _count_units(cal_norm[prev_b:]) >= _MAX_UNMATCHED_SPAN_UNITS:
+        return _unmatched_span_fallback(
+            clean_paras, para_norms, cue_records, coverage, min_match_ratio
+        )
 
     anchors: List[Tuple[int, int]] = [(0, 0)]
     for block in blocks:
@@ -735,9 +799,15 @@ def align_paragraphs_to_cues_with_meta(
                 e_time = prev_end
             prev_end = e_time
 
-        orig_text = _smart_join(
-            [rec["text"] for rec in non_empty_cues[first_cue_idx : last_cue_idx + 1]]
-        )
+        # Original text per paragraph: slice the shared cue proportionally so a
+        # cue spanning two paragraphs is never attributed twice.
+        spanned = non_empty_cues[first_cue_idx : last_cue_idx + 1]
+        orig_parts: List[str] = []
+        for offset, rec in enumerate(spanned):
+            lo = first_frac if offset == 0 else 0.0
+            hi = last_frac if offset == len(spanned) - 1 else 1.0
+            orig_parts.append(_slice_original(rec["original_text"], lo, hi))
+        orig_text = _smart_join([part for part in orig_parts if part])
         item: Dict[str, Any] = {
             "text": para,
             "start_time": s_time,

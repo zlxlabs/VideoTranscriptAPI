@@ -7,7 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 import concurrent.futures
 import re
 
-from ...transcriber.paragraphize import paragraphize_segments
+from ...transcriber.paragraphize import _smart_join, paragraphize_segments
 from ...utils.logging import setup_logger
 from ...utils.llm_status import CalibrationStatus, derive_calibration_status
 from ..core.config import LLMConfig
@@ -397,7 +397,9 @@ class PlainTextProcessor:
                 "text": str(text),
                 "start_time": coerce_cue_time(start_raw),
                 "end_time": coerce_cue_time(end_raw),
-                "original_text": str(seg.get("original_text", text)),
+                "original_text": str(seg["original_text"])
+                if seg.get("original_text") is not None
+                else str(text),
             }
             if seg.get("duration") is not None:
                 cue["duration"] = seg.get("duration")
@@ -429,7 +431,22 @@ class PlainTextProcessor:
                 hard_max_chars=self.config.paragraphization_hard_max_chars,
                 pause_threshold_seconds=self.config.paragraphization_pause_threshold_seconds,
             )
-            return _format_dialogs(paragraphs)
+            # paragraphize_segments covers every cue contiguously, so each
+            # paragraph's member cues are recovered by consuming cues in order
+            # until their joined text reaches the paragraph length.
+            dialogs = _format_dialogs(paragraphs)
+            cursor = 0
+            for dialog, para in zip(dialogs, paragraphs):
+                target_len = len(para["text"])
+                members: List[Dict] = []
+                joined = ""
+                while cursor < len(raw_cues) and len(joined) < target_len:
+                    members.append(raw_cues[cursor])
+                    cursor += 1
+                    joined = _smart_join([c["text"] for c in members])
+                if any(c.get("time_estimated") for c in members):
+                    dialog["time_estimated"] = True
+            return dialogs
 
         note_meta = {"note": "input has no speaker labels; speaker inference skipped"}
         original_text = "\n\n".join(c["text"] for c in cues)

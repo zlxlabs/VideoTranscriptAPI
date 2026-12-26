@@ -948,3 +948,140 @@ class TestProseCalibrationBehavior:
         assert "Everything stayed accurate and stable." in html_out
         assert "All benchmarks cleared the latency budget." in html_out
         assert html_out.count('id="dlg-') == 2
+
+    def test_short_legitimate_replacements_pass_alignment_gate(self):
+        # Fewer than 8 units per replaced paragraph and a < 12 unit unmatched
+        # hole: brand name normalization and numeral normalization must pass.
+        cues = [
+            {"text": "这个工具叫哥斯r哦", "start": 0.0, "end": 3.0},
+            {"text": "一共有三千个节点在运行", "start": 3.5, "end": 7.0},
+            {
+                "text": "接下来我们详细讲解系统架构设计以及部署流程的具体细节。",
+                "start": 7.5,
+                "end": 12.0,
+            },
+        ]
+        paras = ["这个工具叫Cursor。", "一共有3000个节点在运行。", cues[2]["text"]]
+        _, meta = align_paragraphs_to_cues_with_meta(paras, cues)
+        assert meta["low_match"] is False
+        assert meta["reason"] is None
+
+    def test_nine_unit_hallucinated_paragraph_rejected_as_low_paragraph_match(self):
+        cues = [
+            {
+                "text": "今天我们首先介绍分布式存储系统的整体架构和核心组件划分思路。",
+                "start": 0.0,
+                "end": 5.0,
+            },
+            {
+                "text": "接着讲解数据分片策略以及副本一致性协议在生产环境的落地。",
+                "start": 5.5,
+                "end": 10.0,
+            },
+            {
+                "text": "然后分析监控告警体系与容量规划在集群扩容中的关键作用。",
+                "start": 10.5,
+                "end": 15.0,
+            },
+            {
+                "text": "进一步探讨跨区域容灾演练流程以及常见故障的恢复步骤。",
+                "start": 15.5,
+                "end": 20.0,
+            },
+            {
+                "text": "最后分享性能调优经验包括缓存策略与查询链路优化手段。",
+                "start": 20.5,
+                "end": 25.0,
+            },
+        ]
+        paras = [c["text"] for c in cues[:4]] + ["完全无关的意大利食谱"]
+        items, meta = align_paragraphs_to_cues_with_meta(paras, cues)
+        assert meta["low_match"] is True
+        assert meta["reason"] == "low_paragraph_match"
+        assert all(item["time_estimated"] is True for item in items)
+
+    def test_eighteen_unit_hallucination_merged_into_paragraph_rejected_as_unmatched_span(self):
+        cues = [
+            {
+                "text": "今天我们首先介绍分布式存储系统的整体架构和核心组件划分思路。",
+                "start": 0.0,
+                "end": 5.0,
+            },
+            {
+                "text": "接着讲解数据分片策略以及副本一致性协议在生产环境的落地。",
+                "start": 5.5,
+                "end": 10.0,
+            },
+            {
+                "text": "然后分析监控告警体系与容量规划在集群扩容中的关键作用。",
+                "start": 10.5,
+                "end": 15.0,
+            },
+            {
+                "text": "进一步探讨跨区域容灾演练流程以及常见故障的恢复步骤。",
+                "start": 15.5,
+                "end": 20.0,
+            },
+        ]
+        hallucinated = "大蒜橄榄油番茄酱与烘焙技巧以及食材挑"
+        assert len(hallucinated) == 18
+        paras = [cues[0]["text"], cues[1]["text"], cues[2]["text"], cues[3]["text"] + hallucinated]
+        items, meta = align_paragraphs_to_cues_with_meta(paras, cues)
+        assert meta["low_match"] is True
+        assert meta["reason"] == "unmatched_span"
+        assert all(item["time_estimated"] is True for item in items)
+
+    def test_single_cue_split_original_text_is_partitioned_without_duplication(self):
+        custom_orig = "RAW_PREFIX 原始字幕前半部分内容 原始字幕后半部分内容 RAW_SUFFIX"
+        cues = [
+            {
+                "text": "前半段讲解核心原理后半段总结实践经验",
+                "original_text": custom_orig,
+                "start": 0.0,
+                "end": 10.0,
+            }
+        ]
+        aligned, meta = align_paragraphs_to_cues_with_meta(
+            ["前半段讲解核心原理。", "后半段总结实践经验。"], cues
+        )
+        assert meta["low_match"] is False
+        assert len(aligned) == 2
+        assert aligned[0]["original_text"] + aligned[1]["original_text"] == custom_orig
+        assert aligned[0]["original_text"].startswith("RAW_PREFIX")
+        assert aligned[1]["original_text"].endswith("RAW_SUFFIX")
+        # Multi-cue paragraphs keep caller-supplied original_text as well.
+        two = [
+            {"text": "第一句原始", "original_text": "RAW_A", "start": 0.0, "end": 1.0},
+            {"text": "第二句原始", "original_text": "RAW_B", "start": 1.0, "end": 2.0},
+        ]
+        aligned_two, _ = align_paragraphs_to_cues_with_meta(["第一句原始。第二句原始。"], two)
+        assert aligned_two[0]["original_text"] == "RAW_A RAW_B"
+        # Proportional fallback also reports caller-supplied original_text.
+        fb_items, fb_meta = align_paragraphs_to_cues_with_meta(["完全无关的内容。"], two)
+        assert fb_meta["low_match"] is True
+        assert fb_items[0]["original_text"] == "RAW_A RAW_B"
+
+    def test_fallback_keeps_time_estimated_only_for_split_cue_paragraphs(self):
+        # Precise cue + an oversized cue (3500 chars > 3000 chunk limit) that
+        # chunking splits into estimated sub-cues.
+        cues = [
+            {"text": "Hello world this is a precise line.", "start_time": 0.0, "end_time": 2.0},
+            {"text": "word " * 700, "start_time": 3.0, "end_time": 100.0},
+        ]
+        def check(dialogs, label):
+            assert len(dialogs) > 1, label
+            assert "precise line" in dialogs[0]["text"], label
+            marks = [bool(d.get("time_estimated")) for d in dialogs]
+            assert marks[0] is False, (label, marks)
+            assert all(marks[1:]), (label, marks)
+
+        # Hallucinated calibration is rejected -> _fallback_dialogs on the
+        # chunk's cues, which mixes one precise cue with estimated sub-cues.
+        processor, llm_client = _make_processor()
+        llm_client.call = MagicMock(
+            return_value=SimpleNamespace(text="毫不相关的意大利面食谱内容。\n\n再次完全无关。", structured_output=None)
+        )
+        rejected = processor.process_with_segments(segments=cues, title="Rejected")
+        check(rejected["structured_data"]["dialogs"], "low_match_fallback")
+        assert "word" in rejected["calibrated_text"]
+        assert "意大利面" not in rejected["calibrated_text"]
