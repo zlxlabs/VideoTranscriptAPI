@@ -8,10 +8,7 @@ import sqlite3
 from typing import TYPE_CHECKING, Any, Callable, Collection, Dict, Optional
 
 from ..context import get_config
-from ...cache.artifact_store import (
-    CacheGenerationCorruptError,
-    CacheGenerationMissingError,
-)
+from ...cache.artifact_store import CacheGenerationCorruptError
 from ...cache.variant_isolation import resolve_media_storage_identity
 from ...errors import StorageReadError
 from ...i18n import t
@@ -249,8 +246,13 @@ class ViewTokenResolver:
     def _resolve_cache_for_task(
         self, task_info: Dict[str, Any], *, exact_only: bool = False,
         read_cache: Optional[Callable[..., Optional[Dict[str, Any]]]] = None,
+        preserve_unusable: bool = False,
     ) -> tuple[Optional[str], Optional[str], Optional[Dict[str, Any]]]:
-        """Resolve storage identity and look up cache with legacy generic fallback."""
+        """Resolve storage identity and look up cache with legacy generic fallback.
+
+        ``preserve_unusable`` keeps an exact row whose transcript the route
+        itself must reject. View reads still drop that row.
+        """
         raw_platform, raw_media_id = task_info.get("platform"), task_info.get("media_id")
         platform, media_id = resolve_media_storage_identity(
             raw_platform, raw_media_id, download_url=task_info.get("download_url")
@@ -262,7 +264,12 @@ class ViewTokenResolver:
             read_cache = self._cache_manager.get_cache
         use_speaker = task_info.get("use_speaker_recognition", False)
         cache_data = self._resolve_task_cache(read_cache, platform, media_id, use_speaker, exact_only=exact_only)
-        if exact_only and cache_data is not None and not self._cache_has_usable_payload(cache_data):
+        if (
+            exact_only
+            and not preserve_unusable
+            and cache_data is not None
+            and not self._cache_has_usable_payload(cache_data)
+        ):
             cache_data = None
         # Only historical generic rows with an explicit non-empty media_id and
         # matching source URL may fall back to legacy ("generic", raw_media_id).
@@ -282,7 +289,11 @@ class ViewTokenResolver:
                         f"task_id={task_info.get('task_id')} raw_media_id={raw_media_id}"
                     )
                     return platform, media_id, None
-                if exact_only and not self._cache_has_usable_payload(fallback):
+                if (
+                    exact_only
+                    and not preserve_unusable
+                    and not self._cache_has_usable_payload(fallback)
+                ):
                     return platform, media_id, None
                 logger.info(
                     "legacy-generic-download-url-view-fallback: "
@@ -785,8 +796,8 @@ class ViewTokenResolver:
         """Share-card snapshot. Zero-arg keeps the view/OG contract.
 
         ``required_optional_fields`` or ``exact_only`` selects the write
-        contract and does not swallow storage errors. A snapshot that drops or
-        mistypes a declared optional artifact raises CacheGenerationCorruptError.
+        contract: the share card is not read, and a mistyped declared optional
+        value raises CacheGenerationCorruptError. Storage errors are not swallowed.
         """
         task_info = self._lookup_task_info(view_token)
         if task_info is None:
@@ -797,9 +808,11 @@ class ViewTokenResolver:
             and task_info["status"] in ("queued", "processing", "calibrating")
         ):
             return {"task_info": task_info}
-        read_cache = self._cache_manager.get_cache_strict
-        if required_optional_fields:
-            read_cache = self._reader_requiring(required_optional_fields)
+        read_cache = (
+            self._write_reader(required_optional_fields)
+            if write_contract
+            else self._cache_manager.get_cache_strict
+        )
         resolved_exact_only = (
             task_info["status"] == "failed" if exact_only is None else exact_only
         )
@@ -807,15 +820,21 @@ class ViewTokenResolver:
             task_info,
             exact_only=resolved_exact_only,
             read_cache=read_cache,
+            preserve_unusable=write_contract,
         )
         return {**(cache_data or {}), "task_info": task_info}
 
-    def _reader_requiring(self, required_optional_fields: Collection[str]):
+    def _write_reader(self, required_optional_fields: Optional[Collection[str]]):
+        """Write reads skip the share card; declared fields are type-checked in memory."""
+
         def read_cache(**kwargs):
-            cache_data = self._cache_manager.get_cache_strict(**kwargs)
-            self._require_declared_optional_fields(
-                cache_data, required_optional_fields
+            cache_data = self._cache_manager.get_cache_strict(
+                **kwargs, include_optional_card=False,
             )
+            if required_optional_fields:
+                self._require_declared_optional_fields(
+                    cache_data, required_optional_fields
+                )
             return cache_data
 
         return read_cache
@@ -825,7 +844,11 @@ class ViewTokenResolver:
         cache_data: Optional[Dict[str, Any]],
         required_optional_fields: Collection[str],
     ) -> None:
-        """Fail closed when a declared optional artifact was dropped or mistyped."""
+        """Reject a declared optional value that the locked snapshot mistyped.
+
+        Absence is allowed. The snapshot was already read under the media lock,
+        so this check does not list the directory again.
+        """
         if not required_optional_fields or not cache_data:
             return
         for field in required_optional_fields:
@@ -843,21 +866,6 @@ class ViewTokenResolver:
             elif not isinstance(value, str):
                 raise CacheGenerationCorruptError(
                     f"required optional artifact is not text: {filename}"
-                )
-        directory = cache_data.get("file_path")
-        if not isinstance(directory, str) or not directory:
-            return
-        try:
-            present = set(os.listdir(directory))
-        except FileNotFoundError as exc:
-            raise CacheGenerationMissingError(retryable=True) from exc
-        except OSError as exc:
-            raise StorageReadError(retryable=True) from exc
-        for field in required_optional_fields:
-            filename = _ACTION_OPTIONAL_FILES[field]
-            if filename in present and field not in cache_data:
-                raise CacheGenerationCorruptError(
-                    f"required optional artifact omitted: {filename}"
                 )
 
     def get_cache_by_view_token(self, view_token: str) -> Optional[Dict[str, Any]]:

@@ -139,18 +139,20 @@ def test_routes_declare_required_optional_fields(cm, monkeypatch):
     seen = []
 
     def boom(self, view_token, **kwargs):
-        seen.append(kwargs.get("required_optional_fields"))
+        seen.append((kwargs.get("required_optional_fields"), kwargs.get("exact_only")))
         raise StorageReadError(retryable=True)
 
     monkeypatch.setattr(ViewTokenResolver, "get_cache_by_view_token_strict", boom)
     with _client(monkeypatch, cm) as client:
         for path in _ENDPOINTS:
             _assert_unavailable(_post(client, path, token), generation)
-    assert seen == [_DECLARED_FIELDS[path] for path in _ENDPOINTS]
+    assert seen == [
+        (_DECLARED_FIELDS[path], path != "/api/edit_metadata") for path in _ENDPOINTS
+    ]
     assert _task_count(cm) == 1
 
 def test_omitted_declared_layer_fails_closed_without_writing(cm, monkeypatch):
-    token, generation = _seed(cm)
+    token, _generation = _seed(cm)
     original = cm.get_cache_strict
 
     def drop_status(*args, **kwargs):
@@ -161,12 +163,89 @@ def test_omitted_declared_layer_fails_closed_without_writing(cm, monkeypatch):
         return data
 
     monkeypatch.setattr(cm, "get_cache_strict", drop_status)
-    with _client(monkeypatch, cm) as client:
-        _assert_unavailable(_post(client, "/api/recalibrate", token), generation)
-    assert _task_count(cm) == 1
     resolver = ViewTokenResolver(cm)
+    omitted = resolver.get_cache_by_view_token_strict(
+        token, required_optional_fields=("llm_status",), exact_only=True,
+    )
+    assert "llm_status" not in omitted
+    assert omitted.get("transcript_data") == "hello transcript body"
+
+    def mistype(*args, **kwargs):
+        data = original(*args, **kwargs)
+        if isinstance(data, dict):
+            data = dict(data)
+            data["llm_status"] = "not-an-object"
+        return data
+
+    monkeypatch.setattr(cm, "get_cache_strict", mistype)
     with pytest.raises(CacheGenerationCorruptError):
         resolver.get_cache_by_view_token_strict(
-            token, required_optional_fields=("llm_status", "llm_summary"), exact_only=False,
+            token, required_optional_fields=("llm_status",), exact_only=True,
         )
+    with _client(monkeypatch, cm) as client:
+        _assert_unavailable(_post(client, "/api/recalibrate", token), _generation)
+    assert _task_count(cm) == 1
     assert set(resolver.get_cache_by_view_token_strict(token)) == {"task_info"}
+
+
+def test_missing_own_variant_ignores_corrupt_sibling(cm, monkeypatch):
+    task = cm.create_task(
+        url="https://www.youtube.com/watch?v=strict559sib",
+        platform="youtube",
+        media_id="strict559sib",
+        submitted_by="owner",
+        use_speaker_recognition=False,
+    )
+    sibling = cm.save_cache(
+        platform="youtube",
+        url="https://www.youtube.com/watch?v=strict559sib",
+        media_id="strict559sib",
+        use_speaker_recognition=True,
+        transcript_data="sibling transcript",
+        transcript_type="capswriter",
+        title="Sibling",
+    )
+    (cm.cache_dir / sibling["files_loc"] / "transcript_capswriter.txt").write_bytes(b"\xff")
+    before = _task_count(cm)
+    with _client(monkeypatch, cm) as client:
+        for path in ("/api/recalibrate", "/api/resummarize", "/api/generate_notes"):
+            response = _post(client, path, task["view_token"])
+            assert response.status_code == 404, response.text
+            assert response.json()["error_code"] == "transcript_not_found"
+    assert _task_count(cm) == before
+
+
+def test_corrupt_share_card_does_not_block_write_routes(cm, monkeypatch):
+    import queue
+    import video_transcript_api.api.context as context_module
+
+    token, generation = _seed(cm)
+    with cm._get_cursor() as cursor:
+        cursor.execute(
+            "UPDATE task_status SET status = 'success' WHERE view_token = ?",
+            (token,),
+        )
+    (generation / "llm_share_card.json").write_text("{", encoding="utf-8")
+    with pytest.raises(StorageReadError):
+        ViewTokenResolver(cm).get_cache_by_view_token_strict(token)
+    calls = []
+    original = cm.get_cache_strict
+
+    def spy(*args, **kwargs):
+        calls.append(kwargs.get("include_optional_card"))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(cm, "get_cache_strict", spy)
+    monkeypatch.setattr(context_module, "get_llm_queue", lambda: queue.Queue())
+    with _client(monkeypatch, cm) as client:
+        accepted = _post(client, "/api/recalibrate", token)
+        assert accepted.status_code != 503, accepted.text
+        assert accepted.json()["code"] == 202
+        for path in _ENDPOINTS:
+            if path == "/api/recalibrate":
+                continue
+            response = _post(client, path, token)
+            assert response.status_code != 503, response.text
+            body = response.json()
+            assert body.get("error_code") != "service_unavailable"
+    assert calls and set(calls) == {False}

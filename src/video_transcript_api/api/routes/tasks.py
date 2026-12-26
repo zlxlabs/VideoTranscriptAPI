@@ -494,6 +494,7 @@ def _read_reprocess_cache(view_token: str, required_optional_fields: tuple[str, 
             cache_manager,
             view_token,
             required_optional_fields=required_optional_fields,
+            exact_only=True,
         )
     except StorageReadError as exc:
         logger.exception(

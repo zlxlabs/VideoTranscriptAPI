@@ -149,6 +149,7 @@ async def edit_metadata(
             cache_manager,
             view_token,
             required_optional_fields=(),
+            exact_only=False,
         )
     except StorageReadError as exc:
         logger.exception(
