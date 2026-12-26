@@ -2433,7 +2433,11 @@ def test_aclose_bounded_when_background_task_is_slow_to_cancel(tmp_path, monkeyp
                 await asyncio.Event().wait()
             except asyncio.CancelledError:
                 cancel_observed.set()
-                await release_cleanup.wait()
+                waiter = asyncio.create_task(release_cleanup.wait())
+                _, pending = await asyncio.wait({waiter}, timeout=5.0)
+                if pending:
+                    waiter.cancel()
+                    await asyncio.wait({waiter})
                 raise
 
         task = asyncio.create_task(slow_to_cancel_background())

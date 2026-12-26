@@ -580,7 +580,7 @@ class ControlledPeer:
     ``("send", frame)`` pushes a frame, ``("recv", None)`` records the next
     frame the client sends, ``("stall", seconds)`` keeps the socket open and
     silent so the client's deadline is what ends the wait, and ``("stall",
-    None)`` holds it open until the peer exits.
+    None)`` holds it open until the peer exits (capped at 5s).
     """
 
     def __init__(self, script):
@@ -600,7 +600,10 @@ class ControlledPeer:
                 self.received.append(json.loads(await websocket.recv()))
             elif action == "stall":
                 if payload is None:
-                    await self._stop.wait()
+                    try:
+                        await asyncio.wait_for(self._stop.wait(), timeout=5.0)
+                    except asyncio.TimeoutError:
+                        pass
                 else:
                     await asyncio.sleep(payload)
 
