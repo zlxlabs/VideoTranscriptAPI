@@ -561,3 +561,47 @@ def test_smart_paragraph_split_preserves_source_space_before_cjk_and_no_extra_cj
     assert "Hello. 你好。" in out
     assert "第一句。第二句。" in out
     assert "。 " not in out
+
+
+def test_smart_paragraph_split_preserves_idn_urls_and_splits_trailing_period():
+    """#573: URL spans (including IDNs) stay intact while a trailing '.' still ends the sentence."""
+    renderer = DialogRenderer()
+    text = (
+        "这里是一段超过一百个字的中文测试文本用于验证国际化域名不会被拆开："
+        "请看 https://example.中国/path 和 https://测试.中国 以及 www.example.中国，"
+        "还有裸域名 测试.com 和 example.com 与数值 0.9 以及省略号... "
+        "Here is extra context before Visit https://example.com. Next sentence."
+    )
+    out = renderer.smart_paragraph_split(text)
+    for token in (
+        "https://example.中国/path",
+        "https://测试.中国",
+        "www.example.中国",
+        "测试.com",
+        "example.com",
+        "0.9",
+        "...",
+    ):
+        assert token in out
+    assert "Visit https://example.com." in out
+    trailing = (
+        "This opening sentence provides enough length to trigger the paragraph break check right on time. "
+        "Visit https://example.com. Next sentence continues below."
+    )
+    trailing_out = renderer.smart_paragraph_split(trailing)
+    assert "https://example.com.\n\nNext sentence continues below." in trailing_out
+
+
+def test_smart_paragraph_split_keeps_unspaced_english_sentence_boundaries():
+    """#573: dot protection must not suppress unspaced sentence boundaries like 'one.Sentence'."""
+    renderer = DialogRenderer()
+    text = (
+        "Sentence one with enough words to exceed the split threshold."
+        "Sentence two continues right after the period without whitespace."
+        "Sentence three adds more prose for paragraph grouping."
+        "Sentence four completes the first paragraph boundary."
+        "Sentence five starts a brand new paragraph."
+    )
+    out = renderer.smart_paragraph_split(text)
+    assert "threshold. Sentence two" in out
+    assert "whitespace.\n\nSentence three" in out

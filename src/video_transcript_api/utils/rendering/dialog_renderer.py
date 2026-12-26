@@ -15,6 +15,9 @@ logger = setup_logger("dialog_renderer")
 _HTML_ENTITY_END_RE = re.compile(
     r"&(?:#[0-9]+|#[xX][0-9A-Fa-f]+|[A-Za-z][A-Za-z0-9]*);$"
 )
+_URL_SPAN_RE = re.compile(
+    r'(?:https?://|www\.)[^\s<>()\[\]{}"\'\u3000\uff0c\u3002\uff1b\uff1a\uff01\uff1f]+'
+)
 
 class DialogRenderer:
     """
@@ -176,6 +179,15 @@ class DialogRenderer:
         # 逗号、分号等暂停符号（用于较长句子的断点）
         pause_marks = ["，", "；", ",", ";"]
 
+        # 预计算 URL 区间（去掉尾部句末 '.'），以完整保护国际化域名与路径
+        url_spans = []
+        for match in _URL_SPAN_RE.finditer(text):
+            end = match.end()
+            while end > match.start() and text[end - 1] == ".":
+                end -= 1
+            if end > match.start():
+                url_spans.append((match.start(), end))
+
         # 分割成句子，记录 (sentence, followed_by_space) 以保留原文句间空白
         sentences = []
         current_sentence = ""
@@ -187,19 +199,19 @@ class DialogRenderer:
 
             # 检查是否是句子结束符
             if char in sentence_endings:
-                # 保护小数点（0.9、1.１）、省略号内部点（...）与 ASCII 点号 token（example.com、sum.zlxlabs.com、v2.0）
+                # 保护 URL 区间（含国际化域名）、省略号内部点、小数点与裸域名/文件名（右侧限定 ASCII 小写或数字，避免吞掉无空格英文句界）
                 if char == "." and (
-                    (i + 1 < len(text) and text[i + 1] == ".")
+                    any(start <= i < end for start, end in url_spans)
+                    or (i + 1 < len(text) and text[i + 1] == ".")
                     or (
                         i > 0
                         and i + 1 < len(text)
                         and (
                             (text[i - 1].isdigit() and text[i + 1].isdigit())
                             or (
-                                text[i - 1].isascii()
-                                and text[i - 1].isalnum()
+                                text[i - 1].isalnum()
                                 and text[i + 1].isascii()
-                                and text[i + 1].isalnum()
+                                and (text[i + 1].islower() or text[i + 1].isdigit())
                             )
                         )
                     )
