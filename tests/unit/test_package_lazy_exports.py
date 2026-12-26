@@ -1,4 +1,6 @@
 """Contracts for the top-level lazy package exports."""
+import os
+from pathlib import Path
 import subprocess
 import sys
 
@@ -12,7 +14,11 @@ import video_transcript_api.utils.notifications
 assert 'video_transcript_api.api.server' not in sys.modules
 assert 'uvicorn' not in sys.modules
 """
-    subprocess.run([sys.executable, "-c", code], check=True)
+    root = Path(__file__).resolve().parents[2]
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(root / "src")
+    env["VTAPI_CONFIG"] = str(root / "config" / "config.example.jsonc")
+    subprocess.run([sys.executable, "-c", code], check=True, env=env)
 
 
 def test_exports_are_real_objects_and_unknown_attribute_fails():
