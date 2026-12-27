@@ -1,15 +1,16 @@
 import datetime
+import importlib
 import json
 import sqlite3
 import threading
 import uuid
 from functools import partial
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
 from loguru import logger
 import pytest
 from wecom_notifier import FeishuNotifier, WeComNotifier
 from wecom_notifier.platforms.feishu import sender as feishu_sender
-from wecom_notifier.platforms.wecom import sender as wecom_sender
 
 from tests.unit.notifications._fast_queue import (
     assert_fast_queues,
@@ -22,9 +23,7 @@ from video_transcript_api.cache.cache_manager import CacheManager
 # Global group addresses are deliberately distinct from the persisted task
 # targets below, so any leak back to the global config is observable at the
 # HTTP boundary.
-_GLOBAL_WECHAT = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=persist-global-w"
 _GLOBAL_FEISHU = "https://open.feishu.cn/open-apis/bot/v2/hook/persist-global-f"
-_TENANT_WECHAT = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=persist-tenant-w"
 _TENANT_FEISHU = "https://open.feishu.cn/open-apis/bot/v2/hook/persist-tenant-f"
 _BASE_URL = "https://share.example.test"
 
@@ -185,20 +184,60 @@ def test_legacy_target_fallback_emits_grepable_task_id(tmp_path, monkeypatch):
 
 @pytest.fixture
 def http_boundary(monkeypatch, assert_webhook_posts):
-    """Real router, channels and notifier queues; only the final external
-    HTTP POST is replaced so assertions land on actual request URLs.
+    """Real router, channels and notifier queues with HTTP boundary capture.
+
+    WeCom uses the real notifier worker subprocess and a temporary loopback
+    HTTP server so assertions land on actual request URLs.
     """
     from video_transcript_api.utils.notifications import channel, router, wechat
     from video_transcript_api.utils import rendering
 
-    config = {
-        "wechat": {"webhook": _GLOBAL_WECHAT},
-        "feishu": {"webhook": _GLOBAL_FEISHU, "secret": None},
-    }
     records = []
     condition = threading.Condition()
 
+    class WeComHandler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            self.rfile.read(length)
+            host, port = self.server.server_address
+            with condition:
+                records.append(f"http://{host}:{port}{self.path}")
+                condition.notify_all()
+            body = json.dumps({"errcode": 0, "errmsg": "ok"}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format, *args):
+            return
+
+    server = HTTPServer(("127.0.0.1", 0), WeComHandler)
+    server_thread = threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True,
+    )
+    server_thread.start()
+    host, port = server.server_address
+    endpoint = f"http://{host}:{port}/cgi-bin/webhook/send"
+    webhooks = {
+        "global": {
+            "wechat": f"{endpoint}?key=persist-global-w",
+            "feishu": _GLOBAL_FEISHU,
+        },
+        "tenant": {
+            "wechat": f"{endpoint}?key=persist-tenant-w",
+            "feishu": _TENANT_FEISHU,
+        },
+    }
+    config = {
+        "wechat": {"webhook": webhooks["global"]["wechat"]},
+        "feishu": {"webhook": _GLOBAL_FEISHU, "secret": None},
+    }
+
     class Response:
+        status_code = 200
+
         def __init__(self, body):
             self.body = body
 
@@ -209,11 +248,14 @@ def http_boundary(monkeypatch, assert_webhook_posts):
         with condition:
             records.append(url)
             condition.notify_all()
-        if "qyapi.weixin.qq.com" in url:
-            return Response({"errcode": 0, "errmsg": "ok"})
         return Response({"code": 0, "msg": "ok"})
 
-    monkeypatch.setattr(wecom_sender.requests, "post", post)
+    for module_name in (
+        "src.video_transcript_api.utils.outbound_request_policy",
+        "video_transcript_api.utils.outbound_request_policy",
+    ):
+        policy = importlib.import_module(module_name)
+        monkeypatch.setattr(policy, "assert_official_webhook", lambda _url: None)
     monkeypatch.setattr(feishu_sender.requests, "post", post)
     monkeypatch.setattr(router, "load_config", lambda: config)
     monkeypatch.setattr(channel, "load_config", lambda: config)
@@ -221,8 +263,27 @@ def http_boundary(monkeypatch, assert_webhook_posts):
     monkeypatch.setattr(rendering, "get_base_url", lambda: _BASE_URL)
 
     patch_notifier_queues(monkeypatch)
-    wecom_notifier = WeComNotifier(max_retries=0)
-    feishu_notifier = FeishuNotifier(max_retries=0)
+
+    class RecordingWeComNotifier(WeComNotifier):
+        def _send_message(self, webhook_url, message, async_send):
+            result = super()._send_message(webhook_url, message, async_send)
+            manager = self.webhook_managers.get(webhook_url)
+            if manager is not None:
+                manager.results = getattr(manager, "results", {})
+                manager.results[result.message_id] = result
+            return result
+
+    class RecordingFeishuNotifier(FeishuNotifier):
+        def _send_message(self, webhook_url, message, async_send=True):
+            result = super()._send_message(webhook_url, message, async_send)
+            manager = self._managers.get(webhook_url)
+            if manager is not None:
+                manager.results = getattr(manager, "results", {})
+                manager.results[result.message_id] = result
+            return result
+
+    wecom_notifier = RecordingWeComNotifier(max_retries=0)
+    feishu_notifier = RecordingFeishuNotifier(max_retries=0)
     monkeypatch.setattr(wechat, "_get_global_notifier", lambda: wecom_notifier)
     monkeypatch.setattr(
         channel, "_get_global_feishu_notifier", lambda: feishu_notifier,
@@ -230,16 +291,18 @@ def http_boundary(monkeypatch, assert_webhook_posts):
 
     yield {
         "router": router.NotificationRouter(),
+        "webhooks": webhooks,
         "assert_posts": partial(
             assert_webhook_posts, condition, records, wecom_notifier, feishu_notifier,
         ),
     }
 
     assert_fast_queues(wecom_notifier, feishu_notifier)
-    for manager in wecom_notifier.webhook_managers.values():
-        manager._stop_flag.set()
-        manager.worker_thread.join(timeout=5)
+    wecom_notifier.stop_all()
     feishu_notifier.stop_all()
+    server.shutdown()
+    server.server_close()
+    server_thread.join(timeout=5)
 
 
 def test_dispatcher_round_isolates_poison_row_and_delivers_neighbors(
@@ -259,7 +322,7 @@ def test_dispatcher_round_isolates_poison_row_and_delivers_neighbors(
     from video_transcript_api.utils.task_status import TaskStatus
 
     cache = CacheManager(cache_dir=str(tmp_path / "cache"))
-    targets = {"wechat": _TENANT_WECHAT, "feishu": _TENANT_FEISHU}
+    targets = dict(http_boundary["webhooks"]["tenant"])
     task_ids = []
     try:
         for index in range(3):
@@ -308,7 +371,7 @@ def test_dispatcher_round_isolates_poison_row_and_delivers_neighbors(
                 cache, router=http_boundary["router"],
             ) == 2
             # Each neighbor sends a full status and a receipt per channel.
-            http_boundary["assert_posts"]({_TENANT_WECHAT: 4, _TENANT_FEISHU: 4})
+            http_boundary["assert_posts"]({url: 4 for url in targets.values()})
         finally:
             logger.remove(sink_id)
         for neighbor_id in (task_ids[0], task_ids[2]):

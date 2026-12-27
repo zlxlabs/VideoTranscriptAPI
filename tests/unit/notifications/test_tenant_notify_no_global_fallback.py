@@ -2,22 +2,21 @@
 
 Invariant table comes from docs/sessions/notify-redesign-261110/design.md
 ("C1 stop-leak" + invariants 1-7). Every test asserts the real HTTP boundary:
-the URL the producer actually POSTs, stubbed at the same place as
-tests/unit/test_notification_e2e_delivery.py (the third-party sender's
-``requests.post``). No test may assert only an internal dict.
-
-Fake keys only; the domains match the two real sender modules so the stub can
-route payloads by URL.
+WeCom POSTs come from the real notifier worker subprocess to a temporary
+loopback HTTP server; Feishu POSTs are stubbed at its in-process sender. No
+test may assert only an internal dict.
 """
 
+import importlib
+import json
 import sqlite3
 import threading
 from functools import partial
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
 from wecom_notifier import FeishuNotifier, WeComNotifier
 from wecom_notifier.platforms.feishu import sender as feishu_sender
-from wecom_notifier.platforms.wecom import sender as wecom_sender
 
 from tests.unit.notifications._fast_queue import (
     assert_fast_queues,
@@ -37,10 +36,8 @@ from src.video_transcript_api.utils.task_status import TaskStatus
 CHANNEL_MODULE = "src.video_transcript_api.utils.notifications.channel"
 ROUTER_MODULE = "src.video_transcript_api.utils.notifications.router"
 WECHAT_MODULE = "src.video_transcript_api.utils.notifications.wechat"
-GLOBAL_WECHAT = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=global-fake"
 GLOBAL_FEISHU = "https://open.feishu.cn/open-apis/bot/v2/hook/global-fake"
 TENANT_FEISHU = "https://open.feishu.cn/open-apis/bot/v2/hook/tenant-fake"
-TENANT_WECHAT = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=tenant-fake"
 
 
 @pytest.fixture
@@ -50,14 +47,52 @@ def http_boundary(monkeypatch, assert_webhook_posts):
     Global config declares both group webhooks; the tenant webhooks are
     distinct URLs so a leak to the global group is observable.
     """
-    config = {
-        "wechat": {"webhook": GLOBAL_WECHAT},
-        "feishu": {"webhook": GLOBAL_FEISHU, "secret": None},
-    }
     records = []
     condition = threading.Condition()
 
+    class WeComHandler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            self.rfile.read(length)
+            host, port = self.server.server_address
+            with condition:
+                records.append(f"http://{host}:{port}{self.path}")
+                condition.notify_all()
+            body = json.dumps({"errcode": 0, "errmsg": "ok"}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format, *args):
+            return
+
+    server = HTTPServer(("127.0.0.1", 0), WeComHandler)
+    server_thread = threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True,
+    )
+    server_thread.start()
+    host, port = server.server_address
+    endpoint = f"http://{host}:{port}/cgi-bin/webhook/send"
+    webhooks = {
+        "global": {
+            "wechat": f"{endpoint}?key=global-fake",
+            "feishu": GLOBAL_FEISHU,
+        },
+        "tenant": {
+            "wechat": f"{endpoint}?key=tenant-fake",
+            "feishu": TENANT_FEISHU,
+        },
+    }
+    config = {
+        "wechat": {"webhook": webhooks["global"]["wechat"]},
+        "feishu": {"webhook": GLOBAL_FEISHU, "secret": None},
+    }
+
     class Response:
+        status_code = 200
+
         def __init__(self, body):
             self.body = body
 
@@ -68,15 +103,18 @@ def http_boundary(monkeypatch, assert_webhook_posts):
         with condition:
             records.append(url)
             condition.notify_all()
-        if "qyapi.weixin.qq.com" in url:
-            return Response({"errcode": 0, "errmsg": "ok"})
         return Response({"code": 0, "msg": "ok"})
 
     def wait_for_any(timeout):
         with condition:
             return condition.wait_for(lambda: bool(records), timeout=timeout)
 
-    monkeypatch.setattr(wecom_sender.requests, "post", post)
+    for module_name in (
+        "src.video_transcript_api.utils.outbound_request_policy",
+        "video_transcript_api.utils.outbound_request_policy",
+    ):
+        policy = importlib.import_module(module_name)
+        monkeypatch.setattr(policy, "assert_official_webhook", lambda _url: None)
     monkeypatch.setattr(feishu_sender.requests, "post", post)
     monkeypatch.setattr(f"{ROUTER_MODULE}.load_config", lambda: config)
     monkeypatch.setattr(f"{CHANNEL_MODULE}.load_config", lambda: config)
@@ -86,8 +124,27 @@ def http_boundary(monkeypatch, assert_webhook_posts):
     )
 
     patch_notifier_queues(monkeypatch)
-    wecom_notifier = WeComNotifier(max_retries=0)
-    feishu_notifier = FeishuNotifier(max_retries=0)
+
+    class RecordingWeComNotifier(WeComNotifier):
+        def _send_message(self, webhook_url, message, async_send):
+            result = super()._send_message(webhook_url, message, async_send)
+            manager = self.webhook_managers.get(webhook_url)
+            if manager is not None:
+                manager.results = getattr(manager, "results", {})
+                manager.results[result.message_id] = result
+            return result
+
+    class RecordingFeishuNotifier(FeishuNotifier):
+        def _send_message(self, webhook_url, message, async_send=True):
+            result = super()._send_message(webhook_url, message, async_send)
+            manager = self._managers.get(webhook_url)
+            if manager is not None:
+                manager.results = getattr(manager, "results", {})
+                manager.results[result.message_id] = result
+            return result
+
+    wecom_notifier = RecordingWeComNotifier(max_retries=0)
+    feishu_notifier = RecordingFeishuNotifier(max_retries=0)
     monkeypatch.setattr(f"{WECHAT_MODULE}._get_global_notifier", lambda: wecom_notifier)
     monkeypatch.setattr(
         f"{CHANNEL_MODULE}._get_global_feishu_notifier", lambda: feishu_notifier,
@@ -97,6 +154,7 @@ def http_boundary(monkeypatch, assert_webhook_posts):
         "router": NotificationRouter(),
         "records": records,
         "wait_for_any": wait_for_any,
+        "webhooks": webhooks,
         "assert_posts": partial(
             assert_webhook_posts, condition, records, wecom_notifier, feishu_notifier,
         ),
@@ -104,10 +162,11 @@ def http_boundary(monkeypatch, assert_webhook_posts):
     }
 
     assert_fast_queues(wecom_notifier, feishu_notifier)
-    for manager in wecom_notifier.webhook_managers.values():
-        manager._stop_flag.set()
-        manager.worker_thread.join(timeout=5)
+    wecom_notifier.stop_all()
     feishu_notifier.stop_all()
+    server.shutdown()
+    server.server_close()
+    server_thread.join(timeout=5)
 
 
 @pytest.fixture
@@ -171,10 +230,11 @@ def test_router_tenant_methods_with_declared_feishu_request_only_that_url(
     """Invariant 1b: webhooks={"feishu": X} -> exactly X is requested, the
     global wechat group stays silent (positive control: no blanket muting)."""
     router = http_boundary["router"]
+    tenant_feishu = http_boundary["webhooks"]["tenant"]["feishu"]
     for call in TENANT_METHODS:
-        result = call(router, {"feishu": TENANT_FEISHU})
+        result = call(router, {"feishu": tenant_feishu})
         assert result == {"feishu": True}, result
-    http_boundary["assert_posts"]({TENANT_FEISHU: len(TENANT_METHODS)})
+    http_boundary["assert_posts"]({tenant_feishu: len(TENANT_METHODS)})
 
 
 def test_router_channels_initialized_without_global_webhooks(monkeypatch):
@@ -193,16 +253,19 @@ def test_router_channels_initialized_without_global_webhooks(monkeypatch):
 def test_user_feishu_target_reaches_http_boundary_without_global_feishu_config(
     http_boundary, monkeypatch,
 ):
-    config = {"wechat": {"webhook": GLOBAL_WECHAT}, "feishu": {}}
+    webhooks = http_boundary["webhooks"]
+    config = {"wechat": {"webhook": webhooks["global"]["wechat"]}, "feishu": {}}
     monkeypatch.setattr(f"{ROUTER_MODULE}.load_config", lambda: config)
     monkeypatch.setattr(f"{CHANNEL_MODULE}.load_config", lambda: config)
     monkeypatch.setattr(f"{WECHAT_MODULE}.load_config", lambda: config)
     router = NotificationRouter()
 
-    result = router.send_rich("## body", webhooks={"feishu": TENANT_FEISHU})
+    result = router.send_rich(
+        "## body", webhooks={"feishu": webhooks["tenant"]["feishu"]},
+    )
 
     assert result == {"feishu": True}
-    http_boundary["assert_posts"]({TENANT_FEISHU: 1})
+    http_boundary["assert_posts"]({webhooks["tenant"]["feishu"]: 1})
 
 
 # ---------------------------------------------------------------------------
@@ -247,7 +310,7 @@ def test_zero_target_terminal_notice_is_processed_once_across_replay_and_restart
 
 def test_rejected_declared_channel_keeps_outbox_row_pending(cm, http_boundary):
     task_id = _persist_pending_terminal(
-        cm, notify_targets={"wechat": TENANT_WECHAT, "feishu": TENANT_FEISHU}
+        cm, notify_targets=dict(http_boundary["webhooks"]["tenant"])
     )
     feishu_channel = next(
         channel for channel in http_boundary["router"].channels
@@ -297,7 +360,9 @@ def test_asr_monitor_alert_requests_global_webhook_url(http_boundary, monkeypatc
     for _ in range(3):
         monitor._handle_check_result("CapsWriter", "ws://localhost:10001", False)
 
-    http_boundary["assert_posts"]({GLOBAL_WECHAT: 1, GLOBAL_FEISHU: 1})
+    http_boundary["assert_posts"](
+        {url: 1 for url in http_boundary["webhooks"]["global"].values()}
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -309,13 +374,15 @@ def test_replay_ignores_later_user_configuration_changes(
 ):
     from src.video_transcript_api.api import context
 
+    webhooks = http_boundary["webhooks"]
     task_id = _persist_pending_terminal(
-        cm, submitted_by="user-9", notify_targets={"feishu": TENANT_FEISHU},
+        cm, submitted_by="user-9", notify_targets={"feishu": webhooks["tenant"]["feishu"]},
     )
     user_manager = type("UM", (), {})()
     user_manager.get_user_by_id = lambda _user_id: {
         "user_id": "user-9", "is_legacy": False,
-        "wechat_webhook": GLOBAL_WECHAT, "feishu_webhook": GLOBAL_FEISHU,
+        "wechat_webhook": webhooks["global"]["wechat"],
+        "feishu_webhook": webhooks["global"]["feishu"],
     }
     runtime = type("RT", (), {})()
     runtime.user_manager = user_manager
@@ -325,7 +392,7 @@ def test_replay_ignores_later_user_configuration_changes(
         cm, router=http_boundary["router"],
     ) == 1
     # Success sends the full status and a separate share receipt.
-    http_boundary["assert_posts"]({TENANT_FEISHU: 2})
+    http_boundary["assert_posts"]({webhooks["tenant"]["feishu"]: 2})
     assert cm.is_terminal_notification_pending(task_id) is False
 
 
@@ -339,6 +406,7 @@ def test_legacy_user_replay_keeps_global_webhook_targets(
     from src.video_transcript_api.api import context
     from src.video_transcript_api.api.services import terminal_status
 
+    webhooks = http_boundary["webhooks"]
     task_id = _persist_pending_terminal(
         cm, submitted_by="legacy_user", notify_targets={},
     )
@@ -350,16 +418,17 @@ def test_legacy_user_replay_keeps_global_webhook_targets(
     user_manager = type("UM", (), {})()
     user_manager.get_user_by_id = lambda _user_id: {
         "user_id": "legacy_user", "is_legacy": True,
-        "wechat_webhook": GLOBAL_WECHAT, "feishu_webhook": GLOBAL_FEISHU,
+        "wechat_webhook": webhooks["global"]["wechat"],
+        "feishu_webhook": webhooks["global"]["feishu"],
     }
     runtime = type("RT", (), {})()
     runtime.user_manager = user_manager
     monkeypatch.setattr(context, "get_runtime", lambda: runtime)
 
-    webhooks = terminal_status._task_notify_targets(
+    targets = terminal_status._task_notify_targets(
         cm.get_task_by_id(task_id),
     )
-    assert webhooks == {"wechat": GLOBAL_WECHAT, "feishu": GLOBAL_FEISHU}
+    assert targets == dict(webhooks["global"])
 
     def deliver():
         return deliver_pending_terminal_notifications(
@@ -369,5 +438,5 @@ def test_legacy_user_replay_keeps_global_webhook_targets(
     assert deliver() == 1
     assert deliver() == 0
     # Full status and short receipt are two distinct sends on each channel.
-    http_boundary["assert_posts"]({GLOBAL_WECHAT: 2, GLOBAL_FEISHU: 2})
+    http_boundary["assert_posts"]({k: 2 for k in webhooks["global"].values()})
     assert cm.is_terminal_notification_pending(task_id) is False

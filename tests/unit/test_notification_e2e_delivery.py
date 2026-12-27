@@ -1,22 +1,25 @@
 """End-to-end terminal payloads through real notifier queues.
 
 The router, channels, third-party webhook managers, FIFO consumers and JSON
-payload producers are real. Only the final external HTTP POST is replaced.
+payload producers are real. WeCom payloads are sent by the real notifier HTTP
+worker subprocess to a temporary loopback HTTP server; only the Feishu HTTP
+POST is replaced in-process.
 """
 
 import datetime
+import importlib
 import json
 import re
 import sqlite3
 import threading
 import time
 import uuid
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from unittest.mock import MagicMock
 
 import pytest
 from wecom_notifier import FeishuNotifier, WeComNotifier
 from wecom_notifier.platforms.feishu import sender as feishu_sender
-from wecom_notifier.platforms.wecom import sender as wecom_sender
 
 from tests.unit.notifications._fast_queue import (
     assert_fast_queues,
@@ -39,11 +42,9 @@ CHANNEL_MODULE = "src.video_transcript_api.utils.notifications.channel"
 ROUTER_MODULE = "src.video_transcript_api.utils.notifications.router"
 WECHAT_MODULE = "src.video_transcript_api.utils.notifications.wechat"
 RENDERING_MODULE = "src.video_transcript_api.utils.rendering"
-WECHAT_WEBHOOK = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=e2e-wechat"
 FEISHU_WEBHOOK = "https://open.feishu.cn/open-apis/bot/v2/hook/e2e-feishu"
 # Tenant-declared targets are distinct from the global group so a leak to the
 # global webhooks is observable at the HTTP boundary.
-TENANT_WECHAT = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=e2e-tenant-w"
 TENANT_FEISHU = "https://open.feishu.cn/open-apis/bot/v2/hook/e2e-tenant-f"
 TENANT_USER = "tenant-user-1"
 BASE_URL = "https://share.example.test"
@@ -82,13 +83,54 @@ def cm(tmp_path):
 
 @pytest.fixture
 def delivery(monkeypatch):
-    """Real Router and channel queues with a fake external HTTP boundary."""
+    """Real Router and channel queues with HTTP boundary capture.
+
+    WeCom uses the real notifier worker subprocess and a temporary loopback
+    HTTP server; Feishu's in-process requests.post is stubbed.
+    """
+    records = []
+    results = []
+    condition = threading.Condition()
+
+    class WeComHandler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            payload = json.loads(self.rfile.read(length).decode("utf-8"))
+            host, port = self.server.server_address
+            with condition:
+                records.append((f"http://{host}:{port}{self.path}", payload))
+                condition.notify_all()
+            body = json.dumps({"errcode": 0, "errmsg": "ok"}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format, *args):
+            return
+
+    server = HTTPServer(("127.0.0.1", 0), WeComHandler)
+    server_thread = threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True,
+    )
+    server_thread.start()
+    host, port = server.server_address
+    wechat_endpoint = f"http://{host}:{port}/cgi-bin/webhook/send"
+    webhooks = {
+        "global": {
+            "wechat": f"{wechat_endpoint}?key=e2e-wechat",
+            "feishu": FEISHU_WEBHOOK,
+        },
+        "tenant": {
+            "wechat": f"{wechat_endpoint}?key=e2e-tenant-w",
+            "feishu": TENANT_FEISHU,
+        },
+    }
     config = {
-        "wechat": {"webhook": WECHAT_WEBHOOK},
+        "wechat": {"webhook": webhooks["global"]["wechat"]},
         "feishu": {"webhook": FEISHU_WEBHOOK, "secret": None},
     }
-    records = []
-    condition = threading.Condition()
 
     class Response:
         status_code = 200
@@ -103,19 +145,25 @@ def delivery(monkeypatch):
         with condition:
             records.append((url, json))
             condition.notify_all()
-        if "qyapi.weixin.qq.com" in url:
-            return Response({"errcode": 0, "errmsg": "ok"})
         return Response({"code": 0, "msg": "ok"})
 
     def wait_for_payloads(count, timeout=5):
         with condition:
             return condition.wait_for(lambda: len(records) >= count, timeout=timeout)
 
-    def wecom_exchange(_worker, _deadline, _should_abort, url, data, _timeout):
-        post(url, json=data)
-        return 200, 0, None
+    def wait_for_results(count, timeout=5):
+        with condition:
+            completed = condition.wait_for(
+                lambda: len(results) >= count, timeout=timeout,
+            )
+            return list(results) if completed else None
 
-    monkeypatch.setattr(wecom_sender._HTTPWorker, "exchange", wecom_exchange)
+    for module_name in (
+        "src.video_transcript_api.utils.outbound_request_policy",
+        "video_transcript_api.utils.outbound_request_policy",
+    ):
+        policy = importlib.import_module(module_name)
+        monkeypatch.setattr(policy, "assert_official_webhook", lambda _url: None)
     monkeypatch.setattr(feishu_sender.requests, "post", post)
     monkeypatch.setattr(f"{ROUTER_MODULE}.load_config", lambda: config)
     monkeypatch.setattr(f"{CHANNEL_MODULE}.load_config", lambda: config)
@@ -123,8 +171,25 @@ def delivery(monkeypatch):
     monkeypatch.setattr(f"{RENDERING_MODULE}.get_base_url", lambda: BASE_URL)
 
     patch_notifier_queues(monkeypatch)
-    wecom_notifier = WeComNotifier(max_retries=0)
-    feishu_notifier = FeishuNotifier(max_retries=0)
+
+    class RecordingWeComNotifier(WeComNotifier):
+        def _send_message(self, webhook_url, message, async_send):
+            result = super()._send_message(webhook_url, message, async_send)
+            with condition:
+                results.append(result)
+                condition.notify_all()
+            return result
+
+    class RecordingFeishuNotifier(FeishuNotifier):
+        def _send_message(self, webhook_url, message, async_send=True):
+            result = super()._send_message(webhook_url, message, async_send)
+            with condition:
+                results.append(result)
+                condition.notify_all()
+            return result
+
+    wecom_notifier = RecordingWeComNotifier(max_retries=0)
+    feishu_notifier = RecordingFeishuNotifier(max_retries=0)
     monkeypatch.setattr(f"{WECHAT_MODULE}._get_global_notifier", lambda: wecom_notifier)
     monkeypatch.setattr(
         f"{CHANNEL_MODULE}._get_global_feishu_notifier", lambda: feishu_notifier,
@@ -136,25 +201,29 @@ def delivery(monkeypatch):
     yield {
         "router": router,
         "records": records,
+        "results": results,
         "condition": condition,
         "wait_for_payloads": wait_for_payloads,
+        "wait_for_results": wait_for_results,
+        "webhooks": webhooks,
         "wecom_notifier": wecom_notifier,
         "feishu_notifier": feishu_notifier,
     }
 
     assert_fast_queues(wecom_notifier, feishu_notifier)
-    for manager in wecom_notifier.webhook_managers.values():
-        manager._stop_flag.set()
-        manager.worker_thread.join(timeout=5)
+    wecom_notifier.stop_all()
     feishu_notifier.stop_all()
+    server.shutdown()
+    server.server_close()
+    server_thread.join(timeout=5)
 
 
-def _persist_pending_success(cm, url):
+def _persist_pending_success(cm, url, webhooks):
     """Persist one producer snapshot and outbox row through SQLite."""
     created = cm.create_task(
         url=url,
         submitted_by=TENANT_USER,
-        notify_targets={"wechat": TENANT_WECHAT, "feishu": TENANT_FEISHU},
+        notify_targets=dict(webhooks),
     )
     task_id = created["task_id"]
     cm.update_task_status(task_id, TaskStatus.PROCESSING)
@@ -183,38 +252,43 @@ def _persist_pending_success(cm, url):
 def _wait_payloads(delivery, count, timeout=5):
     deadline = time.monotonic() + timeout
     assert delivery["wait_for_payloads"](count, timeout=timeout), delivery["records"]
-    managers = (
-        *list(delivery["wecom_notifier"].webhook_managers.values()),
-        *list(delivery["feishu_notifier"]._managers.values()),
+    results = delivery["wait_for_results"](
+        count, timeout=max(0, deadline - time.monotonic()),
     )
-    for manager in managers:
-        queue = manager.message_queue
-        with queue.all_tasks_done:
-            assert queue.all_tasks_done.wait_for(
-                lambda: queue.unfinished_tasks == 0,
-                timeout=max(0, deadline - time.monotonic()),
-            ), f"Queued HTTP send did not finish: {manager.webhook_url}"
+    assert results is not None, delivery["results"]
+    for result in results:
+        assert result.wait(timeout=max(0, deadline - time.monotonic())), (
+            f"Queued HTTP send did not finish: {result.message_id}"
+        )
+        assert result.is_success(), (
+            f"Queued HTTP send failed: {result.message_id}: {result.error}"
+        )
     with delivery["condition"]:
+        assert len(delivery["results"]) == count, delivery["results"]
         assert len(delivery["records"]) == count, delivery["records"]
         return list(delivery["records"])
 
 
-def _bind_tenant_user(monkeypatch):
+def _bind_tenant_user(monkeypatch, webhooks):
     """Give the tenant user declared non-global targets for the replay path."""
     from src.video_transcript_api.api import context
 
     user_manager = type("UM", (), {})()
     user_manager.get_user_by_id = lambda _user_id: {
         "user_id": TENANT_USER, "is_legacy": False,
-        "wechat_webhook": TENANT_WECHAT, "feishu_webhook": TENANT_FEISHU,
+        "wechat_webhook": webhooks["wechat"], "feishu_webhook": webhooks["feishu"],
     }
     runtime = type("RT", (), {})()
     runtime.user_manager = user_manager
     monkeypatch.setattr(context, "get_runtime", lambda: runtime)
 
 
+def _is_wecom_url(url):
+    return "/cgi-bin/webhook/send" in url
+
+
 def _payload_content(url, payload):
-    if "qyapi.weixin.qq.com" in url:
+    if _is_wecom_url(url):
         assert payload["msgtype"] == "markdown_v2"
         return payload["markdown_v2"]["content"]
     assert payload["msg_type"] == "interactive"
@@ -225,7 +299,7 @@ def _assert_ordered_summary_receipt(delivery, task_id, original_url, view_token)
     records = _wait_payloads(delivery, 4)
     expected_view_url = f"{BASE_URL}/view/{view_token}"
     groups = {
-        "wechat": [r for r in records if "qyapi.weixin.qq.com" in r[0]],
+        "wechat": [r for r in records if _is_wecom_url(r[0])],
         "feishu": [r for r in records if "open.feishu.cn" in r[0]],
     }
     assert all(groups.values()), records
@@ -257,7 +331,7 @@ def test_accepted_upload_link_reaches_final_http_payload_with_public_capability(
         original_url="https://source.example.test/watch?id=9",
         source_label="本地上传",
         task_id="task_abcdef0123456789",
-        webhooks={"wechat": WECHAT_WEBHOOK, "feishu": FEISHU_WEBHOOK},
+        webhooks=delivery["webhooks"]["global"],
     )
     records = _wait_payloads(delivery, 2)
     expected_url = f"{BASE_URL}/view/{view_token}"
@@ -274,8 +348,9 @@ def test_accepted_upload_link_reaches_final_http_payload_with_public_capability(
 
 def test_card_overview_reaches_http_receipt(cm, delivery):
     original_url = "https://youtube.com/watch?v=card-overview"
+    tenant = delivery["webhooks"]["tenant"]
     task_id = cm.create_task(
-        url=original_url, notify_targets={"wechat": TENANT_WECHAT, "feishu": TENANT_FEISHU},
+        url=original_url, notify_targets=dict(tenant),
     )["task_id"]
     cm.update_task_status(task_id, TaskStatus.PROCESSING)
     overview = "来自分享卡片的专用概述。"
@@ -286,10 +361,10 @@ def test_card_overview_reaches_http_receipt(cm, delivery):
     ) is True
     deliver_terminal_notification(
         task_id, TaskStatus.SUCCESS, cache_manager=cm, router=delivery["router"],
-        webhooks={"wechat": TENANT_WECHAT, "feishu": TENANT_FEISHU},
+        webhooks=dict(tenant),
     )
     records = _wait_payloads(delivery, 4)
-    for url in (TENANT_WECHAT, TENANT_FEISHU):
+    for url in tenant.values():
         receipt = _payload_content(*[record for record in records if record[0] == url][-1])
         assert overview in receipt
         assert FIRST_PARAGRAPH not in receipt
@@ -300,14 +375,15 @@ def test_success_snapshot_reaches_final_http_payloads_in_order(
     cm, delivery, entry_point, monkeypatch,
 ):
     original_url = f"https://youtube.com/watch?v=e2e-{entry_point}&track=original"
-    task_id, view_token = _persist_pending_success(cm, original_url)
+    tenant = delivery["webhooks"]["tenant"]
+    task_id, view_token = _persist_pending_success(cm, original_url, tenant)
     if entry_point == "inline":
         deliver_terminal_notification(
             task_id, TaskStatus.SUCCESS, cache_manager=cm, router=delivery["router"],
-            webhooks={"wechat": TENANT_WECHAT, "feishu": TENANT_FEISHU},
+            webhooks=dict(tenant),
         )
     else:
-        _bind_tenant_user(monkeypatch)
+        _bind_tenant_user(monkeypatch, tenant)
         assert deliver_pending_terminal_notifications(cm, router=delivery["router"]) == 1
 
     _assert_ordered_summary_receipt(delivery, task_id, original_url, view_token)
@@ -323,7 +399,9 @@ def test_reopened_task_replay_uses_persisted_targets_after_user_change(
     cm, delivery, monkeypatch,
 ):
     original_url = "https://youtube.com/watch?v=reopened-targets"
-    task_id, _view_token = _persist_pending_success(cm, original_url)
+    webhooks = delivery["webhooks"]
+    tenant = webhooks["tenant"]
+    task_id, _view_token = _persist_pending_success(cm, original_url, tenant)
     db_path = cm.db_path
     cache_dir = cm.cache_dir
     cm.close()
@@ -332,8 +410,8 @@ def test_reopened_task_replay_uses_persisted_targets_after_user_change(
 
     user_manager = MagicMock()
     user_manager.get_user_by_id.return_value = {
-        "wechat_webhook": WECHAT_WEBHOOK,
-        "feishu_webhook": FEISHU_WEBHOOK,
+        "wechat_webhook": webhooks["global"]["wechat"],
+        "feishu_webhook": webhooks["global"]["feishu"],
     }
     monkeypatch.setattr(
         context, "get_runtime", lambda: type("Runtime", (), {"user_manager": user_manager})()
@@ -343,7 +421,7 @@ def test_reopened_task_replay_uses_persisted_targets_after_user_change(
             reopened, router=delivery["router"],
         ) == 1
         records = _wait_payloads(delivery, 4)
-        assert {url for url, _payload in records} == {TENANT_WECHAT, TENANT_FEISHU}
+        assert {url for url, _payload in records} == set(tenant.values())
         user_manager.get_user_by_id.assert_not_called()
         assert reopened.is_terminal_notification_pending(task_id) is False
     finally:
@@ -360,10 +438,11 @@ def test_process_transcription_notify_via_reaches_both_real_channels(
     from video_transcript_api.utils import rendering as runtime_rendering
 
     monkeypatch.setattr(runtime_rendering, "get_base_url", lambda: BASE_URL)
+    tenant = delivery["webhooks"]["tenant"]
     original_url = "https://www.youtube.com/watch?v=budget12345"
     task_id = cm.create_task(
         url=original_url,
-        notify_targets={"wechat": TENANT_WECHAT, "feishu": TENANT_FEISHU},
+        notify_targets=dict(tenant),
     )["task_id"]
     cm.update_task_status(task_id, TaskStatus.PROCESSING)
     published = cm.save_cache(
@@ -441,16 +520,10 @@ def test_process_transcription_notify_via_reaches_both_real_channels(
     row = cm.get_task_by_id(task_id)
     assert row["status"] == TaskStatus.SUCCESS
     if replay_first:
-        managers = (
-            delivery["wecom_notifier"].webhook_managers[TENANT_WECHAT],
-            delivery["feishu_notifier"]._managers[TENANT_FEISHU],
-        )
-        for manager in managers:
-            queue = manager.message_queue
-            with queue.all_tasks_done:
-                assert queue.all_tasks_done.wait_for(lambda: queue.unfinished_tasks == 0, timeout=10)
-        assert sorted(url for url, _payload in delivery["records"]) == sorted(
-            [TENANT_WECHAT, TENANT_WECHAT, TENANT_FEISHU, TENANT_FEISHU]
+        records = _wait_payloads(delivery, 4, timeout=10)
+        wechat_url, feishu_url = tenant["wechat"], tenant["feishu"]
+        assert sorted(url for url, _payload in records) == sorted(
+            [wechat_url, wechat_url, feishu_url, feishu_url]
         )
     _assert_ordered_summary_receipt(delivery, task_id, original_url, row["view_token"])
     assert cm.is_terminal_notification_pending(task_id) is False
@@ -479,7 +552,7 @@ def test_local_upload_terminal_producer_sends_public_share_url_and_source_label(
         media_path="/not-in-notification/persistent/source.mp4",
         byte_size=42,
         sha256="a" * 64,
-        notify_targets={"wechat": TENANT_WECHAT, "feishu": TENANT_FEISHU},
+        notify_targets=dict(delivery["webhooks"]["tenant"]),
     )
     cm.save_cache(
         platform="local_upload",
@@ -496,7 +569,7 @@ def test_local_upload_terminal_producer_sends_public_share_url_and_source_label(
                 notify_targets)
                VALUES (?, '', '', 'local_upload', ?, 'queued', 'alice', ?)""",
             (child_task_id, media_id,
-             json.dumps({"wechat": TENANT_WECHAT, "feishu": TENANT_FEISHU})),
+             json.dumps(delivery["webhooks"]["tenant"])),
         )
     cm.update_task_status(root_task_id, TaskStatus.PROCESSING)
     cm.update_task_status(child_task_id, TaskStatus.PROCESSING)
@@ -510,13 +583,13 @@ def test_local_upload_terminal_producer_sends_public_share_url_and_source_label(
     ) is True
     cm.revoke_local_upload(upload["upload_id"])
 
-    _bind_tenant_user(monkeypatch)
+    _bind_tenant_user(monkeypatch, delivery["webhooks"]["tenant"])
     deliver_pending_terminal_notifications(cm, router=delivery["router"])
 
     records = _wait_payloads(delivery, 4)
     expected_url = f"{BASE_URL}/view/{upload['view_token']}"
     for channel_records in (
-        [record for record in records if "qyapi.weixin.qq.com" in record[0]],
+        [record for record in records if _is_wecom_url(record[0])],
         [record for record in records if "open.feishu.cn" in record[0]],
     ):
         contents = [_payload_content(url, payload) for url, payload in channel_records]
@@ -539,9 +612,10 @@ def test_local_upload_terminal_producer_sends_public_share_url_and_source_label(
 
 
 def test_failed_terminal_sends_one_failure_payload_per_channel(cm, delivery):
+    tenant = delivery["webhooks"]["tenant"]
     task_id = cm.create_task(
         url="https://example.test/fail",
-        notify_targets={"wechat": TENANT_WECHAT, "feishu": TENANT_FEISHU},
+        notify_targets=dict(tenant),
     )["task_id"]
     cm.update_task_status(task_id, TaskStatus.PROCESSING)
     assert finalize_terminal_status_and_notify(
@@ -558,7 +632,7 @@ def test_failed_terminal_sends_one_failure_payload_per_channel(cm, delivery):
         error_message="fixture failure",
         cache_manager=cm,
         router=delivery["router"],
-        webhooks={"wechat": TENANT_WECHAT, "feishu": TENANT_FEISHU},
+        webhooks=dict(tenant),
     )
 
     records = _wait_payloads(delivery, 2)
