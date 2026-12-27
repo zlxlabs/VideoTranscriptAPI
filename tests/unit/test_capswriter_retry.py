@@ -96,14 +96,11 @@ def test_retryable_asr_error_reaches_max_retries():
     assert retry_logs == ["等待 5.95 秒后重试...", "等待 11.90 秒后重试..."]
 
 
-def test_sdk_default_timeout_asr_error_with_retryable_false_is_not_retried():
-    """Lock SDK default behavior: AsrError('timeout', retryable=False) does not retry.
-
-    This does not assert overriding an explicit retryable=True error frame; the
-    client follows exc.retryable directly.
-    """
+@pytest.mark.parametrize("retryable", [False, True])
+def test_timeout_asr_error_is_never_retried(retryable):
+    """Timeout must never retry, whether SDK reports retryable=False or True."""
     client = _make_client(max_retries=5, retry_delay=7)
-    error = AsrError("timeout", "idle timeout exceeded", retryable=False)
+    error = AsrError("timeout", "idle timeout exceeded", retryable=retryable)
 
     with patch(
         "video_transcript_api.transcriber.capswriter_client.transcribe_file_sync",

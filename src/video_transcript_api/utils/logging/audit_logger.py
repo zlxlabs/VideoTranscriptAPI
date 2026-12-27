@@ -393,7 +393,7 @@ class AuditLogger:
             observation = {}
         allowed_stages = {
             "url_parse", "cache_check", "metadata", "download",
-            "transcription", "llm_processing",
+            "asr_wait", "transcription", "llm_processing",
         }
         observed_stages = {}
         raw_stages = observation.get("stages")

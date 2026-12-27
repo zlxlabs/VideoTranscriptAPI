@@ -10,6 +10,7 @@ Covers:
 All console output must be in English only (no emoji, no Chinese).
 """
 
+import json
 import os
 import sys
 import sqlite3
@@ -1030,3 +1031,54 @@ class TestMigrateV3:
         ).fetchone()
         assert staging is None
         conn.close()
+
+    def test_task_snapshot_preserves_asr_wait_stage_observability(self, tmp_db):
+        """#601: asr_wait must survive the terminal audit snapshot allowlist."""
+        logger_instance = AuditLogger(db_path=tmp_db)
+        logger_instance.archive_task_snapshot(
+            {
+                "task_id": "t-asr-wait",
+                "status": "success",
+                "terminal_snapshot": {
+                    "observability": {
+                        "stages": {
+                            "asr_wait": {
+                                "elapsed_ms": 1234.567,
+                                "count": 1,
+                                "successes": 1,
+                                "failures": 0,
+                            },
+                            "transcription": {
+                                "elapsed_ms": 4567.89,
+                                "count": 1,
+                                "successes": 1,
+                                "failures": 0,
+                            },
+                            "unknown_stage": {
+                                "elapsed_ms": 10.0,
+                                "count": 1,
+                                "successes": 1,
+                                "failures": 0,
+                            },
+                        }
+                    }
+                },
+            }
+        )
+
+        with logger_instance._get_cursor() as cursor:
+            row = cursor.execute(
+                "SELECT observability_json FROM task_audit_snapshots WHERE task_id = ?",
+                ("t-asr-wait",),
+            ).fetchone()
+        assert row is not None
+        observation = json.loads(row[0])
+        assert observation["stages"]["asr_wait"] == {
+            "elapsed_ms": 1234.57,
+            "count": 1,
+            "successes": 1,
+            "failures": 0,
+        }
+        assert observation["stages"]["transcription"]["count"] == 1
+        assert "unknown_stage" not in observation["stages"]
+        logger_instance.close()

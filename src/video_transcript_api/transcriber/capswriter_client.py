@@ -1046,7 +1046,8 @@ class CapsWriterClient:
             except AsrError as exc:
                 last_error = exc.message
                 last_error_code = exc.code
-                should_retry = exc.retryable is True
+                # Never retry timeout even if a server/SDK ever marks it retryable.
+                should_retry = exc.retryable is True and exc.code != "timeout"
             except Exception as exc:
                 last_error = str(exc)
                 should_retry = False

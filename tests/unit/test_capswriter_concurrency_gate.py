@@ -18,6 +18,7 @@ from video_transcript_api.api.services.transcription_asr_runner import (
 from video_transcript_api.api.services.transcription_youtube_fast_path import (
     _run_youtube_api_fast_path,
 )
+from video_transcript_api.utils import perf_tracker as perf_tracker_module
 from video_transcript_api.utils.perf_tracker import PerfTracker
 
 
@@ -205,6 +206,16 @@ def test_shared_capswriter_gate_limits_peak_concurrency_and_tracks_asr_wait(
 
     monkeypatch.setattr(slow_alert, "duration_known", lambda *a, **k: None)
 
+    fake_now = {"t": 100.0}
+    clock_lock = threading.Lock()
+
+    def fake_monotonic() -> float:
+        with clock_lock:
+            return fake_now["t"]
+
+    # Patch only perf_tracker.time so Event/Future real timeouts stay intact.
+    monkeypatch.setattr(perf_tracker_module, "time", SimpleNamespace(monotonic=fake_monotonic))
+
     trackers = {name: PerfTracker(task_id=name) for name in ("std-1", "yt-1", "std-2", "yt-2")}
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
@@ -222,6 +233,8 @@ def test_shared_capswriter_gate_limits_peak_concurrency_and_tracks_asr_wait(
             assert peak == 2
         assert obs_sem.waiters_blocked == 2
         assert sum(1 for tracker in trackers.values() if tracker.get_elapsed("asr_wait") is not None) == 2
+        with clock_lock:
+            fake_now["t"] = 100.05
         release_first_wave.set()
         results = [future.result(timeout=5.0) for future in futures]
 
@@ -230,10 +243,13 @@ def test_shared_capswriter_gate_limits_peak_concurrency_and_tracks_asr_wait(
     assert active == 0
     assert obs_sem.waiters_blocked == 2
     # Wait phase is recorded separately before transcription on every CapsWriter task.
+    waits = []
     for name, tracker in trackers.items():
         stages = [record["stage"] for record in tracker._records]
         assert "asr_wait" in stages, f"{name} missing asr_wait: {stages}"
         assert stages.index("asr_wait") < stages.index("transcription")
+        waits.append(tracker.get_elapsed("asr_wait"))
+    assert sorted(waits) == [0.0, 0.0, 50.0, 50.0]
 
     # All slots must be released so acquiring max_concurrency succeeds non-blocking.
     assert runtime._capswriter_semaphore.acquire(blocking=False)
