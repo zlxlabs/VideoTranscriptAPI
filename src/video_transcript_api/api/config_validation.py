@@ -24,6 +24,8 @@ logger = setup_logger("config_validation")
 
 # ASR 死配置的迁移诊断标记（issue #457）。
 ASR_CONFIG_KEY_REMOVED = "asr-config-key-removed"
+# CapsWriter 并发上限配置校验失败标记（issue #601）。
+CAPSW_CONCURRENCY_INVALID = "CAPSW_CONCURRENCY_INVALID"
 
 # 已删除且不再有任何真实消费者的键 -> 迁移提示。两个键都只有"被读取"的假
 # 消费者：
@@ -366,6 +368,7 @@ def validate_config(config: Any) -> dict:
             "server_url",
             {
                 "enabled", "server_url", "max_retries", "retry_delay",
+                "max_concurrency",
                 "file_seg_duration", "file_seg_overlap",
                 # 已删除的死键：仍列入 allowed，只为了给出迁移诊断而不是笼统的
                 # "not a supported field"，具体见 _REMOVED_ASR_KEYS。
@@ -404,6 +407,12 @@ def validate_config(config: Any) -> dict:
                     raise ConfigError(
                         f"{section_name}.{field} must be a non-negative integer"
                     )
+        if section_name == "capswriter" and "max_concurrency" in section:
+            value = section["max_concurrency"]
+            if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+                raise ConfigError(
+                    f"{CAPSW_CONCURRENCY_INVALID}: capswriter.max_concurrency must be a positive integer"
+                )
         for field in (
             "retry_delay",
             "timeout",

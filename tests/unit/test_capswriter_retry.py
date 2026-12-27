@@ -14,9 +14,11 @@ passes through, so the cap is reached). The shipped example config must
 describe exactly this behaviour.
 """
 
+import asyncio
 import json
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock, call, patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 # The locked SDK references ``websockets.exceptions`` when it wraps a transport
@@ -43,8 +45,8 @@ def test_legacy_cli_options_provide_migration_message(monkeypatch, capsys, optio
     assert "migrate to --server-url" in capsys.readouterr().out
 
 
-def _healthy_health_check(url):
-    return 200, json.dumps({"protocol_version": 2, "encodings": ["flac"]})
+async def _healthy_health_check(url):
+    return 200, json.dumps({"protocol_version": 2, "encodings": ["flac"]}).encode("utf-8")
 
 
 def _make_client(max_retries=3, retry_delay=0):
@@ -75,13 +77,69 @@ def test_retryable_asr_error_reaches_max_retries():
         "video_transcript_api.transcriber.capswriter_client.transcribe_file_sync",
         side_effect=error,
     ) as sdk_call, patch(
+        "video_transcript_api.transcriber.capswriter_client.random.uniform",
+        side_effect=lambda low, high: low + (high - low) * 0.4,
+    ), patch(
         "video_transcript_api.transcriber.capswriter_client.time.sleep"
     ) as sleep:
         success, files = client.transcribe_file("audio.mp4", output_base="audio")
 
     assert (success, files) == (False, [])
     assert sdk_call.call_count == 3
-    assert sleep.call_args_list == [call(7), call(7)]
+    delays = [entry.args[0] for entry in sleep.call_args_list]
+    assert delays == [pytest.approx(5.95), pytest.approx(11.9)]
+    retry_logs = [
+        entry.args[0]
+        for entry in client.log.call_args_list
+        if entry.args and "秒后重试" in entry.args[0]
+    ]
+    assert retry_logs == ["等待 5.95 秒后重试...", "等待 11.90 秒后重试..."]
+
+
+@pytest.mark.parametrize("retryable", [False, True])
+def test_timeout_asr_error_is_never_retried(retryable):
+    """Timeout must never retry, whether SDK reports retryable=False or True."""
+    client = _make_client(max_retries=5, retry_delay=7)
+    error = AsrError("timeout", "idle timeout exceeded", retryable=retryable)
+
+    with patch(
+        "video_transcript_api.transcriber.capswriter_client.transcribe_file_sync",
+        side_effect=error,
+    ) as sdk_call, patch(
+        "video_transcript_api.transcriber.capswriter_client.time.sleep"
+    ) as sleep:
+        success, files = client.transcribe_file("audio.mp4", output_base="audio")
+
+    assert (success, files) == (False, [])
+    assert sdk_call.call_count == 1
+    sleep.assert_not_called()
+    assert client.last_failure_detail.startswith("code=timeout")
+
+
+def test_retryable_asr_error_backoff_is_capped_at_60s_with_jitter():
+    """Keep 25% downward jitter active even when exponential delay hits the 60s cap."""
+    error = AsrError("overloaded", "busy", retryable=True)
+
+    for sample, expected in (
+        (lambda low, _high: low, [7.5, 15.0, 30.0, 45.0, 45.0]),
+        (lambda _low, high: high, [10.0, 20.0, 40.0, 60.0, 60.0]),
+    ):
+        client = _make_client(max_retries=6, retry_delay=10)
+        with patch(
+            "video_transcript_api.transcriber.capswriter_client.transcribe_file_sync",
+            side_effect=error,
+        ) as sdk_call, patch(
+            "video_transcript_api.transcriber.capswriter_client.random.uniform",
+            side_effect=sample,
+        ), patch(
+            "video_transcript_api.transcriber.capswriter_client.time.sleep"
+        ) as sleep:
+            success, files = client.transcribe_file("audio.mp4", output_base="audio")
+
+        assert (success, files) == (False, [])
+        assert sdk_call.call_count == 6
+        delays = [entry.args[0] for entry in sleep.call_args_list]
+        assert delays == [pytest.approx(value) for value in expected]
 
 
 def test_non_retryable_asr_error_calls_sdk_once_and_logs_code():
@@ -165,12 +223,20 @@ class _ScriptedSDKWebSocket:
     def __init__(self, first_frame):
         self.first_frame = first_frame
         self.sent = []
+        self.task_id = None
+        self._has_task_id = asyncio.Event()
+        self.transport = SimpleNamespace(abort=lambda: None)
 
     async def send(self, message):
-        self.sent.append(json.loads(message))
+        frame = json.loads(message)
+        self.sent.append(frame)
+        if self.task_id is None and "task_id" in frame:
+            self.task_id = frame["task_id"]
+            self._has_task_id.set()
 
     async def recv(self):
-        return json.dumps(self.first_frame)
+        await self._has_task_id.wait()
+        return json.dumps({"task_id": self.task_id, **self.first_frame})
 
 
 class _SDKConnection:
@@ -259,7 +325,10 @@ def test_documented_max_retries_matches_recorded_sdk_attempts(monkeypatch, tmp_p
 
     assert (retry_success, retry_files) == (False, [])
     assert len(connections) == 3
-    assert retry_sleep.call_args_list == [call(7), call(7)]
+    retry_delays = [entry.args[0] for entry in retry_sleep.call_args_list]
+    assert len(retry_delays) == 2
+    assert 5.25 <= retry_delays[0] <= 7.0
+    assert 10.5 <= retry_delays[1] <= 14.0
     assert retry_client.last_failure_detail.startswith("code=overloaded")
 
     comment = next(

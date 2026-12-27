@@ -12,12 +12,35 @@ import asyncio
 import concurrent.futures
 import datetime
 import threading
+from contextlib import contextmanager, nullcontext
 
 from ..utils.logging import setup_logger
 
 from .config_validation import validate_config
 from .inflight_registry import _InflightTaskRegistry
 from .runtime_shutdown import _RuntimeShutdownMixin
+
+DEFAULT_CAPSWRITER_MAX_CONCURRENCY = 2
+
+
+def acquire_capswriter_slot(facade, tracker=None):
+    """Return the active runtime's CapsWriter concurrency slot context manager.
+
+    Both CapsWriter transcription paths (standard and YouTube API fallback)
+    share this entry so monkeypatches on ``facade.get_runtime`` stay intact.
+    When no RuntimeContext is bound (standalone direct service calls in tests)
+    and ``facade.get_runtime`` is the unmodified default accessor, returns a
+    no-op context instead of failing unrelated tests.
+    """
+    from . import context as context_module
+
+    get_runtime = facade.get_runtime
+    if (
+        get_runtime is context_module.get_runtime
+        and context_module._runtime_var.get() is None
+    ):
+        return nullcontext(lambda: None)
+    return get_runtime().capswriter_slot(tracker)
 
 
 class RuntimeContext(_RuntimeShutdownMixin):
@@ -79,6 +102,16 @@ class RuntimeContext(_RuntimeShutdownMixin):
         # 不存在这个死锁窗口。
         self.llm_submit_semaphore = threading.BoundedSemaphore(
             context_module.LLM_QUEUE_MAXSIZE
+        )
+        # Process-level CapsWriter concurrency gate (issue #601): bounds how
+        # many requests enter Transcriber.transcribe concurrently without
+        # holding slots during download, ffprobe admission, cache saves, or LLM.
+        capswriter_config = self.config.get("capswriter") or {}
+        self.capswriter_max_concurrency = capswriter_config.get(
+            "max_concurrency", DEFAULT_CAPSWRITER_MAX_CONCURRENCY
+        )
+        self._capswriter_semaphore = threading.BoundedSemaphore(
+            self.capswriter_max_concurrency
         )
         self.asr_monitor = None
         self.maintenance_executor: concurrent.futures.ThreadPoolExecutor | None = None
@@ -207,6 +240,35 @@ class RuntimeContext(_RuntimeShutdownMixin):
     def release_upload_temp(self, task_id: str) -> None:
         with self._upload_budget_guard:
             self._upload_reserved_bytes.pop(task_id, None)
+
+    @contextmanager
+    def capswriter_slot(self, tracker=None):
+        """Acquire one process-wide CapsWriter transcription slot.
+
+        When ``tracker`` is supplied, queue wait time is recorded in the
+        ``asr_wait`` stage before entering the caller's ``transcription``
+        stage so waiting never consumes transcription timeout/progress budget.
+        Yields an idempotent ``release()`` callback so callers can free the
+        slot immediately after ``Transcriber.transcribe`` finishes while
+        keeping cache persistence inside ``tracker.track("transcription")``.
+        """
+        acquired = False
+
+        def release() -> None:
+            nonlocal acquired
+            if acquired:
+                acquired = False
+                self._capswriter_semaphore.release()
+
+        try:
+            if tracker is None:
+                acquired = self._capswriter_semaphore.acquire()
+            else:
+                with tracker.track("asr_wait"):
+                    acquired = self._capswriter_semaphore.acquire()
+            yield release
+        finally:
+            release()
 
     def track_future(
         self, future: concurrent.futures.Future, *, kind: str = "transcription",

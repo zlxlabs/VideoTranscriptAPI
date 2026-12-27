@@ -10,6 +10,7 @@ import os
 import sys
 import json
 import math
+import random
 import time
 import asyncio
 import re
@@ -113,6 +114,19 @@ COND_OUTPUT_BASE_REQUIRED = "CAPSWRITER-OUTPUT-BASE-REQUIRED"
 
 DEADLINE_REALTIME_FACTOR = 4.0
 DEADLINE_OVERHEAD_SECONDS = 120.0
+MAX_RETRY_DELAY_SECONDS = 60.0
+
+
+def _retry_backoff_seconds(base_delay: float, attempt: int) -> float:
+    """Bounded exponential backoff with jitter in [0.75 * delay, delay].
+
+    Jittering downward from the capped delay keeps the hard cap at
+    MAX_RETRY_DELAY_SECONDS while preserving the full 25% spread at the cap.
+    """
+    if base_delay <= 0:
+        return 0.0
+    exp_delay = min(base_delay * (2 ** (attempt - 1)), MAX_RETRY_DELAY_SECONDS)
+    return random.uniform(exp_delay * 0.75, exp_delay)
 
 
 # ============================================================================
@@ -1032,14 +1046,16 @@ class CapsWriterClient:
             except AsrError as exc:
                 last_error = exc.message
                 last_error_code = exc.code
-                should_retry = exc.retryable is True
+                # Never retry timeout even if a server/SDK ever marks it retryable.
+                should_retry = exc.retryable is True and exc.code != "timeout"
             except Exception as exc:
                 last_error = str(exc)
                 should_retry = False
 
             if should_retry and attempts < self.max_retries:
-                self.log(f"等待 {self.retry_delay} 秒后重试...")
-                time.sleep(self.retry_delay)
+                wait_seconds = _retry_backoff_seconds(self.retry_delay, attempts)
+                self.log(f"等待 {wait_seconds:.2f} 秒后重试...")
+                time.sleep(wait_seconds)
 
         detail_parts = []
         if last_error_code is not None:

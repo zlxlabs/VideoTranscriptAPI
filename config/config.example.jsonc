@@ -31,7 +31,8 @@
     "capswriter": {
         "server_url": "ws://localhost:6016",  // WebSocket 服务地址，支持 ws:// 与 wss://，可带路径，省略端口按 6016；不支持的写法启动即拒绝 / WebSocket URL: ws:// or wss://, optional path, port defaults to 6016; unsupported spellings fail startup
         "max_retries": 5,                // 总尝试次数上限：连接错误不自动重试，只有服务端 retryable 帧才会重试到该上限 / Total attempts cap: connection errors are not retried, only server retryable frames retry up to this cap
-        "retry_delay": 3                 // 重试间隔（秒） / Retry interval in seconds
+        "retry_delay": 3,                // 重试基础间隔（秒），按指数退避+抖动并封顶 60s / Retry base interval in seconds; uses exponential backoff with jitter capped at 60s
+        "max_concurrency": 2             // 进程级 CapsWriter 并发上限（正整数，默认 2），避免高并发压饥饿下游推理队列 / Process-level CapsWriter concurrency limit (positive integer, default 2) to prevent starving downstream inference queues
     },
 
     // ---- 并发处理 / Concurrency ----

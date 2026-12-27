@@ -18,6 +18,7 @@ from ...errors import InvalidMediaError
 from ...i18n import t
 from ...utils.notifications import slow_alert
 from ..context import publish_inflight_result
+from ..runtime_context import acquire_capswriter_slot
 from .audio_admission import _rebuild_text_from_segments
 from .media_metadata import merge_metadata
 
@@ -220,8 +221,8 @@ def _run_youtube_api_fast_path(
                 )
 
                 # 根据是否需要说话人识别选择转录器
-                with tracker.track("transcription"):
-                    if use_speaker_recognition:
+                if use_speaker_recognition:
+                    with tracker.track("transcription"):
                         _facade.logger.info("[youtube-api] Using FunASR for transcription")
                         funasr_client = _facade.FunASRSpeakerClient()
                         funasr_result = funasr_client.transcribe_sync(local_file)
@@ -245,53 +246,60 @@ def _run_youtube_api_fast_path(
                             "speaker_recognition": True,
                             "transcription_data": transcription_data,
                         }
-                    else:
-                        _facade.logger.info(
-                            "[youtube-api] Using CapsWriter for transcription"
+                else:
+                    _facade.logger.info(
+                        "[youtube-api] Using CapsWriter for transcription"
+                    )
+                    task_dir = _facade.get_temp_manager().get_task_dir(task_id)
+                    if task_dir is None:
+                        _facade.logger.warning(
+                            f"capswriter-task-dir-missing route=youtube-api task_id={task_id}"
                         )
-                        task_dir = _facade.get_temp_manager().get_task_dir(task_id)
-                        if task_dir is None:
-                            _facade.logger.warning(
-                                f"capswriter-task-dir-missing route=youtube-api task_id={task_id}"
-                            )
-                            raise RuntimeError(
-                                f"capswriter-task-dir-missing: task temp directory missing: {task_id}"
-                            )
-                        transcriber = _facade.Transcriber(output_dir=str(task_dir))
-                        temp_output_base = (
-                            f"{time.strftime('%y%m%d-%H%M%S')}-{task_id or uuid.uuid4().hex[:8]}"
+                        raise RuntimeError(
+                            f"capswriter-task-dir-missing: task temp directory missing: {task_id}"
                         )
-                        # 没探测到时长时保持既有的两参调用形状：缺省与 None
-                        # 对下游完全等价（都不传 deadline_total），且既有
-                        # 调用形状有外部 mock 锁着，不得无条件传 None。
-                        extra = (
-                            {} if probed_media_duration is None
-                            else {"media_duration": probed_media_duration}
-                        )
-                        transcription_result = transcriber.transcribe(
-                            local_file, temp_output_base, **extra
-                        )
-                        transcript = transcription_result.get("transcript", "")
+                    transcriber = _facade.Transcriber(output_dir=str(task_dir))
+                    temp_output_base = (
+                        f"{time.strftime('%y%m%d-%H%M%S')}-{task_id or uuid.uuid4().hex[:8]}"
+                    )
+                    # 没探测到时长时保持既有的两参调用形状：缺省与 None
+                    # 对下游完全等价（都不传 deadline_total），且既有
+                    # 调用形状有外部 mock 锁着，不得无条件传 None。
+                    extra = (
+                        {} if probed_media_duration is None
+                        else {"media_duration": probed_media_duration}
+                    )
+                    # 仅包裹真正执行 CapsWriter 转写的窄窗口；拿到槽位后再进入 transcription 阶段，
+                    # 转写结束立即释放槽位（缓存落盘仍在 transcription 阶段内但位于闸门外）。
+                    with acquire_capswriter_slot(_facade, tracker) as release_slot:
+                        with tracker.track("transcription"):
+                            try:
+                                transcription_result = transcriber.transcribe(
+                                    local_file, temp_output_base, **extra
+                                )
+                            finally:
+                                release_slot()
+                            transcript = transcription_result.get("transcript", "")
 
-                        # CapsWriter timeline：Transcriber 已从
-                        # *_funasr.json 读入 funasr_json_data，接通
-                        # extra_json_data 落盘为 transcript_capswriter.json
-                        video_title, author, description = _finalize_presentation_fields(video_title, author, description)
-                        cache_result = publish_inflight_result(_facade.cache_manager, task_id, _facade.cache_manager.save_cache,
-                            platform=platform,
-                            url=url,
-                            media_id=media_id,
-                            use_speaker_recognition=False,
-                            transcript_data=transcript,
-                            transcript_type="capswriter",
-                            title=video_title,
-                            author=author,
-                            description=description,
-                            extra_json_data={
-                                **(transcription_result.get("funasr_json_data") or {}),
-                                "source": "asr_capswriter",
-                            },
-                        )
+                            # CapsWriter timeline：Transcriber 已从
+                            # *_funasr.json 读入 funasr_json_data，接通
+                            # extra_json_data 落盘为 transcript_capswriter.json
+                            video_title, author, description = _finalize_presentation_fields(video_title, author, description)
+                            cache_result = publish_inflight_result(_facade.cache_manager, task_id, _facade.cache_manager.save_cache,
+                                platform=platform,
+                                url=url,
+                                media_id=media_id,
+                                use_speaker_recognition=False,
+                                transcript_data=transcript,
+                                transcript_type="capswriter",
+                                title=video_title,
+                                author=author,
+                                description=description,
+                                extra_json_data={
+                                    **(transcription_result.get("funasr_json_data") or {}),
+                                    "source": "asr_capswriter",
+                                },
+                            )
 
                 if not cache_result:
                     error_msg = t(

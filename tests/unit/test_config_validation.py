@@ -355,3 +355,30 @@ def test_shipped_example_config_retired_bbdown_switch_is_gone():
 
     assert set(example["bbdown"]) == _BBDOWN_KEYS
     assert "api_key" in example["tikhub"]
+
+
+def test_validate_config_capswriter_max_concurrency_valid_and_default(tmp_path):
+    from video_transcript_api.api.runtime_context import RuntimeContext
+
+    config = _minimal_config(tmp_path)
+    validated = validate_config(config)
+    assert RuntimeContext(validated).capswriter_max_concurrency == 2
+
+    for value in (1, 2, 4):
+        config = _minimal_config(tmp_path)
+        config["capswriter"] = {"server_url": "ws://asr.local:6016", "max_concurrency": value}
+        validated = validate_config(config)
+        assert validated["capswriter"]["max_concurrency"] == value
+        assert RuntimeContext(validated).capswriter_max_concurrency == value
+
+    example = commentjson.loads(_EXAMPLE_CONFIG.read_text(encoding="utf-8"))
+    assert example["capswriter"]["max_concurrency"] == 2
+
+
+@pytest.mark.parametrize("bad", [0, -1, True, False, "2", 1.5, None])
+def test_validate_config_rejects_invalid_capswriter_max_concurrency(tmp_path, bad):
+    config = _minimal_config(tmp_path)
+    config["capswriter"] = {"server_url": "ws://asr.local:6016", "max_concurrency": bad}
+
+    with pytest.raises(ConfigError, match="CAPSW_CONCURRENCY_INVALID"):
+        validate_config(config)

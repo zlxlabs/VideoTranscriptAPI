@@ -206,6 +206,7 @@ async def test_sdk_final_frame_samples_total_matches_independent_decode(
                     json.dumps(
                         {
                             "type": "result",
+                            "task_id": frame["task_id"],
                             "is_final": True,
                             "text": "",
                             "tokens": [],

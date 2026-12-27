@@ -3,7 +3,7 @@
 import asyncio
 import base64
 import concurrent.futures
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import datetime
 import hashlib
 import json
@@ -1157,6 +1157,7 @@ def test_dispatcher_uses_real_transcriber_then_cleans_owned_media_before_llm(
             reservations.append(size) or size <= budget
         ),
         release_upload_temp=lambda _task: None,
+        capswriter_slot=lambda _tracker=None: nullcontext(lambda: None),
         track_future=None,
         temp_manager=temp_manager,
         executor=executor,
