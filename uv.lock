@@ -4767,7 +4767,7 @@ requires-dist = [
     { name = "watchdog", specifier = ">=6.0.0" },
     { name = "websocket-client", specifier = "==1.5.1" },
     { name = "websockets", specifier = ">=13.0" },
-    { name = "wecom-notifier", specifier = ">=0.3.2" },
+    { name = "wecom-notifier", specifier = ">=0.3.3" },
     { name = "youtube-transcript-api", specifier = ">=1.2.3" },
     { name = "yt-dlp", extras = ["default"], specifier = ">=2025.12.8" },
     { name = "zlx-ops-sdk", specifier = ">=0.1,<0.2" },
@@ -4863,15 +4863,15 @@ wheels = [
 
 [[package]]
 name = "wecom-notifier"
-version = "0.3.2"
+version = "0.3.3"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "loguru" },
     { name = "requests" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/95/2b/1619f4a19cb96540407bb480b5dd37631399b4c2b46cc144e3a4dd58abb3/wecom_notifier-0.3.2.tar.gz", hash = "sha256:17559ceb7d968349a796ccd947136930ebb3315e4fab62b44932240a006411d0", size = 91936, upload-time = "2026-10-08T12:26:12.049Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/be/2d/5ce3f428c9ffcffd38712ca0c98b21f2618768e601dd3eca3b147adf1af5/wecom_notifier-0.3.3.tar.gz", hash = "sha256:b3b5388a7180d5a05cd82e372cb9639b01b1a13ae7c89606d7e43b23713ffca1", size = 102313, upload-time = "2026-12-27T14:20:43.246Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/59/27/7bcbb7b8eb04278081826a9ce3d251e8a8d435eded1d89d6ca7abdbe7b8c/wecom_notifier-0.3.2-py3-none-any.whl", hash = "sha256:293348c70151ad9827772830f4eac21d672a23dc41ec843969f813dc7f019531", size = 86572, upload-time = "2026-10-08T12:26:10.213Z" },
+    { url = "https://files.pythonhosted.org/packages/0a/6e/0189cfa4d95c601a37d392fa5b673fd7d42075fb7c89f667e3e0b6d7145b/wecom_notifier-0.3.3-py3-none-any.whl", hash = "sha256:cdb27b2039ee754703a0e9ea845f885be61dbc956f5237af9a25d569e3efb169", size = 96918, upload-time = "2026-12-27T14:20:42.041Z" },
 ]
 
 [[package]]
