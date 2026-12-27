@@ -110,28 +110,6 @@ def delivery(monkeypatch):
         def log_message(self, format, *args):
             return
 
-    server = HTTPServer(("127.0.0.1", 0), WeComHandler)
-    server_thread = threading.Thread(
-        target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True,
-    )
-    server_thread.start()
-    host, port = server.server_address
-    wechat_endpoint = f"http://{host}:{port}/cgi-bin/webhook/send"
-    webhooks = {
-        "global": {
-            "wechat": f"{wechat_endpoint}?key=e2e-wechat",
-            "feishu": FEISHU_WEBHOOK,
-        },
-        "tenant": {
-            "wechat": f"{wechat_endpoint}?key=e2e-tenant-w",
-            "feishu": TENANT_FEISHU,
-        },
-    }
-    config = {
-        "wechat": {"webhook": webhooks["global"]["wechat"]},
-        "feishu": {"webhook": FEISHU_WEBHOOK, "secret": None},
-    }
-
     class Response:
         status_code = 200
 
@@ -165,9 +143,6 @@ def delivery(monkeypatch):
         policy = importlib.import_module(module_name)
         monkeypatch.setattr(policy, "assert_official_webhook", lambda _url: None)
     monkeypatch.setattr(feishu_sender.requests, "post", post)
-    monkeypatch.setattr(f"{ROUTER_MODULE}.load_config", lambda: config)
-    monkeypatch.setattr(f"{CHANNEL_MODULE}.load_config", lambda: config)
-    monkeypatch.setattr(f"{WECHAT_MODULE}.load_config", lambda: config)
     monkeypatch.setattr(f"{RENDERING_MODULE}.get_base_url", lambda: BASE_URL)
 
     patch_notifier_queues(monkeypatch)
@@ -188,34 +163,65 @@ def delivery(monkeypatch):
                 condition.notify_all()
             return result
 
-    wecom_notifier = RecordingWeComNotifier(max_retries=0)
-    feishu_notifier = RecordingFeishuNotifier(max_retries=0)
-    monkeypatch.setattr(f"{WECHAT_MODULE}._get_global_notifier", lambda: wecom_notifier)
-    monkeypatch.setattr(
-        f"{CHANNEL_MODULE}._get_global_feishu_notifier", lambda: feishu_notifier,
-    )
+    with HTTPServer(("127.0.0.1", 0), WeComHandler) as server:
+        server_thread = threading.Thread(
+            target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True,
+        )
+        host, port = server.server_address
+        wechat_endpoint = f"http://{host}:{port}/cgi-bin/webhook/send"
+        webhooks = {
+            "global": {
+                "wechat": f"{wechat_endpoint}?key=e2e-wechat",
+                "feishu": FEISHU_WEBHOOK,
+            },
+            "tenant": {
+                "wechat": f"{wechat_endpoint}?key=e2e-tenant-w",
+                "feishu": TENANT_FEISHU,
+            },
+        }
+        config = {
+            "wechat": {"webhook": webhooks["global"]["wechat"]},
+            "feishu": {"webhook": FEISHU_WEBHOOK, "secret": None},
+        }
+        monkeypatch.setattr(f"{ROUTER_MODULE}.load_config", lambda: config)
+        monkeypatch.setattr(f"{CHANNEL_MODULE}.load_config", lambda: config)
+        monkeypatch.setattr(f"{WECHAT_MODULE}.load_config", lambda: config)
 
-    router = NotificationRouter()
-    assert [channel.name for channel in router.channels] == ["wechat", "feishu"]
+        server_thread.start()
+        try:
+            wecom_notifier = RecordingWeComNotifier(max_retries=0)
+            try:
+                feishu_notifier = RecordingFeishuNotifier(max_retries=0)
+                try:
+                    monkeypatch.setattr(
+                        f"{WECHAT_MODULE}._get_global_notifier", lambda: wecom_notifier,
+                    )
+                    monkeypatch.setattr(
+                        f"{CHANNEL_MODULE}._get_global_feishu_notifier", lambda: feishu_notifier,
+                    )
+                    router = NotificationRouter()
+                    assert [channel.name for channel in router.channels] == ["wechat", "feishu"]
 
-    yield {
-        "router": router,
-        "records": records,
-        "results": results,
-        "condition": condition,
-        "wait_for_payloads": wait_for_payloads,
-        "wait_for_results": wait_for_results,
-        "webhooks": webhooks,
-        "wecom_notifier": wecom_notifier,
-        "feishu_notifier": feishu_notifier,
-    }
+                    yield {
+                        "router": router,
+                        "records": records,
+                        "results": results,
+                        "condition": condition,
+                        "wait_for_payloads": wait_for_payloads,
+                        "wait_for_results": wait_for_results,
+                        "webhooks": webhooks,
+                        "wecom_notifier": wecom_notifier,
+                        "feishu_notifier": feishu_notifier,
+                    }
 
-    assert_fast_queues(wecom_notifier, feishu_notifier)
-    wecom_notifier.stop_all()
-    feishu_notifier.stop_all()
-    server.shutdown()
-    server.server_close()
-    server_thread.join(timeout=5)
+                    assert_fast_queues(wecom_notifier, feishu_notifier)
+                finally:
+                    feishu_notifier.stop_all()
+            finally:
+                wecom_notifier.stop_all()
+        finally:
+            server.shutdown()
+            server_thread.join(timeout=5)
 
 
 def _persist_pending_success(cm, url, webhooks):
