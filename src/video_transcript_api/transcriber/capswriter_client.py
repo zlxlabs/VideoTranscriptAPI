@@ -118,12 +118,15 @@ MAX_RETRY_DELAY_SECONDS = 60.0
 
 
 def _retry_backoff_seconds(base_delay: float, attempt: int) -> float:
-    """Bounded exponential backoff with light jitter for retryable ASR errors."""
+    """Bounded exponential backoff with jitter in [0.75 * delay, delay].
+
+    Jittering downward from the capped delay keeps the hard cap at
+    MAX_RETRY_DELAY_SECONDS while preserving the full 25% spread at the cap.
+    """
     if base_delay <= 0:
         return 0.0
     exp_delay = min(base_delay * (2 ** (attempt - 1)), MAX_RETRY_DELAY_SECONDS)
-    jitter = random.uniform(0.0, exp_delay * 0.25)
-    return min(exp_delay + jitter, MAX_RETRY_DELAY_SECONDS)
+    return random.uniform(exp_delay * 0.75, exp_delay)
 
 
 # ============================================================================

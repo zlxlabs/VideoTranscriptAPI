@@ -78,7 +78,7 @@ def test_retryable_asr_error_reaches_max_retries():
         side_effect=error,
     ) as sdk_call, patch(
         "video_transcript_api.transcriber.capswriter_client.random.uniform",
-        side_effect=lambda _low, high: high / 2,
+        side_effect=lambda low, high: low + (high - low) * 0.4,
     ), patch(
         "video_transcript_api.transcriber.capswriter_client.time.sleep"
     ) as sleep:
@@ -87,16 +87,21 @@ def test_retryable_asr_error_reaches_max_retries():
     assert (success, files) == (False, [])
     assert sdk_call.call_count == 3
     delays = [entry.args[0] for entry in sleep.call_args_list]
-    assert delays == [pytest.approx(7.875), pytest.approx(15.75)]
+    assert delays == [pytest.approx(5.95), pytest.approx(11.9)]
     retry_logs = [
         entry.args[0]
         for entry in client.log.call_args_list
         if entry.args and "秒后重试" in entry.args[0]
     ]
-    assert retry_logs == ["等待 7.88 秒后重试...", "等待 15.75 秒后重试..."]
+    assert retry_logs == ["等待 5.95 秒后重试...", "等待 11.90 秒后重试..."]
 
 
-def test_timeout_asr_error_is_not_retried():
+def test_sdk_default_timeout_asr_error_with_retryable_false_is_not_retried():
+    """Lock SDK default behavior: AsrError('timeout', retryable=False) does not retry.
+
+    This does not assert overriding an explicit retryable=True error frame; the
+    client follows exc.retryable directly.
+    """
     client = _make_client(max_retries=5, retry_delay=7)
     error = AsrError("timeout", "idle timeout exceeded", retryable=False)
 
@@ -114,31 +119,30 @@ def test_timeout_asr_error_is_not_retried():
     assert client.last_failure_detail.startswith("code=timeout")
 
 
-def test_retryable_asr_error_backoff_is_capped_at_60s():
-    client = _make_client(max_retries=6, retry_delay=10)
+def test_retryable_asr_error_backoff_is_capped_at_60s_with_jitter():
+    """Keep 25% downward jitter active even when exponential delay hits the 60s cap."""
     error = AsrError("overloaded", "busy", retryable=True)
 
-    with patch(
-        "video_transcript_api.transcriber.capswriter_client.transcribe_file_sync",
-        side_effect=error,
-    ) as sdk_call, patch(
-        "video_transcript_api.transcriber.capswriter_client.random.uniform",
-        side_effect=lambda _low, high: high,
-    ), patch(
-        "video_transcript_api.transcriber.capswriter_client.time.sleep"
-    ) as sleep:
-        success, files = client.transcribe_file("audio.mp4", output_base="audio")
+    for sample, expected in (
+        (lambda low, _high: low, [7.5, 15.0, 30.0, 45.0, 45.0]),
+        (lambda _low, high: high, [10.0, 20.0, 40.0, 60.0, 60.0]),
+    ):
+        client = _make_client(max_retries=6, retry_delay=10)
+        with patch(
+            "video_transcript_api.transcriber.capswriter_client.transcribe_file_sync",
+            side_effect=error,
+        ) as sdk_call, patch(
+            "video_transcript_api.transcriber.capswriter_client.random.uniform",
+            side_effect=sample,
+        ), patch(
+            "video_transcript_api.transcriber.capswriter_client.time.sleep"
+        ) as sleep:
+            success, files = client.transcribe_file("audio.mp4", output_base="audio")
 
-    assert (success, files) == (False, [])
-    assert sdk_call.call_count == 6
-    delays = [entry.args[0] for entry in sleep.call_args_list]
-    assert delays == [
-        pytest.approx(12.5),
-        pytest.approx(25.0),
-        pytest.approx(50.0),
-        pytest.approx(60.0),
-        pytest.approx(60.0),
-    ]
+        assert (success, files) == (False, [])
+        assert sdk_call.call_count == 6
+        delays = [entry.args[0] for entry in sleep.call_args_list]
+        assert delays == [pytest.approx(value) for value in expected]
 
 
 def test_non_retryable_asr_error_calls_sdk_once_and_logs_code():
@@ -326,8 +330,8 @@ def test_documented_max_retries_matches_recorded_sdk_attempts(monkeypatch, tmp_p
     assert len(connections) == 3
     retry_delays = [entry.args[0] for entry in retry_sleep.call_args_list]
     assert len(retry_delays) == 2
-    assert 7.0 <= retry_delays[0] <= 8.75
-    assert 14.0 <= retry_delays[1] <= 17.5
+    assert 5.25 <= retry_delays[0] <= 7.0
+    assert 10.5 <= retry_delays[1] <= 14.0
     assert retry_client.last_failure_detail.startswith("code=overloaded")
 
     comment = next(

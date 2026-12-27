@@ -5,7 +5,6 @@ Console output is ASCII English only.
 
 import concurrent.futures
 import threading
-import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -120,10 +119,37 @@ def _run_yt(task_id: str, audio: Path, tracker: PerfTracker):
     )
 
 
+class _ObservableSemaphore:
+    """Thin wrapper around BoundedSemaphore to synchronize on real contention."""
+
+    def __init__(self, limit: int, expected_waiters: int):
+        self._sem = threading.BoundedSemaphore(limit)
+        self._lock = threading.Lock()
+        self.waiters_blocked = 0
+        self.all_waiters_blocked = threading.Event()
+        self._expected_waiters = expected_waiters
+
+    def acquire(self, blocking: bool = True, timeout: float | None = None):
+        if not blocking or timeout is not None:
+            return self._sem.acquire(blocking=blocking, timeout=timeout)
+        if self._sem.acquire(blocking=False):
+            return True
+        with self._lock:
+            self.waiters_blocked += 1
+            if self.waiters_blocked == self._expected_waiters:
+                self.all_waiters_blocked.set()
+        return self._sem.acquire(blocking=True)
+
+    def release(self, n: int = 1):
+        self._sem.release(n)
+
+
 def test_shared_capswriter_gate_limits_peak_concurrency_and_tracks_asr_wait(
     tmp_path, monkeypatch
 ):
     runtime = RuntimeContext(_minimal_config(tmp_path, max_concurrency=2))
+    obs_sem = _ObservableSemaphore(limit=2, expected_waiters=2)
+    runtime._capswriter_semaphore = obs_sem
     audio = tmp_path / "audio.m4a"
     audio.write_bytes(b"audio")
     task_dir = tmp_path / "task_tmp"
@@ -160,8 +186,6 @@ def test_shared_capswriter_gate_limits_peak_concurrency_and_tracks_asr_wait(
                 if is_first_wave:
                     assert first_wave_full.wait(timeout=3.0)
                     assert release_first_wave.wait(timeout=3.0)
-                else:
-                    time.sleep(0.02)
                 return {"transcript": "ok"}
             finally:
                 with lock:
@@ -190,26 +214,26 @@ def test_shared_capswriter_gate_limits_peak_concurrency_and_tracks_asr_wait(
             pool.submit(_run_std, "std-2", audio, task_dir, trackers["std-2"]),
             pool.submit(_run_yt, "yt-2", audio, trackers["yt-2"]),
         ]
+        # Deterministic barriers: 2 tasks hold slots, 2 tasks are blocked in asr_wait.
         assert first_wave_full.wait(timeout=3.0)
-        # Allow the other two tasks to reach and block on the semaphore.
-        time.sleep(0.08)
+        assert obs_sem.all_waiters_blocked.wait(timeout=3.0)
         with lock:
             assert active == 2
             assert peak == 2
+        assert obs_sem.waiters_blocked == 2
+        assert sum(1 for tracker in trackers.values() if tracker.get_elapsed("asr_wait") is not None) == 2
         release_first_wave.set()
         results = [future.result(timeout=5.0) for future in futures]
 
     assert all(result["status"] == "success" for result in results)
     assert peak == 2
     assert active == 0
+    assert obs_sem.waiters_blocked == 2
     # Wait phase is recorded separately before transcription on every CapsWriter task.
-    waits = []
     for name, tracker in trackers.items():
         stages = [record["stage"] for record in tracker._records]
         assert "asr_wait" in stages, f"{name} missing asr_wait: {stages}"
         assert stages.index("asr_wait") < stages.index("transcription")
-        waits.append(tracker.get_elapsed("asr_wait"))
-    assert sum(1 for wait in waits if wait >= 40.0) == 2
 
     # All slots must be released so acquiring max_concurrency succeeds non-blocking.
     assert runtime._capswriter_semaphore.acquire(blocking=False)
