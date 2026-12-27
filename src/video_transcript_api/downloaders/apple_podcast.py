@@ -5,6 +5,7 @@ import requests
 from .base import BaseDownloader
 from .models import VideoMetadata, DownloadInfo
 from ..utils.logging import setup_logger
+from ..utils.outbound_request_policy import DEFAULT_MEDIA_USER_AGENT
 
 # 创建日志记录器
 logger = setup_logger("apple_podcast_downloader")
@@ -16,11 +17,9 @@ ITUNES_LOOKUP_URL = "https://itunes.apple.com/lookup"
 # iTunes Lookup 单次返回的剧集数量上限（API 硬限制，无分页参数）
 ITUNES_LOOKUP_LIMIT = 200
 
-# 部分播客 CDN 会对可识别的 bot UA 返回 403，统一伪装成普通浏览器
-USER_AGENT = (
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
-)
+# 部分播客 CDN 会对可识别的 bot UA 返回 403；复用下载边界默认浏览器 UA，
+# 保留 USER_AGENT 符号名以兼容既有导入。
+USER_AGENT = DEFAULT_MEDIA_USER_AGENT
 
 # 音频扩展名白名单（与小宇宙下载器保持一致）
 AUDIO_EXTENSIONS = (".mp3", ".m4a", ".wav", ".ogg", ".aac")

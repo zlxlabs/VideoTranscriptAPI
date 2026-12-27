@@ -21,6 +21,7 @@ from ..utils.outbound_request_policy import (
     DownloadReadError,
     DownloadSizeLimitExceeded,
     download_to_path,
+    media_download_headers,
 )
 import datetime
 
@@ -118,7 +119,12 @@ class GenericDownloader(BaseDownloader):
 
             # 尝试HEAD请求获取Content-Type（经 SSRF 校验 + 逐跳重定向校验）
             try:
-                response = self._safe_request("head", url, timeout=10)
+                response = self._safe_request(
+                    "head",
+                    url,
+                    timeout=10,
+                    headers=media_download_headers(self.download_headers),
+                )
                 content_type = response.headers.get('Content-Type', '').lower()
 
                 # 检查Content-Type是否是音视频类型
@@ -181,7 +187,12 @@ class GenericDownloader(BaseDownloader):
                 # 尝试从HEAD请求获取文件类型（经 SSRF 校验 + 逐跳重定向校验）
                 ext = '.mp4'  # 默认扩展名
                 try:
-                    response = self._safe_request('head', url, timeout=10)
+                    response = self._safe_request(
+                        'head',
+                        url,
+                        timeout=10,
+                        headers=media_download_headers(self.download_headers),
+                    )
                     content_type = response.headers.get('Content-Type', '').lower()
                     # 根据Content-Type确定扩展名
                     if 'audio/mpeg' in content_type or 'audio/mp3' in content_type:
@@ -328,9 +339,27 @@ class GenericDownloader(BaseDownloader):
                 )
                 return local_path
 
-            except (DownloadSizeLimitExceeded, DownloadDeadlineExceeded, DownloadReadError, requests.exceptions.ReadTimeout):
+            except (DownloadSizeLimitExceeded, DownloadDeadlineExceeded):
                 # 体积/时限是永久性终止条件；部分文件已由共享入口删除
                 return None
+
+            except (DownloadReadError, requests.exceptions.ReadTimeout) as e:
+                # 流式读取中断不是永久错误：共享预算未耗尽时从头重发完整 GET，
+                # 残留临时文件已由下载边界删除，校验通过后才原子替换目标文件（#601）
+                cause = e.__cause__ or e
+                logger.warning(
+                    f"download-read-retry source=generic attempt={attempt + 1}/{max_retries} "
+                    f"error={type(cause).__name__} reason={str(cause)[:200]} "
+                    f"remaining_budget={max(budget.remaining(), 0.0):.1f}s"
+                )
+
+            except requests.exceptions.HTTPError as e:
+                status = e.response.status_code if e.response is not None else None
+                if status in (403, 404, 410):
+                    # 确定的拒绝/不存在无需等待重试退避，快速失败
+                    logger.error(f"HTTP {status}，不重试: {url}")
+                    return None
+                logger.warning(f"HTTP 错误 (尝试 {attempt + 1}/{max_retries}): {str(e)}")
 
             except url_validator.URLValidationError as e:
                 # 受管出站入口对目的地/重定向的拒绝是永久性错误，重试无意义；
