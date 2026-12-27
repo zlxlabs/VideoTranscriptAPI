@@ -109,7 +109,11 @@ def delivery(monkeypatch):
         with condition:
             return condition.wait_for(lambda: len(records) >= count, timeout=timeout)
 
-    monkeypatch.setattr(wecom_sender.requests, "post", post)
+    def wecom_exchange(_worker, _deadline, _should_abort, url, data, _timeout):
+        post(url, json=data)
+        return 200, 0, None
+
+    monkeypatch.setattr(wecom_sender._HTTPWorker, "exchange", wecom_exchange)
     monkeypatch.setattr(feishu_sender.requests, "post", post)
     monkeypatch.setattr(f"{ROUTER_MODULE}.load_config", lambda: config)
     monkeypatch.setattr(f"{CHANNEL_MODULE}.load_config", lambda: config)
