@@ -13,7 +13,10 @@ from pathlib import Path
 
 
 STAGES = frozenset(
-    {"url_parse", "cache_check", "metadata", "download", "transcription", "llm_processing"}
+    {
+        "url_parse", "cache_check", "metadata", "download",
+        "asr_wait", "transcription", "llm_processing",
+    }
 )
 SUMMARY_STATES = frozenset(
     {"generated", "skipped_short", "failed", "pending", "disabled"}

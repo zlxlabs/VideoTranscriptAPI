@@ -5,6 +5,7 @@ Console output is ASCII English only.
 
 import concurrent.futures
 import threading
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -256,6 +257,24 @@ def test_shared_capswriter_gate_limits_peak_concurrency_and_tracks_asr_wait(
     assert runtime._capswriter_semaphore.acquire(blocking=False)
     assert not runtime._capswriter_semaphore.acquire(blocking=False)
     runtime._capswriter_semaphore.release()
+    runtime._capswriter_semaphore.release()
+
+
+def test_capswriter_slot_releases_if_wait_tracking_exit_raises(tmp_path):
+    runtime = RuntimeContext(_minimal_config(tmp_path, max_concurrency=1))
+
+    @contextmanager
+    def track(stage):
+        assert stage == "asr_wait"
+        yield
+        assert not runtime._capswriter_semaphore.acquire(blocking=False)
+        raise RuntimeError("asr wait tracking exit failed")
+
+    with pytest.raises(RuntimeError, match="asr wait tracking exit failed"):
+        with runtime.capswriter_slot(SimpleNamespace(track=track)):
+            pytest.fail("Transcription must not start after a tracking error")
+
+    assert runtime._capswriter_semaphore.acquire(blocking=False)
     runtime._capswriter_semaphore.release()
 
 

@@ -6,9 +6,13 @@ import os
 import sqlite3
 import subprocess
 import sys
+from contextlib import closing
 from pathlib import Path
 
 import pytest
+
+from video_transcript_api.cache.cache_manager import CacheManager
+from video_transcript_api.utils.logging.audit_logger import AuditLogger
 
 
 SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "task_observability_report.py"
@@ -406,6 +410,50 @@ def test_report_deduplicates_tasks_and_separates_wall_and_llm_durations(tmp_path
     }
     assert "secret" not in result.stdout
     assert "RAW-FAILURE-DETAIL" not in result.stdout
+
+
+def test_audit_only_report_aggregates_asr_wait_without_backfilling_history(tmp_path):
+    cache_path = tmp_path / "cache.db"
+    audit_path = tmp_path / "audit.db"
+    with closing(CacheManager(str(tmp_path / "cache"), db_path=str(cache_path))):
+        with closing(sqlite3.connect(cache_path)) as connection:
+            assert connection.execute("SELECT COUNT(*) FROM task_status").fetchone() == (0,)
+
+    asr_wait = {"elapsed_ms": 125.5, "count": 1, "successes": 1, "failures": 0}
+    transcription = {"elapsed_ms": 4000, "count": 1, "successes": 1, "failures": 0}
+    with closing(AuditLogger(str(audit_path))) as audit:
+        for task_id, created_at, stages in (
+            ("history", SINCE, {"transcription": transcription}),
+            (
+                "capswriter", "2026-09-01T01:00:00Z",
+                {"asr_wait": asr_wait, "transcription": transcription},
+            ),
+        ):
+            audit.archive_task_snapshot({
+                "task_id": task_id,
+                "status": "success",
+                "platform": "youtube",
+                "created_at": created_at,
+                "terminal_snapshot": {"observability": {"stages": stages}},
+            })
+            snapshot = audit.get_task_snapshot(task_id)
+            assert json.loads(snapshot["observability_json"]) == {"stages": stages}
+
+    result = _run(cache_path, audit_path)
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    assert report["tasks"]["count"] == 2
+    assert report["duration_ms"]["stages"]["asr_wait"] == {
+        "successes": 1,
+        "failures": 0,
+        "duration_ms": {"samples": 1, "p50": 125.5, "p95": 125.5},
+    }
+
+    history_result = _run(cache_path, audit_path, until="2026-09-01T01:00:00Z")
+    assert history_result.returncode == 0, history_result.stderr
+    history = json.loads(history_result.stdout)
+    assert history["tasks"]["count"] == 1
+    assert set(history["duration_ms"]["stages"]) == {"transcription"}
 
 
 def test_old_audit_schema_is_read_without_migration_or_cache_status_backfill(tmp_path):

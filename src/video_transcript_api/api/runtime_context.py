@@ -252,20 +252,20 @@ class RuntimeContext(_RuntimeShutdownMixin):
         slot immediately after ``Transcriber.transcribe`` finishes while
         keeping cache persistence inside ``tracker.track("transcription")``.
         """
-        if tracker is None:
-            self._capswriter_semaphore.acquire()
-        else:
-            with tracker.track("asr_wait"):
-                self._capswriter_semaphore.acquire()
-        released = False
+        acquired = False
 
         def release() -> None:
-            nonlocal released
-            if not released:
-                released = True
+            nonlocal acquired
+            if acquired:
+                acquired = False
                 self._capswriter_semaphore.release()
 
         try:
+            if tracker is None:
+                acquired = self._capswriter_semaphore.acquire()
+            else:
+                with tracker.track("asr_wait"):
+                    acquired = self._capswriter_semaphore.acquire()
             yield release
         finally:
             release()
