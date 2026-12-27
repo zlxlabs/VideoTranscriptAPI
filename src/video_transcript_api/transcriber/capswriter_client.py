@@ -10,6 +10,7 @@ import os
 import sys
 import json
 import math
+import random
 import time
 import asyncio
 import re
@@ -113,6 +114,16 @@ COND_OUTPUT_BASE_REQUIRED = "CAPSWRITER-OUTPUT-BASE-REQUIRED"
 
 DEADLINE_REALTIME_FACTOR = 4.0
 DEADLINE_OVERHEAD_SECONDS = 120.0
+MAX_RETRY_DELAY_SECONDS = 60.0
+
+
+def _retry_backoff_seconds(base_delay: float, attempt: int) -> float:
+    """Bounded exponential backoff with light jitter for retryable ASR errors."""
+    if base_delay <= 0:
+        return 0.0
+    exp_delay = min(base_delay * (2 ** (attempt - 1)), MAX_RETRY_DELAY_SECONDS)
+    jitter = random.uniform(0.0, exp_delay * 0.25)
+    return min(exp_delay + jitter, MAX_RETRY_DELAY_SECONDS)
 
 
 # ============================================================================
@@ -1038,8 +1049,9 @@ class CapsWriterClient:
                 should_retry = False
 
             if should_retry and attempts < self.max_retries:
-                self.log(f"等待 {self.retry_delay} 秒后重试...")
-                time.sleep(self.retry_delay)
+                wait_seconds = _retry_backoff_seconds(self.retry_delay, attempts)
+                self.log(f"等待 {wait_seconds:.2f} 秒后重试...")
+                time.sleep(wait_seconds)
 
         detail_parts = []
         if last_error_code is not None:
