@@ -91,6 +91,8 @@ def delivery(monkeypatch):
     condition = threading.Condition()
 
     class Response:
+        status_code = 200
+
         def __init__(self, body):
             self.body = body
 
@@ -186,10 +188,12 @@ def _wait_payloads(delivery, count, timeout=5):
         *list(delivery["feishu_notifier"]._managers.values()),
     )
     for manager in managers:
-        for result in list(manager.results.values()):
-            assert result.wait(timeout=max(0, deadline - time.monotonic())), (
-                f"Queued HTTP send did not finish: {manager.webhook_url}"
-            )
+        queue = manager.message_queue
+        with queue.all_tasks_done:
+            assert queue.all_tasks_done.wait_for(
+                lambda: queue.unfinished_tasks == 0,
+                timeout=max(0, deadline - time.monotonic()),
+            ), f"Queued HTTP send did not finish: {manager.webhook_url}"
     with delivery["condition"]:
         assert len(delivery["records"]) == count, delivery["records"]
         return list(delivery["records"])
