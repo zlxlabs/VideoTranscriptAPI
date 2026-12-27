@@ -2,11 +2,18 @@
 
 import gzip
 import os
+import socket
 
+import pytest
 import requests
 
 from video_transcript_api.downloaders.base import BaseDownloader
 from video_transcript_api.downloaders.generic import GenericDownloader
+from video_transcript_api.utils import outbound_request_policy
+from video_transcript_api.utils.outbound_request_policy import (
+    DEFAULT_MEDIA_USER_AGENT,
+    managed_request,
+)
 
 # 落盘请求统一从受管出站入口发出；测试只在这一个接缝上打桩。
 MANAGED_REQUEST_PATH = "video_transcript_api.utils.outbound_request_policy.managed_request"
@@ -253,6 +260,14 @@ def _make_base(tmp_path):
     return downloader
 
 
+def _collect_warnings(monkeypatch, logger_path):
+    collected = []
+    monkeypatch.setattr(
+        logger_path, lambda message, *args, **kwargs: collected.append(str(message))
+    )
+    return collected
+
+
 def _make_generic_with_limit(tmp_path, limit):
     downloader, task_dir = _make_generic(tmp_path)
     downloader.max_download_bytes = limit
@@ -365,23 +380,298 @@ def test_generic_forwards_download_credentials(tmp_path, monkeypatch):
     monkeypatch.setattr(MANAGED_REQUEST_PATH, fake_request)
     monkeypatch.setattr(downloader, "_validate_media_file", lambda path: True)
     assert downloader.download_file("https://files.example/audio.mp3", "audio.mp3") == str(task_dir / "audio.mp3")
-    assert seen["headers"] == downloader.download_headers
+    expected = dict(downloader.download_headers)
+    expected["User-Agent"] = DEFAULT_MEDIA_USER_AGENT
+    assert seen["headers"] == expected
 
 
-def test_read_failure_does_not_resend_download(tmp_path, monkeypatch):
+def test_read_failure_is_retried_within_budget_and_preserves_destination(tmp_path, monkeypatch):
     downloader, task_dir = _make_generic(tmp_path)
     destination = task_dir / "audio.mp3"
     destination.write_bytes(b"original")
     sent = []
+
     class FailedResponse(_FakeResponse):
         def iter_content(self, chunk_size):
             yield b"partial"
             raise requests.exceptions.ConnectionError("read failed")
-    def send(*args, **kwargs):
-        sent.append(1)
-        return FailedResponse(b"")
+
+    def send(method, url, **kwargs):
+        sent.append(method)
+        if len(sent) == 1:
+            return FailedResponse(b"")
+        return _FakeResponse(b"complete", {"content-length": "8"})
+
     monkeypatch.setattr(MANAGED_REQUEST_PATH, send)
-    assert downloader.download_file("https://files.example/audio.mp3", "audio.mp3") is None
-    assert sent == [1]
+    monkeypatch.setattr(downloader, "_validate_media_file", lambda path: True)
+    monkeypatch.setattr("time.sleep", lambda seconds: None)
+    warnings = _collect_warnings(
+        monkeypatch, "video_transcript_api.downloaders.generic.logger.warning"
+    )
+
+    result = downloader.download_file("https://files.example/audio.mp3", "audio.mp3")
+
+    assert result == str(destination)
+    assert sent == ["GET", "GET"]
+    assert destination.read_bytes() == b"complete"
+    assert list(task_dir.iterdir()) == [destination]
+    retry_logs = [message for message in warnings if "download-read-retry" in message]
+    assert len(retry_logs) == 1
+    assert "attempt=1/3" in retry_logs[0]
+    assert "ConnectionError" in retry_logs[0]
+    assert "read failed" in retry_logs[0]
+    assert "remaining_budget=" in retry_logs[0]
+
+
+# ---------------------------------------------------------------------------
+# Default media browser UA at the single download boundary (#601)
+# ---------------------------------------------------------------------------
+
+
+def test_download_to_path_injects_default_media_user_agent(tmp_path, monkeypatch):
+    captured = {}
+
+    def fake_request(method, url, **kwargs):
+        captured.update(kwargs)
+        return _FakeResponse(b"payload")
+
+    monkeypatch.setattr(MANAGED_REQUEST_PATH, fake_request)
+    outcome = outbound_request_policy.download_to_path(
+        "https://cdn.example/audio.mp3",
+        str(tmp_path / "audio.mp3"),
+        budget=outbound_request_policy.DownloadBudget(),
+        max_bytes=0,
+    )
+
+    headers = requests.structures.CaseInsensitiveDict(captured["headers"])
+    assert headers["User-Agent"] == DEFAULT_MEDIA_USER_AGENT
+    with open(outcome.temporary_path, "rb") as handle:
+        assert handle.read() == b"payload"
+
+
+@pytest.mark.parametrize("header_name", ["User-Agent", "user-agent"])
+def test_download_to_path_preserves_explicit_user_agent(
+    tmp_path, monkeypatch, header_name
+):
+    captured = {}
+
+    def fake_request(method, url, **kwargs):
+        captured.update(kwargs)
+        return _FakeResponse(b"payload")
+
+    monkeypatch.setattr(MANAGED_REQUEST_PATH, fake_request)
+    outbound_request_policy.download_to_path(
+        "https://cdn.example/audio.mp3",
+        str(tmp_path / "audio.mp3"),
+        budget=outbound_request_policy.DownloadBudget(),
+        max_bytes=0,
+        headers={header_name: "CustomMediaUA/1.0"},
+    )
+
+    headers = captured["headers"]
+    ua_keys = [key for key in headers if key.lower() == "user-agent"]
+    assert len(ua_keys) == 1
+    assert headers[ua_keys[0]] == "CustomMediaUA/1.0"
+    assert DEFAULT_MEDIA_USER_AGENT not in headers.values()
+
+
+def test_managed_request_does_not_inject_browser_user_agent(monkeypatch):
+    def fake_getaddrinfo(host, port, *args, **kwargs):
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+
+    seen_headers = []
+
+    def fake_send(adapter, request, **kwargs):
+        seen_headers.append(dict(request.headers))
+        response = requests.Response()
+        response.status_code = 200
+        response.headers = requests.structures.CaseInsensitiveDict({})
+        response._content = b""
+        return response
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+    monkeypatch.setattr(
+        "video_transcript_api.utils.outbound_request_policy.PinnedIPHTTPAdapter.send",
+        fake_send,
+    )
+    managed_request("GET", "https://media.example/audio.mp3", timeout=5)
+
+    assert len(seen_headers) == 1
+    assert seen_headers[0].get("User-Agent") == requests.utils.default_user_agent()
+    assert seen_headers[0].get("User-Agent") != DEFAULT_MEDIA_USER_AGENT
+
+
+def test_generic_head_probe_carries_default_media_user_agent(tmp_path, monkeypatch):
+    downloader, _task_dir = _make_generic(tmp_path)
+    calls = []
+
+    def fake_request(method, url, **kwargs):
+        calls.append(
+            (method, requests.structures.CaseInsensitiveDict(kwargs.get("headers")))
+        )
+        return _FakeResponse(b"", {"Content-Type": "audio/mpeg"})
+
+    def fake_getaddrinfo(host, port, *args, **kwargs):
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+
+    monkeypatch.setattr(
+        "video_transcript_api.downloaders.generic.managed_request", fake_request
+    )
+    monkeypatch.setattr(
+        "video_transcript_api.utils.url_validator.socket.getaddrinfo", fake_getaddrinfo
+    )
+    info = downloader.get_video_info("https://files.example/audio-without-extension")
+
+    assert info["is_generic"] is True
+    head_calls = [headers for method, headers in calls if method.lower() == "head"]
+    assert len(head_calls) == 2
+    assert all(
+        headers["User-Agent"] == DEFAULT_MEDIA_USER_AGENT for headers in head_calls
+    )
+
+
+class _HttpErrorResponse(_FakeResponse):
+    def __init__(self, status_code):
+        super().__init__(b"", {"content-length": "0"})
+        self.status_code = status_code
+
+    def raise_for_status(self):
+        raise requests.exceptions.HTTPError(
+            f"{self.status_code} Client Error", response=self
+        )
+
+
+@pytest.mark.parametrize("status_code", [403, 404, 410])
+def test_generic_permanent_http_status_fails_without_retry(
+    tmp_path, monkeypatch, status_code
+):
+    downloader, task_dir = _make_generic(tmp_path)
+    destination = task_dir / "audio.mp3"
+    destination.write_bytes(b"original")
+    calls = []
+    sleeps = []
+
+    def fake_request(method, url, **kwargs):
+        calls.append(method)
+        return _HttpErrorResponse(status_code)
+
+    monkeypatch.setattr(MANAGED_REQUEST_PATH, fake_request)
+    monkeypatch.setattr("time.sleep", lambda seconds: sleeps.append(seconds))
+
+    result = downloader.download_file("https://files.example/audio.mp3", "audio.mp3")
+
+    assert result is None
+    assert calls == ["GET"]
+    assert sleeps == []
     assert destination.read_bytes() == b"original"
     assert list(task_dir.iterdir()) == [destination]
+
+
+def test_generic_read_timeout_is_retried_within_budget(tmp_path, monkeypatch):
+    downloader, task_dir = _make_generic(tmp_path)
+    calls = []
+
+    def fake_request(method, url, **kwargs):
+        calls.append(method)
+        if len(calls) == 1:
+            raise requests.exceptions.ReadTimeout("read timed out")
+        return _FakeResponse(b"complete", {"content-length": "8"})
+
+    monkeypatch.setattr(MANAGED_REQUEST_PATH, fake_request)
+    monkeypatch.setattr(downloader, "_validate_media_file", lambda path: True)
+    monkeypatch.setattr("time.sleep", lambda seconds: None)
+    warnings = _collect_warnings(
+        monkeypatch, "video_transcript_api.downloaders.generic.logger.warning"
+    )
+
+    result = downloader.download_file("https://files.example/audio.mp3", "audio.mp3")
+
+    assert result == str(task_dir / "audio.mp3")
+    assert (task_dir / "audio.mp3").read_bytes() == b"complete"
+    assert calls == ["GET", "GET"]
+    retry_logs = [m for m in warnings if "download-read-retry" in m]
+    assert len(retry_logs) == 1
+    assert "ReadTimeout" in retry_logs[0]
+    assert "read timed out" in retry_logs[0]
+
+
+def test_generic_read_failure_exhausts_retries_without_touching_destination(
+    tmp_path, monkeypatch
+):
+    downloader, task_dir = _make_generic(tmp_path)
+    destination = task_dir / "audio.mp3"
+    destination.write_bytes(b"original")
+    calls = []
+
+    class FailedResponse(_FakeResponse):
+        def iter_content(self, chunk_size):
+            yield b"partial"
+            raise requests.exceptions.ConnectionError("read failed")
+
+    def fake_request(method, url, **kwargs):
+        calls.append(method)
+        return FailedResponse(b"")
+
+    monkeypatch.setattr(MANAGED_REQUEST_PATH, fake_request)
+    monkeypatch.setattr("time.sleep", lambda seconds: None)
+    warnings = _collect_warnings(
+        monkeypatch, "video_transcript_api.downloaders.generic.logger.warning"
+    )
+
+    result = downloader.download_file("https://files.example/audio.mp3", "audio.mp3")
+
+    assert result is None
+    assert len(calls) == 3
+    assert destination.read_bytes() == b"original"
+    assert list(task_dir.iterdir()) == [destination]
+    assert len([m for m in warnings if "download-read-retry" in m]) == 3
+
+
+@pytest.mark.parametrize(
+    ("failure", "expected_error", "expected_reason"),
+    [
+        ("mid_stream", "ConnectionError", "connection reset mid-stream"),
+        ("timeout", "ReadTimeout", "read timed out"),
+    ],
+)
+def test_base_read_failure_retries_within_budget_and_publishes(
+    tmp_path, monkeypatch, failure, expected_error, expected_reason
+):
+    downloader = _make_base(tmp_path)
+    sent = []
+
+    class FailedResponse(_FakeResponse):
+        def iter_content(self, chunk_size):
+            yield b"partial"
+            raise requests.exceptions.ConnectionError("connection reset mid-stream")
+
+    def fake_request(method, url, **kwargs):
+        sent.append(method)
+        if len(sent) > 1:
+            return _FakeResponse(b"complete")
+        if failure == "timeout":
+            raise requests.exceptions.ReadTimeout("read timed out")
+        return FailedResponse(b"")
+
+    monkeypatch.setattr(MANAGED_REQUEST_PATH, fake_request)
+    monkeypatch.setattr(downloader, "_validate_media_file", lambda path: True)
+    monkeypatch.setattr("time.sleep", lambda seconds: None)
+    warnings = _collect_warnings(
+        monkeypatch, "video_transcript_api.downloaders.base.logger.warning"
+    )
+
+    result = downloader.download_file(
+        "https://files.example/audio.mp4", "audio.mp4", max_retries=2
+    )
+
+    assert result == downloader.temp_manager.created[0]
+    with open(result, "rb") as handle:
+        assert handle.read() == b"complete"
+    assert sent == ["GET", "GET"]
+    assert sorted(os.listdir(tmp_path)) == ["download.mp4"]
+    retry_logs = [m for m in warnings if "download-read-retry" in m]
+    assert len(retry_logs) == 1
+    assert "attempt=1/2" in retry_logs[0]
+    assert expected_error in retry_logs[0]
+    assert expected_reason in retry_logs[0]
+    assert "remaining_budget=" in retry_logs[0]

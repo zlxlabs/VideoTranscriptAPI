@@ -259,11 +259,27 @@ class BaseDownloader(ABC):
                 logger.info(f"file downloaded and validated: {local_path}")
                 return str(local_path)
 
-            except (DownloadSizeLimitExceeded, DownloadDeadlineExceeded, DownloadReadError, requests.exceptions.ReadTimeout):
+            except (DownloadSizeLimitExceeded, DownloadDeadlineExceeded):
                 # 体积/时限是永久性终止条件：部分文件已由共享入口删除，不再重试
                 if temporary_path and os.path.exists(temporary_path):
                     os.unlink(temporary_path)
                 return None
+
+            except (DownloadReadError, requests.exceptions.ReadTimeout) as e:
+                # 流式读取中断不是永久错误：共享预算未耗尽时从头重发完整 GET，
+                # 残留临时文件已由下载边界删除，校验通过后才原子替换目标文件（#601）
+                if temporary_path and os.path.exists(temporary_path):
+                    os.unlink(temporary_path)
+                    temporary_path = None
+                cause = e.__cause__ or e
+                logger.warning(
+                    f"download-read-retry source=base attempt={attempt}/{max_retries} "
+                    f"error={type(cause).__name__} reason={str(cause)[:200]} "
+                    f"remaining_budget={max(budget.remaining(), 0.0):.1f}s"
+                )
+                last_error = DownloadFailedError(
+                    f"read interrupted: {type(cause).__name__}: {cause}"
+                )
 
             except OutboundRequestRejected as e:
                 # 目的地被受管出站策略拒绝是永久性错误，重试无意义

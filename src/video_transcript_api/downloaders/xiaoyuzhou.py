@@ -6,18 +6,18 @@ from bs4 import BeautifulSoup
 from .base import BaseDownloader
 from .models import VideoMetadata, DownloadInfo
 from ..utils.logging import setup_logger
-from ..utils.outbound_request_policy import managed_request
+from ..utils.outbound_request_policy import (
+    DEFAULT_MEDIA_USER_AGENT,
+    managed_request,
+)
 from ..utils.url_parser import _host_matches_suffix
 
 # 创建日志记录器
 logger = setup_logger("xiaoyuzhou_downloader")
 
-# 音频 CDN 会对可识别的 bot UA 返回 403，统一伪装成普通浏览器
-# （与 apple_podcast.py 的 USER_AGENT 保持一致）
-USER_AGENT = (
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
-)
+# 音频 CDN 会对可识别的 bot UA 返回 403，统一复用下载边界的默认浏览器 UA；
+# 保留 USER_AGENT 符号名以兼容既有导入。
+USER_AGENT = DEFAULT_MEDIA_USER_AGENT
 
 class XiaoyuzhouDownloader(BaseDownloader):
     """

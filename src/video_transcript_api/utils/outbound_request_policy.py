@@ -57,6 +57,13 @@ DOWNLOAD_CHUNK_SIZE = 1024 * 1024
 # 与 config.example.jsonc 的 storage.max_download_size_mb 默认值一致。
 DEFAULT_MAX_DOWNLOAD_SIZE_MB = 4096
 
+# 媒体 CDN 会对无可识别浏览器 UA 的请求返回 403（#601）。所有媒体下载/探测
+# 请求经由 media_download_headers 在这一处统一补齐，新增下载器不必各自抄。
+DEFAULT_MEDIA_USER_AGENT = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+)
+
 # 失败可见性：被拒绝/中止的下载必须留下可 grep 的短码字面量。
 SIZE_LIMIT_LOG_CODE = "download-size-limit-exceeded"
 DEADLINE_LOG_CODE = "download-deadline-exceeded"
@@ -158,6 +165,14 @@ def _discard_partial_file(path: str, source: str) -> None:
         return
 
 
+def media_download_headers(headers: Optional[dict] = None) -> dict:
+    """媒体下载/HEAD 探测请求头：缺省补齐浏览器 UA，显式值原样保留（含大小写）。"""
+    merged = requests.structures.CaseInsensitiveDict(headers or {})
+    if "User-Agent" not in merged:
+        merged["User-Agent"] = DEFAULT_MEDIA_USER_AGENT
+    return dict(merged)
+
+
 def download_to_path(
     url: str,
     path: str,
@@ -181,7 +196,7 @@ def download_to_path(
         response = managed_request(
             "GET",
             url,
-            headers=headers or None,
+            headers=media_download_headers(headers),
             stream=True,
             timeout=budget.request_timeout(source),
             trusted_origin=trusted_origin,
