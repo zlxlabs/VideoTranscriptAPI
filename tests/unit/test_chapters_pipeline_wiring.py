@@ -21,6 +21,7 @@ import pytest
 
 from video_transcript_api.api.processing_options import normalize_processing_options
 from video_transcript_api.api.services import llm_ops
+from video_transcript_api.cache.cache_manager import CacheGenerationMismatch, CacheManager
 from video_transcript_api.utils.llm_status import ChaptersStatus, SummaryStatus
 
 
@@ -113,20 +114,35 @@ class TestNeedChaptersMatrix:
 # ---------------------------------------------------------------------------
 
 class TestSaveLlmResultsChapters:
-    def _patch_cm(self, monkeypatch, *, snapshot=None, old_status=None):
-        mock_cm = MagicMock()
-        mock_cm.media_lock.return_value.__enter__ = MagicMock(return_value=None)
-        mock_cm.media_lock.return_value.__exit__ = MagicMock(return_value=False)
-        mock_cm.get_cache_strict.return_value = snapshot or {
-            "file_path": "/tmp/cache/x",
-        }
-        mock_cm.invalidate_llm_status.return_value = old_status or {}
-        mock_cm.save_llm_result.return_value = True
-        monkeypatch.setattr(llm_ops, "cache_manager", mock_cm)
-        return mock_cm
+    @pytest.fixture(autouse=True)
+    def _use_cache(self, tmp_path, monkeypatch):
+        self.cm = CacheManager(str(tmp_path / "cache"))
+        self.variant = dict(platform="youtube", media_id="m1", use_speaker_recognition=False)
+        monkeypatch.setattr(llm_ops, "cache_manager", self.cm)
+        try:
+            yield
+        finally:
+            self.cm.close()
+
+    def _seed(self, **artifacts):
+        self.lineage = self.cm.save_cache(
+            **self.variant, url="https://example.com/video", transcript_data="raw", transcript_type="capswriter",
+        )["files_loc"]
+        if artifacts:
+            with self.cm.stage_llm_publication(**self.variant, expected_files_loc=self.lineage) as staged:
+                for layer, value in artifacts.items():
+                    if layer == "status":
+                        self.cm.write_llm_status(staged, value)
+                    else:
+                        self.cm.write_llm_artifact(staged, layer, value)
+        return self._current()
+
+    def _current(self):
+        return self.cm.get_cache(**self.variant, exact_variant=True)
 
     def _base_result(self, **overrides):
         d = {
+            "expected_files_loc": self.lineage,
             "校对文本": "calibrated body",
             "内容总结": "summary body",
             "skip_summary": False,
@@ -139,8 +155,8 @@ class TestSaveLlmResultsChapters:
         d.update(overrides)
         return d
 
-    def test_generated_writes_chapters_file_and_status(self, monkeypatch):
-        mock_cm = self._patch_cm(monkeypatch)
+    def test_generated_writes_chapters_file_and_status(self):
+        self._seed()
         chapters = [
             {
                 "index": 0,
@@ -172,33 +188,16 @@ class TestSaveLlmResultsChapters:
                 "chapters": True,
             },
         )
-        chapters_calls = [
-            c
-            for c in mock_cm.save_llm_result.call_args_list
-            if c.kwargs.get("llm_type") == "chapters"
-        ]
-        assert len(chapters_calls) == 1
-        payload = chapters_calls[0].kwargs["content"]
+        current = self._current()
+        payload = current["llm_chapters"]
         assert payload["format_version"] == "v1"
         assert payload["chapters"][0]["start_seg"] == 0
         assert payload["source"]["fingerprint"] == "fp1"
         assert result["chapters_status"] == ChaptersStatus.GENERATED
-        assert (
-            mock_cm.save_llm_status.call_args.kwargs["chapters_status"]
-            == ChaptersStatus.GENERATED
-        )
+        assert current["llm_status"]["chapters_status"] == ChaptersStatus.GENERATED
 
-        assert result["chapters_status"] == ChaptersStatus.GENERATED
-        assert (
-            mock_cm.save_llm_status.call_args.kwargs["chapters_status"]
-            == ChaptersStatus.GENERATED
-        )
-
-    def test_failed_passes_chapters_error_to_save_llm_status(self, monkeypatch):
-        """FAILED layer must carry ChaptersResult.error into save_llm_status so
-        the failure reason lands in llm_status.json (not only in app.log).
-        Production incident task_1f8a978a: the reason was invisible on disk."""
-        mock_cm = self._patch_cm(monkeypatch)
+    def test_failed_persists_chapters_error(self):
+        self._seed()
         llm_ops._save_llm_results(
             task_id="t-cherr-failed",
             platform="youtube",
@@ -214,16 +213,15 @@ class TestSaveLlmResultsChapters:
                 {"chapters": True, "summarize": True}
             ),
         )
-        kwargs = mock_cm.save_llm_status.call_args.kwargs
+        kwargs = self._current()["llm_status"]
         assert kwargs["chapters_status"] == ChaptersStatus.FAILED
         assert kwargs["chapters_error"] == (
             "Semantic validation failed after retry: boom"
         )
 
-    def test_chapters_error_falls_back_to_stats(self, monkeypatch):
-        """Coordinator writes the error into stats["chapters_error"]; a result_dict
-        without a top-level key must still pick it up from stats."""
-        mock_cm = self._patch_cm(monkeypatch)
+    def test_chapters_error_falls_back_to_stats(self):
+        """An error from coordinator stats must be visible in the publication."""
+        self._seed()
         llm_ops._save_llm_results(
             task_id="t-cherr-stats",
             platform="youtube",
@@ -242,14 +240,10 @@ class TestSaveLlmResultsChapters:
                 {"chapters": True, "summarize": True}
             ),
         )
-        kwargs = mock_cm.save_llm_status.call_args.kwargs
-        assert kwargs["chapters_error"] == "from coordinator stats"
+        assert self._current()["llm_status"]["chapters_error"] == "from coordinator stats"
 
-    def test_generated_passes_none_error(self, monkeypatch):
-        """GENERATED round carries no error (chapters_error=None); clearing the
-        stale failure reason is enforced inside save_llm_status, keyed on the
-        generated status itself."""
-        mock_cm = self._patch_cm(monkeypatch)
+    def test_generated_clears_previous_error(self):
+        self._seed(status={"chapters_status": ChaptersStatus.FAILED, "chapters_error": "old error"})
         llm_ops._save_llm_results(
             task_id="t-cherr-gen",
             platform="youtube",
@@ -277,26 +271,16 @@ class TestSaveLlmResultsChapters:
                 {"chapters": True, "summarize": True}
             ),
         )
-        kwargs = mock_cm.save_llm_status.call_args.kwargs
-        assert kwargs["chapters_status"] == ChaptersStatus.GENERATED
-        assert kwargs["chapters_error"] is None
+        status = self._current()["llm_status"]
+        assert status["chapters_status"] == ChaptersStatus.GENERATED
+        assert "chapters_error" not in status
 
-    def test_untouched_layer_refills_stale_chapters_error(self, monkeypatch):
-        """Layer-untouched round (resummarize / generate_notes) must refill the
-        historical chapters_error. invalidate_llm_status is write-ahead: the old
-        llm_status.json is already gone when save_llm_status merges, so passing
-        the raw round value (None) silently drops the persisted failure
-        diagnostic while the refilled chapters_status stays FAILED."""
+    def test_untouched_layer_preserves_chapters_error(self):
         old = {
             "chapters_status": ChaptersStatus.FAILED,
             "chapters_error": "stale semantic validation failure",
         }
-        snapshot = {
-            "file_path": "/tmp/cache/x",
-            "llm_chapters": {"chapters": [{"title": "Old"}]},
-            "llm_status": old,
-        }
-        mock_cm = self._patch_cm(monkeypatch, snapshot=snapshot, old_status=old)
+        old_cache = self._seed(status=old, chapters={"chapters": [{"title": "Old"}]})
         result = llm_ops._save_llm_results(
             task_id="t-cherr-refill",
             platform="youtube",
@@ -315,20 +299,13 @@ class TestSaveLlmResultsChapters:
             },
         )
         assert result["chapters_status"] is None
-        kwargs = mock_cm.save_llm_status.call_args.kwargs
-        assert kwargs["chapters_status"] is None
-        assert kwargs["chapters_error"] is None
-        assert isinstance(kwargs["base_status"].get("calibration_generation"), str)
-        assert kwargs["base_status"]["calibration_generation"]
-        assert {
-            k: v
-            for k, v in kwargs["base_status"].items()
-            if k != "calibration_generation"
-        } == old
-        assert kwargs.get("clear_fields") is None
+        current = self._current()
+        assert all(current["llm_status"][key] == value for key, value in old.items())
+        assert current["llm_status"]["calibration_generation"]
+        assert current["llm_chapters"] == old_cache["llm_chapters"]
 
-    def test_skipped_does_not_write_chapters_file(self, monkeypatch):
-        mock_cm = self._patch_cm(monkeypatch)
+    def test_skipped_does_not_write_chapters_file(self):
+        self._seed()
         llm_ops._save_llm_results(
             task_id="t2",
             platform="youtube",
@@ -343,28 +320,14 @@ class TestSaveLlmResultsChapters:
                 {"chapters": True, "summarize": True}
             ),
         )
-        chapters_calls = [
-            c
-            for c in mock_cm.save_llm_result.call_args_list
-            if c.kwargs.get("llm_type") == "chapters"
-        ]
-        assert chapters_calls == []
-        assert (
-            mock_cm.save_llm_status.call_args.kwargs["chapters_status"]
-            == ChaptersStatus.SKIPPED_SHORT
-        )
+        current = self._current()
+        assert "llm_chapters" not in current
+        assert current["llm_status"]["chapters_status"] == ChaptersStatus.SKIPPED_SHORT
 
-    def test_suppress_does_not_overwrite_generated(self, monkeypatch):
+    def test_suppress_does_not_overwrite_generated(self):
         """Existing GENERATED + chapters=false must not rewrite file/status."""
         old = {"chapters_status": ChaptersStatus.GENERATED, "summary_status": "generated"}
-        snapshot = {
-            "file_path": "/tmp/cache/x",
-            "llm_calibrated": "old",
-            "llm_summary": "old sum",
-            "llm_chapters": {"chapters": [{"title": "Old"}]},
-            "llm_status": old,
-        }
-        mock_cm = self._patch_cm(monkeypatch, snapshot=snapshot, old_status=old)
+        before = self._seed(status=old, calibrated="old", summary="old sum", chapters={"chapters": [{"title": "Old"}]})
         result = llm_ops._save_llm_results(
             task_id="t3",
             platform="youtube",
@@ -382,29 +345,16 @@ class TestSaveLlmResultsChapters:
                 "chapters": False,
             },
         )
-        chapters_calls = [
-            c
-            for c in mock_cm.save_llm_result.call_args_list
-            if c.kwargs.get("llm_type") == "chapters"
-        ]
-        assert chapters_calls == []
-        # effective None => preserve the existing generated chapters status.
+        current = self._current()
         assert result["chapters_status"] is None
-        kwargs = mock_cm.save_llm_status.call_args.kwargs
-        assert kwargs["chapters_status"] is None
-        assert isinstance(kwargs["base_status"].get("calibration_generation"), str)
-        assert kwargs["base_status"]["calibration_generation"]
-        assert {
-            k: v
-            for k, v in kwargs["base_status"].items()
-            if k != "calibration_generation"
-        } == old
-        assert kwargs.get("clear_fields") is None
-        # calibration/summary still written (not wiped)
-        assert kwargs["summary_status"] is not None
+        assert current["llm_status"]["chapters_status"] == ChaptersStatus.GENERATED
+        assert current["llm_chapters"] == before["llm_chapters"]
+        assert current["llm_status"]["calibration_generation"]
+        assert current["llm_status"]["summary_status"] == SummaryStatus.GENERATED
+        assert current["llm_summary"] == "summary body"
 
-    def test_disabled_when_no_prior_and_not_requested(self, monkeypatch):
-        mock_cm = self._patch_cm(monkeypatch, old_status={})
+    def test_disabled_when_no_prior_and_not_requested(self):
+        self._seed()
         result = llm_ops._save_llm_results(
             task_id="t4",
             platform="youtube",
@@ -420,21 +370,10 @@ class TestSaveLlmResultsChapters:
             },
         )
         assert result["chapters_status"] == ChaptersStatus.DISABLED
-        assert (
-            mock_cm.save_llm_status.call_args.kwargs["chapters_status"]
-            == ChaptersStatus.DISABLED
-        )
+        assert self._current()["llm_status"]["chapters_status"] == ChaptersStatus.DISABLED
 
-    def test_save_does_not_wipe_calibration_summary_when_writing_chapters(
-        self, monkeypatch
-    ):
-        mock_cm = self._patch_cm(
-            monkeypatch,
-            old_status={
-                "calibration_status": "full",
-                "summary_status": "generated",
-            },
-        )
+    def test_save_does_not_wipe_calibration_summary_when_writing_chapters(self):
+        self._seed(status={"calibration_status": "full", "summary_status": "generated"})
         llm_ops._save_llm_results(
             task_id="t5",
             platform="youtube",
@@ -450,67 +389,26 @@ class TestSaveLlmResultsChapters:
             calibrate_only=False,
             processing_options=normalize_processing_options(None),
         )
-        kwargs = mock_cm.save_llm_status.call_args.kwargs
-        assert kwargs["calibration_status"] == "full"
-        assert kwargs["summary_status"] == SummaryStatus.GENERATED
-        assert kwargs["chapters_status"] == ChaptersStatus.GENERATED
+        status = self._current()["llm_status"]
+        assert status["calibration_status"] == "full"
+        assert status["summary_status"] == SummaryStatus.GENERATED
+        assert status["chapters_status"] == ChaptersStatus.GENERATED
 
-    def test_chapters_recompute_preserves_other_generation_notes(
-        self, monkeypatch, tmp_path
-    ):
-        """Recomputing chapters for stale expected_files_loc must never unlink
-        llm_notes.txt belonging to a newer cache generation."""
-        gen_v2_dir = tmp_path / "gen-v2"
-        gen_v2_dir.mkdir()
-        notes_path = gen_v2_dir / "llm_notes.txt"
-        notes_path.write_text("fresh v2 notes", encoding="utf-8")
-        snapshot = {
-            "file_path": str(gen_v2_dir),
-            "files_loc": "2026/youtube/m1-v2",
-            "llm_status": {"notes_status": "generated"},
-        }
-        self._patch_cm(
-            monkeypatch,
-            snapshot=snapshot,
-            old_status={"notes_status": "generated"},
-        )
-        warnings = []
-        monkeypatch.setattr(
-            llm_ops.logger, "warning", lambda msg, *_a, **_k: warnings.append(str(msg))
-        )
-
-        llm_ops._save_llm_results(
-            task_id="t-stale-gen",
-            platform="youtube",
-            media_id="m1",
-            use_speaker_recognition=False,
-            result_dict=self._base_result(
-                expected_files_loc="2026/youtube/m1-v1",
-                chapters_status=ChaptersStatus.GENERATED,
-                chapters=[
-                    {
-                        "index": 0,
-                        "title": "A",
-                        "gist": "g",
-                        "start_seg": 0,
-                        "end_seg": 1,
-                        "start_time": 0,
-                        "end_time": 1,
-                    }
-                ],
-                chapters_fingerprint="x",
-                chapters_segment_count=2,
-                chapters_source_kind="dialogs",
-            ),
-            calibrate_only=False,
-            processing_options=normalize_processing_options(None),
-        )
-
-        assert notes_path.exists()
-        assert notes_path.read_text(encoding="utf-8") == "fresh v2 notes"
-        assert any(
-            "notes-invalidation-generation-mismatch" in msg for msg in warnings
-        ), f"expected mismatch warning, got: {warnings}"
+    def test_chapters_recompute_preserves_other_generation_notes(self):
+        obsolete = self._seed()["lineage"]
+        current = self._seed(notes="fresh v2 notes", status={"notes_status": "generated"})
+        notes_path = Path(current["file_path"]) / "llm_notes.txt"
+        with pytest.raises(CacheGenerationMismatch, match="CACHE-GENERATION-MISMATCH"):
+            llm_ops._save_llm_results(
+                **self.variant, task_id="t-stale-gen", calibrate_only=False,
+                result_dict=self._base_result(
+                    expected_files_loc=obsolete, chapters_status=ChaptersStatus.GENERATED,
+                    chapters=[{"title": "A", "start_seg": 0}], chapters_fingerprint="x",
+                    chapters_segment_count=2, chapters_source_kind="dialogs",
+                ),
+            )
+        assert self._current()["files_loc"] == current["files_loc"]
+        assert notes_path.read_bytes() == b"fresh v2 notes"
 
 
 # ---------------------------------------------------------------------------

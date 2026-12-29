@@ -1,293 +1,179 @@
-"""Integration test: S1 (PR3 review hardening) -- _save_llm_results must
-write-ahead revoke llm_status.json before starting to rewrite any product
-file.
-
-Root cause: _save_llm_results (llm_ops.py) rewrites calibrated/summary/
-structured product files sequentially and only updates llm_status.json once
-ALL writes for this round succeeded (any save_llm_result() call returning
-False makes the function raise immediately, skipping the final
-save_llm_status() call entirely). Before the fix, a failure AFTER an earlier
-write in the same call already succeeded left the OLD llm_status.json sitting
-on disk untouched -- silently vouching for a "new calibrated text + old
-summary/structured" combination that never actually existed as a coherent,
-fully-processed result. The next request's layered-cache hit judgment
-(transcription.py) trusted that stale marker and returned the torn
-combination directly, skipping retry.
-
-Fix: cache_manager.invalidate_llm_status() deletes the status file (returning
-its prior content) before any product file is rewritten. Any failure between
-that point and the final save_llm_status() call now leaves the cache in a
-"no status marker" state, which the (already-fixed) read-side judgment
-treats as unconfirmed/incomplete -- triggering a real retry instead of
-serving the mixed product. On the success path, the prior content returned
-by invalidate_llm_status() is used to explicitly restore any layer this
-round did not touch, so the merge-preserve semantics survive the delete.
-
-All console output must be in English only (no emoji, no Chinese).
-"""
-from unittest.mock import MagicMock, patch
+"""LLM publication failure must never expose a partially written generation."""
+import sqlite3
+from pathlib import Path
+from unittest.mock import MagicMock
 
 import pytest
 
+from src.video_transcript_api.api.services import llm_ops
 from src.video_transcript_api.cache.cache_manager import CacheManager
 from src.video_transcript_api.utils.task_status import TaskStatus
-from src.video_transcript_api.utils.llm_status import CalibrationStatus, SummaryStatus
-from src.video_transcript_api.api.services import llm_ops
+
+
+VARIANT = dict(platform="youtube", media_id="vid1", use_speaker_recognition=True)
+URL = "https://example.com/v1"
 
 
 @pytest.fixture
-def cm(tmp_path):
+def cm(tmp_path, monkeypatch):
     manager = CacheManager(cache_dir=str(tmp_path / "cache"))
+    monkeypatch.setattr(llm_ops, "cache_manager", manager)
     yield manager
     manager.close()
 
 
-def _seed_prior_full_result(cm):
-    """Simulate a prior fully-completed run: real calibrated + summary text,
-    both mirrored in llm_status.json (calibration_status=full,
-    summary_status=generated)."""
-    generation = cm.save_cache(
-        platform="youtube",
-        url="https://example.com/v1",
-        media_id="vid1",
-        use_speaker_recognition=False,
-        transcript_data="raw transcript text",
-        transcript_type="capswriter",
-        title="Demo",
-        author="Alice",
-    )["files_loc"]
-    cm.save_llm_result(
-        platform="youtube", media_id="vid1", use_speaker_recognition=False,
-        expected_files_loc=generation,
-        llm_type="calibrated", content="OLD calibrated text",
-    )
-    cm.save_llm_result(
-        platform="youtube", media_id="vid1", use_speaker_recognition=False,
-        expected_files_loc=generation,
-        llm_type="summary", content="OLD summary text",
-    )
-    cm.save_llm_status(
-        platform="youtube", media_id="vid1", use_speaker_recognition=False,
-        expected_files_loc=generation,
-        calibration_status=CalibrationStatus.FULL,
-        calibration_stats={"total_segments": 3},
-        summary_status=SummaryStatus.GENERATED,
-    )
-    return generation
+def _row(cm):
+    with cm._get_cursor() as cursor:
+        return dict(cursor.execute("SELECT files_loc, lineage, updated_at FROM video_cache").fetchone())
 
 
-def _full_reprocess_task(task_id, generation):
+def _bytes(directory):
+    return {f.relative_to(directory): f.read_bytes() for f in directory.rglob("*") if f.is_file()}
+
+
+def _mapping(name):
     return {
-        "task_id": task_id,
-        "url": "https://example.com/v1",
-        "display_url": "https://example.com/v1",
-        "platform": "youtube",
-        "media_id": "vid1",
-        "expected_files_loc": generation,
-        "video_title": "Demo",
-        "author": "Alice",
-        "description": "",
-        "transcript": "OLD calibrated text",
-        "use_speaker_recognition": False,
-        "transcription_data": None,
-        "is_generic": False,
-        "wechat_webhook": None,
-        "notification_channel": None,
-        "notification_webhooks": {},
-        "processing_options": {"calibrate": True, "summarize": True},
+        "speaker_mapping": {
+            "mapping": {"S1": name},
+            "meta": {"S1": {"name": name, "confidence": 0.95}},
+        },
+        "speakers": ["S1"],
+        "input_fingerprint": "speaker-input",
     }
 
 
-def _patches(cm, coordinator):
-    """Patch only the true external I/O boundaries (LLM coordinator, queue,
-    notifications) -- cache_manager and _save_llm_results stay REAL so the
-    write-ahead invalidation + llm_status.json merge semantics actually run,
-    which is exactly what this bug/fix lives in."""
-    return [
-        patch.object(llm_ops, "cache_manager", cm),
-        patch.object(llm_ops, "llm_coordinator", coordinator),
-        patch.object(llm_ops, "llm_task_queue", MagicMock()),
-        patch.object(llm_ops, "_render_completion_body", MagicMock()),
-        patch.object(llm_ops, "get_notification_router", lambda: MagicMock()),
-        patch.object(llm_ops, "_generate_title_if_needed", lambda t, title, tr: title),
-        patch.object(llm_ops, "_prepare_llm_content", lambda t, tr, spk: tr),
-    ]
+def _seed(cm):
+    lineage = cm.save_cache(**VARIANT, url=URL, transcript_data="raw transcript", transcript_type="capswriter")["files_loc"]
+    with cm.stage_llm_publication(**VARIANT, expected_files_loc=lineage) as staged:
+        cm.write_llm_artifact(staged, "calibrated", "OLD calibrated")
+        cm.write_llm_artifact(staged, "summary", "OLD summary")
+        cm.write_llm_artifact(staged, "structured", {"dialogs": [{"text": "old dialog"}]})
+        cm.write_speaker_mapping(staged, **_mapping("Old name"))
+        cm.write_llm_status(staged, {
+            "calibration_status": "full", "summary_status": "generated",
+            "calibration_stats": {"total_segments": 3}, "future_field": {"kept": True},
+        })
+    return lineage
 
 
-class TestWriteAheadInvalidationOnMidRewriteFailure:
-    def test_status_marker_revoked_after_second_file_write_fails(self, cm):
-        """calibrated write succeeds (new content lands on disk), summary
-        write then fails -- llm_status.json must not survive as a stale
-        marker vouching for this torn combination.
-
-        RED on unfixed code: llm_status.json is never touched by the failing
-        call, so it keeps describing the OLD (now stale) combination as
-        "full/generated" even though the calibrated text on disk has already
-        moved on to this round's content.
-        """
-        generation = _seed_prior_full_result(cm)
-        task_id = cm.create_task(
-            url="https://example.com/v1", platform="youtube", media_id="vid1",
-        )["task_id"]
-        cm.update_task_status(task_id, TaskStatus.CALIBRATING)
-
-        coordinator = MagicMock()
-        coordinator.process.return_value = {
-            "calibrated_text": "NEW calibrated text from this round",
-            "summary_text": "NEW summary text from this round",
-            "stats": {
-                "calibration_status": CalibrationStatus.FULL,
-                "summary_status": SummaryStatus.GENERATED,
-            },
-            "models_used": {},
-        }
-
-        # Simulate a mid-rewrite failure: the calibrated write is allowed to
-        # go through for real (so the "new text already on disk" precondition
-        # for the bug genuinely exists), but the summary write fails.
-        real_save_llm_result = cm.save_llm_result
-
-        def flaky_save_llm_result(*args, **kwargs):
-            if kwargs.get("llm_type") == "summary":
-                return False
-            return real_save_llm_result(*args, **kwargs)
-
-        cm.save_llm_result = flaky_save_llm_result
-
-        ctxs = _patches(cm, coordinator)
-        for c in ctxs:
-            c.start()
-        try:
-            llm_ops._handle_llm_task(_full_reprocess_task(task_id, generation))
-        finally:
-            for c in ctxs:
-                c.stop()
-
-        # The task must end up failed -- _save_llm_results raised when the
-        # summary write returned False.
-        row = cm.get_task_by_id(task_id)
-        assert row["status"] == "failed"
-
-        cache_data = cm.get_cache("youtube", "vid1", use_speaker_recognition=False)
-        # Precondition for the bug: the calibrated write DID land, so a naive
-        # "status file left untouched on failure" implementation would keep a
-        # status marker describing a combination ("new calibrated text" +
-        # "old summary text") that was never actually produced as a coherent
-        # result.
-        assert cache_data["llm_calibrated"] == "NEW calibrated text from this round"
-        assert cache_data["llm_summary"] == "OLD summary text"
-
-        # The fix: llm_status.json must have been write-ahead revoked before
-        # the calibrated write started, and since the summary write failed
-        # before the function could reach its final save_llm_status() call,
-        # no new status was ever written back either. transcription.py's
-        # layered-cache hit judgment computes
-        # `cached_calibration_status = cached_llm_status.get("calibration_status")`
-        # and requires it to be not-None before treating the calibrated layer
-        # as satisfied -- a missing "llm_status" key alone is therefore
-        # sufficient to guarantee the next request treats this media as
-        # unconfirmed / not cache-complete and retries, rather than silently
-        # returning the torn combination above.
-        assert "llm_status" not in cache_data
+def _publish(lineage, *, calibrate_only=False):
+    return llm_ops._save_llm_results(
+        "next-task", **VARIANT, calibrate_only=calibrate_only,
+        result_dict={
+            "校对文本": "NEW calibrated",
+            "内容总结": "NEW summary",
+            "summary_status": None if calibrate_only else "generated",
+            "stats": {"calibration_status": "full"},
+            "structured_data": {"dialogs": [{"text": "new dialog"}]},
+            "speaker_mapping_write": _mapping("New name"),
+            "expected_files_loc": lineage,
+        },
+    )
 
 
-class TestWriteAheadInvalidationHappyPath:
-    def test_full_rewrite_success_leaves_fresh_consistent_status(self, cm):
-        """No injected failure: both files rewrite successfully, and the
-        write-ahead delete + restore round trip must not corrupt the final
-        merged llm_status.json."""
-        generation = _seed_prior_full_result(cm)
-        task_id = cm.create_task(
-            url="https://example.com/v1", platform="youtube", media_id="vid1",
-        )["task_id"]
-        cm.update_task_status(task_id, TaskStatus.CALIBRATING)
+@pytest.mark.parametrize("failed_file", ["llm_summary.txt", "llm_processed.json", "llm_status.json"])
+def test_mid_publication_write_failure_preserves_pointer_and_every_byte(cm, monkeypatch, failed_file):
+    lineage = _seed(cm)
+    row_before = _row(cm)
+    directory = cm.cache_dir / row_before["files_loc"]
+    old_bytes = _bytes(directory)
+    generations_before = set(directory.parent.iterdir())
+    real_write = cm._atomic_write
+    attempted = []
 
-        coordinator = MagicMock()
-        coordinator.process.return_value = {
-            "calibrated_text": "NEW calibrated text from this round",
-            "summary_text": "NEW summary text from this round",
-            "stats": {
-                "calibration_status": CalibrationStatus.FULL,
-                "summary_status": SummaryStatus.GENERATED,
-            },
-            "models_used": {},
-        }
+    def fail_write(path, writer):
+        if path.name == failed_file:
+            attempted.append(path.parent)
+            assert path.parent != directory
+            assert (path.parent / "llm_calibrated.txt").read_bytes() == b"NEW calibrated"
+            assert b"New name" in (path.parent / "speaker_mapping.json").read_bytes()
+            assert _row(cm) == row_before
+            assert _bytes(directory) == old_bytes
+            raise OSError(f"injected {failed_file} write")
+        real_write(path, writer)
 
-        ctxs = _patches(cm, coordinator)
-        for c in ctxs:
-            c.start()
-        try:
-            llm_ops._handle_llm_task(_full_reprocess_task(task_id, generation))
-        finally:
-            for c in ctxs:
-                c.stop()
-
-        row = cm.get_task_by_id(task_id)
-        assert row["status"] == "success"
-
-        cache_data = cm.get_cache("youtube", "vid1", use_speaker_recognition=False)
-        assert cache_data["llm_calibrated"] == "NEW calibrated text from this round"
-        assert cache_data["llm_summary"] == "NEW summary text from this round"
-        assert cache_data["llm_status"]["calibration_status"] == CalibrationStatus.FULL
-        assert cache_data["llm_status"]["summary_status"] == SummaryStatus.GENERATED
+    monkeypatch.setattr(cm, "_atomic_write", fail_write)
+    with pytest.raises(OSError, match=f"injected {failed_file} write"):
+        _publish(lineage)
+    assert len(attempted) == 1
+    assert not attempted[0].exists()
+    assert _row(cm) == row_before
+    assert set(directory.parent.iterdir()) == generations_before
+    assert _bytes(directory) == old_bytes
 
 
-class TestRecalibrateOnlyPreservesSummaryAcrossInvalidation:
-    def test_calibrate_only_no_backfill_preserves_summary_status_on_disk(self, cm):
-        """calibrate_only=True with an existing non-empty summary (so no
-        backfill is triggered) is the one path where _save_llm_results never
-        fetches existing_snapshot (by design, to avoid the R3 stale-snapshot
-        bug documented at the top of that function) -- so the write-ahead
-        invalidation's "restore the untouched summary layer" step must fall
-        back to invalidate_llm_status()'s own returned prior content, not to
-        existing_snapshot (which stays None on this path). Assert the real
-        merged llm_status.json still shows the old summary status after a
-        full successful recalibrate-only round trip.
-        """
-        generation = _seed_prior_full_result(cm)
-        task_id = cm.create_task(
-            url="https://example.com/v1", platform="youtube", media_id="vid1",
-        )["task_id"]
-        cm.update_task_status(task_id, TaskStatus.CALIBRATING)
+def test_sqlite_pointer_switch_failure_cleans_unpublished_directory(cm):
+    lineage = _seed(cm)
+    row_before = _row(cm)
+    directory = cm.cache_dir / row_before["files_loc"]
+    old_bytes = _bytes(directory)
+    generations_before = set(directory.parent.iterdir())
+    with cm._get_cursor() as cursor:
+        cursor.execute("""CREATE TRIGGER fail_llm_publish BEFORE UPDATE OF files_loc ON video_cache
+            BEGIN SELECT RAISE(ABORT, 'injected pointer switch'); END""")
+    with pytest.raises(sqlite3.IntegrityError, match="injected pointer switch"):
+        _publish(lineage)
+    assert _row(cm) == row_before
+    assert set(directory.parent.iterdir()) == generations_before
+    assert _bytes(directory) == old_bytes
 
-        coordinator = MagicMock()
-        coordinator.process.return_value = {
-            "calibrated_text": "NEW recalibrated text",
-            "summary_text": None,
-            "stats": {
-                "calibration_status": CalibrationStatus.FULL,
-                # coordinator was told skip_summary=True this round (calibrate_only,
-                # no backfill needed) -- summary_status stays None, meaning
-                # "not attempted this round, preserve whatever is on disk".
-                "summary_status": None,
-            },
-            "models_used": {},
-        }
 
-        task = _full_reprocess_task(task_id, generation)
-        task["calibrate_only"] = True
-        # Mirrors tasks.py's real /api/recalibrate call site: it always
-        # normalizes to the explicit default {"calibrate": True, "summarize": True},
-        # never omits processing_options.
-        task["processing_options"] = {"calibrate": True, "summarize": True}
+@pytest.mark.parametrize("fail", [False, True])
+def test_full_reprocess_task_reports_committed_result_or_failure(cm, monkeypatch, fail):
+    lineage = _seed(cm)
+    before = _row(cm)
+    task_id = cm.create_task(url=URL, platform="youtube", media_id="vid1")["task_id"]
+    cm.update_task_status(task_id, TaskStatus.CALIBRATING)
+    coordinator = MagicMock()
+    coordinator.process.return_value = {
+        "calibrated_text": "NEW calibrated", "summary_text": "NEW summary",
+        "stats": {"calibration_status": "full", "summary_status": "generated"},
+        "models_used": {},
+    }
+    monkeypatch.setattr(llm_ops, "llm_coordinator", coordinator)
+    monkeypatch.setattr(llm_ops, "llm_task_queue", MagicMock())
+    monkeypatch.setattr(llm_ops, "_render_completion_body", MagicMock())
+    monkeypatch.setattr(llm_ops, "get_notification_router", MagicMock())
+    monkeypatch.setattr(llm_ops, "_generate_title_if_needed", lambda _, title, __: title)
+    monkeypatch.setattr(llm_ops, "_prepare_llm_content", lambda _, transcript, __: transcript)
+    if fail:
+        real_write = cm._atomic_write
 
-        ctxs = _patches(cm, coordinator)
-        for c in ctxs:
-            c.start()
-        try:
-            llm_ops._handle_llm_task(task)
-        finally:
-            for c in ctxs:
-                c.stop()
+        def fail_summary(path, writer):
+            if path.name == "llm_summary.txt":
+                raise OSError("injected summary write")
+            real_write(path, writer)
 
-        row = cm.get_task_by_id(task_id)
-        assert row["status"] == "success"
+        monkeypatch.setattr(cm, "_atomic_write", fail_summary)
 
-        cache_data = cm.get_cache("youtube", "vid1", use_speaker_recognition=False)
-        assert cache_data["llm_calibrated"] == "NEW recalibrated text"
-        # Summary was never touched this round -- must still show the OLD
-        # summary text/status, not be wiped out by the write-ahead
-        # invalidation's delete.
-        assert cache_data["llm_summary"] == "OLD summary text"
-        assert cache_data["llm_status"]["calibration_status"] == CalibrationStatus.FULL
-        assert cache_data["llm_status"]["summary_status"] == SummaryStatus.GENERATED
+    llm_ops._handle_llm_task({
+        **VARIANT, "task_id": task_id, "url": URL, "video_title": "Demo", "author": "Alice",
+        "expected_files_loc": lineage, "transcript": "raw transcript", "transcription_data": None,
+        "processing_options": {"calibrate": True, "summarize": True},
+    })
+    assert cm.get_task_by_id(task_id)["status"] == ("failed" if fail else "success")
+    snapshot = cm.get_cache(**VARIANT, exact_variant=True)
+    assert snapshot["llm_calibrated"] == ("OLD calibrated" if fail else "NEW calibrated")
+    assert snapshot["llm_summary"] == ("OLD summary" if fail else "NEW summary")
+    assert snapshot["llm_status"]["calibration_status"] == "full"
+    assert snapshot["llm_status"]["summary_status"] == "generated"
+    assert (snapshot["files_loc"] == before["files_loc"]) is fail
+
+
+def test_recalibrate_only_keeps_summary_and_merges_mapping_in_new_generation(cm):
+    lineage = _seed(cm)
+    prior = cm.cache_dir / _row(cm)["files_loc"]
+    old_bytes = _bytes(prior)
+    _publish(lineage, calibrate_only=True)
+    snapshot = cm.get_cache(**VARIANT, exact_variant=True)
+    directory = Path(snapshot["file_path"])
+    assert directory != prior
+    assert snapshot["lineage"] == lineage
+    assert snapshot["llm_calibrated"] == "NEW calibrated"
+    assert snapshot["llm_processed"]["dialogs"] == [{"text": "new dialog"}]
+    assert snapshot["llm_summary"] == "OLD summary"
+    assert snapshot["llm_status"]["calibration_status"] == "full"
+    assert snapshot["llm_status"]["summary_status"] == "generated"
+    assert snapshot["llm_status"]["future_field"] == {"kept": True}
+    assert b"New name" in (directory / "speaker_mapping.json").read_bytes()
+    assert _bytes(prior) == old_bytes

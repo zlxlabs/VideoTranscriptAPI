@@ -240,7 +240,9 @@ class TestWallclockReconcileSqlite:
                 "meta": {"Speaker1": {"name": "Previous", "confidence": 0.9, "applied": True}},
             }, input_fingerprint="previous-input", speakers=["Speaker1"],
                 expected_files_loc=generation, use_speaker_recognition=True)
-            mapping = cm.cache_dir / generation / "speaker_mapping.json"
+            active = cm.get_cache("youtube", "vid1", use_speaker_recognition=True, exact_variant=True)
+            assert active["lineage"] == generation and active["files_loc"] != generation
+            mapping = Path(active["file_path"]) / "speaker_mapping.json"
             previous = mapping.read_bytes()
             arrived, release = threading.Event(), threading.Event()
 
@@ -267,6 +269,7 @@ class TestWallclockReconcileSqlite:
             finally:
                 release.set()
             late.result(timeout=5)
+            assert cm.get_cache("youtube", "vid1", use_speaker_recognition=True, exact_variant=True)["files_loc"] == active["files_loc"]
             assert mapping.read_bytes() == previous
             assert not list(cm.cache_dir.rglob("key_info.json"))
             row = cm.get_task_by_id(task_id)

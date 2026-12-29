@@ -59,7 +59,7 @@ def test_llm_task_publishes_before_success_without_followup(
     snapshot = cache_manager.get_cache(
         platform, media_id, use_speaker_recognition=True, exact_variant=True,
     )
-    artifact_dir = Path(snapshot["file_path"])
+    source_dir = Path(snapshot["file_path"])
     if historical_pending:
         old_dialogs = [{**seg, "text": f"Old draft part {i}"} for i, seg in enumerate(segments)]
         old_fingerprint = compute_notes_anchor_fingerprint(old_dialogs)
@@ -142,6 +142,10 @@ def test_llm_task_publishes_before_success_without_followup(
     )
 
     def read_published_bytes():
+        current = cache_manager.get_cache(platform, media_id, use_speaker_recognition=True, exact_variant=True)
+        artifact_dir = Path(current["file_path"])
+        assert current["lineage"] == snapshot["lineage"] and artifact_dir != source_dir
+        assert not (source_dir / "llm_status.json").exists()
         return {name: (artifact_dir / name).read_bytes() for name in files}
 
     before_success = []
@@ -192,7 +196,8 @@ def test_llm_task_publishes_before_success_without_followup(
         assert process.call_args.kwargs["timeline_segments_kind"] == "segments"
         chapters = json.loads(published["llm_chapters.json"])
         source = chapters["source"]
-        current_anchors, _ = load_notes_source_segments(artifact_dir, source["kind"])
+        active = cache_manager.get_cache(platform, media_id, use_speaker_recognition=True, exact_variant=True)
+        current_anchors, _ = load_notes_source_segments(Path(active["file_path"]), source["kind"])
         assert source["kind"] == "dialogs"
         assert source["fingerprint"] == compute_notes_anchor_fingerprint(current_anchors)
         assert source["fingerprint"] != old_fingerprint

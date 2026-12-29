@@ -213,7 +213,8 @@ class TestOverwriteWithoutTimelineDropsStaleSidecar:
             description="",
             extra_json_data=_extra_segments_payload(),
         )
-        assert list(cache_dir.rglob("transcript_capswriter.json"))
+        old_sidecar, = cache_dir.rglob("transcript_capswriter.json")
+        before = old_sidecar.read_bytes()
 
         result = cm.save_cache(
             platform="youtube",
@@ -229,8 +230,8 @@ class TestOverwriteWithoutTimelineDropsStaleSidecar:
         )
         assert result is not None
 
-        # The stale sidecar must be gone from disk.
-        assert not list(cache_dir.rglob("transcript_capswriter.json"))
+        assert old_sidecar.read_bytes() == before
+        assert not (cache_dir / result["files_loc"] / "transcript_capswriter.json").exists()
 
         cached = cm.get_cache(platform="youtube", media_id="t1-overwrite")
         assert cached is not None

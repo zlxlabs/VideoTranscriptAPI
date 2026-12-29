@@ -50,20 +50,18 @@ def resolve_media_storage_identity(
 
 
 class CacheGenerationMismatch(RuntimeError):
-    """A writer has no generation or no longer targets the published one."""
+    """A writer has no generation or targets a superseded transcript."""
 
 
 def generation_from_exact_snapshot(cache_data: Optional[dict]) -> Optional[str]:
-    """Keep the generation of the content already read by ViewTokenResolver.
+    """Bind writes to the original transcript behind the exact snapshot.
 
-    The resolver uses get_cache(exact_variant=True) first, then may return a
-    sibling for display. Reject that sibling for writes. A second lookup here
-    could instead attach a new generation to the old transcript.
+    A display-only sibling is not a valid credential for a write.
     """
     if cache_data and bool(cache_data.get("use_speaker_recognition")) == bool(
         cache_data.get("task_info", {}).get("use_speaker_recognition")
     ):
-        return cache_data.get("files_loc")
+        return cache_data.get("lineage") or cache_data.get("files_loc")
     return None
 
 
@@ -93,7 +91,7 @@ def resolve_variant_artifact_dir(
     variant = int(bool(use_speaker_recognition))
     with cache_manager._get_cursor() as cursor:
         cursor.execute(
-            "SELECT files_loc FROM video_cache "
+            "SELECT files_loc, lineage FROM video_cache "
             "WHERE platform = ? AND media_id = ? AND use_speaker_recognition = ?",
             (platform, media_id, variant),
         )
@@ -101,7 +99,7 @@ def resolve_variant_artifact_dir(
     if row is None:
         return None
     files_loc = row["files_loc"]
-    if files_loc != expected_files_loc:
+    if expected_files_loc not in (files_loc, row["lineage"]):
         error = (
             f"CACHE-GENERATION-MISMATCH: cache generation superseded for {platform}/{media_id} "
             f"variant={variant} expected={expected_files_loc!r} current={files_loc!r}"

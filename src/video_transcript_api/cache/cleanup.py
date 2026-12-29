@@ -49,6 +49,13 @@ def resolve_cleanup_owned_path(root, candidate, *, relative_to_root=True):
     return location
 
 
+_GENERATION_GRACE_SECONDS = 1800
+
+
+def _is_quarantined_generation(path: Path) -> bool:
+    return path.name.startswith(".corrupt-") or (path / ".corrupt-preserved").is_file()
+
+
 class _CleanupMixin:
 
     def list_cache(self,
@@ -176,14 +183,9 @@ class _CleanupMixin:
         1. 该 (platform, media_id) 是否存在非终态 task_status 行（queued/
            processing/calibrating）——覆盖"已排队但还未开始写"的窗口：
            create_task()/recalibrate 路由在真正处理开始前就已经把任务行以
-           非终态 INSERT 落库，而 LLM 写路径（llm_ops._save_llm_results /
-           CacheManager.save_llm_status）从不刷新 video_cache.updated_at
-           （只重写 llm_status.json 等文件），单靠"锁内重查 updated_at"堵不
-           住这段窗口，必须显式查 task_status。
-        2. 锁内重新查询该行 updated_at 是否仍早于 cutoff——覆盖"等锁期
-           间被 save_cache() 重新写入"的窗口（save_cache 是唯一会刷新
-           video_cache.updated_at 的写路径，见其 INSERT OR REPLACE ...
-           CURRENT_TIMESTAMP）。
+           非终态 INSERT 落库。排队期间尚未发布缓存，须显式查 task_status。
+        2. 锁内重新查询该行 updated_at 是否仍早于 cutoff，避免删除等锁期间
+           已经刷新过的记录。
         拿锁本身也是一道保护：写者（_save_llm_results/save_llm_status）持锁写入
         期间，这里的 acquire 会天然阻塞等待。
         """
@@ -207,8 +209,6 @@ class _CleanupMixin:
                     WHERE updated_at < ?
                 """, (cutoff_date,))
                 candidates = cursor.fetchall()
-
-            import shutil
 
             deleted_count = 0
             for record in candidates:
@@ -321,11 +321,7 @@ class _CleanupMixin:
                         # 异常沿 for 循环向上传播、被外层 except 捕获，天然留给
                         # 下一轮 cleanup_old_cache 重试，不会有任何数据丢失。
                         #
-                        # rmtree 挪到 DB 行已确认删除之后：此时再失败，只是留下
-                        # 一个不再被任何 video_cache 行引用的目录——无害孤儿。
-                        # 失败只记 warning，不阻断本轮清理；同媒体下一次
-                        # save_cache 会在 media_lock 内回收无引用 generation，
-                        # 若后续没有写入则目录保留，但不影响有效缓存读取。
+                        # Failed physical retirement leaves an orphan for the generation sweep.
                         with self._get_cursor() as cursor:
                             cursor.execute("DELETE FROM video_cache WHERE id = ?", (record_id,))
 
@@ -346,38 +342,7 @@ class _CleanupMixin:
                                 f"清理仅删 DB 行、保留目录（files_loc 仍被其它变体"
                                 f"引用）: {platform}/{media_id}, files_loc={files_loc}"
                             )
-                        generation_root = file_path.parent
-                        if generation_root.name.endswith(".generations"):
-                            with self._get_cursor() as cursor:
-                                cursor.execute(
-                                    "SELECT files_loc FROM video_cache "
-                                    "WHERE platform = ? AND media_id = ?",
-                                    (platform, media_id),
-                                )
-                                referenced = {row["files_loc"] for row in cursor.fetchall()}
-                            for generation in generation_root.iterdir():
-                                generation_loc = generation.relative_to(self.cache_dir).as_posix()
-                                if (
-                                    generation.is_dir()
-                                    and not generation.is_symlink()
-                                    and generation_loc not in referenced
-                                ):
-                                    try:
-                                        shutil.rmtree(generation)
-                                    except OSError as rmtree_exc:
-                                        logger.warning(
-                                            f"DB 行已删除，孤儿 generation 删除失败: "
-                                            f"{generation}: {rmtree_exc}"
-                                        )
-                            if generation_root.is_dir() and not any(generation_root.iterdir()):
-                                try:
-                                    generation_root.rmdir()
-                                except OSError as rmdir_exc:
-                                    logger.warning(
-                                        f"空 generation 根目录删除失败: "
-                                        f"{generation_root}: {rmdir_exc}"
-                                    )
-                        elif not files_loc_shared and file_path.exists():
+                        if not files_loc_shared and file_path.exists() and not _is_quarantined_generation(file_path):
                             try:
                                 shutil.rmtree(file_path)
                             except OSError as rmtree_exc:
@@ -391,12 +356,46 @@ class _CleanupMixin:
                     )
                     continue
 
+            self._reclaim_orphan_generations(
+                effective_now.timestamp() - _GENERATION_GRACE_SECONDS,
+                cache_manager_module._CLEANUP_MEDIA_LOCK_TIMEOUT_SECONDS,
+            )
             logger.info(f"清理了 {deleted_count} 条旧缓存记录")
             return deleted_count
 
         except Exception as e:
             logger.error(f"清理缓存失败: {e}")
             return 0
+
+    def _reclaim_orphan_generations(self, cutoff: float, lock_timeout: float) -> None:
+        """Retire detached generations even when no cache rows expired."""
+        for root in self.cache_dir.glob("*/*/*/.*.generations"):
+            platform = root.relative_to(self.cache_dir).parts[0]
+            media_id = root.name[1:-len(".generations")]
+            if root.is_symlink() or not resolve_cleanup_owned_path(self.cache_dir, root, relative_to_root=False):
+                continue
+            try:
+                with self.media_lock(platform, media_id, timeout=lock_timeout):
+                    if not root.is_dir():
+                        continue
+                    for directory in root.iterdir():
+                        if (
+                            directory.is_symlink() or not directory.is_dir()
+                            or _is_quarantined_generation(directory)
+                            or directory.stat().st_mtime >= cutoff
+                        ):
+                            continue
+                        with self._get_cursor() as cursor:
+                            referenced = cursor.execute(
+                                "SELECT 1 FROM video_cache WHERE files_loc IN (?, ?) LIMIT 1",
+                                (directory.relative_to(self.cache_dir).as_posix(), str(directory.resolve())),
+                            ).fetchone()
+                        if referenced is None:
+                            shutil.rmtree(directory)
+                    if not any(root.iterdir()):
+                        root.rmdir()
+            except TimeoutError:
+                logger.warning("Generation sweep skipped: media lock timed out for {}/{}", platform, media_id)
 
     def cleanup_task_status(
         self,

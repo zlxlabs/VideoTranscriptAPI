@@ -399,17 +399,24 @@ def test_generate_notes_allows_language_mismatch(tmp_path, monkeypatch, language
         manager.close()
 
 
-def test_read_fresh_notes_status_rejects_invalid_json(tmp_path):
-    from video_transcript_api.api.routes.task_convergence import read_fresh_llm_status
+@pytest.mark.parametrize("payload", ["{", "[]"], ids=["invalid-json", "non-object"])
+def test_read_fresh_notes_status_rejects_corruption(tmp_path, payload):
+    from video_transcript_api.api.routes.task_convergence import _is_fresh_layer_generated
+    from video_transcript_api.cache.artifact_store import CacheGenerationCorruptError
+    from video_transcript_api.cache.cache_manager import CacheManager
 
-    (tmp_path / "llm_status.json").write_text("{", encoding="utf-8")
-    with pytest.raises(json.JSONDecodeError):
-        read_fresh_llm_status(str(tmp_path))
-
-
-def test_read_fresh_notes_status_rejects_non_object(tmp_path):
-    from video_transcript_api.api.routes.task_convergence import read_fresh_llm_status
-
-    (tmp_path / "llm_status.json").write_text("[]", encoding="utf-8")
-    with pytest.raises(ValueError, match="JSON object"):
-        read_fresh_llm_status(str(tmp_path))
+    manager = CacheManager(str(tmp_path / "cache"))
+    variant = dict(platform="youtube", media_id="fresh-notes", use_speaker_recognition=False)
+    try:
+        raw = manager.save_cache(
+            **variant, url="https://example.com/notes", transcript_type="capswriter", transcript_data="raw",
+        )
+        snapshot = manager.get_cache(**variant, exact_variant=True)
+        with manager.stage_llm_publication(**variant, expected_files_loc=raw["files_loc"]) as staged:
+            (staged / "llm_status.json").write_text(payload, encoding="utf-8")
+        with manager._get_cursor() as cursor:
+            cursor.execute("BEGIN IMMEDIATE")
+            with pytest.raises(CacheGenerationCorruptError, match="corrupt artifact llm_status.json"):
+                _is_fresh_layer_generated("notes", cursor, manager, snapshot)
+    finally:
+        manager.close()

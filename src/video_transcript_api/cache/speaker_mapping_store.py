@@ -1,8 +1,7 @@
 """Speaker-mapping artifact persistence for :class:`CacheManager`."""
 
 import json
-import os
-import uuid
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from ..llm.prompts.schemas.speaker_mapping import SPEAKER_MAPPING_SCHEMA_VERSION
@@ -154,73 +153,32 @@ class _SpeakerMappingStoreMixin:
         use_speaker_recognition: bool,
         source: str = "llm",
     ) -> None:
-        """Atomically save a versioned speaker artifact under the media lock."""
+        """Publish a mapping-only update for an exact variant."""
+        with self.stage_llm_publication(
+            platform, media_id, use_speaker_recognition, expected_files_loc=expected_files_loc,
+        ) as artifact_dir:
+            self.write_speaker_mapping(
+                artifact_dir, speaker_mapping, input_fingerprint=input_fingerprint,
+                speakers=speakers, source=source,
+            )
+
+    def write_speaker_mapping(
+        self, artifact_dir: Path, speaker_mapping: Dict[str, Any], *,
+        input_fingerprint: str, speakers: List[str], source: str = "llm",
+    ) -> None:
+        """Serialize a validated mapping into an unpublished generation."""
         if source != "llm":
             raise ValueError("completed speaker mappings must have source='llm'")
-        # R5 修复（PR3 review hardening）：写入前用读侧同一份深层形状校验
-        # 把关（_speaker_mapping_result_is_valid，见该方法文档）——防止
-        # 持久化一份 reader 稍后会拒绝读取的畸形产物（非 str 姓名/bool
-        # confidence）。校验失败直接 raise（与上面 source 校验同一套
-        # "防污染"语义），不落盘；唯一调用方 SpeakerInferencer.infer() 已
-        # 有覆盖整个推断流程的 except Exception 兜底（见该方法），会据此
-        # 走 identity fallback，不会让任务失败，也不会牵连既有的有效产物。
         if not self._speaker_mapping_result_is_valid(speaker_mapping, speakers):
-            raise ValueError(
-                f"speaker mapping result failed shape validation, refusing to "
-                f"persist a payload the reader would reject: {platform}/{media_id}"
-            )
-        with self.media_lock(platform, media_id):
-            artifact_dir = resolve_variant_artifact_dir(
-                self, platform, media_id, use_speaker_recognition,
-                expected_files_loc=expected_files_loc, caller="save_speaker_mapping",
-            )
-            if artifact_dir is None:
-                raise FileNotFoundError(f"video cache variant not found: {platform}/{media_id}")
-            artifact_dir.mkdir(parents=True, exist_ok=True)
-            path = artifact_dir / "speaker_mapping.json"
-            temp_path = artifact_dir / f".{path.name}.{uuid.uuid4().hex}.tmp"
-            payload = {
-                "schema_version": SPEAKER_MAPPING_SCHEMA_VERSION,
-                "input_fingerprint": input_fingerprint,
-                "speakers": list(speakers),
-                "source": source,
-                "result": speaker_mapping,
-            }
-            try:
-                temp_path.write_text(
-                    json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True),
-                    encoding="utf-8",
-                )
-                os.replace(temp_path, path)
-            finally:
-                temp_path.unlink(missing_ok=True)
-
-    def invalidate_speaker_mapping(
-        self, platform: str, media_id: str, *, expected_files_loc: str, use_speaker_recognition: bool,
-    ) -> None:
-        """删除既有的 speaker_mapping.json，让下一次推断请求视为缓存未命中。
-
-        用于"仅补说话人姓名"场景的回滚（见 api/services/llm_ops.py::
-        _refresh_speaker_names_in_existing_structured_artifact 的调用侧）：
-        SpeakerInferencer.infer() 在拿到新推断结果后会立即调用
-        save_speaker_mapping() 落盘（早于展示产物刷新，见该函数注释），如果
-        随后刷新展示产物（llm_processed.json 里的 dialogs）失败，继续保留
-        这份已经领先于展示产物的新 mapping 会造成"mapping 已存在、展示未
-        更新"的静默不一致——且下一次请求会因为 input_fingerprint 命中这份
-        新缓存而跳过重新推断，永远没有机会再次尝试刷新（见
-        transcription.py 对 need_speaker_names 的判定：
-        get_speaker_mapping(...) 非 None 即视为该层已满足）。
-
-        删除该文件让下一次请求的 get_speaker_mapping() 自然返回 None
-        （缓存未命中），从而重新触发一次完整的推断 + 刷新尝试，而不是静默
-        维持不一致状态。
-
-        No exact row or file means there is nothing to remove.
-        """
-        with self.media_lock(platform, media_id):
-            artifact_dir = resolve_variant_artifact_dir(
-                self, platform, media_id, use_speaker_recognition,
-                expected_files_loc=expected_files_loc, caller="invalidate_speaker_mapping",
-            )
-            if artifact_dir is not None:
-                (artifact_dir / "speaker_mapping.json").unlink(missing_ok=True)
+            raise ValueError("speaker mapping result failed shape validation")
+        payload = {
+            "schema_version": SPEAKER_MAPPING_SCHEMA_VERSION,
+            "input_fingerprint": input_fingerprint,
+            "speakers": list(speakers),
+            "source": source,
+            "result": speaker_mapping,
+        }
+        self._atomic_write(
+            artifact_dir / "speaker_mapping.json",
+            lambda f: json.dump(payload, f, ensure_ascii=False, indent=2, sort_keys=True),
+        )
