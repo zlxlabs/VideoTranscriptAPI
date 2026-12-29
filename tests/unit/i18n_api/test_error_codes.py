@@ -544,7 +544,7 @@ def test_specific_task_failure_survives_write_and_get_task(
     )
     result = transcription._handoff_to_llm_stage(
         "task-1",
-        {"platform": "youtube"},
+        {"task_id": "task-1", "platform": "youtube"},
         calibrating_status_kwargs={},
         task_notifier=object(),
         log_context="unit-test",

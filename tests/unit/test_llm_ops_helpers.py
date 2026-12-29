@@ -18,7 +18,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from video_transcript_api.api.services import transcription
-from video_transcript_api.api.services.llm_handoff import LLMJob, _handoff_to_llm_stage
+from video_transcript_api.api.services.llm_handoff import _handoff_to_llm_stage
 from video_transcript_api.api.services.llm_ops import (
     _handle_llm_task,
     _prepare_llm_content,
@@ -40,6 +40,8 @@ from video_transcript_api.utils.task_status import TaskStatus
 
 @pytest.mark.parametrize("payload", [{}, {"task_id": None}, {"task_id": "  "}, {"task_id": 123}])
 def test_llm_job_and_worker_reject_missing_or_invalid_task_id(payload):
+    from video_transcript_api.api.services.llm_handoff import LLMJob
+
     with pytest.raises(ValueError, match="^llm-job-missing-task-id$"):
         LLMJob.from_mapping(payload)
     with pytest.raises(ValueError, match="^llm-job-missing-task-id$"):
@@ -47,6 +49,8 @@ def test_llm_job_and_worker_reject_missing_or_invalid_task_id(payload):
 
 
 def test_llm_job_mapping_round_trip_preserves_presence_and_extensions():
+    from video_transcript_api.api.services.llm_handoff import LLMJob
+
     tracker = PerfTracker(task_id="typed-job")
     payload = {
         "task_id": "typed-job",
@@ -117,6 +121,8 @@ def test_transcription_handoff_publishes_llm_job_only_for_valid_task_id(monkeypa
         cache_manager.update_task_status.assert_called_once_with("handoff", TaskStatus.CALIBRATING)
         register.assert_called_once_with("handoff")
         job = output.get_nowait()
+        from video_transcript_api.api.services.llm_handoff import LLMJob
+
         assert isinstance(job, LLMJob)
         assert job.to_dict() == payload
         assert output.empty()

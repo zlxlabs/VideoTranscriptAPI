@@ -17,7 +17,6 @@ from unittest.mock import MagicMock
 import pytest
 
 from video_transcript_api.api.services import llm_ops as llm_ops_module
-from video_transcript_api.api.services.llm_handoff import LLMJob
 
 
 class _DummyQueue:
@@ -185,6 +184,8 @@ def patched_llm_environment(monkeypatch):
 
 def test_llm_tasks_run_concurrently(monkeypatch, patched_llm_environment):
     """Two LLM tasks should run concurrently (not serialized)."""
+    from video_transcript_api.api.services.llm_handoff import LLMJob
+
     barrier = threading.Barrier(2, timeout=2)
     event_log = []
 
@@ -263,8 +264,8 @@ def test_llm_tasks_run_concurrently(monkeypatch, patched_llm_environment):
     assert len(patched_llm_environment["cache"].saved) == 4  # 2 tasks x 2 results each
 
 
-@pytest.mark.parametrize("stop_while_saturated", [True, False])
-def test_llm_pump_keeps_job_in_queue_until_capacity_opens(monkeypatch, stop_while_saturated):
+@pytest.mark.parametrize("next_step", ["stop-saturated", "stop-on-acquire", "submit"])
+def test_llm_pump_keeps_job_in_queue_until_capacity_opens(monkeypatch, next_step):
     work_queue = queue.Queue(maxsize=1)
     payload = {"task_id": "waiting-job", "provider_extension": True}
     work_queue.put_nowait(payload)
@@ -280,6 +281,8 @@ def test_llm_pump_keeps_job_in_queue_until_capacity_opens(monkeypatch, stop_whil
         acquired = acquire(*args, **kwargs)
         if not acquired:
             blocked.set()
+        elif next_step == "stop-on-acquire":
+            stop_event.set()
         return acquired
 
     monkeypatch.setattr(semaphore, "acquire", observed_acquire)
@@ -299,12 +302,17 @@ def test_llm_pump_keeps_job_in_queue_until_capacity_opens(monkeypatch, stop_whil
         assert work_queue.qsize() == 1
         assert work_queue.unfinished_tasks == 1
         executor.submit.assert_not_called()
-        if not stop_while_saturated:
+        if next_step != "stop-saturated":
             semaphore.release()
+        if next_step == "stop-on-acquire":
+            assert stop_event.wait(3), "pump never acquired the newly available slot"
+        if next_step == "submit":
             assert tracked.wait(3), "pump did not submit after capacity became available"
             assert work_queue.empty()
             executor.submit.assert_called_once()
             job = executor.submit.call_args.args[-1]
+            from video_transcript_api.api.services.llm_handoff import LLMJob
+
             assert isinstance(job, LLMJob)
             assert job.to_dict() == payload
             runtime.track_future.assert_called_once_with(
@@ -315,13 +323,16 @@ def test_llm_pump_keeps_job_in_queue_until_capacity_opens(monkeypatch, stop_whil
         thread.join(timeout=3)
         assert not thread.is_alive()
 
-    if stop_while_saturated:
+    if next_step != "submit":
         executor.submit.assert_not_called()
         runtime.inflight_registry.release.assert_not_called()
         assert work_queue.qsize() == 1
         assert work_queue.get_nowait() is payload
     assert work_queue.unfinished_tasks == 1  # Neither stop nor submit completes a job.
-    assert not acquire(blocking=False)  # The current owner still holds the permit.
+    if next_step == "stop-on-acquire":
+        assert acquire(blocking=False)  # The pump returned the newly acquired permit.
+    else:
+        assert not acquire(blocking=False)  # The current owner still holds the permit.
     semaphore.release()
 
 

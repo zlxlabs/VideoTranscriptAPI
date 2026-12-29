@@ -512,7 +512,8 @@ class TestLlmQueueSubmitFailureWritesTerminalState:
         task_id = _calibrating_task(cm)
         stop_event = threading.Event()
         work_queue = _ScriptedQueue([_llm_task(task_id)], stop_event)
-        runtime = _FakeRuntime(stop_event)
+        semaphore = threading.BoundedSemaphore(2)
+        runtime = _FakeRuntime(stop_event, llm_submit_semaphore=semaphore)
         sleep_calls = []
 
         ctxs = [
@@ -538,6 +539,9 @@ class TestLlmQueueSubmitFailureWritesTerminalState:
         assert row["status"] == "failed"
         assert "提交LLM任务失败" in (row["error_message"] or "")
         assert work_queue.task_done_calls == 1
+        assert runtime.inflight_registry.released == [("llm", task_id)]
+        assert semaphore.acquire(blocking=False)
+        assert semaphore.acquire(blocking=False)
         assert sleep_calls == []
         # K1 bucket b (CI review round 3, major): the terminal write
         # succeeded on the first try here -- nothing should be registered
