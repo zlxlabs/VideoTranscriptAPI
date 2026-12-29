@@ -12,8 +12,8 @@
 
 from ...utils.llm_status import (
     ARTIFACT_VALIDITY_NOT_SATISFIED,
-    CALIBRATION_PENDING_TASK_ID_KEY,
     TRANSCRIPT_SOURCE_FINGERPRINT_KEY,
+    CalibrationStatus,
     ChaptersStatus,
     LayerValidity,
     artifact_layer_validity,
@@ -101,39 +101,25 @@ def _try_handle_cache_hit(
         )
     }
 
-    # ---- 分层缓存命中判定（相对本次请求的 processing_options）----
-    # calibrated / summary 两层「要不要重做」统一收敛到
-    # utils.llm_status.artifact_layer_validity 这唯一判定者：只读当前媒体/
-    # 变体的可信终态与同代在途登记，不从文件存在性反推已完成（#417 #442）。
-    # PENDING 只有在「同一次补校对」的在途登记存在时才算 INFLIGHT（不等待、
-    # 不新开一轮，直接返回当前结果并标记校对进行中）；入队失败、后台失败、
-    # 跨进程丢队列或仅剩旧代次登记一律判 REDO。
+    # Validate both layers from trusted status and artifacts, never file presence alone.
+    # Historical pending calibration is no longer a cache hit.
     cached_llm_status = cache_data.get("llm_status") or {}
     cached_calibration_status = cached_llm_status.get("calibration_status")
-    inflight_task_ids = _facade.get_inflight_registry().all_task_ids()
     calibration_validity = artifact_layer_validity(
         cache_data,
         layer="calibration",
-        inflight_task_ids=inflight_task_ids,
         current_transcript_fingerprint=current_transcript_fingerprint,
     )
     calibrated_layer_satisfied = calibration_validity is LayerValidity.SATISFIED
-    calibration_inflight = calibration_validity is LayerValidity.INFLIGHT
     calibrate_requested = processing_options.get("calibrate", True)
-    need_calibrated = (
-        calibrate_requested
-        and not calibrated_layer_satisfied
-        and not calibration_inflight
+    need_calibrated = calibrate_requested and not calibrated_layer_satisfied
+    replacing_pending = (
+        need_calibrated and cached_calibration_status == CalibrationStatus.PENDING
     )
     if need_calibrated:
         _facade.logger.warning(
             f"{ARTIFACT_VALIDITY_NOT_SATISFIED} task_id={task_id} "
             f"layer=calibration validity={calibration_validity}"
-        )
-    elif calibration_inflight and calibrate_requested:
-        _facade.logger.info(
-            f"FAST_TRACK_BACKFILL_PENDING_HIT task_id={task_id} "
-            f"pending_task_id={cached_llm_status.get(CALIBRATION_PENDING_TASK_ID_KEY)}"
         )
 
     cached_summary_status = cached_llm_status.get("summary_status")
@@ -173,7 +159,15 @@ def _try_handle_cache_hit(
     else:
         # FAILED / DISABLED / 缺省 / 文件与状态不一致 → 不满足
         chapters_layer_satisfied = False
-    need_chapters = chapters_requested and not chapters_layer_satisfied
+    # Replacing a pending draft also replaces its published chapter anchors.
+    # A request that skips new chapters must not leave existing anchors stale.
+    need_chapters = (
+        chapters_requested and (not chapters_layer_satisfied or replacing_pending)
+    ) or (
+        replacing_pending
+        and cached_chapters_status == ChaptersStatus.GENERATED
+        and has_llm_chapters
+    )
     infer_speaker_names_requested = processing_options.get(
         "infer_speaker_names", True
     )
@@ -289,7 +283,7 @@ def _try_handle_cache_hit(
                     current_speaker_mapping.get("mapping"),
                 ):
                     need_speaker_names = True
-            elif not calibrated_layer_satisfied and not calibration_inflight:
+            elif not calibrated_layer_satisfied:
                 need_speaker_names = True
 
     # need_calibrated=False 不代表校对层已经有任何产物——calibrate=False
@@ -492,7 +486,7 @@ def _try_handle_cache_hit(
     # does not depend on re-running calibration for timeline.
     timeline_segments_seed = None
     timeline_segments_kind = None
-    if need_chapters:
+    if need_chapters and not replacing_pending:
         processed = cache_data.get("llm_processed") or {}
         if isinstance(processed, dict) and isinstance(
             processed.get("dialogs"), list
@@ -581,8 +575,6 @@ def _try_handle_cache_hit(
         "cached": True,
         "speaker_recognition": has_speaker_recognition,
     }
-    if calibration_inflight:
-        response_data["calibration_status"] = cached_calibration_status
     return {
         "status": "success",
         "message": "使用已有缓存成功",

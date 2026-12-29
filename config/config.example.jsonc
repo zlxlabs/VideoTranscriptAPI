@@ -161,7 +161,6 @@
         "total_timeout": 300,                    // 单次 LLM 请求总超时（秒），含 fallback 链共享 / Total timeout in seconds for one LLM request, shared across the fallback chain
         "min_summary_threshold": 500,            // 文本长度低于此值时跳过总结 / Summaries are skipped when the text is shorter than this
         "min_calibrate_ratio": 0.8,              // 校对后文本长度/原文长度的最小比例 / Minimum ratio of calibrated length to original length
-        "async_calibration_backfill": false,     // 快轨后台静默补校对；只接受布尔值 / Fast-track silent calibration backfill; only a JSON boolean is accepted
 
         // 内容审查降级（llm-compat content_fallbacks）：主模型被审查拒绝时自动切换到 fallback 模型
         // Content-moderation fallback: the fallback model takes over when the primary model refuses

@@ -3,7 +3,7 @@ API route unit tests.
 
 Covers:
 - Audit routes: GET /api/audit/stats, GET /api/audit/calls
-- Task routes: POST /api/transcribe, GET /api/task/{task_id}, GET /api/webhook-stats
+- Task routes: POST /api/transcribe, GET /api/task/{task_id}
 - User routes: GET /api/users/profile
 - Views: GET /robots.txt, GET /sitemap.xml
 - Health endpoint is tested in test_health.py (not duplicated here)
@@ -909,32 +909,10 @@ class TestGetTaskStatus:
         assert body["data"]["error"] == "ASR timeout"
 
 
-class TestWebhookStatsEndpoint:
-    """Tests for GET /api/webhook-stats (deprecated)."""
-
-    def test_webhook_stats_returns_deprecated(self, client):
-        resp = client.get("/api/webhook-stats")
-        assert resp.status_code == 200
-        body = resp.json()
-        assert body["data"]["deprecated"] is True
-
-
-class TestWebhookStatusEndpoint:
-    """Tests for GET /api/webhook-status."""
-
-    def test_webhook_status_returns_deprecated(self, client):
-        resp = client.get(
-            "/api/webhook-status?webhook_url=https://hook.example.com/abc"
-        )
-        assert resp.status_code == 200
-        body = resp.json()
-        assert body["data"]["deprecated"] is True
-
-    def test_webhook_status_truncates_long_url(self, client):
-        long_url = "https://hook.example.com/" + "x" * 100
-        resp = client.get(f"/api/webhook-status?webhook_url={long_url}")
-        body = resp.json()
-        assert body["data"]["webhook_url"].endswith("...")
+@pytest.mark.parametrize("path", ["/api/webhook-stats", "/api/webhook-status"])
+def test_removed_webhook_endpoint_returns_not_found(client, path):
+    assert path not in client.get("/openapi.json").json()["paths"]
+    assert client.get(path).status_code == 404
 
 
 # ===========================================================================

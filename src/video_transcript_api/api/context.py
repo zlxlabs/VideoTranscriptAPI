@@ -371,8 +371,7 @@ def get_llm_queue() -> queue.Queue:
         return runtime.llm_queue
     global _legacy_llm_queue
     if _legacy_llm_queue is None:
-        from .services.fast_track import PrioritizedLLMQueue
-        _legacy_llm_queue = PrioritizedLLMQueue(maxsize=LLM_QUEUE_MAXSIZE)
+        _legacy_llm_queue = queue.Queue(maxsize=LLM_QUEUE_MAXSIZE)
     return _legacy_llm_queue
 
 

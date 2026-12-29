@@ -651,6 +651,34 @@ class ViewTokenResolver:
         if not llm_config and task_info.get("platform") != "local_upload":
             llm_config = self._get_llm_config_by_view_token(task_info["view_token"])
 
+        # Normalize only the display snapshot; cache validity must still see
+        # historical pending drafts as candidates for explicit recalibration.
+        snapshot = cache_data
+        llm_status = cache_data.get("llm_status") or {}
+        if llm_status.get("calibration_status") == CalibrationStatus.PENDING:
+            snapshot = {
+                **cache_data,
+                "llm_status": {**llm_status, "calibration_status": CalibrationStatus.NONE},
+            }
+        elif "llm_status" not in cache_data:
+            processed = cache_data.get("llm_processed")
+            cal_stats = (
+                processed.get("calibration_stats") if isinstance(processed, dict) else None
+            )
+            if (
+                isinstance(cal_stats, dict)
+                and cal_stats.get("calibration_status") == CalibrationStatus.PENDING
+            ):
+                snapshot = {
+                    **cache_data,
+                    "llm_processed": {
+                        **processed,
+                        "calibration_stats": {
+                            **cal_stats, "calibration_status": CalibrationStatus.NONE,
+                        },
+                    },
+                }
+
         payload: Dict[str, Any] = {
             "status": status,
             "title": cache_data.get("title", ""),
@@ -678,7 +706,7 @@ class ViewTokenResolver:
                 "use_speaker_recognition", False
             ),
             "created_at": task_info["created_at"],
-            "artifact_snapshot": cache_data,
+            "artifact_snapshot": snapshot,
             "cache_dir": cache_data.get("file_path"),
             "llm_config": llm_config,
             "platform": cache_data.get("platform", ""),

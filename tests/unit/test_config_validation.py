@@ -1,4 +1,4 @@
-"""Strict parsing of llm.async_calibration_backfill and ASR endpoint resolution.
+"""Startup validation for retired settings and ASR endpoint resolution.
 
 #430: ``capswriter.server_url`` / ``funasr_spk_server.server_url`` are parsed
 once at startup into the single canonical URL the clients and the monitor both
@@ -73,49 +73,31 @@ def _minimal_config(tmp_path: Path) -> dict:
     }
 
 
-def test_from_dict_defaults_async_calibration_backfill_false():
-    direct = LLMConfig(**_REQUIRED)
-    parsed = LLMConfig.from_dict({"llm": dict(_REQUIRED)})
-    assert direct.async_calibration_backfill is False
-    assert parsed.async_calibration_backfill is False
+def test_missing_async_calibration_backfill_does_not_warn(tmp_path):
+    with _captured_warnings() as warnings:
+        validated = validate_config(_minimal_config(tmp_path))
+        _rehearse_llm_config(validated)
 
-
-@pytest.mark.parametrize("value", [True, False])
-def test_from_dict_accepts_real_bool(value):
-    parsed = LLMConfig.from_dict(
-        {"llm": {**_REQUIRED, "async_calibration_backfill": value}}
-    )
-    assert parsed.async_calibration_backfill is value
-
-
-@pytest.mark.parametrize("bad", ["yes", 1, 0, "true", "false", None])
-def test_from_dict_rejects_non_bool(bad):
-    with pytest.raises(ValueError, match="async_calibration_backfill"):
-        LLMConfig.from_dict({"llm": {**_REQUIRED, "async_calibration_backfill": bad}})
-
-
-def test_validate_config_defaults_and_accepts_bool(tmp_path):
-    config = _minimal_config(tmp_path)
-    validated = validate_config(config)
+    assert not any("deprecated-async-calibration-backfill" in line for line in warnings)
     assert "async_calibration_backfill" not in validated["llm"]
-    assert LLMConfig.from_dict(validated).async_calibration_backfill is False
-    _rehearse_llm_config(validated)
-
-    for value in (True, False):
-        config["llm"]["async_calibration_backfill"] = value
-        validate_config(config)
-        assert LLMConfig.from_dict(config).async_calibration_backfill is value
-        _rehearse_llm_config(config)
 
 
-@pytest.mark.parametrize("bad", ["yes", 1, 0, None])
-def test_validate_config_rejects_non_bool(tmp_path, bad):
+@pytest.mark.parametrize("value", [True, False, "yes", 1, 0, "true", "false", None])
+def test_deprecated_async_calibration_backfill_is_ignored_with_warning(tmp_path, value):
     config = _minimal_config(tmp_path)
-    config["llm"]["async_calibration_backfill"] = bad
-    with pytest.raises(ConfigError, match=r"llm\.async_calibration_backfill"):
-        validate_config(config)
-    with pytest.raises(ConfigError, match="async_calibration_backfill"):
-        _rehearse_llm_config(config)
+    config["llm"]["async_calibration_backfill"] = value
+
+    assert LLMConfig.from_dict(config) == LLMConfig.from_dict({"llm": _REQUIRED})
+    with _captured_warnings() as warnings:
+        validated = validate_config(config)
+        _rehearse_llm_config(validated)
+    assert "async_calibration_backfill" not in validated["llm"]
+    assert any(
+        "deprecated-async-calibration-backfill" in line
+        and "llm.async_calibration_backfill" in line
+        and "ignored" in line
+        for line in warnings
+    )
 
 
 @pytest.mark.parametrize(

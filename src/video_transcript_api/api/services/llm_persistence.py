@@ -21,7 +21,6 @@ from typing import Optional
 from ...i18n import get_language
 from ...utils.llm_status import (
     CALIBRATION_GENERATION_KEY,
-    CALIBRATION_PENDING_TASK_ID_KEY,
     CALIBRATION_TRANSCRIPT_FINGERPRINT_KEY,
     SUMMARY_TRANSCRIPT_FINGERPRINT_KEY,
     TRANSCRIPT_SOURCE_FINGERPRINT_KEY,
@@ -307,14 +306,11 @@ def _save_llm_results(
         # 仍如实记为 NONE（下面 save_llm_status 那行不变）——"产物已落盘"和
         # "校对未成功"是两件事，不再互相矛盾。
 
-        # 发布单调：本轮校对结果劣于已发布结果时不覆盖（issues #417 / #418）。
-        # 触发条件是「本轮这层没真正拿到完整校对」，含 PENDING（快轨占位——它不是
-        # 比 NONE 更好的结果，而是根本没校对，同样不得覆盖已发布的真校对稿）。
+        # Do not replace published calibration with a weaker result for the same input.
         if calibrate_requested and stats.get("calibration_status") in (
             None,
             CalibrationStatus.NONE,
             CalibrationStatus.PARTIAL,
-            CalibrationStatus.PENDING,
         ):
             snapshot = publication_snapshot
             if isinstance(snapshot, dict) and snapshot.get("files_loc") == expected_files_loc:
@@ -322,9 +318,7 @@ def _save_llm_results(
                 incoming = stats.get("calibration_status")
                 worse = previous == CalibrationStatus.FULL or (
                     previous == CalibrationStatus.PARTIAL
-                    and incoming in (
-                        None, CalibrationStatus.NONE, CalibrationStatus.PENDING,
-                    )
+                    and incoming in (None, CalibrationStatus.NONE)
                 )
                 # 只按原始转录内容指纹判断同一输入（不看模型、提示词等处理配置）；
                 # 已发布稿或本轮缺该指纹时按同一输入保守保护，不覆盖更好结果。
@@ -784,18 +778,6 @@ def _save_llm_results(
             elif layer_fp_key in status_base:
                 status_base.pop(layer_fp_key, None)
                 clear_fields.append(layer_fp_key)
-        if calibrated_saved:
-            if effective_calibration_status == CalibrationStatus.PENDING:
-                pending_task_id = (
-                    result_dict.get(CALIBRATION_PENDING_TASK_ID_KEY) or task_id
-                )
-                if isinstance(pending_task_id, str) and pending_task_id.strip():
-                    status_base[CALIBRATION_PENDING_TASK_ID_KEY] = (
-                        pending_task_id.strip()
-                    )
-            elif CALIBRATION_PENDING_TASK_ID_KEY in status_base:
-                status_base.pop(CALIBRATION_PENDING_TASK_ID_KEY, None)
-                clear_fields.append(CALIBRATION_PENDING_TASK_ID_KEY)
         status_updates = {
             "platform": platform,
             "media_id": media_id,

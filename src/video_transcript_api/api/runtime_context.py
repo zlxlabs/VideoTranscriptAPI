@@ -11,6 +11,7 @@ dynamically at call time -- see RuntimeContext.__init__.
 import asyncio
 import concurrent.futures
 import datetime
+import queue
 import threading
 from contextlib import contextmanager, nullcontext
 
@@ -207,8 +208,7 @@ class RuntimeContext(_RuntimeShutdownMixin):
             max_workers=concurrency_config["max_workers"], thread_name_prefix="transcription"
         )
         from . import context as context_module  # 动态读取 LLM_QUEUE_MAXSIZE，见 __init__ 内说明
-        from .services.fast_track import PrioritizedLLMQueue
-        self.llm_queue = PrioritizedLLMQueue(maxsize=context_module.LLM_QUEUE_MAXSIZE)
+        self.llm_queue = queue.Queue(maxsize=context_module.LLM_QUEUE_MAXSIZE)
         self.llm_executor = concurrent.futures.ThreadPoolExecutor(
             max_workers=concurrency_config["llm_max_workers"], thread_name_prefix="llm"
         )

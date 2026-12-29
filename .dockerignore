@@ -31,7 +31,6 @@
 !src/video_transcript_api/api/server.py
 !src/video_transcript_api/api/services/__init__.py
 !src/video_transcript_api/api/services/audio_admission.py
-!src/video_transcript_api/api/services/fast_track.py
 !src/video_transcript_api/api/services/llm_handoff.py
 !src/video_transcript_api/api/services/llm_notes.py
 !src/video_transcript_api/api/services/llm_ops.py

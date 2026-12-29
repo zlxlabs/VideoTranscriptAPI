@@ -7,7 +7,6 @@ import asyncio
 import queue
 import sqlite3
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -18,7 +17,7 @@ from video_transcript_api.api.context import _InflightTaskRegistry
 from video_transcript_api.api.routes import task_convergence
 from video_transcript_api.api.services.transcription import GenerateNotesRequest
 from video_transcript_api.cache.cache_manager import CacheManager
-from video_transcript_api.utils.llm_status import ChaptersStatus, NotesStatus
+from video_transcript_api.utils.llm_status import CalibrationStatus, ChaptersStatus, NotesStatus
 from video_transcript_api.utils.task_status import TaskStatus
 
 
@@ -684,25 +683,12 @@ def test_generate_notes_releases_slot_when_insert_fails(notes_cache, monkeypatch
     assert registry.try_register("llm", "probe-after-insert-failure") is True
 
 
-def test_generate_notes_rejects_with_409_when_calibration_backfill_is_inflight(
-    notes_cache, monkeypatch,
-):
-    """#424: an active inflight calibration backfill blocks /api/generate_notes with
-    409 + notes-blocked-by-pending-backfill warning; once backfill finishes,
-    notes generation succeeds."""
-    from loguru import logger as loguru_logger
-
-    from video_transcript_api.utils.llm_status import (
-        CALIBRATION_PENDING_TASK_ID_KEY,
-        CalibrationStatus,
-        calibration_backfill_inflight_id,
-    )
-
+def test_generate_notes_accepts_historical_pending_calibration(notes_cache, monkeypatch):
     task = _seed_notes_source(notes_cache)
     generation = notes_cache.get_cache(
         "youtube", "notes-media", exact_variant=True
     )["files_loc"]
-    backfill_task_id = "task-backfill-inflight-424"
+    pending_task_id = "historical-task"
     notes_cache.invalidate_llm_status(
         platform="youtube",
         media_id="notes-media",
@@ -716,113 +702,19 @@ def test_generate_notes_rejects_with_409_when_calibration_backfill_is_inflight(
         expected_files_loc=generation,
         chapters_status=ChaptersStatus.GENERATED,
         calibration_status=CalibrationStatus.PENDING,
-        base_status={CALIBRATION_PENDING_TASK_ID_KEY: backfill_task_id},
+        base_status={"calibration_pending_task_id": pending_task_id},
     )
     registry = _InflightTaskRegistry({"transcription": 4, "llm": 4})
-    inflight_id = calibration_backfill_inflight_id(backfill_task_id, generation)
-    assert inflight_id is not None
-    registry.register_internal("llm", inflight_id)
+    registry.register_internal("llm", f"calibration-backfill:{generation}:{pending_task_id}")
     tasks_route, llm_queue = _configure_notes_route(
         notes_cache, monkeypatch, inflight_registry=registry
     )
 
-    with notes_cache._get_cursor() as cursor:
-        cursor.execute(
-            "SELECT COUNT(*) FROM task_status WHERE view_token = ?",
-            (task["view_token"],),
-        )
-        task_count_before = cursor.fetchone()[0]
-
-    warnings = []
-    sink_id = loguru_logger.add(lambda msg: warnings.append(str(msg)), level="WARNING")
-    try:
-        with pytest.raises(HTTPException) as exc_info:
-            _call_generate_notes(tasks_route, task["view_token"])
-    finally:
-        loguru_logger.remove(sink_id)
-
-    assert exc_info.value.status_code == 409
-    assert exc_info.value.error_code == "notes_pending_backfill"
-    assert "notes-blocked-by-pending-backfill" in exc_info.value.detail
-    assert any("notes-blocked-by-pending-backfill" in line for line in warnings)
-    assert llm_queue.empty()
-
-    with notes_cache._get_cursor() as cursor:
-        cursor.execute(
-            "SELECT COUNT(*) FROM task_status WHERE view_token = ?",
-            (task["view_token"],),
-        )
-        task_count_after = cursor.fetchone()[0]
-    assert task_count_after == task_count_before
-
-    # Simulate stale PENDING without an active inflight slot (REDO, not INFLIGHT):
-    # must NOT deadlock /api/generate_notes.
-    registry.release("llm", inflight_id)
-    stale_response = _call_generate_notes(tasks_route, task["view_token"])
-    assert stale_response.code == 202
-    assert llm_queue.qsize() == 1
-    llm_queue.get_nowait()
-    registry.release("llm", stale_response.data["task_id"])
-    notes_cache.update_task_status(
-        stale_response.data["task_id"],
-        TaskStatus.FAILED,
-        platform="youtube",
-        media_id="notes-media",
-    )
-
-    # Simulate backfill completion and verify notes generation proceeds cleanly.
-    notes_cache.save_llm_status(
-        platform="youtube",
-        media_id="notes-media",
-        use_speaker_recognition=False,
-        expected_files_loc=generation,
-        calibration_status=CalibrationStatus.FULL,
-        clear_fields=(CALIBRATION_PENDING_TASK_ID_KEY,),
-    )
-
     response = _call_generate_notes(tasks_route, task["view_token"])
+
     assert response.code == 202
-    assert llm_queue.qsize() == 1
-    llm_queue.get_nowait()
-    registry.release("llm", response.data["task_id"])
-    notes_cache.update_task_status(
-        response.data["task_id"],
-        TaskStatus.FAILED,
-        platform="youtube",
-        media_id="notes-media",
-    )
-
-    # Minimal stub without all_task_ids must work cleanly in both PENDING and FULL states.
-    minimal_registry = SimpleNamespace(try_register=lambda *_args, **_kwargs: True)
-    stub_route, stub_queue = _configure_notes_route(
-        notes_cache, monkeypatch, inflight_registry=minimal_registry
-    )
-    stub_resp = _call_generate_notes(stub_route, task["view_token"])
-    assert stub_resp.code == 202
-    assert stub_queue.qsize() == 1
-    stub_queue.get_nowait()
-    notes_cache.update_task_status(
-        stub_resp.data["task_id"],
-        TaskStatus.FAILED,
-        platform="youtube",
-        media_id="notes-media",
-    )
-
-    notes_cache.invalidate_llm_status(
-        platform="youtube",
-        media_id="notes-media",
-        use_speaker_recognition=False,
-        expected_files_loc=generation,
-    )
-    notes_cache.save_llm_status(
-        platform="youtube",
-        media_id="notes-media",
-        use_speaker_recognition=False,
-        expected_files_loc=generation,
-        chapters_status=ChaptersStatus.GENERATED,
-        calibration_status=CalibrationStatus.PENDING,
-        base_status={CALIBRATION_PENDING_TASK_ID_KEY: backfill_task_id},
-    )
-    stub_pending_resp = _call_generate_notes(stub_route, task["view_token"])
-    assert stub_pending_resp.code == 202
-    assert stub_queue.qsize() == 1
+    queued = llm_queue.get_nowait()
+    assert queued["task_id"] == response.data["task_id"]
+    assert queued["expected_files_loc"] == generation
+    assert queued["processing_options"]["notes"] is True
+    assert llm_queue.empty()

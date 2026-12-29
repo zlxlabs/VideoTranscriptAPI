@@ -339,8 +339,12 @@ def validate_config(config: Any) -> dict:
     # first time a real lifespan constructs LLMConfig; absent keys are fine
     # (from_dict's own `.get(key, {})` / `.get(key, 300.0)` defaults apply),
     # only present-but-wrong-typed values are rejected here.
-    if not isinstance(llm_section.get("async_calibration_backfill", False), bool):
-        raise ConfigError("llm.async_calibration_backfill must be a boolean")
+    if "async_calibration_backfill" in llm_section:
+        logger.warning(
+            "deprecated-async-calibration-backfill: llm.async_calibration_backfill "
+            "has been removed and is ignored; remove it from the configuration"
+        )
+        llm_section.pop("async_calibration_backfill")
     if "total_timeout" in llm_section and (not isinstance((timeout := llm_section["total_timeout"]), (int, float)) or isinstance(timeout, bool)):
         raise ConfigError("llm.total_timeout must be a number")
 
