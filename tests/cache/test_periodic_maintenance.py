@@ -264,23 +264,9 @@ class TestPeriodicMaintenanceRetentionFloor:
         assert call.args[1] == 100
 
 
-# ---------------------------------------------------------------------------
-# Problem 3 (local Codex review): repair_task_snapshots must not be gated by
-# the retention-based cleanup switches.
-# ---------------------------------------------------------------------------
-
-class TestPeriodicMaintenanceRepairIndependence:
-    def test_repair_runs_even_when_all_retention_is_permanent(self, monkeypatch):
-        """repair_task_snapshots is a terminal-snapshot backfill, unrelated
-        to the cache/task_status/audit_log retention cleanup gate. Before
-        this fix, _periodic_maintenance returned immediately (never even
-        entering its `while True` loop) whenever every storage.*
-        _retention_days was 0 -- silently disabling periodic repair too, not
-        just the retention-based deletes. This test drives a real
-        maintenance pass with all-permanent retention and asserts repair
-        still runs."""
+class TestPermanentRetentionMaintenance:
+    def test_orphan_reconciliation_runs_without_retention_cleanup(self, monkeypatch):
         cache_manager, audit_logger = _build_fake_managers()
-        audit_logger.repair_task_snapshots.return_value = 0
         config = {
             "storage": {
                 "cache_retention_days": 0,
@@ -291,9 +277,7 @@ class TestPeriodicMaintenanceRepairIndependence:
 
         _run_one_maintenance_pass(monkeypatch, config, cache_manager, audit_logger)
 
-        audit_logger.repair_task_snapshots.assert_called_once_with(cache_manager, 500)
-        # None of the retention-based deletes should run when every
-        # retention_days is 0 (permanent) -- only repair is unconditional.
+        cache_manager.reconcile_runtime_orphaned_tasks.assert_called_once()
         cache_manager.cleanup_old_cache.assert_not_called()
         cache_manager.cleanup_task_status.assert_not_called()
         audit_logger.cleanup_old_logs.assert_not_called()
@@ -407,13 +391,9 @@ class TestPeriodicMaintenanceRuntimeReconcile:
             exclude_task_ids=set()
         )
 
-    def test_reconcile_runs_before_repair_and_cleanup_steps(self, monkeypatch):
-        """The reconcile step must not block the rest of the maintenance
-        pass (repair_task_snapshots, cache/task_status/audit cleanup) --
-        all of them must still run in the same pass alongside it."""
+    def test_reconcile_and_retention_cleanup_run_in_the_same_sweep(self, monkeypatch):
         cache_manager, audit_logger = _build_fake_managers()
         cache_manager.reconcile_runtime_orphaned_tasks.return_value = 3
-        audit_logger.repair_task_snapshots.return_value = 0
         config = {
             "storage": {
                 "cache_retention_days": 30,
@@ -425,7 +405,6 @@ class TestPeriodicMaintenanceRuntimeReconcile:
         _run_one_maintenance_pass(monkeypatch, config, cache_manager, audit_logger)
 
         cache_manager.reconcile_runtime_orphaned_tasks.assert_called_once()
-        audit_logger.repair_task_snapshots.assert_called_once_with(cache_manager, 500)
         cache_manager.cleanup_old_cache.assert_called_once()
         cache_manager.cleanup_task_status.assert_called_once()
         audit_logger.cleanup_old_logs.assert_called_once()
@@ -496,11 +475,7 @@ class TestPeriodicMaintenanceTerminalWritePendingRetry:
             cache_manager.update_task_status(task_id, TaskStatus.CALIBRATING)
 
             audit_logger = MagicMock(name="audit_logger")
-            audit_logger.repair_task_snapshots.return_value = 0
-            # All retention-based cleanup disabled so this pass only runs
-            # the unconditional steps (reconcile/repair) plus the retry
-            # step under test -- keeps the real-CacheManager side effects
-            # scoped to exactly what this test cares about.
+            # Keep the pass focused on reconciliation and the pending write retry.
             config = {
                 "storage": {
                     "cache_retention_days": 0,

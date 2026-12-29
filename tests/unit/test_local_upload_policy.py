@@ -315,8 +315,7 @@ def test_root_terminal_sets_fixed_30_day_expiry_for_success_and_failure(cm):
 
 def test_upload_root_and_child_audit_snapshots_keep_legacy_alias_blank(tmp_path):
     manager = CacheManager(str(tmp_path / "cache"))
-    audit = AuditLogger(str(tmp_path / "audit.db"))
-    manager.audit_logger = audit
+    audit = AuditLogger(manager.db_path)
     upload = _accepted_upload(manager, retention="never")
     _finish_with_transcript(manager, upload)
     child_id = manager.generate_task_id()
@@ -565,21 +564,14 @@ def test_task_cleanup_keeps_effective_share_root_for_audit_and_url_rows_still_ex
             "UPDATE task_status SET completed_at = ?, created_at = ? WHERE task_id = ?",
             (_old_time(), _old_time(), url_task["task_id"]),
         )
-    archived = []
-    cm.audit_logger = type(
-        "Audit",
-        (),
-        {
-            "archive_task_snapshot": lambda self, task: archived.append(task["task_id"]),
-            "expire_task_snapshot": lambda self, task_id: False,
-            "restore_live_task_snapshot": lambda self, task: None,
-        },
-    )()
-
     assert cm.cleanup_task_status(retention_days=1) == 1
     assert all(cm.get_task_by_id(upload["root_task_id"]) is not None for upload in uploads)
     assert cm.get_task_by_id(url_task["task_id"]) is None
-    assert all(upload["root_task_id"] not in archived for upload in uploads)
+    with cm._get_cursor() as cursor:
+        expired = cursor.execute(
+            "SELECT task_id FROM task_audit_snapshots WHERE content_expired=1"
+        ).fetchall()
+        assert [row[0] for row in expired] == [url_task["task_id"]]
 
 
 def test_revoke_and_task_cleanup_are_ordered_at_the_sqlite_guard(cm, monkeypatch):
@@ -590,15 +582,6 @@ def test_revoke_and_task_cleanup_are_ordered_at_the_sqlite_guard(cm, monkeypatch
             "UPDATE task_status SET completed_at = ?, created_at = ? WHERE task_id = ?",
             (_old_time(), _old_time(), upload["root_task_id"]),
         )
-    cm.audit_logger = type(
-        "Audit",
-        (),
-        {
-            "archive_task_snapshot": lambda self, task: None,
-            "expire_task_snapshot": lambda self, task_id: False,
-            "restore_live_task_snapshot": lambda self, task: None,
-        },
-    )()
 
     predicate_checked = threading.Event()
     release_cleanup = threading.Event()
@@ -652,15 +635,6 @@ def test_expired_or_revoked_upload_task_rows_follow_existing_cleanup(cm):
             "UPDATE task_status SET completed_at = ?, created_at = ? WHERE task_id = ?",
             (_old_time(), _old_time(), upload["root_task_id"]),
         )
-    cm.audit_logger = type(
-        "Audit",
-        (),
-        {
-            "archive_task_snapshot": lambda self, task: None,
-            "expire_task_snapshot": lambda self, task_id: False,
-            "restore_live_task_snapshot": lambda self, task: None,
-        },
-    )()
 
     assert cm.cleanup_task_status(retention_days=1) == 1
     assert cm.get_task_by_id(upload["root_task_id"]) is None

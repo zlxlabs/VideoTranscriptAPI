@@ -315,8 +315,7 @@ def test_raw_export_emits_stable_error_code_headers(tmp_path):
 @pytest.fixture
 def persisted_view(tmp_path, monkeypatch, bound_test_runtime):
     cache = CacheManager(str(tmp_path / "cache"))
-    audit_log = AuditLogger(str(tmp_path / "audit.db"))
-    cache.audit_logger = audit_log
+    audit_log = AuditLogger(cache.db_path)
     url = "https://youtu.be/strict"
     task = cache.create_task(url, platform="youtube", media_id="strict", submitted_by="owner")
     cache.update_task_status(task["task_id"], "success", platform="youtube", media_id="strict")
@@ -412,10 +411,12 @@ def test_upload_summary_missing_primary_requests_reupload(persisted_view, monkey
 def test_view_storage_faults_never_become_missing_or_delete_rows(persisted_view, monkeypatch, fault, expected):
     from video_transcript_api.cache import task_store
 
-    cache, audit_log, task, directory, client = persisted_view
+    cache, _, task, directory, client = persisted_view
     queries = []
     connect = cache._get_connection
-    table = {"artifact-sql": "video_cache", "task-sql": "task_status"}.get(fault)
+    table = {
+        "artifact-sql": "video_cache", "task-sql": "task_status", "audit": "task_audit_snapshots",
+    }.get(fault)
 
     def connection_with_trace():
         conn = connect()
@@ -427,8 +428,6 @@ def test_view_storage_faults_never_become_missing_or_delete_rows(persisted_view,
 
     monkeypatch.setattr(cache, "_get_connection", connection_with_trace)
     with monkeypatch.context() as injected:
-        if fault == "audit":
-            injected.setattr(audit_log, "get_task_snapshot", MagicMock(side_effect=sqlite3.OperationalError("audit unavailable")))
         if fault == "llm_notes.txt":
             original_read = Path.read_bytes
 
@@ -508,18 +507,35 @@ def test_legacy_funasr_list_stats_warn_only_on_formatter_error(persisted_view, m
 
 
 def test_ownership_snapshot_failure_rejects_even_with_legacy_submission(persisted_view, monkeypatch):
-    _, audit_log, task, _, client = persisted_view
+    cache, audit_log, task, _, client = persisted_view
     task_id = task["task_id"]
     audit_log.log_api_call(api_key="fixture", user_id="owner", endpoint="/api/transcribe", task_id=task_id)
     url = f"/api/audit/summary?view_token={task['view_token']}"
     assert client.get(url).status_code == 200
 
-    # Initial token lookup succeeds, but the ownership enumeration cannot
-    # determine whether the same task was revoked. Legacy evidence is unsafe.
-    monkeypatch.setattr(audit_log, "get_task_snapshot", MagicMock(side_effect=[
-        audit_log.get_task_snapshot(task_id), sqlite3.OperationalError("snapshot unavailable"),
-    ]))
+    # Let token resolution succeed, then deny the snapshot read in the
+    # ownership query on its actual SQLite connection.
+    list_tasks = cache.list_tasks_by_view_token
+    denied = []
+
+    def list_without_snapshot_access(view_token):
+        conn = cache._get_connection()
+
+        def authorize(action, name, *_):
+            if action == sqlite3.SQLITE_READ and name == "task_audit_snapshots":
+                denied.append(name)
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        conn.set_authorizer(authorize)
+        try:
+            return list_tasks(view_token)
+        finally:
+            conn.set_authorizer(None)
+
+    monkeypatch.setattr(cache, "list_tasks_by_view_token", list_without_snapshot_access)
     response = client.get(url)
+    assert denied == ["task_audit_snapshots"]
     assert response.status_code == 503
     assert "Summary body" not in response.text
 

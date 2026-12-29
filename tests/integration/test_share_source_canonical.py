@@ -22,7 +22,6 @@ from video_transcript_api.api.routes import views as views_routes
 from video_transcript_api.api.services.transcription import verify_token
 from video_transcript_api.utils import busy_lock
 from video_transcript_api.utils.llm_status import SummaryStatus
-from video_transcript_api.utils.logging.audit_logger import AuditLogger
 from video_transcript_api.utils.task_status import TaskStatus
 
 MEDIA_ID = "sharecanon1"
@@ -66,9 +65,6 @@ def share_client(tmp_path, monkeypatch):
     busy_lock.configure_busy_lock(str(lock_path))
     runtime = RuntimeContext(_config(tmp_path))
     runtime.start()
-    runtime.audit_logger.close()
-    runtime.audit_logger = AuditLogger(str(tmp_path / "audit.db"))
-    runtime.cache_manager.audit_logger = runtime.audit_logger
     current_user = {"user_id": "account-a", "api_key": "share-source-token"}
 
     app = FastAPI()

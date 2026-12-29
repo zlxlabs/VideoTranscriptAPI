@@ -188,7 +188,7 @@ class _RuntimeShutdownMixin:
                 # 会读到 __init__ 里预置的默认值 True（getattr(self,
                 # "_maintenance_confirmed_stopped", True)），误判维护线程
                 # 已确认停止，对着仍在后台线程里真实执行的维护调用（如
-                # repair_task_snapshots）并发跑关闭清算
+                # cleanup_task_status）并发跑关闭清算
                 # （_drain_non_terminal_tasks_on_shutdown），与其共享同一份
                 # DB 连接——K2/G2 两轮修复要堵的正是这个竞态，这条"外层放弃
                 # 等待"的路径此前恰好被漏掉。置为 False 后，_finish_close
@@ -250,7 +250,7 @@ class _RuntimeShutdownMixin:
         # 但 _finish_close 的关闭清算（_drain_non_terminal_tasks_on_shutdown）
         # 是无条件调用的（G2 修复），于是"清算必须等维护调用真正跑完再动手"
         # 这条不变式在 producer 超时路径上完全失效——清算可能与仍在线程里
-        # 真实执行的维护调用（如 repair_task_snapshots）并发，重新踩中
+        # 真实执行的维护调用（如 cleanup_task_status）并发，重新踩中
         # run_maintenance 文档描述的那个竞态，只是触发条件换成了"producer
         # 也同时超时"。
         #

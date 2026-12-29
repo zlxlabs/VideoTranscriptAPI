@@ -180,7 +180,7 @@ class RuntimeContext(_RuntimeShutdownMixin):
         from ..cache import CacheManager
         from ..llm import LLMCoordinator
         from ..utils.accounts.user_manager import UserManager
-        from ..utils.logging.audit_logger import AuditLogger
+        from ..utils.logging.audit_logger import AuditLogger, DEFAULT_LEGACY_AUDIT_DB
         from ..utils.logging.usage_recorder import UsageRecorder
         from ..utils.tempfile_manager import get_shared_temp_manager
 
@@ -191,9 +191,9 @@ class RuntimeContext(_RuntimeShutdownMixin):
         self.startup_recovery_task_ids = (
             self.cache_manager.get_non_terminal_task_ids()
         )
-        audit_path = storage.get("audit_db")
-        self.audit_logger = AuditLogger(audit_path) if audit_path else AuditLogger()
-        self.cache_manager.audit_logger = self.audit_logger
+        self.audit_logger = AuditLogger(self.cache_manager.db_path)
+        self.audit_logger.import_legacy_db(storage.get("audit_db") or DEFAULT_LEGACY_AUDIT_DB)
+        self.audit_logger.backfill_legacy_terminal_snapshots()
         self.usage_recorder = UsageRecorder(self.audit_logger)
         self.temp_manager = get_shared_temp_manager()
         self.workspace_dir = storage["workspace_dir"]
@@ -382,7 +382,7 @@ class RuntimeContext(_RuntimeShutdownMixin):
         return drained
 
     async def run_maintenance(self, func, *args, **kwargs):
-        """在专属单线程池提交一次阻塞维护调用（如 repair_task_snapshots /
+        """在专属单线程池提交一次阻塞维护调用（如 cleanup_task_status /
         cleanup_old_cache），并像 transcription/llm worker 一样纳入
         worker_futures 追踪，供 aclose() 的关闭清算在真正安全时才继续。
 
@@ -394,7 +394,7 @@ class RuntimeContext(_RuntimeShutdownMixin):
         还在跑"，这与 concurrent.futures.Future.cancel()"运行中返回 False"
         的语义完全不同。于是 aclose() 取消 background_tasks 后
         `await asyncio.gather(...)` 几乎立刻返回，即使
-        repair_task_snapshots 之类的阻塞 DB 调用仍在其执行器线程里真实运行
+        cleanup_task_status 之类的阻塞 DB 调用仍在其执行器线程里真实运行
         ——随后 `_stop_workers`/`_finish_close` 的"关闭清算"
         （_drain_non_terminal_tasks_on_shutdown）会与它并发，可能踩中同一批
         任务行（用一段可复现实验证实：见

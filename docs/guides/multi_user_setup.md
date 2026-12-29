@@ -127,7 +127,7 @@ curl -X GET "http://localhost:8000/api/users/profile" \
 ## 数据存储
 
 - **用户配置**：存储在 `config/users.json` 文件中
-- **审计日志**：存储在 `data/audit.db` SQLite数据库中
+- **审计日志**：与任务和缓存元数据同库存储在 `storage.cache_dir` 下的 `cache.db`（默认 `data/cache/cache.db`）
 
 ## 故障排除
 
@@ -147,7 +147,7 @@ curl -X GET "http://localhost:8000/api/users/profile" \
 ### 3. 统计信息不准确
 
 检查：
-- `data/audit.db` 文件是否存在
+- `storage.cache_dir` 下的 `cache.db`（默认 `data/cache/cache.db`）是否存在
 - 数据库是否有写入权限
 
 ## 配置示例

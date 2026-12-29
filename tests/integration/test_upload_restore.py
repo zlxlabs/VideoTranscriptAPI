@@ -16,7 +16,6 @@ import wave
 import pytest
 
 from src.video_transcript_api.cache.cache_manager import CacheManager
-from src.video_transcript_api.utils.logging.audit_logger import AuditLogger
 
 A_GUARD_ONLY_SHA = "6af391d20edab8dfd8b320ce6b91d4d19e3260e2"
 
@@ -130,7 +129,6 @@ def test_snapshot_restore_keeps_external_gate_off_and_protects_long_result(tmp_p
     record = restored.get_local_upload_by_id(upload["upload_id"])
     assert record["revoked_at"] is None
     assert record["retention"] == "never"
-    restored.audit_logger = AuditLogger(str(tmp_path / "restore-audit.db"))
 
     current = _resolver_process(restored_cache, upload["view_token"], enabled=False)
     assert current.returncode == 0, current.stderr

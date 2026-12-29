@@ -1,6 +1,6 @@
 """Read-only progressive-disclosure search over the caller's own transcripts.
 
-Candidates come only from audit.db rows the caller owns. Cache files are
+Candidates come only from task snapshots the caller owns. Cache files are
 opened after that filter, and only for summary/calibrated scopes. A snippet
 is a bounded context window around the hit, at most 160 original characters.
 A body longer than the window is not returned whole. A body that already fits

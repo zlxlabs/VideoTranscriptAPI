@@ -49,18 +49,15 @@ assert _COLLIDING_API_KEY != _API_KEY
 @pytest.fixture()
 def db_pair(tmp_path):
     """
-    Create a real audit.db and a legacy-shaped cache.db in a temp directory.
+    Create a main SQLite database with audit tables and a legacy-shaped task table.
 
     Returns a dict with:
       - audit_logger: real AuditLogger instance
       - cache_db_path: str path to the cache SQLite file
       - insert_task: helper to archive an audit-owned task snapshot
     """
-    audit_db_path = str(tmp_path / "audit.db")
     cache_db_path = str(tmp_path / "cache.db")
-
-    # Real AuditLogger (runs migrations, creates api_audit_logs)
-    al = AuditLogger(db_path=audit_db_path)
+    al = AuditLogger(db_path=cache_db_path)
 
     # Minimal cache.db matching production task_status schema
     # (includes calibration_status/summary_status: the honest-status-model
@@ -117,7 +114,7 @@ def db_pair(tmp_path):
 @pytest.fixture()
 def history_client(db_pair):
     """
-    Build a TestClient with /api/audit/* routes, backed by real temp DBs.
+    Build a TestClient with /api/audit/* routes, backed by a real temp DB.
     Patches audit.audit_logger to the real temporary AuditLogger.
     """
     al = db_pair["audit_logger"]
@@ -1483,12 +1480,7 @@ class TestSummaryEndpoint:
         must get 403; user-b (the real owner) must not be blocked by the
         fix."""
         cache_manager = CacheManager(str(tmp_path / "cache"))
-        audit_logger = AuditLogger(db_path=str(tmp_path / "audit.db"))
-        # Wired the same way api/context.py wires it in production -- only
-        # then does list_tasks_by_view_token's content_expired filtering
-        # activate (see CacheManager.audit_logger's docstring at its call
-        # sites).
-        cache_manager.audit_logger = audit_logger
+        audit_logger = AuditLogger(db_path=cache_manager.db_path)
         try:
             shared_url = "https://example.com/r1-shared-video"
             task_a = cache_manager.create_task(

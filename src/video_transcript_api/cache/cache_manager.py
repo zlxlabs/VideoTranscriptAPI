@@ -184,7 +184,6 @@ class CacheManager(
             
         # 使用线程本地存储来管理数据库连接
         self._local = threading.local()
-        self.audit_logger = None
 
         # 按 (platform, media_id) 粒度的进程内锁池，保护缓存产物（llm_status.json
         # 的读-改-写，以及分层缓存"层是否已存在"的判定 + 写入，见 media_lock()
@@ -207,7 +206,6 @@ class CacheManager(
         self._media_locks: Dict[str, threading.RLock] = {}
         self._media_lock_refcounts: Dict[str, int] = {}
         self._media_locks_guard = threading.Lock()
-        self._terminal_archive_lock = threading.RLock()
 
         # 初始化数据库
         self._init_database()
@@ -223,10 +221,6 @@ class CacheManager(
             except sqlite3.OperationalError:
                 logger.warning("WAL mode not supported, using default journal mode")
         return self._local.connection
-
-    def terminal_archive_lock(self):
-        """Serialize audit repair with expire-and-delete cleanup transitions."""
-        return self._terminal_archive_lock
 
     @contextmanager
     def _get_cursor(self, *, task_id: Optional[str] = None):
