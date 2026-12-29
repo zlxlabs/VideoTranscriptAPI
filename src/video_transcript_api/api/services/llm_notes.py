@@ -20,12 +20,11 @@ from ...cache.variant_isolation import CacheGenerationMismatch
 from ...errors import StorageReadError
 from ...i18n import get_language
 from ...llm.core.usage_context import set_context
-from ...llm.processors.chapters_processor import has_usable_chapter_anchors
 from ...llm.processors.notes_processor import (
     compute_notes_anchor_fingerprint,
     load_notes_source_segments,
 )
-from ...utils.llm_status import NotesStatus
+from ...utils.llm_status import NotesStatus, snapshot_chapter_timeline
 from ...utils.perf_tracker import PerfTracker
 from ...utils.task_status import TaskStatus
 from ..context import inflight_result_guard, publish_inflight_result
@@ -44,34 +43,19 @@ def _resolve_chapters_timeline_segments(
     media_id: Optional[str],
     use_speaker_recognition: bool,
 ) -> tuple[Optional[list], str]:
-    """Resolve cache-side chapters input gradient (§5.1) for coordinator seed.
+    """Resolve the pre-coordinator seed; this-round dialogs have priority there."""
+    task_kind = llm_task.get("timeline_segments_kind")
+    if task_kind == "none":
+        return None, "none"
+    task_segments = llm_task.get("timeline_segments")
+    if isinstance(task_segments, list) and task_segments:
+        return task_segments, task_kind or "segments"
 
-    This-round structured dialogs are preferred *inside* the coordinator after
-    calibration. Here we only resolve what llm_ops can see before process():
-
-      1. Explicit llm_task["timeline_segments"] (layered handoff / tests); the
-         real source kind recorded at seed-resolve time travels in
-         llm_task["timeline_segments_kind"] (legacy callers default "segments")
-      2. Cached llm_processed.json dialogs
-      3. Cached raw segments (get_cache["segments"] or load_segments)
-      4. None → coordinator/processor returns SKIPPED_NO_TIMELINE
-
-    Returns:
-        (segments_or_none, source_kind) where source_kind is one of
-        ``cached_dialogs`` / ``segments`` / ``none``.
-    """
-    # 被测试 monkeypatch 的门面属性：函数体内动态读取，禁止顶层早绑定。
+    # Resolve facade dependencies at call time so tests can patch them.
     from . import llm_ops as _facade
 
     logger = _facade.logger
     cache_manager = _facade.cache_manager
-
-    task_segments = llm_task.get("timeline_segments")
-    if isinstance(task_segments, list) and task_segments:
-        # The kind label must match the seed's actual source (issue #227):
-        # transcription records it at resolve time; fall back to "segments"
-        # for legacy callers/tests that pass a bare list.
-        return task_segments, llm_task.get("timeline_segments_kind") or "segments"
 
     if platform and media_id:
         get_cache = getattr(cache_manager, "get_cache_strict", None)
@@ -91,40 +75,7 @@ def _resolve_chapters_timeline_segments(
                 )
                 cache_snapshot = None
             if cache_snapshot:
-                processed = cache_snapshot.get("llm_processed") or {}
-                cached_dialogs = (
-                    processed.get("dialogs")
-                    if isinstance(processed, dict)
-                    else None
-                )
-                has_cached_dialogs = (
-                    isinstance(cached_dialogs, list) and bool(cached_dialogs)
-                )
-                if has_cached_dialogs and has_usable_chapter_anchors(cached_dialogs):
-                    return cached_dialogs, "cached_dialogs"
-
-                segs = cache_snapshot.get("segments")
-                if not (isinstance(segs, list) and segs):
-                    file_path = cache_snapshot.get("file_path")
-                    if file_path:
-                        try:
-                            from ...transcriber.segments import load_segments
-
-                            loaded = load_segments(file_path)
-                            if isinstance(loaded, list) and loaded:
-                                segs = loaded
-                        except Exception as exc:
-                            logger.warning(
-                                f"load_segments failed for chapters gradient: {exc}"
-                            )
-                            segs = None
-
-                if isinstance(segs, list) and segs:
-                    if not has_cached_dialogs or has_usable_chapter_anchors(segs):
-                        return segs, "segments"
-
-                if has_cached_dialogs:
-                    return cached_dialogs, "cached_dialogs"
+                return snapshot_chapter_timeline(cache_snapshot)
 
     return None, "none"
 

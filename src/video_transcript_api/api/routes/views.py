@@ -52,7 +52,11 @@ from ...utils.timeutil import format_datetime_for_display
 from ...utils.llm_status import (
     CalibrationStatus,
     ChaptersStatus,
+    LayerValidity,
     NotesStatus,
+    SummaryStatus,
+    artifact_layer_source_matches,
+    artifact_layer_validity,
     derive_calibration_status_from_stats,
 )
 
@@ -231,6 +235,18 @@ def _read_export_content(view_data: Dict[str, Any], export_type: str) -> Optiona
             return None
         selected = view_data.get("transcript")
         return selected if isinstance(selected, str) and selected.strip() else None
+    if export_type in ("summary", "notes") and export_type in view_data:
+        selected = view_data[export_type]
+        snapshot = view_data.get("artifact_snapshot")
+        if (
+            export_type == "summary" and view_data.get("summary_state") == SummaryStatus.SKIPPED_SHORT
+            and artifact_layer_validity(
+                snapshot, layer="summary", require_generation_language=False,
+            ) is LayerValidity.SATISFIED
+        ):
+            # Short-input summaries historically export the current fallback body.
+            return snapshot["llm_summary"]
+        return selected
     key = "transcript_raw_text" if export_type == "transcript" else f"llm_{export_type}"
     snapshot = view_data.get("artifact_snapshot")
     if snapshot is not None:
@@ -1069,13 +1085,28 @@ def _prepare_success_view(view_data: Dict[str, Any]) -> Dict[str, Any]:
 
     snapshot = view_data.get("artifact_snapshot") or {}
     cache_dir = view_data.get("cache_dir")
-    chapters_payload = snapshot.get("llm_chapters")
+    status_data = snapshot.get("llm_status") or {}
+    chapters_status = status_data.get("chapters_status")
+    chapters_payload = (
+        snapshot.get("llm_chapters")
+        if chapters_status == ChaptersStatus.GENERATED
+        and artifact_layer_validity(
+            snapshot, layer="chapters", require_generation_language=False,
+        ) is LayerValidity.SATISFIED
+        else None
+    )
 
     if view_data.get("summary"):
         view_data["summary_html"] = render_markdown_to_html(view_data["summary"])
     if view_data.get("notes") and view_data.get("notes_state") == NotesStatus.GENERATED:
         rendered_notes = render_markdown_to_html(view_data["notes"])
-        notes_anchor_chapters = load_notes_anchor_chapters(chapters_payload)
+        # Notes headings align with their chapter source, not the status or
+        # jumpability of the transcript's chapter navigation.
+        notes_anchor_chapters = (
+            load_notes_anchor_chapters(snapshot.get("llm_chapters"))
+            if chapters_payload is not None or artifact_layer_source_matches(snapshot, layer="chapters")
+            else None
+        )
         view_data["notes_html"] = _add_notes_chapter_anchors(
             rendered_notes, notes_anchor_chapters
         )
@@ -1110,7 +1141,6 @@ def _prepare_success_view(view_data: Dict[str, Any]) -> Dict[str, Any]:
         )
         plain_structured_enabled = False
 
-    chapters_status: Optional[str] = None
     if snapshot:
         if snapshot.get("transcript_type") == "funasr":
             try:
@@ -1132,12 +1162,12 @@ def _prepare_success_view(view_data: Dict[str, Any]) -> Dict[str, Any]:
         # Prefer the authoritative status sidecar; legacy structured caches
         # predate it and carry calibration stats in llm_processed instead.
         if "llm_status" in snapshot:
-            status_data = snapshot["llm_status"]
             stats["calibration_status"] = status_data.get("calibration_status")
-            for key in ("calibration_stats", "chapters_status", "notes_status"):
+            for key in ("calibration_stats", "notes_status"):
                 if status_data.get(key) is not None:
                     stats[key] = status_data[key]
-            chapters_status = status_data.get("chapters_status")
+            if chapters_status != ChaptersStatus.GENERATED or chapters_payload is not None:
+                stats["chapters_status"] = chapters_status
         else:
             cal_stats = snapshot.get("llm_processed", {}).get("calibration_stats")
             if cal_stats:
@@ -1146,11 +1176,8 @@ def _prepare_success_view(view_data: Dict[str, Any]) -> Dict[str, Any]:
                     "calibration_status"
                 ) or _derive_legacy_calibration_status(cal_stats)
 
-        # 5. Chapters data island (T11): only when status is GENERATED and
-        # llm_chapters.json exists. Fingerprint mismatch keeps the data island
-        # but marks every chapter jump_ok=False so the frontend never offers
-        # a stale #dlg-{start_seg} jump. jump_ok chapters also get inline
-        # .chapter-anchor headers in the transcript rendering below.
+        # Chapter navigation requires a generated artifact without source conflicts.
+        # Legacy chapters can still render without a safe jump target.
         if chapters_status == ChaptersStatus.GENERATED:
             if chapters_payload is not None:
                 try:
@@ -1254,7 +1281,7 @@ def _prepare_success_view(view_data: Dict[str, Any]) -> Dict[str, Any]:
                     logger.error(f"Failed to prepare chapters data: {exc}")
                     view_data["chapters_data"] = None
                     chapters_for_view = None
-            else:
+            elif snapshot.get("llm_chapters") is None:
                 logger.debug(
                     "chapters_status=generated but llm_chapters.json missing; skip block"
                 )
@@ -1341,7 +1368,10 @@ def _storage_read_response(exc: StorageReadError) -> Response:
 def _share_card_from_snapshot(snapshot: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """Validate an optional card without reopening the snapshot's JSON file."""
     data = snapshot.get("llm_share_card")
-    if not data or data.get("version") != SHARE_CARD_FORMAT_VERSION or _validate_card(data):
+    if (
+        not data or data.get("version") != SHARE_CARD_FORMAT_VERSION or _validate_card(data)
+        or not artifact_layer_source_matches(snapshot, layer="summary")
+    ):
         return None
     generated_at = data.get("generated_at")
     if not isinstance(generated_at, str) or not generated_at.strip():

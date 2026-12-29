@@ -277,6 +277,66 @@ class TestResummarizeRoute:
         finally:
             cache_manager.close()
 
+    def test_resummarize_handoff_replaces_stale_source_stamp(self, tmp_path, monkeypatch):
+        from video_transcript_api.api.services import llm_ops
+        from video_transcript_api.cache.cache_manager import CacheManager
+        from video_transcript_api.utils.llm_status import (
+            CALIBRATION_TRANSCRIPT_FINGERPRINT_KEY, SUMMARY_TRANSCRIPT_FINGERPRINT_KEY,
+            TRANSCRIPT_SOURCE_FINGERPRINT_KEY, transcript_source_fingerprint,
+        )
+
+        manager = CacheManager(str(tmp_path / "cache"))
+        try:
+            token = self._seed_original_task(manager, with_calibrated=True)
+            variant = {"platform": "youtube", "media_id": "abc123", "use_speaker_recognition": False}
+            v1 = manager.get_cache_strict(**variant, exact_variant=True)
+            v1_fingerprint = transcript_source_fingerprint(v1["transcript_data"])
+            assert manager.save_llm_result(
+                **variant, expected_files_loc=v1["files_loc"], llm_type="summary", content="Summary v1",
+            )
+            manager.save_llm_status(
+                **variant, expected_files_loc=v1["files_loc"],
+                calibration_status="full", summary_status="generated",
+                base_status=dict.fromkeys(
+                    (CALIBRATION_TRANSCRIPT_FINGERPRINT_KEY, SUMMARY_TRANSCRIPT_FINGERPRINT_KEY),
+                    v1_fingerprint,
+                ),
+            )
+            raw_v2 = "New transcript body"
+            v2 = manager.save_cache(
+                **variant, url="https://www.youtube.com/watch?v=abc123",
+                transcript_data=raw_v2, transcript_type="capswriter",
+            )
+            client, llm_queue = self._build_client(manager, monkeypatch)
+            response = client.post("/api/resummarize", json={"view_token": token})
+            assert response.status_code == 200 and response.json()["code"] == 202
+            task = llm_queue.get_nowait()
+            assert task["expected_files_loc"] == v2["files_loc"] != v1["files_loc"]
+            assert task["transcript"] == raw_v2
+            assert task[TRANSCRIPT_SOURCE_FINGERPRINT_KEY] == transcript_source_fingerprint(raw_v2)
+
+            # Feed the actual producer payload through the existing result writer.
+            monkeypatch.setattr(llm_ops, "cache_manager", manager)
+            llm_ops._save_llm_results(
+                **variant, task_id=task["task_id"], calibrate_only=False,
+                processing_options=task["processing_options"],
+                result_dict={
+                    "expected_files_loc": task["expected_files_loc"],
+                    "内容总结": "Summary v2",
+                    "summary_status": "generated",
+                    TRANSCRIPT_SOURCE_FINGERPRINT_KEY: task[TRANSCRIPT_SOURCE_FINGERPRINT_KEY],
+                },
+            )
+            manager.update_task_status(task["task_id"], "success")
+            snapshot = manager.get_cache_strict(**variant, exact_variant=True)
+            assert snapshot["llm_status"][SUMMARY_TRANSCRIPT_FINGERPRINT_KEY] == transcript_source_fingerprint(raw_v2)
+            assert snapshot["llm_status"][CALIBRATION_TRANSCRIPT_FINGERPRINT_KEY] == v1_fingerprint
+            response = client.post("/api/resummarize", json={"view_token": token})
+            assert response.json()["data"]["status"] == "already_exists"
+            assert llm_queue.empty()
+        finally:
+            manager.close()
+
     def test_summary_already_generated_returns_already_exists(self, tmp_path, monkeypatch):
         """A task whose llm_summary.txt already exists (non-empty) and whose
         llm_status.summary_status is 'generated' converges idempotently to

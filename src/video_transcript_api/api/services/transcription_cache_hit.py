@@ -1,8 +1,7 @@
 """阶段 2：分层缓存命中判定、部分层回补排队与缓存全命中通知。
 
-自 ``process_transcription`` 内联的「``if cache_data:``」整段拆出，行为与原实现
-逐字等价：分层命中判定矩阵、部分层回补的排队载荷组装、以及缓存全命中时
-「先写终态并检查 CAS、赢了才发通知」的收口都在这里。
+Cache validity comes from ``utils.llm_status``. This module applies the
+request's processing options and owns the resulting completion or handoff.
 
 门面访问约定：``logger`` / ``cache_manager`` / ``FunASRSpeakerClient`` /
 ``finalize_terminal_status_and_notify`` / ``_handoff_to_llm_stage`` 都是
@@ -16,8 +15,10 @@ from ...utils.llm_status import (
     CalibrationStatus,
     ChaptersStatus,
     LayerValidity,
+    artifact_layer_source_matches,
     artifact_layer_validity,
-    compute_transcript_source_fingerprint,
+    snapshot_chapter_timeline,
+    snapshot_transcript_fingerprint,
 )
 from ...utils.task_status import TaskStatus
 from .audio_admission import _extract_speaker_labels
@@ -85,24 +86,10 @@ def _try_handle_cache_hit(
         transcript = cache_data["transcript_data"]
         _facade.logger.info("使用 CapsWriter 缓存文本")
 
-    current_transcript_fingerprint = compute_transcript_source_fingerprint(
-        use_speaker_recognition=has_speaker_recognition,
-        transcription_data=transcription_data,
-        transcript=transcript,
+    current_transcript_fingerprint = snapshot_transcript_fingerprint(
+        cache_data, formatted_transcript=transcript,
     )
 
-    has_llm_calibrated = "llm_calibrated" in cache_data
-    from ...cache.cache_manager import language_mismatched_generation_layers
-
-    mismatched_generation_layers = {
-        name
-        for name, _old, _new in language_mismatched_generation_layers(
-            cache_data
-        )
-    }
-
-    # Validate both layers from trusted status and artifacts, never file presence alone.
-    # Historical pending calibration is no longer a cache hit.
     cached_llm_status = cache_data.get("llm_status") or {}
     cached_calibration_status = cached_llm_status.get("calibration_status")
     calibration_validity = artifact_layer_validity(
@@ -111,6 +98,11 @@ def _try_handle_cache_hit(
         current_transcript_fingerprint=current_transcript_fingerprint,
     )
     calibrated_layer_satisfied = calibration_validity is LayerValidity.SATISFIED
+    # Formatted-only legacy/disabled text can be reused, but not across generations.
+    cached_calibrated = cache_data.get("llm_calibrated") if artifact_layer_source_matches(
+        cache_data, layer="calibration",
+        current_transcript_fingerprint=current_transcript_fingerprint,
+    ) else None
     calibrate_requested = processing_options.get("calibrate", True)
     need_calibrated = calibrate_requested and not calibrated_layer_satisfied
     replacing_pending = (
@@ -126,7 +118,6 @@ def _try_handle_cache_hit(
     summary_validity = artifact_layer_validity(
         cache_data,
         layer="summary",
-        language_mismatch="summary" in mismatched_generation_layers,
         current_transcript_fingerprint=current_transcript_fingerprint,
     )
     summary_layer_satisfied = summary_validity is LayerValidity.SATISFIED
@@ -138,27 +129,13 @@ def _try_handle_cache_hit(
             f"{ARTIFACT_VALIDITY_NOT_SATISFIED} task_id={task_id} "
             f"layer=summary validity={summary_validity}"
         )
-    # need_chapters：状态敏感（设计 §5.1 / R3）。满足态：
-    # - GENERATED 且 llm_chapters.json 存在
-    # - SKIPPED_SHORT / SKIPPED_NO_TIMELINE（诚实终态，不必重跑）
-    # 不满足（可重跑）：FAILED / DISABLED（仅当本轮 chapters=true）/
-    # 状态缺省 / 文件与状态不一致（仅有文件无状态或仅有状态无文件）。
-
     chapters_requested = processing_options.get("chapters", True)
     cached_chapters_status = cached_llm_status.get("chapters_status")
     has_llm_chapters = "llm_chapters" in cache_data
-    if "chapters" in mismatched_generation_layers:
-        chapters_layer_satisfied = False
-    elif cached_chapters_status == ChaptersStatus.GENERATED and has_llm_chapters:
-        chapters_layer_satisfied = True
-    elif cached_chapters_status in (
-        ChaptersStatus.SKIPPED_SHORT,
-        ChaptersStatus.SKIPPED_NO_TIMELINE,
-    ):
-        chapters_layer_satisfied = True
-    else:
-        # FAILED / DISABLED / 缺省 / 文件与状态不一致 → 不满足
-        chapters_layer_satisfied = False
+    chapters_layer_satisfied = artifact_layer_validity(
+        cache_data, layer="chapters",
+        current_transcript_fingerprint=current_transcript_fingerprint,
+    ) is LayerValidity.SATISFIED
     # Replacing a pending draft also replaces its published chapter anchors.
     # A request that skips new chapters must not leave existing anchors stale.
     need_chapters = (
@@ -286,15 +263,8 @@ def _try_handle_cache_hit(
             elif not calibrated_layer_satisfied:
                 need_speaker_names = True
 
-    # need_calibrated=False 不代表校对层已经有任何产物——calibrate=False
-    # 会无条件把它压成 False，即便 llm_calibrated 压根不存在（比如只有
-    # transcript 层的旧缓存，或该媒体第一次请求、LLM 从未跑过一次）。
-    # 这种情况下 calibrate_requested=False 是唯一让 need_calibrated=False
-    # 的原因，has_llm_calibrated 仍是 False——不能把它和"层已满足"混为
-    # 一谈，否则下面会把从未存在的 llm_calibrated 读成空字符串，发出
-    # 空校对通知，任务行也不会被标记为 disabled（codex-review R5 #2）。
-    # 总结层不满足时，即使本轮不要求补跑，也只展示校对内容而非残留总结。
-    calibration_effectively_missing = not calibrate_requested and not has_llm_calibrated
+    # A no-calibration request without reusable text still needs local formatting.
+    calibration_effectively_missing = not calibrate_requested and not cached_calibrated
 
     if (
         not need_calibrated
@@ -304,14 +274,14 @@ def _try_handle_cache_hit(
         and not calibration_effectively_missing
     ):
         _facade.logger.info("缓存中已有 LLM 结果，直接使用")
-        calibrated_text = cache_data.get("llm_calibrated", "")
+        calibrated_text = cached_calibrated
         summary_text = (
             cache_data["llm_summary"] if summary_layer_satisfied else calibrated_text
         )
         skip_summary = not summary_layer_satisfied or summary_text == calibrated_text
         cached_share_card = None
         cache_dir_for_card = cache_data.get("file_path")
-        if cache_dir_for_card:
+        if cache_dir_for_card and summary_layer_satisfied:
             from ...utils.rendering.og_card import load_share_card
 
             cached_share_card = load_share_card(cache_dir_for_card)
@@ -440,7 +410,7 @@ def _try_handle_cache_hit(
         #    值，回退到原始转录——这个分支本身就是把请求交给 llm_ops
         #    的 skip_calibration 本地格式化路径去产出 disabled 占位
         #    产物，语义上仍然正确。
-        queued_transcript = cache_data.get("llm_calibrated") or transcript
+        queued_transcript = cached_calibrated or transcript
         queued_transcription_data = None
         queued_use_speaker_recognition = bool(has_speaker_recognition)
 
@@ -481,31 +451,13 @@ def _try_handle_cache_hit(
             "contradiction_scan"
         ]
 
-    # Seed chapters timeline when only chapters (or chapters+summary)
-    # need backfill: prefer cached dialogs / segments so coordinator
-    # does not depend on re-running calibration for timeline.
+    # Use the same anchors that govern skip validity when backfilling chapters.
     timeline_segments_seed = None
     timeline_segments_kind = None
     if need_chapters and not replacing_pending:
-        processed = cache_data.get("llm_processed") or {}
-        if isinstance(processed, dict) and isinstance(
-            processed.get("dialogs"), list
-        ) and processed["dialogs"]:
-            timeline_segments_seed = processed["dialogs"]
-            timeline_segments_kind = "cached_dialogs"
-        else:
-            file_path = cache_data.get("file_path")
-            if file_path:
-                try:
-                    from ...transcriber.segments import load_segments
-
-                    timeline_segments_seed = load_segments(file_path)
-                    if timeline_segments_seed:
-                        timeline_segments_kind = "segments"
-                except Exception as segs_exc:
-                    _facade.logger.warning(
-                        f"load_segments for chapters handoff failed: {segs_exc}"
-                    )
+        timeline_segments_seed, timeline_segments_kind = snapshot_chapter_timeline(
+            cache_data, current_transcript_fingerprint=current_transcript_fingerprint,
+        )
 
     video_title, author, description = finalize_presentation_metadata(
         downloader=None,
@@ -536,10 +488,10 @@ def _try_handle_cache_hit(
         "perf_tracker": tracker,
         "processing_options": queued_processing_options,
     }
+    if timeline_segments_kind is not None:
+        handoff_payload["timeline_segments_kind"] = timeline_segments_kind
     if timeline_segments_seed is not None:
         handoff_payload["timeline_segments"] = timeline_segments_seed
-        if timeline_segments_kind:
-            handoff_payload["timeline_segments_kind"] = timeline_segments_kind
     if current_transcript_fingerprint is not None:
         handoff_payload[TRANSCRIPT_SOURCE_FINGERPRINT_KEY] = current_transcript_fingerprint
 

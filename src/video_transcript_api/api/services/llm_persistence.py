@@ -22,13 +22,19 @@ from ...i18n import get_language
 from ...utils.llm_status import (
     CALIBRATION_GENERATION_KEY,
     CALIBRATION_TRANSCRIPT_FINGERPRINT_KEY,
+    CHAPTERS_SKIP_STATUSES,
+    CHAPTERS_TIMELINE_FINGERPRINT_KEY,
+    CHAPTERS_TRANSCRIPT_FINGERPRINT_KEY,
     SUMMARY_TRANSCRIPT_FINGERPRINT_KEY,
     TRANSCRIPT_SOURCE_FINGERPRINT_KEY,
     CalibrationStatus,
     ChaptersStatus,
     SummaryStatus,
     calibration_content_matches_published,
+    chapter_timeline_fingerprint,
     mint_calibration_generation,
+    snapshot_chapter_timeline,
+    snapshot_transcript_fingerprint,
 )
 
 
@@ -767,17 +773,39 @@ def _save_llm_results(
                 )
         if calibrated_saved:
             status_base[CALIBRATION_GENERATION_KEY] = calibration_generation
-        for layer_saved, layer_fp_key in (
-            (calibrated_saved, CALIBRATION_TRANSCRIPT_FINGERPRINT_KEY),
-            (summary_saved, SUMMARY_TRANSCRIPT_FINGERPRINT_KEY),
+        chapter_skipped = effective_chapters_status in CHAPTERS_SKIP_STATUSES
+        if not chapter_skipped and effective_chapters_status is not None and CHAPTERS_TIMELINE_FINGERPRINT_KEY in status_base:
+            status_base.pop(CHAPTERS_TIMELINE_FINGERPRINT_KEY)
+            clear_fields.append(CHAPTERS_TIMELINE_FINGERPRINT_KEY)
+        for updated, layer_fp_key, fingerprint in (
+            (calibrated_saved, CALIBRATION_TRANSCRIPT_FINGERPRINT_KEY, transcript_source_fp),
+            (summary_saved, SUMMARY_TRANSCRIPT_FINGERPRINT_KEY, transcript_source_fp),
+            (
+                chapters_saved or chapter_skipped,
+                CHAPTERS_TRANSCRIPT_FINGERPRINT_KEY,
+                transcript_source_fp or (
+                    snapshot_transcript_fingerprint(publication_snapshot or {})
+                    if chapter_skipped else None
+                ),
+            ),
         ):
-            if not layer_saved:
+            if not updated:
                 continue
-            if transcript_source_fp is not None:
-                status_base[layer_fp_key] = transcript_source_fp
+            if fingerprint is not None:
+                status_base[layer_fp_key] = fingerprint
             elif layer_fp_key in status_base:
                 status_base.pop(layer_fp_key, None)
                 clear_fields.append(layer_fp_key)
+        if effective_chapters_status == ChaptersStatus.SKIPPED_NO_TIMELINE:
+            status_base[CHAPTERS_TIMELINE_FINGERPRINT_KEY] = "none"
+        elif chapter_skipped:
+            # Re-read newly written dialogs and evaluate them against the pending status merge.
+            written_snapshot = cache_manager.get_cache_strict(
+                platform, media_id, use_speaker_recognition=use_speaker_recognition,
+                exact_variant=True, include_optional_card=False,
+            )
+            segments, _ = snapshot_chapter_timeline({**(written_snapshot or {}), "llm_status": status_base})
+            status_base[CHAPTERS_TIMELINE_FINGERPRINT_KEY] = chapter_timeline_fingerprint(segments)
         status_updates = {
             "platform": platform,
             "media_id": media_id,

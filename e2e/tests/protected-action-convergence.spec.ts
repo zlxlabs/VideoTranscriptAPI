@@ -47,6 +47,8 @@ from video_transcript_api.api.routes import tasks as tasks_route
 from video_transcript_api.api.services.transcription import verify_token
 from video_transcript_api.cache.cache_manager import CacheManager
 from video_transcript_api.i18n import ui_language_scope
+from video_transcript_api.llm.processors.notes_processor import compute_notes_anchor_fingerprint
+from video_transcript_api.transcriber.segments import normalize_segments
 from video_transcript_api.utils.busy_lock import configure_busy_lock
 from video_transcript_api.utils.llm_status import ChaptersStatus, NotesStatus
 from video_transcript_api.utils.rendering.i18n_jinja import install_i18n
@@ -129,12 +131,17 @@ def run_backend_scenarios():
                 media_id=media_id,
                 submitted_by="owner-1",
             )
+            timeline = {"segments": [
+                {"text": "Opening", "start": 0, "end": 10},
+                {"text": "Analysis", "start": 10, "end": 20},
+            ]} if with_chapters else None
             generation = cache.save_cache(
                 platform="youtube",
                 url=f"https://example.com/{media_id}",
                 media_id=media_id,
                 use_speaker_recognition=False,
                 transcript_data=transcript,
+                extra_json_data=timeline,
                 transcript_type="capswriter",
                 title=media_id,
                 author="Owner",
@@ -149,8 +156,12 @@ def run_backend_scenarios():
                     llm_type="chapters",
                     content={
                         "format_version": "v1",
-                        "source": {"kind": "segments", "segment_count": 1, "fingerprint": "fp"},
-                        "chapters": [{"title": "Ch1", "gist": "Gist", "start_seg": 0, "end_seg": 0}],
+                        "source": {
+                            "kind": "segments",
+                            "segment_count": len(timeline["segments"]),
+                            "fingerprint": compute_notes_anchor_fingerprint(normalize_segments(timeline)),
+                        },
+                        "chapters": [{"title": "Ch1", "gist": "Gist", "start_seg": 0, "end_seg": 1}],
                     },
                 )
                 cache.save_llm_status(

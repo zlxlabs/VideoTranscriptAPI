@@ -15,8 +15,7 @@ from typing import Any, Callable, Literal
 
 from fastapi import HTTPException, Request
 
-from ...cache.cache_manager import language_mismatched_generation_layers
-from ...utils.llm_status import NotesStatus, SummaryStatus
+from ...utils.llm_status import LayerValidity, artifact_layer_validity
 from ...utils.task_status import TaskStatus
 from ..context import ApiError
 from ..services.transcription import TranscribeResponse
@@ -146,40 +145,7 @@ def read_fresh_artifact_text(cache_dir: str | None, filename: str) -> str:
     artifact_file = Path(cache_dir) / filename
     if not artifact_file.exists():
         return ""
-    return artifact_file.read_text(encoding="utf-8")
-
-
-def _has_language_mismatch(cache_data: dict[str, Any], layer: str) -> bool:
-    return any(
-        mismatched_layer == layer
-        for mismatched_layer, _old, _new in language_mismatched_generation_layers(
-            cache_data
-        )
-    )
-
-
-def is_notes_already_generated(cache_data: dict[str, Any]) -> bool:
-    """Return whether non-empty notes are already generated for the active language."""
-    existing_notes = (cache_data.get("llm_notes") or "").strip()
-    notes_status = (cache_data.get("llm_status") or {}).get("notes_status")
-    if not existing_notes or notes_status != NotesStatus.GENERATED:
-        return False
-    return not _has_language_mismatch(cache_data, "notes")
-
-
-def is_summary_already_generated(cache_data: dict[str, Any]) -> bool:
-    """Return whether a non-empty summary is already generated for the active language."""
-    existing_summary = (cache_data.get("llm_summary") or "").strip()
-    existing_summary_status = (cache_data.get("llm_status") or {}).get("summary_status")
-    if not existing_summary or existing_summary_status != SummaryStatus.GENERATED:
-        return False
-    return not _has_language_mismatch(cache_data, "summary")
-
-
-def _is_layer_already_generated(layer: ConvergenceLayer, cache_data: dict[str, Any]) -> bool:
-    if layer == "notes":
-        return is_notes_already_generated(cache_data)
-    return is_summary_already_generated(cache_data)
+    return artifact_file.read_bytes().decode("utf-8")
 
 
 def _find_inflight_layer_task(layer: ConvergenceLayer, cursor: Any, view_token: str) -> str | None:
@@ -188,21 +154,22 @@ def _find_inflight_layer_task(layer: ConvergenceLayer, cursor: Any, view_token: 
     return find_inflight_summary_task(cursor, view_token)
 
 
-def _is_fresh_layer_generated(layer: ConvergenceLayer, cache_file_path: str | None) -> bool:
-    fresh_status = read_fresh_llm_status(cache_file_path)
-    fresh_cache: dict[str, Any] = {
-        "llm_status": fresh_status or {},
-        "file_path": cache_file_path,
+def _is_fresh_layer_generated(layer: ConvergenceLayer, cache_data: dict[str, Any]) -> bool:
+    # The original belongs to the pinned directory generation. Reread the
+    # mutable result and status without taking a media lock inside SQLite.
+    cache_file_path = cache_data.get("file_path")
+    fresh_status = read_fresh_llm_status(cache_file_path) or {}
+    artifact = f"llm_{layer}"
+    fresh_cache = {
+        **cache_data,
+        "llm_status": fresh_status,
+        artifact: read_fresh_artifact_text(cache_file_path, f"{artifact}.txt"),
     }
-    if layer == "summary":
-        fresh_cache["llm_summary"] = read_fresh_artifact_text(
-            cache_file_path, "llm_summary.txt"
-        )
-    else:
-        fresh_cache["llm_notes"] = read_fresh_artifact_text(
-            cache_file_path, "llm_notes.txt"
-        )
-    return _is_layer_already_generated(layer, fresh_cache)
+    # Explicit regeneration does not converge on an intentional skip.
+    return (
+        fresh_status.get(f"{layer}_status") == "generated"
+        and artifact_layer_validity(fresh_cache, layer=layer) is LayerValidity.SATISFIED
+    )
 
 
 def log_and_build_already_exists_response(
@@ -323,7 +290,6 @@ def admit_or_converge_task(
     error code the caller must reject with (capacity full or deploy busy).
     """
     label = _LAYER_LABELS[layer]
-    cache_file_path = cache_data.get("file_path")
     inflight_task_id: str | None = None
     generated_during_admission = False
     registered = False
@@ -344,9 +310,7 @@ def admit_or_converge_task(
                     raise ApiError(503, "notes_status_unavailable") from exc
                 raise ApiError(503, "service_unavailable") from exc
             if inflight_task_id is None:
-                generated_during_admission = _is_fresh_layer_generated(
-                    layer, cache_file_path
-                )
+                generated_during_admission = _is_fresh_layer_generated(layer, cache_data)
                 if not generated_during_admission:
                     denial = admit()
                     if denial == "service_busy":

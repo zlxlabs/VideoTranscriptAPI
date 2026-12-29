@@ -612,6 +612,9 @@ def test_two_round_recalibrate_uses_new_calibrated_across_view_and_exports(
     from video_transcript_api.api.services import llm_ops
     from video_transcript_api.llm.coordinator import LLMCoordinator
     from video_transcript_api.llm.core.speaker_inferencer import SpeakerInferencer
+    from video_transcript_api.utils.llm_status import (
+        TRANSCRIPT_SOURCE_FINGERPRINT_KEY, transcript_source_fingerprint,
+    )
     from video_transcript_api.utils.task_status import TaskStatus
 
     use_speaker = mode == "funasr"
@@ -731,10 +734,13 @@ def test_two_round_recalibrate_uses_new_calibrated_across_view_and_exports(
 
         coordinator.llm_client.call = MagicMock(side_effect=_fake_llm_call)
 
+        source = cm.get_cache_strict(platform, media_id, use_speaker_recognition=use_speaker, exact_variant=True)
+
         def _run_round(task_id, *, switch_on, calibrate_only, transcription_data):
             task_payload = {
                 "task_id": task_id,
                 "expected_files_loc": saved["files_loc"],
+                TRANSCRIPT_SOURCE_FINGERPRINT_KEY: transcript_source_fingerprint(source["transcript_data"]),
                 "url": url,
                 "display_url": url,
                 "platform": platform,
@@ -919,6 +925,44 @@ def test_missing_export_artifact_returns_404_and_preserves_selected_body(tmp_pat
             body_resp = client.get(body_url)
             assert body_resp.status_code == 200
             assert selected in body_resp.text
+
+
+def test_short_summary_still_exports_after_service_language_switch(tmp_path, monkeypatch):
+    from video_transcript_api.utils.logging.logger import load_config
+
+    manager = CacheManager(str(tmp_path / "cache"))
+    monkeypatch.setattr(views_mod, "cache_manager", manager)
+    config = load_config()
+    monkeypatch.setitem(config, "language", "zh-CN")
+    variant = {"platform": "youtube", "media_id": "short-summary", "use_speaker_recognition": False}
+    url = "https://www.youtube.com/watch?v=short-summary"
+    body = "Stored short summary fallback."
+    try:
+        saved = manager.save_cache(**variant, url=url, transcript_type="capswriter", transcript_data=body)
+        assert manager.save_llm_result(
+            **variant, expected_files_loc=saved["files_loc"], llm_type="summary", content=body,
+        )
+        manager.save_llm_status(
+            **variant, expected_files_loc=saved["files_loc"], summary_status="skipped_short",
+            artifact_provenance={
+                "schema_version": "artifact-provenance-v1",
+                "layers": {"summary": {"language": "zh-CN"}},
+            },
+        )
+        task = manager.create_task(**variant, url=url)
+        manager.update_task_status(task["task_id"], "success")
+        token = task["view_token"]
+        app = FastAPI()
+        app.include_router(views_mod.router)
+        with TestClient(app) as client:
+            assert body in client.get(f"/export/{token}/summary").text
+            monkeypatch.setitem(config, "language", "en")
+            for path in (f"/view/{token}?raw=summary", f"/view/{token}?page=summary", f"/export/{token}/summary"):
+                response = client.get(path)
+                assert response.status_code == 200, path
+                assert body in response.text, path
+    finally:
+        manager.close()
 
 
 def test_interrupted_view_route_prepares_success_view(tmp_path):
