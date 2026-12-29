@@ -118,7 +118,7 @@ for relative_path in (
     assert excluded == (
         [11, 12]
         if relative_path.endswith("task_dedup.py")
-        else [9, 10]
+        else [29, 30]
     )
 print("configuration assertions: PASS")
 PY
