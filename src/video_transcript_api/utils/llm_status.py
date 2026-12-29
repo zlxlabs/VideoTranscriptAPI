@@ -459,12 +459,12 @@ def artifact_layer_validity(
         segments, _ = snapshot_chapter_timeline(
             cache_data, current_transcript_fingerprint=current_transcript_fingerprint,
         )
+        if status == ChaptersStatus.SKIPPED_NO_TIMELINE:
+            return LayerValidity.REDO if segments is not None else LayerValidity.SATISFIED
         stored_timeline = status_data.get(CHAPTERS_TIMELINE_FINGERPRINT_KEY)
-        if stored_timeline is None and status == ChaptersStatus.SKIPPED_NO_TIMELINE:
-            stored_timeline = "none"
         if stored_timeline is not None and stored_timeline != chapter_timeline_fingerprint(segments):
             return LayerValidity.REDO
-        if status == ChaptersStatus.SKIPPED_SHORT and segments:
+        if segments:
             from .logging.logger import load_config
 
             threshold = load_config().get("llm", {}).get("min_chapters_threshold", 10000)

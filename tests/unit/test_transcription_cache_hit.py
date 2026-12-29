@@ -408,6 +408,118 @@ def test_unstamped_no_timeline_skip_is_invalidated_by_usable_anchors(source):
             assert artifact_layer_validity(snapshot, layer="chapters") is LayerValidity.SATISFIED
 
 
+def test_no_timeline_skip_is_redone_even_with_matching_timeline_stamp():
+    from video_transcript_api.llm.processors.notes_processor import compute_notes_anchor_fingerprint
+
+    segments = [{"text": "First", "start_time": 0}, {"text": "Second", "start_time": 1}]
+    snapshot = {
+        "segments": segments,
+        "llm_status": {
+            "chapters_status": ChaptersStatus.SKIPPED_NO_TIMELINE,
+            CHAPTERS_TIMELINE_FINGERPRINT_KEY: compute_notes_anchor_fingerprint(segments),
+        },
+    }
+    assert artifact_layer_validity(snapshot, layer="chapters") is LayerValidity.REDO
+    del snapshot["segments"]
+    assert artifact_layer_validity(snapshot, layer="chapters") is LayerValidity.SATISFIED
+
+
+def test_no_timeline_skip_persists_none_despite_cached_timeline(tmp_path, monkeypatch):
+    import json
+    from pathlib import Path
+
+    from video_transcript_api.api.services import llm_ops
+    from video_transcript_api.cache.cache_manager import CacheManager
+
+    manager = CacheManager(str(tmp_path / "cache"))
+    monkeypatch.setattr(llm_ops, "cache_manager", manager)
+    variant = {"platform": "youtube", "media_id": "skip-other-timeline", "use_speaker_recognition": False}
+    try:
+        saved = manager.save_cache(
+            **variant, url="https://www.youtube.com/watch?v=skip-other-timeline",
+            transcript_type="capswriter", transcript_data="First Second",
+            extra_json_data={"segments": [
+                {"text": "First", "start": 0, "end": 500},
+                {"text": "Second", "start": 500, "end": 1000},
+            ]},
+        )
+        llm_ops._save_llm_results(
+            **variant, task_id="skip-other-timeline", calibrate_only=False,
+            result_dict={
+                "expected_files_loc": saved["files_loc"],
+                "chapters_status": ChaptersStatus.SKIPPED_NO_TIMELINE,
+            },
+            processing_options={"calibrate": False, "summarize": False, "chapters": True},
+        )
+        snapshot = manager.get_cache_strict(**variant, exact_variant=True)
+        status_file = Path(snapshot["file_path"]) / "llm_status.json"
+        persisted = json.loads(status_file.read_bytes())
+        assert persisted["chapters_status"] == ChaptersStatus.SKIPPED_NO_TIMELINE
+        assert persisted[CHAPTERS_TIMELINE_FINGERPRINT_KEY] == "none"
+    finally:
+        manager.close()
+
+
+@pytest.mark.parametrize("seed", ["handoff", "cache-fallback"])
+def test_chapter_seed_does_not_reuse_dialogs_after_transcript_replacement(tmp_path, monkeypatch, seed):
+    from video_transcript_api.api.services import llm_ops
+    from video_transcript_api.cache.cache_manager import CacheManager
+    from video_transcript_api.utils.llm_status import transcript_source_fingerprint
+
+    manager = CacheManager(str(tmp_path / "cache"))
+    monkeypatch.setattr(llm_ops, "cache_manager", manager)
+    variant = {"platform": "youtube", "media_id": "stale-dialogs", "use_speaker_recognition": False}
+    url = "https://www.youtube.com/watch?v=stale-dialogs"
+    original = "First transcript generation"
+    replacement = "Second transcript generation without timings"
+    dialogs = [{"text": "First", "start_time": 0}, {"text": "Second", "start_time": 1}]
+    try:
+        saved = manager.save_cache(**variant, url=url, transcript_type="capswriter", transcript_data=original)
+        assert manager.save_llm_result(
+            **variant, expected_files_loc=saved["files_loc"], llm_type="structured",
+            content={"dialogs": dialogs, TRANSCRIPT_SOURCE_FINGERPRINT_KEY: transcript_source_fingerprint(original)},
+        )
+        replaced = manager.save_cache(**variant, url=url, transcript_type="capswriter", transcript_data=replacement)
+        assert replaced["files_loc"] != saved["files_loc"]
+        snapshot = manager.get_cache_strict(**variant, exact_variant=True)
+        assert snapshot["transcript_data"] == replacement
+        assert not snapshot.get("segments")
+        assert snapshot["llm_processed"]["dialogs"] == dialogs
+
+        if seed == "handoff":
+            _, queued, _, _ = _invoke_cache_hit(
+                monkeypatch, snapshot,
+                registry=_InflightTaskRegistry({"transcription": 8, "llm": 8}),
+                processing_options={
+                    "calibrate": False, "summarize": False, "chapters": True, "infer_speaker_names": False,
+                },
+            )
+            [task] = queued
+        else:
+            task = {}
+        assert llm_ops._resolve_chapters_timeline_segments(llm_task=task, **variant) == (None, "none")
+        if seed == "handoff":
+            assert task["timeline_segments_kind"] == "none"
+            assert "timeline_segments" not in task
+    finally:
+        manager.close()
+
+
+def test_explicit_no_timeline_with_empty_segments_does_not_read_cache(monkeypatch):
+    from video_transcript_api.api.services import llm_ops
+
+    manager = MagicMock()
+    manager.get_cache_strict.return_value = {"segments": [
+        {"text": "First", "start_time": 0}, {"text": "Second", "start_time": 1},
+    ]}
+    monkeypatch.setattr(llm_ops, "cache_manager", manager)
+    assert llm_ops._resolve_chapters_timeline_segments(
+        llm_task={"timeline_segments": [], "timeline_segments_kind": "none"},
+        platform="youtube", media_id="vid1", use_speaker_recognition=False,
+    ) == (None, "none")
+    manager.get_cache_strict.assert_not_called()
+
+
 @pytest.mark.parametrize("stamped", [False, True])
 def test_short_chapter_skip_rechecks_threshold_and_legacy_transcript(monkeypatch, stamped):
     from video_transcript_api.llm.processors.notes_processor import compute_notes_anchor_fingerprint

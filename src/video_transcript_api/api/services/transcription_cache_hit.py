@@ -488,10 +488,10 @@ def _try_handle_cache_hit(
         "perf_tracker": tracker,
         "processing_options": queued_processing_options,
     }
+    if timeline_segments_kind is not None:
+        handoff_payload["timeline_segments_kind"] = timeline_segments_kind
     if timeline_segments_seed is not None:
         handoff_payload["timeline_segments"] = timeline_segments_seed
-        if timeline_segments_kind:
-            handoff_payload["timeline_segments_kind"] = timeline_segments_kind
     if current_transcript_fingerprint is not None:
         handoff_payload[TRANSCRIPT_SOURCE_FINGERPRINT_KEY] = current_transcript_fingerprint
 

@@ -796,7 +796,9 @@ def _save_llm_results(
             elif layer_fp_key in status_base:
                 status_base.pop(layer_fp_key, None)
                 clear_fields.append(layer_fp_key)
-        if chapter_skipped:
+        if effective_chapters_status == ChaptersStatus.SKIPPED_NO_TIMELINE:
+            status_base[CHAPTERS_TIMELINE_FINGERPRINT_KEY] = "none"
+        elif chapter_skipped:
             # Re-read newly written dialogs and evaluate them against the pending status merge.
             written_snapshot = cache_manager.get_cache_strict(
                 platform, media_id, use_speaker_recognition=use_speaker_recognition,
