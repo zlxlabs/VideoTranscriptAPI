@@ -2486,7 +2486,7 @@ class TestRecalibrateOwnership:
         from video_transcript_api.utils.logging.audit_logger import AuditLogger
 
         cache_manager = CacheManager(str(tmp_path / "cache"))
-        audit_logger = AuditLogger(db_path=str(tmp_path / "audit.db"))
+        audit_logger = AuditLogger(db_path=str(cache_manager.db_path))
         return cache_manager, audit_logger
 
     @pytest.mark.parametrize("difference", ["submitter", "destination"])
@@ -2531,7 +2531,6 @@ class TestRecalibrateOwnership:
         from video_transcript_api.utils.task_status import TaskStatus
 
         cache_manager, audit_logger = self._make_backends(tmp_path)
-        cache_manager.audit_logger = audit_logger
         try:
             original = self._seed_original_task(cache_manager, submitted_by="owner-user")
             client = self._build_client(cache_manager, audit_logger, monkeypatch, user_id="owner-user")
