@@ -31,8 +31,9 @@ from ...utils.llm_status import (
     ChaptersStatus,
     SummaryStatus,
     calibration_content_matches_published,
+    chapter_timeline_fingerprint,
     mint_calibration_generation,
-    snapshot_timeline_fingerprint,
+    snapshot_chapter_timeline,
     snapshot_transcript_fingerprint,
 )
 
@@ -773,9 +774,7 @@ def _save_llm_results(
         if calibrated_saved:
             status_base[CALIBRATION_GENERATION_KEY] = calibration_generation
         chapter_skipped = effective_chapters_status in CHAPTERS_SKIP_STATUSES
-        if chapter_skipped:
-            status_base[CHAPTERS_TIMELINE_FINGERPRINT_KEY] = snapshot_timeline_fingerprint(publication_snapshot or {})
-        elif effective_chapters_status is not None and CHAPTERS_TIMELINE_FINGERPRINT_KEY in status_base:
+        if not chapter_skipped and effective_chapters_status is not None and CHAPTERS_TIMELINE_FINGERPRINT_KEY in status_base:
             status_base.pop(CHAPTERS_TIMELINE_FINGERPRINT_KEY)
             clear_fields.append(CHAPTERS_TIMELINE_FINGERPRINT_KEY)
         for updated, layer_fp_key, fingerprint in (
@@ -797,6 +796,14 @@ def _save_llm_results(
             elif layer_fp_key in status_base:
                 status_base.pop(layer_fp_key, None)
                 clear_fields.append(layer_fp_key)
+        if chapter_skipped:
+            # Re-read newly written dialogs and evaluate them against the pending status merge.
+            written_snapshot = cache_manager.get_cache_strict(
+                platform, media_id, use_speaker_recognition=use_speaker_recognition,
+                exact_variant=True, include_optional_card=False,
+            )
+            segments, _ = snapshot_chapter_timeline({**(written_snapshot or {}), "llm_status": status_base})
+            status_base[CHAPTERS_TIMELINE_FINGERPRINT_KEY] = chapter_timeline_fingerprint(segments)
         status_updates = {
             "platform": platform,
             "media_id": media_id,

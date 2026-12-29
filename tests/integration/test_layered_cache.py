@@ -1015,22 +1015,24 @@ class TestLayeredCacheMatrix:
         # 重新校对必须喂原始转录文本，而不是那份未经确认的 calibrated 产物。
         assert task["transcript"] == "RAW uncalibrated transcript"
 
-    def test_chapters_seed_uses_load_segments_isomorphic_with_notes_reader(
-        self, monkeypatch, patch_runtime, tmp_path
+    def test_chapters_seed_uses_snapshot_segments_isomorphic_with_notes_reader(
+        self, monkeypatch, patch_runtime, real_cache
     ):
-        """Issue #227: chapters timeline seed for segments backfill must use
-        transcriber.segments.load_segments(cache_dir) rather than in-memory
-        cache_data['segments'], ensuring anchor fingerprint isomorphism."""
-        cache_dir = tmp_path / "cache_entry"
-        cache_dir.mkdir(parents=True)
+        """Issue #227: a captured raw timeline must match the notes reader's anchors."""
+        variant = {"platform": "youtube", "media_id": "abc123ABCDE", "use_speaker_recognition": True}
         disk_raw = {
             "segments": [
                 {"start_time": 0.0, "end_time": 1.5, "text": "seg 1", "speaker": "0"},
                 {"start_time": 1.5, "end_time": 3.0, "text": "seg 2", "speaker": "1"},
             ]
         }
-        (cache_dir / "transcript_funasr.json").write_text(json.dumps(disk_raw), encoding="utf-8")
-        expected_disk_segments = load_segments(cache_dir)
+        real_cache.save_cache(
+            **variant, url="https://www.youtube.com/watch?v=abc123ABCDE",
+            transcript_type="funasr", transcript_data=disk_raw,
+            title="cached title", author="cached author", description="cached desc",
+        )
+        cache_data = real_cache.get_cache_strict(**variant, exact_variant=True)
+        expected_disk_segments = load_segments(Path(cache_data["file_path"]))
         expected_fingerprint = compute_notes_anchor_fingerprint(expected_disk_segments)
 
         divergent_segments = [
@@ -1039,13 +1041,8 @@ class TestLayeredCacheMatrix:
         ]
         assert compute_notes_anchor_fingerprint(divergent_segments) != expected_fingerprint
 
-        cache_data = {
-            **BASE_CACHE_DATA,
-            "file_path": str(cache_dir),
-            "use_speaker_recognition": True,
-            "transcript_type": "funasr",
-            "transcript_data": disk_raw,
-            "segments": divergent_segments,
+        cache_data.update({
+            "transcription_data": {"segments": divergent_segments},
             "llm_calibrated": "calibrated text",
             "llm_summary": "summary text",
             "llm_status": {
@@ -1053,7 +1050,7 @@ class TestLayeredCacheMatrix:
                 "summary_status": SummaryStatus.GENERATED,
                 "chapters_status": ChaptersStatus.FAILED,
             },
-        }
+        })
 
         result, queued = _run(
             monkeypatch, patch_runtime, cache_data,
@@ -1065,7 +1062,7 @@ class TestLayeredCacheMatrix:
         seed_segments = queued[0].get("timeline_segments")
         assert seed_segments == expected_disk_segments
         assert compute_notes_anchor_fingerprint(seed_segments) == expected_fingerprint
-        # load_segments seed must also carry its real kind through the handoff.
+        # The snapshot seed must carry its real kind through the handoff.
         assert queued[0].get("timeline_segments_kind") == "segments"
 
     def test_chapters_seed_dialogs_handoff_carries_real_kind(

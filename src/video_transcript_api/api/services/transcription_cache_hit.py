@@ -17,6 +17,7 @@ from ...utils.llm_status import (
     LayerValidity,
     artifact_layer_source_matches,
     artifact_layer_validity,
+    snapshot_chapter_timeline,
     snapshot_transcript_fingerprint,
 )
 from ...utils.task_status import TaskStatus
@@ -450,36 +451,13 @@ def _try_handle_cache_hit(
             "contradiction_scan"
         ]
 
-    # Seed chapters timeline when only chapters (or chapters+summary)
-    # need backfill: prefer cached dialogs / segments so coordinator
-    # does not depend on re-running calibration for timeline.
+    # Use the same anchors that govern skip validity when backfilling chapters.
     timeline_segments_seed = None
     timeline_segments_kind = None
     if need_chapters and not replacing_pending:
-        processed = cache_data.get("llm_processed") or {}
-        if (
-            isinstance(processed, dict) and isinstance(processed.get("dialogs"), list)
-            and processed["dialogs"]
-            and artifact_layer_source_matches(
-                cache_data, layer="calibration", structured=True,
-                current_transcript_fingerprint=current_transcript_fingerprint,
-            )
-        ):
-            timeline_segments_seed = processed["dialogs"]
-            timeline_segments_kind = "cached_dialogs"
-        else:
-            file_path = cache_data.get("file_path")
-            if file_path:
-                try:
-                    from ...transcriber.segments import load_segments
-
-                    timeline_segments_seed = load_segments(file_path)
-                    if timeline_segments_seed:
-                        timeline_segments_kind = "segments"
-                except Exception as segs_exc:
-                    _facade.logger.warning(
-                        f"load_segments for chapters handoff failed: {segs_exc}"
-                    )
+        timeline_segments_seed, timeline_segments_kind = snapshot_chapter_timeline(
+            cache_data, current_transcript_fingerprint=current_transcript_fingerprint,
+        )
 
     video_title, author, description = finalize_presentation_metadata(
         downloader=None,

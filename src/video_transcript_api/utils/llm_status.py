@@ -316,16 +316,29 @@ def snapshot_transcript_fingerprint(cache_data, *, formatted_transcript=None) ->
     )
 
 
-def snapshot_timeline_fingerprint(cache_data) -> str:
-    """Stamp the ordered time boundaries used to decide whether chapters can run."""
-    from ..transcriber.segments import normalize_segments
+def snapshot_chapter_timeline(cache_data, *, current_transcript_fingerprint=None) -> tuple[list | None, str]:
+    """Select the usable chapter anchors and their kind from the same cache snapshot."""
+    from ..llm.processors.chapters_processor import has_usable_chapter_anchors
 
-    raw = cache_data.get("segments") or cache_data.get("transcription_data") or cache_data.get("transcript_data")
-    segments = normalize_segments(raw) or []
-    times = [(segment["start_time"], segment["end_time"]) for segment in segments]
-    if not any(start is not None for start, _ in times):
-        return "none"
-    return hashlib.sha256(json.dumps(times).encode("utf-8")).hexdigest()
+    dialogs = _mapping(cache_data.get("llm_processed")).get("dialogs")
+    if has_usable_chapter_anchors(dialogs) and artifact_layer_source_matches(
+        cache_data, layer="calibration", structured=True,
+        current_transcript_fingerprint=current_transcript_fingerprint,
+    ):
+        return dialogs, "cached_dialogs"
+    for key in ("segments", "transcription_data", "transcript_data"):
+        raw = cache_data.get(key)
+        segments = raw.get("segments") if isinstance(raw, Mapping) else raw
+        if has_usable_chapter_anchors(segments):
+            return segments, "segments"
+    return None, "none"
+
+
+def chapter_timeline_fingerprint(segments: list | None) -> str:
+    """Stamp the selected usable chapter anchors, or the absence of a timeline."""
+    from ..llm.processors.notes_processor import compute_notes_anchor_fingerprint
+
+    return compute_notes_anchor_fingerprint(segments or []) or "none"
 
 
 class LayerValidity(StrEnum):
@@ -436,16 +449,32 @@ def artifact_layer_validity(
     if layer == "chapters" and status in CHAPTERS_SKIP_STATUSES:
         # A skip has no chapter artifact of its own. A retained chapter file
         # from an older run is not evidence for or against this skip.
-        stored_timeline = status_data.get(CHAPTERS_TIMELINE_FINGERPRINT_KEY)
-        if stored_timeline is None and status == ChaptersStatus.SKIPPED_NO_TIMELINE:
-            stored_timeline = "none"  # Recheck legacy no-timestamp skips when a timeline appears.
-        if stored_timeline is not None and stored_timeline != snapshot_timeline_fingerprint(cache_data):
-            return LayerValidity.REDO
         stored = status_data.get(CHAPTERS_TRANSCRIPT_FINGERPRINT_KEY)
         if stored is None:
-            return LayerValidity.SATISFIED  # Legacy, unstamped transcript.
-        current = current_transcript_fingerprint or snapshot_transcript_fingerprint(cache_data)
-        return LayerValidity.SATISFIED if stored == current else LayerValidity.REDO
+            stored = status_data.get(TRANSCRIPT_SOURCE_FINGERPRINT_KEY)
+        if stored is not None:
+            current = current_transcript_fingerprint or snapshot_transcript_fingerprint(cache_data)
+            if stored != current:
+                return LayerValidity.REDO
+        segments, _ = snapshot_chapter_timeline(
+            cache_data, current_transcript_fingerprint=current_transcript_fingerprint,
+        )
+        stored_timeline = status_data.get(CHAPTERS_TIMELINE_FINGERPRINT_KEY)
+        if stored_timeline is None and status == ChaptersStatus.SKIPPED_NO_TIMELINE:
+            stored_timeline = "none"
+        if stored_timeline is not None and stored_timeline != chapter_timeline_fingerprint(segments):
+            return LayerValidity.REDO
+        if status == ChaptersStatus.SKIPPED_SHORT and segments:
+            from .logging.logger import load_config
+
+            threshold = load_config().get("llm", {}).get("min_chapters_threshold", 10000)
+            text_length = sum(
+                len(text) for seg in segments if isinstance(seg, dict)
+                and isinstance(text := seg.get("text"), str) and text.strip()
+            )
+            if text_length >= threshold:
+                return LayerValidity.REDO
+        return LayerValidity.SATISFIED
     if not artifact_layer_source_matches(
         cache_data, layer=layer, current_transcript_fingerprint=current_transcript_fingerprint,
     ):
