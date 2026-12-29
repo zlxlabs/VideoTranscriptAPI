@@ -257,7 +257,7 @@ async def view_transcript(
     request: Request,
     raw: Optional[str] = None  # 新增参数
 ):
-    view_data = cache_manager.get_view_data_by_token(view_token)
+    view_data = ViewTokenResolver(cache_manager).get_view_data_by_token(view_token)
 
     # 如果请求原始文件
     if raw:

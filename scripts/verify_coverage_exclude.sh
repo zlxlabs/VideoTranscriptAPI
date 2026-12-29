@@ -110,15 +110,15 @@ assert configured.get_option("report:exclude_also") == [
     "if __name__ == .__main__.",
 ]
 for relative_path in (
-    "src/video_transcript_api/api/services/task_dedup.py",
+    "src/video_transcript_api/cache/task_dedup.py",
     "src/video_transcript_api/api/services/view_token_resolver.py",
 ):
     excluded = configured.analysis2(str(repo_root / relative_path))[2]
     print(f"{relative_path}: excluded_lines={excluded}")
     assert excluded == (
-        [7, 8]
+        [11, 12]
         if relative_path.endswith("task_dedup.py")
-        else [9, 10]
+        else [29, 30]
     )
 print("configuration assertions: PASS")
 PY

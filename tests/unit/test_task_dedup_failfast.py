@@ -5,7 +5,7 @@ from contextlib import closing
 
 import pytest
 
-from src.video_transcript_api.api.services.task_dedup import logger
+from src.video_transcript_api.cache.task_dedup import logger
 from src.video_transcript_api.cache.cache_manager import CacheManager
 
 

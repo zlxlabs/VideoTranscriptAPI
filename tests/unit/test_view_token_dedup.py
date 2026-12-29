@@ -8,6 +8,7 @@ TDD: These tests are written BEFORE the implementation.
 import pytest
 
 from src.video_transcript_api.cache.cache_manager import CacheManager
+from src.video_transcript_api.cache.task_dedup import TaskDedup
 
 
 # ---------------------------------------------------------------------------
@@ -46,7 +47,7 @@ class TestGetExistingTaskByMedia:
         )
 
         # Act: look up by platform + media_id
-        result = cm.get_existing_task_by_media(
+        result = TaskDedup(cm).get_existing_task_by_media(
             platform="youtube",
             media_id="Hrbq66XqtCo",
             use_speaker_recognition=False,
@@ -60,7 +61,7 @@ class TestGetExistingTaskByMedia:
 
     def test_not_found(self, cm):
         """Should return None when no matching task exists."""
-        result = cm.get_existing_task_by_media(
+        result = TaskDedup(cm).get_existing_task_by_media(
             platform="youtube",
             media_id="nonexistent",
             use_speaker_recognition=False,
@@ -69,13 +70,13 @@ class TestGetExistingTaskByMedia:
 
     def test_none_params_returns_none(self, cm):
         """Should return None when platform or media_id is None."""
-        assert cm.get_existing_task_by_media(
+        assert TaskDedup(cm).get_existing_task_by_media(
             platform=None, media_id="abc", use_speaker_recognition=False
         ) is None
-        assert cm.get_existing_task_by_media(
+        assert TaskDedup(cm).get_existing_task_by_media(
             platform="youtube", media_id=None, use_speaker_recognition=False
         ) is None
-        assert cm.get_existing_task_by_media(
+        assert TaskDedup(cm).get_existing_task_by_media(
             platform=None, media_id=None, use_speaker_recognition=False
         ) is None
 
@@ -88,7 +89,7 @@ class TestGetExistingTaskByMedia:
             platform="youtube",
             media_id="ABC123",
         )
-        failed_task = cm.get_existing_task_by_media(
+        failed_task = TaskDedup(cm).get_existing_task_by_media(
             platform="youtube", media_id="ABC123", use_speaker_recognition=False
         )
         cm.update_task_status(failed_task["task_id"], "failed",
@@ -105,7 +106,7 @@ class TestGetExistingTaskByMedia:
                               platform="youtube", media_id="ABC123")
 
         # Act
-        result = cm.get_existing_task_by_media(
+        result = TaskDedup(cm).get_existing_task_by_media(
             platform="youtube", media_id="ABC123", use_speaker_recognition=False
         )
 
@@ -124,7 +125,7 @@ class TestGetExistingTaskByMedia:
         )
 
         # Look up with different speaker recognition setting
-        result = cm.get_existing_task_by_media(
+        result = TaskDedup(cm).get_existing_task_by_media(
             platform="youtube",
             media_id="XYZ789",
             use_speaker_recognition=False,

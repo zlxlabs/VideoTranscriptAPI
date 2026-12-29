@@ -8,6 +8,8 @@ import pytest
 
 import src.video_transcript_api.cache.cache_manager as cache_manager_module
 from src.video_transcript_api.cache.cache_manager import CacheManager
+from src.video_transcript_api.cache.task_dedup import TaskDedup
+from src.video_transcript_api.api.services.view_token_resolver import ViewTokenResolver
 from src.video_transcript_api.utils.task_status import TaskStatus
 
 
@@ -865,7 +867,7 @@ class TestLLMConfigFallback:
             cm, "https://example.com/vid1", "2026-01-01 01:00:00"
         )
 
-        view_data = cm.get_view_data_by_token(cache_hit["view_token"])
+        view_data = ViewTokenResolver(cm).get_view_data_by_token(cache_hit["view_token"])
         assert view_data is not None
         assert view_data.get("llm_config") is not None
         assert view_data["llm_config"]["calibrate_model"] == "deepseek-v4"
@@ -889,7 +891,7 @@ class TestLLMConfigFallback:
             cm, "https://example.com/vid1", "2026-01-01 02:00:00"
         )
 
-        view_data = cm.get_view_data_by_token(cache_hit["view_token"])
+        view_data = ViewTokenResolver(cm).get_view_data_by_token(cache_hit["view_token"])
         assert view_data["llm_config"]["calibrate_model"] == "new-model"
 
     def test_no_fallback_needed_when_latest_task_has_config(self, cm):
@@ -901,7 +903,7 @@ class TestLLMConfigFallback:
             cm, "https://example.com/vid1", "2026-01-01 00:00:00", config
         )
 
-        view_data = cm.get_view_data_by_token(task["view_token"])
+        view_data = ViewTokenResolver(cm).get_view_data_by_token(task["view_token"])
         assert view_data["llm_config"]["calibrate_model"] == "direct-model"
 
     def test_no_llm_config_anywhere_returns_none(self, cm):
@@ -911,7 +913,7 @@ class TestLLMConfigFallback:
             cm, "https://example.com/vid1", "2026-01-01 00:00:00"
         )
 
-        view_data = cm.get_view_data_by_token(cache_hit["view_token"])
+        view_data = ViewTokenResolver(cm).get_view_data_by_token(cache_hit["view_token"])
         assert view_data is not None
         assert view_data.get("llm_config") is None
 
@@ -1183,7 +1185,7 @@ class TestGetExistingTaskByUrl:
             cm, url, TaskStatus.CALIBRATING, "2026-01-01 01:00:00"
         )
 
-        result = cm.get_existing_task_by_url(url, use_speaker_recognition=False)
+        result = TaskDedup(cm).get_existing_task_by_url(url, use_speaker_recognition=False)
         assert result is not None
         assert result["task_id"] == calibrating_task["task_id"]
         assert result["task_id"] != failed_task["task_id"]
@@ -1198,7 +1200,7 @@ class TestGetExistingTaskByUrl:
             cm, url, TaskStatus.SUCCESS, "2026-01-01 01:00:00"
         )
 
-        result = cm.get_existing_task_by_url(url, use_speaker_recognition=False)
+        result = TaskDedup(cm).get_existing_task_by_url(url, use_speaker_recognition=False)
         assert result is not None
         assert result["task_id"] == success_task["task_id"]
         assert result["task_id"] != failed_task["task_id"]
@@ -1213,7 +1215,7 @@ class TestGetExistingTaskByUrl:
             cm, url, TaskStatus.PROCESSING, "2026-01-01 01:00:00"
         )
 
-        result = cm.get_existing_task_by_url(url, use_speaker_recognition=False)
+        result = TaskDedup(cm).get_existing_task_by_url(url, use_speaker_recognition=False)
         assert result is not None
         assert result["task_id"] == success_task["task_id"]
         assert result["task_id"] != processing_task["task_id"]
@@ -1228,7 +1230,7 @@ class TestGetExistingTaskByUrl:
             cm, url, TaskStatus.CALIBRATING, "2026-01-01 01:00:00"
         )
 
-        result = cm.get_existing_task_by_url(url, use_speaker_recognition=False)
+        result = TaskDedup(cm).get_existing_task_by_url(url, use_speaker_recognition=False)
         assert result is not None
         assert result["task_id"] == calibrating_task["task_id"]
         assert result["task_id"] != queued_task["task_id"]
@@ -1283,7 +1285,7 @@ class TestGetExistingTaskByMedia:
             cm, platform, media_id, TaskStatus.CALIBRATING, "2026-01-01 01:00:00"
         )
 
-        result = cm.get_existing_task_by_media(platform, media_id, use_speaker_recognition=False)
+        result = TaskDedup(cm).get_existing_task_by_media(platform, media_id, use_speaker_recognition=False)
         assert result is not None
         assert result["task_id"] == calibrating_task["task_id"]
         assert result["task_id"] != failed_task["task_id"]
@@ -1298,7 +1300,7 @@ class TestGetExistingTaskByMedia:
             cm, platform, media_id, TaskStatus.SUCCESS, "2026-01-01 01:00:00"
         )
 
-        result = cm.get_existing_task_by_media(platform, media_id, use_speaker_recognition=False)
+        result = TaskDedup(cm).get_existing_task_by_media(platform, media_id, use_speaker_recognition=False)
         assert result is not None
         assert result["task_id"] == success_task["task_id"]
         assert result["task_id"] != failed_task["task_id"]
@@ -1313,7 +1315,7 @@ class TestGetExistingTaskByMedia:
             cm, platform, media_id, TaskStatus.PROCESSING, "2026-01-01 01:00:00"
         )
 
-        result = cm.get_existing_task_by_media(platform, media_id, use_speaker_recognition=False)
+        result = TaskDedup(cm).get_existing_task_by_media(platform, media_id, use_speaker_recognition=False)
         assert result is not None
         assert result["task_id"] == success_task["task_id"]
         assert result["task_id"] != processing_task["task_id"]
@@ -1328,7 +1330,7 @@ class TestGetExistingTaskByMedia:
             cm, platform, media_id, TaskStatus.CALIBRATING, "2026-01-01 01:00:00"
         )
 
-        result = cm.get_existing_task_by_media(platform, media_id, use_speaker_recognition=False)
+        result = TaskDedup(cm).get_existing_task_by_media(platform, media_id, use_speaker_recognition=False)
         assert result is not None
         assert result["task_id"] == calibrating_task["task_id"]
         assert result["task_id"] != queued_task["task_id"]
@@ -2298,7 +2300,7 @@ class TestGetViewDataSummaryState:
             summary_status="generated", expected_files_loc=task["files_loc"],
         )
 
-        view_data = cm.get_view_data_by_token(task["view_token"])
+        view_data = ViewTokenResolver(cm).get_view_data_by_token(task["view_token"])
         assert view_data["summary_state"] == "generated"
         assert view_data["summary"] == "A real generated summary."
 
@@ -2309,7 +2311,7 @@ class TestGetViewDataSummaryState:
             summary_status="skipped_short", expected_files_loc=task["files_loc"],
         )
 
-        view_data = cm.get_view_data_by_token(task["view_token"])
+        view_data = ViewTokenResolver(cm).get_view_data_by_token(task["view_token"])
         assert view_data["summary_state"] == "skipped_short"
         assert view_data["summary"] is None
 
@@ -2320,7 +2322,7 @@ class TestGetViewDataSummaryState:
             summary_status="failed", expected_files_loc=task["files_loc"],
         )
 
-        view_data = cm.get_view_data_by_token(task["view_token"])
+        view_data = ViewTokenResolver(cm).get_view_data_by_token(task["view_token"])
         assert view_data["summary_state"] == "failed"
         assert view_data["summary"] is None
 
@@ -2331,7 +2333,7 @@ class TestGetViewDataSummaryState:
             summary_status="pending", expected_files_loc=task["files_loc"],
         )
 
-        view_data = cm.get_view_data_by_token(task["view_token"])
+        view_data = ViewTokenResolver(cm).get_view_data_by_token(task["view_token"])
         assert view_data["summary_state"] == "pending"
         assert view_data["summary"] is None
 
@@ -2345,7 +2347,7 @@ class TestGetViewDataSummaryState:
             summary_status="disabled", expected_files_loc=task["files_loc"],
         )
 
-        view_data = cm.get_view_data_by_token(task["view_token"])
+        view_data = ViewTokenResolver(cm).get_view_data_by_token(task["view_token"])
         assert view_data["summary_state"] == "disabled"
         assert view_data["summary"] is None
 
@@ -2358,7 +2360,7 @@ class TestGetViewDataSummaryState:
             llm_type="summary", content="Legacy summary text.", expected_files_loc=task["files_loc"],
         )
 
-        view_data = cm.get_view_data_by_token(task["view_token"])
+        view_data = ViewTokenResolver(cm).get_view_data_by_token(task["view_token"])
         assert view_data["summary_state"] == "generated"
         assert view_data["summary"] == "Legacy summary text."
 
@@ -2369,7 +2371,7 @@ class TestGetViewDataSummaryState:
         ever generated), not as still-processing."""
         task = self._make_success_task(cm, "vidlegacy2")
 
-        view_data = cm.get_view_data_by_token(task["view_token"])
+        view_data = ViewTokenResolver(cm).get_view_data_by_token(task["view_token"])
         # Legacy tasks (predating this feature) can't be told apart from
         # "text was too short to summarize" vs "summary generation failed",
         # so they're conservatively bucketed as skipped_short (non-error UI).

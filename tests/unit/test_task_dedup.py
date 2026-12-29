@@ -4,7 +4,7 @@ import pytest
 
 from loguru import logger as loguru_logger
 
-from src.video_transcript_api.api.services.task_dedup import TaskDedup
+from src.video_transcript_api.cache.task_dedup import TaskDedup
 from src.video_transcript_api.cache.cache_manager import CacheManager
 from src.video_transcript_api.utils.task_status import TaskStatus
 

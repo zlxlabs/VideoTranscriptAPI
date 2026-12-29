@@ -2,14 +2,14 @@
 
 from typing import TYPE_CHECKING, Any, Dict, Optional
 
-from ...cache.variant_isolation import (
+from .variant_isolation import (
     DOWNLOAD_SOURCE_NAMESPACE,
     resolve_media_storage_identity,
 )
-from ...utils.logging import setup_logger
+from ..utils.logging import setup_logger
 
 if TYPE_CHECKING:
-    from ...cache.cache_manager import CacheManager
+    from .cache_manager import CacheManager
 
 
 logger = setup_logger("task_dedup")
