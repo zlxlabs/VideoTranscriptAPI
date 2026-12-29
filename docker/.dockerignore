@@ -43,7 +43,6 @@
 !src/video_transcript_api/api/services/search.py
 !src/video_transcript_api/api/services/speaker_refresh.py
 !src/video_transcript_api/api/services/summary_ratio_stats.py
-!src/video_transcript_api/api/services/task_dedup.py
 !src/video_transcript_api/api/services/terminal_status.py
 !src/video_transcript_api/api/services/transcription.py
 !src/video_transcript_api/api/services/transcription_asr_runner.py
@@ -57,6 +56,7 @@
 !src/video_transcript_api/cache/local_upload_store.py
 !src/video_transcript_api/cache/schema.py
 !src/video_transcript_api/cache/speaker_mapping_store.py
+!src/video_transcript_api/cache/task_dedup.py
 !src/video_transcript_api/cache/task_recovery.py
 !src/video_transcript_api/cache/task_store.py
 !src/video_transcript_api/cache/variant_isolation.py
@@ -168,6 +168,7 @@
 !src/video_transcript_api/utils/notifications/slow_alert.py
 !src/video_transcript_api/utils/notifications/targets.py
 !src/video_transcript_api/utils/notifications/task_formatter.py
+!src/video_transcript_api/utils/notifications/url_protection.py
 !src/video_transcript_api/utils/notifications/wechat.py
 !src/video_transcript_api/utils/observability.py
 !src/video_transcript_api/utils/outbound_request_policy.py
