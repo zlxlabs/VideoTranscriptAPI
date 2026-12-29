@@ -522,6 +522,8 @@ class FunASRSpeakerClient:
                 }, deadline)
                 chunk_response = await self.receive_message(deadline, timeout=60)
                 if chunk_response.get("type") != "chunk_received":
+                    if chunk_response.get("type") == "error":
+                        raise self._classify_error(chunk_response)
                     raise Exception(f"分片 {chunk_index} 上传失败: {chunk_response}")
                 progress = chunk_response.get("data", {}).get("progress", 0)
                 logger.info(f"上传进度: {progress:.1f}% ({chunk_index + 1}/{total_chunks})")

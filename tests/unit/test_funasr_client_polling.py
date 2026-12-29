@@ -596,6 +596,49 @@ def test_small_upload_fatal_error_raises_without_resubmitting(monkeypatch, tmp_p
     assert clock.sleeps == ([] if retry_after is None else [retry_after])
 
 
+@pytest.mark.parametrize("error", ["upload_error", "chunk_hash_mismatch", "file_hash_mismatch"])
+def test_chunk_ack_fatal_error_raises_without_resubmitting(monkeypatch, tmp_path, error):
+    clock = FakeClock()
+    # The first chunk is rejected outright; nothing after it may be sent.
+    first = FakeWS([
+        WELCOME,
+        {"type": "upload_ready", "data": {"task_id": "tc"}},
+        {"type": "error", "data": {"error": error}},
+    ])
+    # A successful resubmit is available so a wrongful retry cannot hide behind
+    # an exhausted script or the total deadline.
+    second = FakeWS([WELCOME, {"type": "task_complete", "data": {"result": result_payload()}}])
+    client, opened = make_client(monkeypatch, [first, second], clock)
+
+    with pytest.raises(FunASRFatal, match=error):
+        run(client, big_file(tmp_path))
+
+    assert opened == [first]
+    assert second.sent == []
+    assert first.sent_types == ["upload_request", "upload_chunk"]
+    assert clock.sleeps == []
+
+
+def test_chunk_ack_session_lost_falls_back_to_reupload(monkeypatch, tmp_path):
+    clock = FakeClock()
+    first = FakeWS([
+        WELCOME,
+        {"type": "upload_ready", "data": {"task_id": "tc"}},
+        CHUNK_RECEIVED,
+        {"type": "error", "data": {"error": "session_not_found"}},
+    ])
+    second = FakeWS([WELCOME, {"type": "task_complete", "data": {"result": result_payload("recovered")}}])
+    client, opened = make_client(monkeypatch, [first, second], clock)
+
+    out = run(client, small_file(tmp_path))
+
+    assert out == result_payload("recovered")
+    assert opened == [first, second]
+    assert first.sent_types == ["upload_request", "upload_chunk"]
+    assert second.sent == [first.sent[0]]  # Same upload request (including file_hash), then cache hit.
+    assert clock.sleeps == [1]  # The poll-miss resubmit delay only.
+
+
 # --------------------------------------------------------------------------- #
 # helpers
 # --------------------------------------------------------------------------- #
