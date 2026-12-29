@@ -147,7 +147,9 @@ class FakeQueue:
 # ---------------------------------------------------------------------------
 
 @pytest.fixture
-def wired(tmp_path, monkeypatch, bound_test_runtime):
+def wired(tmp_path, monkeypatch, bound_test_runtime, bind_test_runtime):
+    from src.video_transcript_api.api import context
+
     tm = TempFileManager(str(tmp_path / "temp"), retention_hours=24)
     downloader = FakeDownloader(tm)
 
@@ -165,7 +167,8 @@ def wired(tmp_path, monkeypatch, bound_test_runtime):
     monkeypatch.setattr(tx, "get_notification_router", lambda: FakeRouter())
 
     FakeTranscriber.raise_it = False
-    yield tm, downloader
+    with bind_test_runtime(bound_test_runtime, context_module=context):
+        yield tm, downloader
     FakeTranscriber.raise_it = False
 
 

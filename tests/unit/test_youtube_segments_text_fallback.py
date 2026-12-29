@@ -39,6 +39,7 @@ class _RecordingCacheManager:
 
     def __init__(self):
         self.saved = []
+        self.tasks = {}
 
     def get_cache(
         self, platform=None, media_id=None, url=None, use_speaker_recognition=None, *, exact_variant=False
@@ -53,7 +54,7 @@ class _RecordingCacheManager:
         return True
 
     def get_task_by_id(self, task_id):
-        return None
+        return self.tasks.get(task_id)
 
 
 _SEGMENTS = [
@@ -144,8 +145,10 @@ def test_youtube_api_fast_path_rebuilds_text_from_segments(patched_env, monkeypa
     downloader = _make_youtube_downloader(use_api_server=True, api_result=api_result)
     monkeypatch.setattr(svc, "create_downloader", lambda url: downloader)
 
+    task_id = "task-yt-api-segments-only"
+    cache.tasks[task_id] = {"status": "processing"}
     result = svc.process_transcription(
-        task_id="task-yt-api-segments-only",
+        task_id=task_id,
         url=_YT_URL,
         use_speaker_recognition=False,
     )
@@ -161,8 +164,10 @@ def test_get_subtitle_result_path_rebuilds_text_from_segments(patched_env, monke
     )
     monkeypatch.setattr(svc, "create_downloader", lambda url: downloader)
 
+    task_id = "task-yt-subtitle-segments-only"
+    cache.tasks[task_id] = {"status": "processing"}
     result = svc.process_transcription(
-        task_id="task-yt-subtitle-segments-only",
+        task_id=task_id,
         url=_YT_URL,
         use_speaker_recognition=False,
     )

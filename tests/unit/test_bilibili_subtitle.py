@@ -659,8 +659,9 @@ class _Queue:
 
 
 class _Cache:
-    def __init__(self):
+    def __init__(self, task_id):
         self.saved = []
+        self.tasks = {task_id: {"status": "processing"}}
 
     def get_cache_strict(self, *args, **kwargs):
         return self.get_cache(*args, **kwargs)
@@ -673,7 +674,7 @@ class _Cache:
         return {"files_loc": "cache-location"}
 
     def get_task_by_id(self, task_id):
-        return None
+        return self.tasks.get(task_id)
 
     def update_task_status(self, task_id, status, **kwargs):
         return True
@@ -704,8 +705,8 @@ class _PipelineBilibiliDownloader:
         return self.subtitle_result
 
 
-def _pipeline_environment(monkeypatch, downloader):
-    cache = _Cache()
+def _pipeline_environment(monkeypatch, downloader, task_id):
+    cache = _Cache(task_id)
     queue = _Queue()
     monkeypatch.setattr(transcription_service, "cache_manager", cache)
     monkeypatch.setattr(transcription_service, "llm_task_queue", queue)
@@ -731,12 +732,13 @@ def test_process_transcription_subtitle_hit_skips_download_and_asr(monkeypatch, 
             },
         )
     )
-    cache, queue = _pipeline_environment(monkeypatch, downloader)
+    task_id = "bilibili-subtitle-hit"
+    cache, queue = _pipeline_environment(monkeypatch, downloader, task_id)
     transcriber = Mock()
     monkeypatch.setattr(transcription_service, "Transcriber", transcriber)
 
     result = transcription_service.process_transcription(
-        task_id="bilibili-subtitle-hit", url=URL, use_speaker_recognition=False
+        task_id=task_id, url=URL, use_speaker_recognition=False
     )
 
     assert result["status"] == "success"
@@ -768,7 +770,8 @@ def test_process_transcription_subtitle_miss_falls_back_to_asr(
         local_file=str(media),
         downloaded=True,
     )
-    cache, queue = _pipeline_environment(monkeypatch, downloader)
+    task_id = "bilibili-subtitle-miss"
+    cache, queue = _pipeline_environment(monkeypatch, downloader, task_id)
     monkeypatch.setattr(
         transcription_service, "_ensure_audio_track", lambda path: 120.0
     )
@@ -789,7 +792,7 @@ def test_process_transcription_subtitle_miss_falls_back_to_asr(
 
     monkeypatch.setattr(transcription_service, "Transcriber", FakeTranscriber)
     result = transcription_service.process_transcription(
-        task_id="bilibili-subtitle-miss", url=URL, use_speaker_recognition=False
+        task_id=task_id, url=URL, use_speaker_recognition=False
     )
 
     assert result["status"] == "success"
@@ -807,7 +810,8 @@ def test_process_transcription_asr_only_routes_never_probe_subtitles(
         SubtitleResult(text="must not be consumed")
     )
     downloader.get_download_info.side_effect = ValueError("stop after route guard")
-    _pipeline_environment(monkeypatch, downloader)
+    task_id = f"bilibili-asr-only-{with_download_url}"
+    _pipeline_environment(monkeypatch, downloader, task_id)
     if with_download_url:
         monkeypatch.setattr(
             "video_transcript_api.downloaders.generic.GenericDownloader.download_file",
@@ -815,7 +819,7 @@ def test_process_transcription_asr_only_routes_never_probe_subtitles(
         )
 
     result = transcription_service.process_transcription(
-        task_id=f"bilibili-asr-only-{with_download_url}",
+        task_id=task_id,
         url=URL,
         download_url="https://media.example/audio.m4a" if with_download_url else None,
         use_speaker_recognition=not with_download_url,

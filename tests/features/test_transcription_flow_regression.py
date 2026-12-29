@@ -289,6 +289,7 @@ def test_download_info_is_resolved_without_progress_notification(
     monkeypatch.setattr(transcription, "create_downloader", lambda url: downloader)
     monkeypatch.setattr(transcription, "get_notification_router", lambda: router)
 
+    cache_manager.tasks["task_download_info_order"] = {"status": transcription.TaskStatus.PROCESSING}
     result = transcription.process_transcription(
         task_id="task_download_info_order",
         url="https://www.youtube.com/watch?v=abc123ABCDE",
@@ -499,6 +500,7 @@ def test_flow_subtitle_preferred(monkeypatch, patch_runtime):
     monkeypatch.setattr(transcription, "Transcriber", _engine_must_not_be_built)
     monkeypatch.setattr(transcription, "FunASRSpeakerClient", _engine_must_not_be_built)
 
+    cache_manager.tasks["task_subtitle"] = {"status": transcription.TaskStatus.PROCESSING}
     result = transcription.process_transcription(
         task_id="task_subtitle",
         url="https://www.youtube.com/watch?v=abc123ABCDE",
@@ -547,6 +549,7 @@ def test_audio_admission_runs_once_before_asr(monkeypatch, patch_runtime):
         })(),
     )
 
+    cache_manager.tasks["task_admission_order"] = {"status": transcription.TaskStatus.PROCESSING}
     result = transcription.process_transcription(
         task_id="task_admission_order",
         url="https://www.youtube.com/watch?v=abc123ABCDE",
@@ -565,6 +568,7 @@ def test_flow_download_capswriter(monkeypatch, patch_runtime):
     downloader = YoutubeDownloader(subtitle=None, download_url="http://example.com/audio.mp3", filename="audio.mp3")
     monkeypatch.setattr(transcription, "create_downloader", lambda url: downloader)
 
+    cache_manager.tasks["task_download_caps"] = {"status": transcription.TaskStatus.PROCESSING}
     result = transcription.process_transcription(
         task_id="task_download_caps",
         url="https://www.youtube.com/watch?v=abc123ABCDE",
@@ -589,6 +593,7 @@ def test_flow_download_funasr(monkeypatch, patch_runtime):
     downloader = YoutubeDownloader(subtitle=None, download_url="http://example.com/audio.mp3", filename="audio.mp3")
     monkeypatch.setattr(transcription, "create_downloader", lambda url: downloader)
 
+    cache_manager.tasks["task_download_funasr"] = {"status": transcription.TaskStatus.PROCESSING}
     result = transcription.process_transcription(
         task_id="task_download_funasr",
         url="https://www.youtube.com/watch?v=abc123ABCDE",
@@ -650,6 +655,7 @@ def test_flow_metadata_retry_before_save_cache(monkeypatch, patch_runtime):
     downloader = FlakyMetadataXiaoyuzhouDownloader()
     monkeypatch.setattr(transcription, "create_downloader", lambda _: downloader)
 
+    cache_manager.tasks["task_metadata_retry"] = {"status": transcription.TaskStatus.PROCESSING}
     result = transcription.process_transcription(
         task_id="task_metadata_retry",
         url=url,
@@ -706,6 +712,7 @@ def test_flow_metadata_retry_with_separate_download_url(monkeypatch, patch_runti
     import video_transcript_api.downloaders.generic as generic_module
     monkeypatch.setattr(generic_module, "GenericDownloader", lambda: generic_downloader)
 
+    cache_manager.tasks["task_metadata_retry_separate_url"] = {"status": transcription.TaskStatus.PROCESSING}
     result = transcription.process_transcription(
         task_id="task_metadata_retry_separate_url",
         url=url,
@@ -739,6 +746,7 @@ def test_flow_separate_download_url(monkeypatch, patch_runtime):
     import video_transcript_api.downloaders.generic as generic_module
     monkeypatch.setattr(generic_module, "GenericDownloader", lambda: generic_downloader)
 
+    cache_manager.tasks["task_separate_url"] = {"status": transcription.TaskStatus.PROCESSING}
     result = transcription.process_transcription(
         task_id="task_separate_url",
         url="https://www.youtube.com/watch?v=abc123ABCDE",
@@ -766,6 +774,7 @@ def test_flow_download_url_skips_youtube_api(monkeypatch, patch_runtime):
     import video_transcript_api.downloaders.generic as generic_module
     monkeypatch.setattr(generic_module, "GenericDownloader", lambda: generic_downloader)
 
+    cache_manager.tasks["task_download_url_skip_api"] = {"status": transcription.TaskStatus.PROCESSING}
     result = transcription.process_transcription(
         task_id="task_download_url_skip_api",
         url="https://www.youtube.com/watch?v=abc123ABCDE",
@@ -896,6 +905,7 @@ def test_flow_subtitle_save_cache_failure_persists_failed_and_skips_llm_handoff(
     downloader = YoutubeDownloader(subtitle="subtitle text")
     monkeypatch.setattr(transcription, "create_downloader", lambda url: downloader)
 
+    cache_manager.tasks["task_subtitle_save_fail"] = {"status": transcription.TaskStatus.PROCESSING}
     result = transcription.process_transcription(
         task_id="task_subtitle_save_fail",
         url="https://www.youtube.com/watch?v=abc123ABCDE",
@@ -933,6 +943,7 @@ def test_flow_download_capswriter_save_cache_failure_persists_failed_and_skips_l
     )
     monkeypatch.setattr(transcription, "create_downloader", lambda url: downloader)
 
+    cache_manager.tasks["task_download_caps_save_fail"] = {"status": transcription.TaskStatus.PROCESSING}
     result = transcription.process_transcription(
         task_id="task_download_caps_save_fail",
         url="https://www.youtube.com/watch?v=abc123ABCDE",
@@ -966,6 +977,7 @@ def test_flow_download_funasr_save_cache_failure_persists_failed_and_skips_llm_h
     )
     monkeypatch.setattr(transcription, "create_downloader", lambda url: downloader)
 
+    cache_manager.tasks["task_download_funasr_save_fail"] = {"status": transcription.TaskStatus.PROCESSING}
     result = transcription.process_transcription(
         task_id="task_download_funasr_save_fail",
         url="https://www.youtube.com/watch?v=abc123ABCDE",

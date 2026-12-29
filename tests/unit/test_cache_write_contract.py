@@ -48,6 +48,14 @@ def _video_cache_rows(cm: CacheManager, platform: str = "youtube", media_id: str
         return [dict(row) for row in cursor.fetchall()]
 
 
+@pytest.fixture
+def src_runtime(bound_test_runtime, bind_test_runtime):
+    from src.video_transcript_api.api import context
+
+    with bind_test_runtime(bound_test_runtime, context_module=context):
+        yield bound_test_runtime
+
+
 def test_save_cache_recovers_from_missing_generation_dir(tmp_path, monkeypatch):
     cm = CacheManager(cache_dir=str(tmp_path))
     try:
@@ -566,7 +574,7 @@ def test_notes_commit_merge_fails_closed_on_storage_read_error(tmp_path, monkeyp
         FileNotFoundError("Missing primary transcript in /tmp/gen"),
     ],
 )
-def test_transcription_cache_check_storage_read_error_fails_closed(monkeypatch, cause, bound_test_runtime):
+def test_transcription_cache_check_storage_read_error_fails_closed(monkeypatch, cause, src_runtime):
     fake_cache = MagicMock()
     err = StorageReadError(retryable=True)
     if cause is not None:
@@ -604,7 +612,7 @@ def test_transcription_cache_check_storage_read_error_fails_closed(monkeypatch, 
     fake_cache.save_cache.assert_not_called()
 
 
-def test_transcription_cache_check_missing_generation_dir_degrades_to_miss(tmp_path, monkeypatch, bound_test_runtime):
+def test_transcription_cache_check_missing_generation_dir_degrades_to_miss(tmp_path, monkeypatch, src_runtime):
     cm = CacheManager(cache_dir=str(tmp_path))
     try:
         published = cm.save_cache(
@@ -713,7 +721,7 @@ def test_get_cache_strict_mid_read_disappearance_is_plain_storage_read_error(tmp
         cm.close()
 
 
-def test_transcription_mid_read_disappearance_fails_fast_without_retranscription(tmp_path, monkeypatch, bound_test_runtime):
+def test_transcription_mid_read_disappearance_fails_fast_without_retranscription(tmp_path, monkeypatch, src_runtime):
     cm = CacheManager(cache_dir=str(tmp_path))
     try:
         published = cm.save_cache(
@@ -855,7 +863,7 @@ def test_notes_generation_with_corrupt_share_card_succeeds(tmp_path, monkeypatch
         cm.close()
 
 
-def test_transcription_cache_hit_with_corrupt_share_card_uses_cache(tmp_path, monkeypatch, bound_test_runtime):
+def test_transcription_cache_hit_with_corrupt_share_card_uses_cache(tmp_path, monkeypatch, src_runtime):
     cm = CacheManager(cache_dir=str(tmp_path))
     try:
         published = cm.save_cache(
@@ -1184,7 +1192,7 @@ def test_save_llm_results_default_path_allows_corrupt_optional_share_card(tmp_pa
     ["corrupt_status", "corrupt_processed", "missing_transcript"],
 )
 def test_corrupt_generation_rebuilds_cleanly_on_resubmit(
-    tmp_path, monkeypatch, corruption_kind, bound_test_runtime
+    tmp_path, monkeypatch, corruption_kind, src_runtime
 ):
     cm = CacheManager(cache_dir=str(tmp_path))
     try:
@@ -1318,7 +1326,7 @@ def test_corrupt_generation_rebuilds_cleanly_on_resubmit(
     ],
 )
 def test_non_corrupt_read_errors_fail_fast_in_transcription_and_save_cache(
-    tmp_path, monkeypatch, exc_factory, bound_test_runtime
+    tmp_path, monkeypatch, exc_factory, src_runtime
 ):
     cm = CacheManager(cache_dir=str(tmp_path))
     try:

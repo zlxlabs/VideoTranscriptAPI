@@ -370,6 +370,7 @@ def bind_test_runtime():
 def bound_test_runtime(tmp_path, monkeypatch, bind_test_runtime):
     """Provide real request/worker resources without starting background owners."""
     from video_transcript_api.api import runtime_context
+    from video_transcript_api.cache import CacheManager
     from video_transcript_api.utils.accounts.user_manager import UserManager
     from video_transcript_api.utils.logging import load_config, setup_logger
     from video_transcript_api.utils.logging.audit_logger import AuditLogger
@@ -396,8 +397,14 @@ def bound_test_runtime(tmp_path, monkeypatch, bind_test_runtime):
         users_config_path=str(tmp_path / "runtime-users.json"), fallback_config=runtime.config
     )
     runtime.workspace_dir = config["storage"]["workspace_dir"]
-    with bind_test_runtime(runtime):
-        yield runtime
+    cache = CacheManager(config["storage"]["cache_dir"])
+    cache.audit_logger = runtime.audit_logger
+    runtime.cache_manager = cache
+    try:
+        with bind_test_runtime(runtime):
+            yield runtime
+    finally:
+        cache.close()
 
 
 @pytest.fixture(autouse=True)
