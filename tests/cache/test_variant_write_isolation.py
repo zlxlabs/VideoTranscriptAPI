@@ -35,6 +35,31 @@ def _save_variant(cm, speaker, transcript):
     )
 
 
+def test_lineage_migration_is_idempotent_across_publication_and_restart(cm):
+    source = _save_variant(cm, False, "legacy original")["files_loc"]
+    with cm._get_cursor() as cursor:
+        cursor.execute("ALTER TABLE video_cache DROP COLUMN lineage")
+        assert "lineage" not in {row[1] for row in cursor.execute("PRAGMA table_info(video_cache)")}
+    variant = dict(platform="generic", media_id="same-generic-media", use_speaker_recognition=False)
+    restarted = CacheManager(str(cm.cache_dir))
+    try:
+        snapshot = restarted.get_cache(**variant, exact_variant=True)
+        assert snapshot["lineage"] == snapshot["files_loc"] == source
+        restarted.save_llm_status(**variant, expected_files_loc=source, summary_status="generated")
+        latest = restarted.get_cache(**variant, exact_variant=True)
+        assert latest["files_loc"] != source
+    finally:
+        restarted.close()
+    restarted = CacheManager(str(cm.cache_dir))
+    try:
+        current = restarted.get_cache(**variant, exact_variant=True)
+        assert current["lineage"] == source
+        assert current["files_loc"] == latest["files_loc"]
+        assert current["llm_status"]["summary_status"] == "generated"
+    finally:
+        restarted.close()
+
+
 def _save_llm_round(cm, *, speaker, files_loc, suffix):
     return llm_ops._save_llm_results(
         task_id=f"task-{suffix}",

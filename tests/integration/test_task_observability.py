@@ -410,15 +410,17 @@ def test_notes_terminal_exception_preserves_generated_artifact_and_snapshot(
     )
     task = cache_manager.get_task_by_id(task_id)
     snapshot = _task_snapshot(cache_manager, task_id)
-    media_status = cache_manager.get_cache(
-        "youtube", media_id, use_speaker_recognition=False
-    )["llm_status"]["notes_status"]
+    active = cache_manager.get_cache(
+        "youtube", media_id, use_speaker_recognition=False, exact_variant=True,
+    )
+    media_status = active["llm_status"]["notes_status"]
     expected_task_status = (
         TaskStatus.FAILED if failure_phase == "before" else TaskStatus.SUCCESS
     )
     assert task["status"] == expected_task_status
     assert media_status == NotesStatus.GENERATED
-    assert (cache_manager.cache_dir / generation / "llm_notes.txt").is_file()
+    assert active["lineage"] == generation and active["files_loc"] != generation
+    assert (Path(active["file_path"]) / "llm_notes.txt").read_text(encoding="utf-8") == result.text
     assert snapshot["result"]["notes_status"] == NotesStatus.GENERATED
     assert snapshot["observability"]["stages"]["llm_processing"]["successes"] == 1
 

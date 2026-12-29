@@ -1,4 +1,6 @@
 import json
+from pathlib import Path
+
 import pytest
 from src.video_transcript_api.cache.cache_manager import CacheManager
 from src.video_transcript_api.utils.llm_status import ChaptersStatus
@@ -24,8 +26,9 @@ def cm_and_cache(tmp_path):
     cm.close()
 
 
-def _read_status(cache_dir):
-    return json.loads((list(cache_dir.rglob("llm_status.json"))[0]).read_text(encoding="utf-8"))
+def _read_status(cm):
+    active = cm.get_cache("youtube", "v1", exact_variant=True)
+    return json.loads((Path(active["file_path"]) / "llm_status.json").read_bytes())
 
 
 @pytest.mark.parametrize("status", TERMINAL_STATUSES)
@@ -37,7 +40,7 @@ def test_normal_terminal_statuses_clear_stale_chapters_error(cm_and_cache, statu
     kwargs = {"chapters_error": mistaken_err} if mistaken_err else {}
     cm.save_llm_status(platform="youtube", media_id="v1", use_speaker_recognition=False,
                        chapters_status=status, expected_files_loc=generation, **kwargs)
-    data = _read_status(cache_dir)
+    data = _read_status(cm)
     assert data["chapters_status"] == status
     assert "chapters_error" not in data
 
@@ -53,7 +56,7 @@ def test_pending_failed_and_untouched_preserve_stale_error(cm_and_cache, kwargs,
                        chapters_status="failed", chapters_error="Old failure", expected_files_loc=generation)
     cm.save_llm_status(platform="youtube", media_id="v1", use_speaker_recognition=False,
                        expected_files_loc=generation, **kwargs)
-    data = _read_status(cache_dir)
+    data = _read_status(cm)
     assert data["chapters_status"] == expected_status
     assert data["chapters_error"] == "Old failure"
 
@@ -64,6 +67,6 @@ def test_failed_allows_updating_to_new_error(cm_and_cache):
                        chapters_status="failed", chapters_error="Old failure", expected_files_loc=generation)
     cm.save_llm_status(platform="youtube", media_id="v1", use_speaker_recognition=False,
                        chapters_status="failed", chapters_error="New failure", expected_files_loc=generation)
-    data = _read_status(cache_dir)
+    data = _read_status(cm)
     assert data["chapters_status"] == "failed"
     assert data["chapters_error"] == "New failure"

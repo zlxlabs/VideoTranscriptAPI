@@ -36,6 +36,7 @@ files there are still in active use and cleanup is skipped entirely.
 Console output: English only, no emoji (project convention).
 """
 import datetime
+import os
 import uuid
 from pathlib import Path
 
@@ -168,8 +169,13 @@ class TestSaveCacheCleansOrphanedResidueOnFreshRow:
             "not a wholesale directory wipe"
         )
         assert not (orphan_path / "transcript_funasr.json").exists()
-        assert not abandoned_generation.exists(), "unreferenced generation directories must be reclaimed"
-        assert generation_root.exists(), "the newly published generation needs its parent"
+        assert abandoned_generation.is_dir(), "fresh orphans must survive the grace period"
+        now = datetime.datetime.now(datetime.timezone.utc)
+        old = (now - datetime.timedelta(hours=1)).timestamp()
+        os.utime(abandoned_generation, (old, old))
+        cm.cleanup_old_cache(now=now)
+        assert not abandoned_generation.exists(), "expired orphans must be reclaimed"
+        assert (cm.cache_dir / result["files_loc"]).is_dir()
 
     def test_cleanup_old_cache_reclaims_empty_generation_root(self, cm):
         platform, media_id = "youtube", "expired-generation"
@@ -202,8 +208,8 @@ class TestSaveCacheCleansOrphanedResidueOnFreshRow:
 class TestSaveCacheSkipsCleanupWhenAnyRowIsStillLive:
     def test_live_sibling_variant_directory_is_not_touched(self, cm):
         """A live sibling variant means the deterministic legacy directory
-        is not orphan residue. A new variant gets its own generation, copied
-        from the sibling's active files, without mutating the published one."""
+        is not orphan residue. A new variant gets its own isolated
+        generation without mutating the published sibling."""
         platform, media_id = "youtube", f"vid-{uuid.uuid4().hex[:8]}"
         sibling = cm.save_cache(
             platform=platform,
@@ -280,8 +286,9 @@ class TestSaveCacheSkipsCleanupWhenAnyRowIsStillLive:
         assert second is not None
         second_path = cm.cache_dir / Path(second["files_loc"])
         assert second_path != file_path
-        assert (second_path / "llm_summary.txt").read_text(encoding="utf-8") == "real summary", (
-            "an ordinary re-save must carry forward co-located LLM artifacts"
+        assert (file_path / "llm_summary.txt").read_text(encoding="utf-8") == "real summary"
+        assert not (second_path / "llm_summary.txt").exists(), (
+            "a new transcript must not inherit the previous transcript's LLM artifacts"
         )
 
         cache_data = cm.get_cache(

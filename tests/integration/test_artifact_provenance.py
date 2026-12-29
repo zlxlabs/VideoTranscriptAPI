@@ -158,26 +158,28 @@ def _report(cache_dir):
 
 
 @pytest.mark.parametrize(
-    "has_source,file_exists",
+    "has_source,readable",
     [(False, False), (False, True), (True, False), (True, True)],
 )
 def test_only_a_valid_source_requires_readable_saved_bytes(
-    artifact_store, monkeypatch, has_source, file_exists,
+    artifact_store, monkeypatch, has_source, readable,
 ):
     cache, _coordinator = artifact_store
     published = cache.save_cache(
         platform=PLATFORM, url=f"https://example.invalid/{MEDIA_ID}", media_id=MEDIA_ID,
         use_speaker_recognition=False, transcript_data="raw", transcript_type="capswriter",
     )
-    leaf = Path(cache.get_cache(PLATFORM, MEDIA_ID, use_speaker_recognition=False)["file_path"])
-    proxy = Mock(wraps=cache)
-    proxy.get_cache_strict.return_value = cache.get_cache_strict(
-        PLATFORM, MEDIA_ID, use_speaker_recognition=False,
-    ) if has_source else None
-    proxy.save_llm_result.side_effect = (
-        cache.save_llm_result if file_exists else lambda **kwargs: True
-    )
-    monkeypatch.setattr(llm_ops, "cache_manager", proxy)
+    real_read = Path.read_bytes
+    attempted = []
+
+    def read_bytes(path):
+        if path.name == "llm_calibrated.txt":
+            attempted.append(path)
+            if not readable:
+                assert path.is_file()
+                raise PermissionError("staged calibration unreadable")
+        return real_read(path)
+
     sources = (
         {"calibration": {
             "recipe_version": "calibration-v1", "source_fingerprint": "a" * 64,
@@ -197,25 +199,31 @@ def test_only_a_valid_source_requires_readable_saved_bytes(
         },
         "calibrate_only": False,
     }
-    if has_source and not file_exists:
-        with pytest.raises(FileNotFoundError):
+    with monkeypatch.context() as writer_patch:
+        writer_patch.setattr(Path, "read_bytes", read_bytes)
+        if has_source and not readable:
+            with pytest.raises(PermissionError, match="staged calibration unreadable"):
+                llm_ops._save_llm_results(**save_args)
+        else:
             llm_ops._save_llm_results(**save_args)
+    assert len(attempted) == int(has_source)
+    current = cache.get_cache(PLATFORM, MEDIA_ID, exact_variant=True)
+    if has_source and not readable:
+        assert current["files_loc"] == published["files_loc"]
+        assert "llm_status" not in current and "llm_calibrated" not in current
+        assert not attempted[0].parent.exists()
     else:
-        llm_ops._save_llm_results(**save_args)
-    assert proxy.get_cache_strict.call_count == 1
-    assert proxy.save_llm_status.called is (not (has_source and not file_exists))
-    if not has_source:
-        status = cache.get_cache(
-            PLATFORM, MEDIA_ID, use_speaker_recognition=False,
-        )["llm_status"]
+        assert current["files_loc"] != published["files_loc"]
+        assert current["llm_calibrated"] == "calibrated"
+        status = current["llm_status"]
         assert status["calibration_status"] == CalibrationStatus.FULL
-        assert "artifact_provenance" not in status
-    elif file_exists:
-        record = cache.get_cache(PLATFORM, MEDIA_ID, use_speaker_recognition=False)[
-            "llm_status"]["artifact_provenance"]["layers"]["calibration"]
-        assert record["output_sha256"] == hashlib.sha256(
-            (leaf / "llm_calibrated.txt").read_bytes()
-        ).hexdigest()
+        if has_source:
+            record = status["artifact_provenance"]["layers"]["calibration"]
+            assert record["output_sha256"] == hashlib.sha256(
+                (Path(current["file_path"]) / "llm_calibrated.txt").read_bytes()
+            ).hexdigest()
+        else:
+            assert "artifact_provenance" not in status
 
 
 def test_real_coordinator_files_and_cli_verify_final_restored_bytes_and_layer_updates(
@@ -295,17 +303,20 @@ def test_writer_failure_does_not_leave_a_verifiable_new_record(artifact_store):
     coordinator.summary_processor.process.return_value = SimpleNamespace(
         text="summary", status=SummaryStatus.GENERATED,
     )
-    original_save = cache.save_llm_result
+    before = cache.get_cache(PLATFORM, MEDIA_ID, exact_variant=True)
+    original_write = cache.write_llm_artifact
 
-    def fail_summary(*args, **kwargs):
-        if kwargs.get("llm_type") == "summary":
-            return False
-        return original_save(*args, **kwargs)
+    def fail_summary(directory, layer, content):
+        if layer == "summary":
+            assert (directory / "llm_calibrated.txt").is_file()
+            raise OSError("failed to persist summary artifact")
+        original_write(directory, layer, content)
 
-    cache.save_llm_result = fail_summary
+    cache.write_llm_artifact = fail_summary
     with pytest.raises(OSError, match="failed to persist summary artifact"):
         _produce_and_save(cache, coordinator, text="calibrated", speaker_recognition=False)
     saved = cache.get_cache(PLATFORM, MEDIA_ID, use_speaker_recognition=False)
+    assert saved == before
     report = _report(Path(saved["file_path"]))
     assert report.returncode == 0
     assert {x["status"] for x in json.loads(report.stdout)["layers"].values()} == {"unknown"}

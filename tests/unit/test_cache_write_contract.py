@@ -48,6 +48,11 @@ def _video_cache_rows(cm: CacheManager, platform: str = "youtube", media_id: str
         return [dict(row) for row in cursor.fetchall()]
 
 
+def _active_dir(cm):
+    row, = _video_cache_rows(cm)
+    return cm.cache_dir / row["files_loc"]
+
+
 @pytest.fixture
 def src_runtime(bound_test_runtime, bind_test_runtime):
     from src.video_transcript_api.api import context
@@ -119,7 +124,7 @@ def test_save_cache_fails_fast_on_source_dir_stat_permission_error(tmp_path, mon
 
 
 @pytest.mark.parametrize("error_type", [OSError, shutil.Error])
-def test_save_cache_fails_fast_on_source_dir_copytree_oserror(tmp_path, monkeypatch, error_type):
+def test_staging_fails_fast_on_source_dir_copytree_oserror(tmp_path, monkeypatch, error_type):
     cm = CacheManager(cache_dir=str(tmp_path))
     try:
         published = _seed_capswriter(cm)
@@ -132,8 +137,10 @@ def test_save_cache_fails_fast_on_source_dir_copytree_oserror(tmp_path, monkeypa
 
         monkeypatch.setattr(shutil, "copytree", fail_copytree)
 
-        with pytest.raises(error_type, match="I/O error"):
-            _seed_capswriter(cm, text="Must not replace")
+        with pytest.raises(error_type, match="I/O error"), cm.stage_llm_publication(
+            "youtube", "vid1", False, expected_files_loc=published["files_loc"],
+        ):
+            pytest.fail("staging must abort before yielding")
 
         rows = _video_cache_rows(cm)
         assert len(rows) == 1
@@ -144,7 +151,7 @@ def test_save_cache_fails_fast_on_source_dir_copytree_oserror(tmp_path, monkeypa
         cm.close()
 
 
-def test_save_cache_copytree_cleanup_failure_does_not_mask_original_error(tmp_path, monkeypatch):
+def test_staging_cleanup_failure_does_not_mask_original_error(tmp_path, monkeypatch):
     cm = CacheManager(cache_dir=str(tmp_path))
     try:
         published = _seed_capswriter(cm)
@@ -152,7 +159,7 @@ def test_save_cache_copytree_cleanup_failure_does_not_mask_original_error(tmp_pa
         created_staging = []
         errors = []
         monkeypatch.setattr(
-            "src.video_transcript_api.cache.artifact_store.logger.error",
+            "src.video_transcript_api.cache.artifact_store.logger.exception",
             lambda msg, *args, **kwargs: errors.append(
                 msg.format(*args) if args else str(msg)
             ),
@@ -175,14 +182,15 @@ def test_save_cache_copytree_cleanup_failure_does_not_mask_original_error(tmp_pa
         monkeypatch.setattr(shutil, "copytree", fail_copytree)
         monkeypatch.setattr(shutil, "rmtree", fail_rmtree)
 
-        with pytest.raises(shutil.Error, match="original copytree failure"):
-            _seed_capswriter(cm, text="Must not replace")
+        with pytest.raises(shutil.Error, match="original copytree failure"), cm.stage_llm_publication(
+            "youtube", "vid1", False, expected_files_loc=published["files_loc"],
+        ):
+            pytest.fail("staging must abort before yielding")
 
         assert len(created_staging) == 1
         assert any(
-            "Failed to clean up staging dir after copytree error" in e
+            "Failed to clean up unpublished LLM generation" in e
             and str(created_staging[0]) in e
-            and "cleanup denied" in e
             for e in errors
         )
         rows = _video_cache_rows(cm)
@@ -243,16 +251,16 @@ def test_save_llm_status_permission_error_fails_closed_and_preserves_bytes(tmp_p
             summary_status=SummaryStatus.GENERATED,
             expected_files_loc=published["files_loc"],
         )
-        status_file = cm.cache_dir / published["files_loc"] / "llm_status.json"
+        status_file = _active_dir(cm) / "llm_status.json"
         original_bytes = status_file.read_bytes()
-        real_open = open
+        real_open = Path.open
 
-        def deny_status_read(file, mode="r", *args, **kwargs):
-            if Path(file) == status_file and "r" in mode:
-                raise PermissionError("cannot read status")
-            return real_open(file, mode, *args, **kwargs)
+        def deny_status_read(path, mode="r", *args, **kwargs):
+            if path.name == "llm_status.json" and path != status_file and "r" in mode:
+                raise PermissionError("cannot read staged status")
+            return real_open(path, mode, *args, **kwargs)
 
-        monkeypatch.setattr("builtins.open", deny_status_read)
+        monkeypatch.setattr(Path, "open", deny_status_read)
 
         with pytest.raises(StorageReadError) as exc_info:
             cm.save_llm_status(
@@ -290,6 +298,7 @@ def test_publish_downgrade_guard_fails_closed_on_storage_read_error(tmp_path, mo
             summary_status=SummaryStatus.GENERATED,
             expected_files_loc=published["files_loc"],
         )
+        gen_dir = _active_dir(cm)
         status_file = gen_dir / "llm_status.json"
         calibrated_file = gen_dir / "llm_calibrated.txt"
         status_file.write_text("{corrupt", encoding="utf-8")
@@ -335,6 +344,7 @@ def test_layered_snapshot_fails_closed_on_storage_read_error(tmp_path, monkeypat
             content="Existing calibration",
             expected_files_loc=published["files_loc"],
         )
+        gen_dir = _active_dir(cm)
         status_file = gen_dir / "llm_status.json"
         status_file.write_text("{corrupt", encoding="utf-8")
         original_calibrated = (gen_dir / "llm_calibrated.txt").read_bytes()
@@ -390,6 +400,7 @@ def test_prewrite_publication_snapshot_fails_closed_preserving_bytes(
             content="Existing notes bytes",
             expected_files_loc=published["files_loc"],
         )
+        gen_dir = _active_dir(cm)
         status_file = gen_dir / "llm_status.json"
         status_file.write_text("{corrupt", encoding="utf-8")
         calibrated_file = gen_dir / "llm_calibrated.txt"
@@ -480,9 +491,11 @@ def test_prewrite_snapshot_corrupt_share_card_does_not_block_publication(tmp_pat
             calibrate_only=False,
         )
 
-        assert (gen_dir / "llm_calibrated.txt").read_text(encoding="utf-8") == "Published calibrated text"
-        assert (gen_dir / "llm_chapters.json").exists()
-        status_payload = json.loads((gen_dir / "llm_status.json").read_text(encoding="utf-8"))
+        active = _active_dir(cm)
+        assert active != gen_dir
+        assert (active / "llm_calibrated.txt").read_text(encoding="utf-8") == "Published calibrated text"
+        assert (active / "llm_chapters.json").exists()
+        status_payload = json.loads((active / "llm_status.json").read_text(encoding="utf-8"))
         assert status_payload["calibration_status"] == CalibrationStatus.FULL
         assert "calibration" in status_payload["artifact_provenance"]["layers"]
     finally:
@@ -533,12 +546,14 @@ def test_notes_commit_merge_fails_closed_on_storage_read_error(tmp_path, monkeyp
         monkeypatch.setattr(llm_ops, "llm_coordinator", MagicMock(config=MagicMock(get_models=lambda: {})))
         monkeypatch.setattr(llm_notes, "_validate_notes_commit_fingerprint", lambda **kwargs: None)
         call_count = 0
+        read_cache = cm.get_cache_strict
+        monkeypatch.setattr(llm_notes, "inflight_result_guard", lambda *a, **k: nullcontext())
 
         def fail_on_merge_read(*args, **kwargs):
             nonlocal call_count
             call_count += 1
             if call_count == 1:
-                return None
+                return read_cache(*args, **kwargs)
             raise StorageReadError(retryable=True)
 
         monkeypatch.setattr(cm, "get_cache_strict", fail_on_merge_read)
@@ -766,7 +781,7 @@ def test_transcription_mid_read_disappearance_fails_fast_without_retranscription
         cm.close()
 
 
-def test_save_cache_copytree_staging_cleanup_uses_no_exists_probe(tmp_path, monkeypatch):
+def test_publication_copytree_staging_cleanup_uses_no_exists_probe(tmp_path, monkeypatch):
     cm = CacheManager(cache_dir=str(tmp_path))
     try:
         published = _seed_capswriter(cm)
@@ -785,8 +800,10 @@ def test_save_cache_copytree_staging_cleanup_uses_no_exists_probe(tmp_path, monk
         monkeypatch.setattr(Path, "exists", forbid_staging_exists)
         monkeypatch.setattr(shutil, "copytree", fail_copytree_without_dst)
 
-        with pytest.raises(shutil.Error, match="copytree failed before staging mkdir"):
-            _seed_capswriter(cm, text="Must not replace")
+        with pytest.raises(shutil.Error, match="copytree failed before staging mkdir"), cm.stage_llm_publication(
+            "youtube", "vid1", False, expected_files_loc=published["files_loc"],
+        ):
+            pytest.fail("staging must abort before yielding")
 
         assert list(old_dir.parent.iterdir()) == [old_dir]
         rows = _video_cache_rows(cm)
@@ -853,7 +870,9 @@ def test_notes_generation_with_corrupt_share_card_succeeds(tmp_path, monkeypatch
         )
 
         assert notes_outcome["notes_status"] == NotesStatus.GENERATED
-        assert (gen_dir / "llm_notes.txt").read_text(encoding="utf-8") == _FakeNotesResult.text
+        active = _active_dir(cm)
+        assert active != gen_dir
+        assert (active / "llm_notes.txt").read_text(encoding="utf-8") == _FakeNotesResult.text
         snap = cm.get_cache_strict(
             "youtube", "vid1", use_speaker_recognition=False, exact_variant=True,
             include_optional_card=False,
@@ -1018,6 +1037,7 @@ def test_save_llm_results_default_path_fails_closed_on_unreadable_status(
             summary_status=SummaryStatus.GENERATED,
             expected_files_loc=published["files_loc"],
         )
+        gen_dir = _active_dir(cm)
         status_file = gen_dir / "llm_status.json"
         calibrated_file = gen_dir / "llm_calibrated.txt"
         summary_file = gen_dir / "llm_summary.txt"
@@ -1121,6 +1141,7 @@ def test_save_llm_results_default_path_blocks_on_corrupt_core_sibling(
             expected_files_loc=published["files_loc"],
         )
 
+        gen_dir = _active_dir(cm)
         if corrupt_target == "llm_processed.json":
             (gen_dir / "llm_processed.json").write_text("{corrupt", encoding="utf-8")
         else:
@@ -1183,7 +1204,9 @@ def test_save_llm_results_default_path_allows_corrupt_optional_share_card(tmp_pa
         )
 
         assert result["summary_status"] == SummaryStatus.GENERATED
-        assert (gen_dir / "llm_calibrated.txt").read_text(encoding="utf-8") == "Fresh calibrated"
+        active = _active_dir(cm)
+        assert active != gen_dir
+        assert (active / "llm_calibrated.txt").read_text(encoding="utf-8") == "Fresh calibrated"
     finally:
         cm.close()
 

@@ -18,6 +18,7 @@ import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 from video_transcript_api.i18n import t
+from tests.unit.test_llm_ops_helpers import PublicationCase, publication_cache
 
 
 class TestCheckPermission:
@@ -156,12 +157,14 @@ class TestSaveLLMResultsSummaryBackfill:
             "summary_success": summary_success,
         }
 
-    def _patch_cache_manager(self, monkeypatch):
-        from video_transcript_api.api.services import llm_ops
+    @pytest.fixture(autouse=True)
+    def _cache(self, publication_cache):
+        self.cache = publication_cache
 
-        mock_cm = MagicMock()
-        monkeypatch.setattr(llm_ops, "cache_manager", mock_cm)
-        return mock_cm
+    def _patch_cache_manager(self, monkeypatch):
+        return PublicationCase(self.cache, monkeypatch, {
+            "llm_summary": "published summary", "llm_status": {"summary_status": "generated"},
+        })
 
     def test_calibrate_only_without_backfill_preserves_summary(self, monkeypatch):
         """Original behavior: calibrate_only=True, no backfill -> summary not touched."""
@@ -169,7 +172,7 @@ class TestSaveLLMResultsSummaryBackfill:
 
         mock_cm = self._patch_cache_manager(monkeypatch)
 
-        _save_llm_results(
+        mock_cm.publish(
             task_id="t1",
             platform="youtube",
             media_id="abc",
@@ -179,11 +182,9 @@ class TestSaveLLMResultsSummaryBackfill:
             summary_backfill=False,
         )
 
-        summary_calls = [
-            c for c in mock_cm.save_llm_result.call_args_list
-            if c.kwargs.get("llm_type") == "summary"
-        ]
-        assert summary_calls == []
+        assert mock_cm.writes("summary") == []
+        assert (mock_cm.publication / "llm_summary.txt").read_bytes() == b"published summary"
+        assert mock_cm.status()["summary_status"] is None
 
     def test_backfill_writes_new_summary(self, monkeypatch):
         """summary_backfill=True with a generated summary -> write llm_summary.txt."""
@@ -191,7 +192,7 @@ class TestSaveLLMResultsSummaryBackfill:
 
         mock_cm = self._patch_cache_manager(monkeypatch)
 
-        _save_llm_results(
+        mock_cm.publish(
             task_id="t2",
             platform="youtube",
             media_id="abc",
@@ -201,14 +202,10 @@ class TestSaveLLMResultsSummaryBackfill:
             summary_backfill=True,
         )
 
-        summary_calls = [
-            c for c in mock_cm.save_llm_result.call_args_list
-            if c.kwargs.get("llm_type") == "summary"
-        ]
-        assert len(summary_calls) == 1
-        assert summary_calls[0].kwargs["content"] == "fresh summary"
-        assert summary_calls[0].kwargs["platform"] == "youtube"
-        assert summary_calls[0].kwargs["media_id"] == "abc"
+        assert mock_cm.writes("summary") == ["fresh summary"]
+        active = self.cache.get_cache("youtube", "abc", exact_variant=True)
+        assert active["llm_summary"] == "fresh summary"
+        assert active["file_path"] == str(mock_cm.publication)
 
     def test_backfill_with_none_summary_skips_write(self, monkeypatch):
         """summary_backfill=True but summary failed -> no summary file written."""
@@ -216,7 +213,7 @@ class TestSaveLLMResultsSummaryBackfill:
 
         mock_cm = self._patch_cache_manager(monkeypatch)
 
-        _save_llm_results(
+        mock_cm.publish(
             task_id="t3",
             platform="youtube",
             media_id="abc",
@@ -226,11 +223,8 @@ class TestSaveLLMResultsSummaryBackfill:
             summary_backfill=True,
         )
 
-        summary_calls = [
-            c for c in mock_cm.save_llm_result.call_args_list
-            if c.kwargs.get("llm_type") == "summary"
-        ]
-        assert summary_calls == []
+        assert mock_cm.writes("summary") == []
+        assert (mock_cm.publication / "llm_summary.txt").read_bytes() == b"published summary"
 
     def test_backfill_still_saves_calibrated_text(self, monkeypatch):
         """Backfill must not regress calibrated text saving."""
@@ -238,7 +232,7 @@ class TestSaveLLMResultsSummaryBackfill:
 
         mock_cm = self._patch_cache_manager(monkeypatch)
 
-        _save_llm_results(
+        mock_cm.publish(
             task_id="t4",
             platform="youtube",
             media_id="abc",
@@ -248,12 +242,7 @@ class TestSaveLLMResultsSummaryBackfill:
             summary_backfill=True,
         )
 
-        calibrated_calls = [
-            c for c in mock_cm.save_llm_result.call_args_list
-            if c.kwargs.get("llm_type") == "calibrated"
-        ]
-        assert len(calibrated_calls) == 1
-        assert calibrated_calls[0].kwargs["content"] == "calibrated body"
+        assert mock_cm.writes("calibrated") == ["calibrated body"]
 
 
 class TestStructuredArtifactIsRefreshable:
@@ -379,13 +368,12 @@ class TestSaveLLMResultsSpeakerNameRefresh:
     reads dialog["speaker"] directly, it never re-applies speaker_mapping).
     """
 
-    def _patch_cache_manager(self, monkeypatch, existing_snapshot):
-        from video_transcript_api.api.services import llm_ops
+    @pytest.fixture(autouse=True)
+    def _cache(self, publication_cache):
+        self.cache = publication_cache
 
-        mock_cm = MagicMock()
-        mock_cm.get_cache_strict.return_value = existing_snapshot
-        monkeypatch.setattr(llm_ops, "cache_manager", mock_cm)
-        return mock_cm
+    def _patch_cache_manager(self, monkeypatch, existing_snapshot):
+        return PublicationCase(self.cache, monkeypatch, existing_snapshot)
 
     def _make_result_dict(self, dialogs, speaker_mapping):
         return {
@@ -428,7 +416,7 @@ class TestSaveLLMResultsSpeakerNameRefresh:
             speaker_mapping={"Speaker1": "Alice_new", "Speaker2": "Bob_new"},
         )
 
-        _save_llm_results(
+        mock_cm.publish(
             task_id="t-speaker-refresh",
             platform="youtube",
             media_id="media-refresh",
@@ -440,12 +428,7 @@ class TestSaveLLMResultsSpeakerNameRefresh:
             },
         )
 
-        structured_calls = [
-            c for c in mock_cm.save_llm_result.call_args_list
-            if c.kwargs.get("llm_type") == "structured"
-        ]
-        assert len(structured_calls) == 1, "must refresh the displayed structured artifact exactly once"
-        saved = structured_calls[0].kwargs["content"]
+        saved, = mock_cm.writes("structured")
         assert [d["speaker"] for d in saved["dialogs"]] == ["Alice_new", "Bob_new"], (
             "dialog speaker labels must follow the freshly inferred mapping"
         )
@@ -457,14 +440,8 @@ class TestSaveLLMResultsSpeakerNameRefresh:
         )
         assert saved["speaker_mapping"] == {"Speaker1": "Alice_new", "Speaker2": "Bob_new"}
 
-        calibrated_calls = [
-            c for c in mock_cm.save_llm_result.call_args_list
-            if c.kwargs.get("llm_type") == "calibrated"
-        ]
-        assert calibrated_calls == [], (
-            "suppress_calibration must still block overwriting llm_calibrated.txt "
-            "with this round's uncorrected placeholder text"
-        )
+        assert mock_cm.writes("calibrated") == []
+        assert (mock_cm.publication / "llm_calibrated.txt").read_bytes() == b"old calibrated text"
 
     def test_no_op_when_mapping_is_unchanged(self, monkeypatch):
         from video_transcript_api.api.services.llm_ops import _save_llm_results
@@ -484,7 +461,7 @@ class TestSaveLLMResultsSpeakerNameRefresh:
             speaker_mapping=dict(mapping),
         )
 
-        _save_llm_results(
+        mock_cm.publish(
             task_id="t-speaker-refresh-nop",
             platform="youtube",
             media_id="media-refresh-nop",
@@ -496,11 +473,7 @@ class TestSaveLLMResultsSpeakerNameRefresh:
             },
         )
 
-        structured_calls = [
-            c for c in mock_cm.save_llm_result.call_args_list
-            if c.kwargs.get("llm_type") == "structured"
-        ]
-        assert structured_calls == [], "unchanged mapping must not trigger a rewrite"
+        assert mock_cm.writes("structured") == [], "unchanged mapping must not trigger a rewrite"
 
     def test_refresh_disambiguates_duplicate_old_display_names(self, monkeypatch):
         """T5 (local Codex review round 4): the old implementation reverse-
@@ -539,7 +512,7 @@ class TestSaveLLMResultsSpeakerNameRefresh:
             speaker_mapping={"S1": "Alice", "S2": "Bob"},
         )
 
-        _save_llm_results(
+        mock_cm.publish(
             task_id="t-speaker-collision",
             platform="youtube",
             media_id="media-collision",
@@ -551,12 +524,8 @@ class TestSaveLLMResultsSpeakerNameRefresh:
             },
         )
 
-        structured_calls = [
-            c for c in mock_cm.save_llm_result.call_args_list
-            if c.kwargs.get("llm_type") == "structured"
-        ]
-        assert len(structured_calls) == 1
-        saved_dialogs = structured_calls[0].kwargs["content"]["dialogs"]
+        saved, = mock_cm.writes("structured")
+        saved_dialogs = saved["dialogs"]
         by_raw = {d["speaker_id"]: d["speaker"] for d in saved_dialogs}
         assert by_raw == {"S1": "Alice", "S2": "Bob"}, (
             "each raw speaker must be renamed to ITS OWN new name, not "
@@ -599,7 +568,18 @@ class TestSaveLLMResultsSpeakerNameRefresh:
             speaker_mapping={"Speaker1": "Alice_new", "Speaker2": "Bob_new"},
         )
 
-        _save_llm_results(
+        result_dict["speaker_mapping_write"] = {
+            "speaker_mapping": {
+                "mapping": result_dict["structured_data"]["speaker_mapping"],
+                "meta": {
+                    "Speaker1": {"name": "Alice_new", "confidence": 0.9},
+                    "Speaker2": {"name": "Bob_new", "confidence": 0.9},
+                },
+            },
+            "input_fingerprint": "new-test-mapping", "speakers": ["Speaker1", "Speaker2"],
+        }
+
+        mock_cm.publish(
             task_id="t-speaker-old-format",
             platform="youtube",
             media_id="media-old-format",
@@ -611,12 +591,14 @@ class TestSaveLLMResultsSpeakerNameRefresh:
             },
         )
 
-        structured_calls = [
-            c for c in mock_cm.save_llm_result.call_args_list
-            if c.kwargs.get("llm_type") == "structured"
-        ]
-        assert structured_calls == [], "old-format artifact must not be guessed at"
-        mock_cm.invalidate_speaker_mapping.assert_not_called()
+        assert mock_cm.writes("structured") == [], "old-format artifact must not be guessed at"
+        active = self.cache.get_cache(**mock_cm.variant, exact_variant=True)
+        assert active["llm_processed"]["dialogs"] == existing_snapshot["llm_processed"]["dialogs"]
+        mapping = self.cache.get_speaker_mapping(
+            **mock_cm.variant, expected_files_loc=active["lineage"],
+            input_fingerprint="new-test-mapping", speakers=["Speaker1", "Speaker2"],
+        )
+        assert mapping["mapping"] == {"Speaker1": "Alice_new", "Speaker2": "Bob_new"}
 
     def test_real_calibration_output_retains_speaker_id_for_refresh(self, monkeypatch):
         """Full-chain regression, local codex review round 5 (F4). Every
@@ -730,7 +712,7 @@ class TestSaveLLMResultsSpeakerNameRefresh:
             speaker_mapping={"S1": "Alice_new", "S2": "Bob_new"},
         )
 
-        _save_llm_results(
+        mock_cm.publish(
             task_id="t-full-chain-refresh",
             platform="youtube",
             media_id="media-full-chain",
@@ -742,16 +724,8 @@ class TestSaveLLMResultsSpeakerNameRefresh:
             },
         )
 
-        structured_calls = [
-            c for c in mock_cm.save_llm_result.call_args_list
-            if c.kwargs.get("llm_type") == "structured"
-        ]
-        assert len(structured_calls) == 1, (
-            "refresh must actually run against this real-calibration "
-            "artifact, not be skipped as 'legacy format' -- that's exactly "
-            "what happens if speaker_id gets dropped somewhere upstream"
-        )
-        saved_dialogs = structured_calls[0].kwargs["content"]["dialogs"]
+        saved, = mock_cm.writes("structured")
+        saved_dialogs = saved["dialogs"]
         assert [d["speaker"] for d in saved_dialogs] == ["Alice_new", "Bob_new"]
         assert [d["text"] for d in saved_dialogs] == [
             "corrected line one", "corrected line two",
@@ -795,7 +769,7 @@ class TestSaveLLMResultsSpeakerNameRefresh:
         )
         result_dict["stats"] = {"speaker_inference_source": "identity_fallback"}
 
-        _save_llm_results(
+        mock_cm.publish(
             task_id="t-identity-fallback-skip",
             platform="youtube",
             media_id="media-identity-fallback",
@@ -807,15 +781,9 @@ class TestSaveLLMResultsSpeakerNameRefresh:
             },
         )
 
-        structured_calls = [
-            c for c in mock_cm.save_llm_result.call_args_list
-            if c.kwargs.get("llm_type") == "structured"
-        ]
-        assert structured_calls == [], (
-            "an identity-fallback mapping (produced by a transient LLM "
-            "failure) must never overwrite the existing real display name"
-        )
-        mock_cm.invalidate_speaker_mapping.assert_not_called()
+        assert mock_cm.writes("structured") == []
+        assert not (mock_cm.publication / "speaker_mapping.json").exists()
+        assert self.cache.get_cache(**mock_cm.variant, exact_variant=True)["llm_processed"]["speaker_mapping"] == {"Speaker1": "Alice_real"}
 
     def test_no_existing_structured_artifact_skip_calibration_round_does_not_backfill(
         self, monkeypatch,
@@ -891,7 +859,7 @@ class TestSaveLLMResultsSpeakerNameRefresh:
         )
         result_dict["stats"] = {"speaker_inference_source": "llm"}
 
-        _save_llm_results(
+        mock_cm.publish(
             task_id="t-speaker-no-backfill-full-calibration",
             platform="youtube",
             media_id="media-no-backfill-full-calibration",
@@ -903,11 +871,7 @@ class TestSaveLLMResultsSpeakerNameRefresh:
             },
         )
 
-        structured_calls = [
-            c for c in mock_cm.save_llm_result.call_args_list
-            if c.kwargs.get("llm_type") == "structured"
-        ]
-        assert structured_calls == [], (
+        assert mock_cm.writes("structured") == [], (
             "a skip_calibration round's raw dialogs must never be persisted "
             "as the media's first structured artifact, even when the "
             "existing calibration is confirmed FULL -- DialogRenderer must "
@@ -916,11 +880,7 @@ class TestSaveLLMResultsSpeakerNameRefresh:
         )
         # The genuinely real calibrated text must survive untouched --
         # suppress_calibration protects it independently of this guard.
-        calibrated_calls = [
-            c for c in mock_cm.save_llm_result.call_args_list
-            if c.kwargs.get("llm_type") == "calibrated"
-        ]
-        assert calibrated_calls == []
+        assert mock_cm.writes("calibrated") == []
 
     def test_no_existing_structured_artifact_identity_fallback_still_does_not_backfill(
         self, monkeypatch,
@@ -948,7 +908,7 @@ class TestSaveLLMResultsSpeakerNameRefresh:
         )
         result_dict["stats"] = {"speaker_inference_source": "identity_fallback"}
 
-        _save_llm_results(
+        mock_cm.publish(
             task_id="t-speaker-backfill-identity-fallback",
             platform="youtube",
             media_id="media-backfill-identity-fallback",
@@ -960,15 +920,9 @@ class TestSaveLLMResultsSpeakerNameRefresh:
             },
         )
 
-        structured_calls = [
-            c for c in mock_cm.save_llm_result.call_args_list
-            if c.kwargs.get("llm_type") == "structured"
-        ]
-        assert structured_calls == [], (
-            "identity_fallback must not backfill a first structured "
-            "artifact out of placeholder labels"
-        )
-        mock_cm.invalidate_speaker_mapping.assert_not_called()
+        assert mock_cm.writes("structured") == []
+        assert not (mock_cm.publication / "llm_processed.json").exists()
+        assert not (mock_cm.publication / "speaker_mapping.json").exists()
 
     def test_full_save_path_identity_fallback_preserves_existing_real_names(
         self, monkeypatch,
@@ -1024,10 +978,10 @@ class TestSaveLLMResultsSpeakerNameRefresh:
         # exercise cache_manager's own fingerprint-matching logic, that is
         # covered separately by the integration test suite's real
         # CacheManager-backed fingerprint-mismatch/-match scenarios).
-        mock_cm.get_speaker_mapping.return_value = {
+        monkeypatch.setattr(self.cache, "get_speaker_mapping", MagicMock(return_value={
             "mapping": {"Speaker1": "Alice_real", "Speaker2": "Bob_real"},
             "meta": {},
-        }
+        }))
 
         result_dict = {
             "校对文本": "freshly calibrated text this round",
@@ -1046,7 +1000,7 @@ class TestSaveLLMResultsSpeakerNameRefresh:
             },
         }
 
-        _save_llm_results(
+        mock_cm.publish(
             task_id="t-full-save-identity-fallback",
             platform="youtube",
             media_id="media-full-save-identity-fallback",
@@ -1058,12 +1012,7 @@ class TestSaveLLMResultsSpeakerNameRefresh:
             },
         )
 
-        structured_calls = [
-            c for c in mock_cm.save_llm_result.call_args_list
-            if c.kwargs.get("llm_type") == "structured"
-        ]
-        assert len(structured_calls) == 1
-        saved = structured_calls[0].kwargs["content"]
+        saved, = mock_cm.writes("structured")
         # Real names preserved, keyed by speaker_id -- not the identity
         # fallback's placeholder labels.
         assert [d["speaker"] for d in saved["dialogs"]] == ["Alice_real", "Bob_real"]
@@ -1075,12 +1024,7 @@ class TestSaveLLMResultsSpeakerNameRefresh:
             "new corrected line one", "new corrected line two",
         ]
 
-        calibrated_calls = [
-            c for c in mock_cm.save_llm_result.call_args_list
-            if c.kwargs.get("llm_type") == "calibrated"
-        ]
-        assert len(calibrated_calls) == 1
-        assert calibrated_calls[0].kwargs["content"] == "freshly calibrated text this round"
+        assert mock_cm.writes("calibrated") == ["freshly calibrated text this round"]
 
     def test_full_save_path_real_inference_updates_names_normally(
         self, monkeypatch,
@@ -1119,7 +1063,7 @@ class TestSaveLLMResultsSpeakerNameRefresh:
             },
         }
 
-        _save_llm_results(
+        mock_cm.publish(
             task_id="t-full-save-real-inference",
             platform="youtube",
             media_id="media-full-save-real-inference",
@@ -1131,12 +1075,7 @@ class TestSaveLLMResultsSpeakerNameRefresh:
             },
         )
 
-        structured_calls = [
-            c for c in mock_cm.save_llm_result.call_args_list
-            if c.kwargs.get("llm_type") == "structured"
-        ]
-        assert len(structured_calls) == 1
-        saved = structured_calls[0].kwargs["content"]
+        saved, = mock_cm.writes("structured")
         assert [d["speaker"] for d in saved["dialogs"]] == ["Alice_new_real"]
         assert saved["speaker_mapping"] == {"Speaker1": "Alice_new_real"}
 
@@ -1179,7 +1118,7 @@ class TestSaveLLMResultsSpeakerNameRefresh:
         )
         result_dict["stats"] = {"speaker_inference_source": "cache_hit"}
 
-        _save_llm_results(
+        mock_cm.publish(
             task_id="t-cache-hit-selfheal",
             platform="youtube",
             media_id="media-cache-hit-selfheal",
@@ -1191,15 +1130,7 @@ class TestSaveLLMResultsSpeakerNameRefresh:
             },
         )
 
-        structured_calls = [
-            c for c in mock_cm.save_llm_result.call_args_list
-            if c.kwargs.get("llm_type") == "structured"
-        ]
-        assert len(structured_calls) == 1, (
-            "a cache-hit mapping that disagrees with the displayed dialog "
-            "must self-heal the display, not be permanently skipped"
-        )
-        saved = structured_calls[0].kwargs["content"]
+        saved, = mock_cm.writes("structured")
         assert saved["dialogs"][0]["speaker"] == "Alice2"
         assert saved["speaker_mapping"] == {"Speaker1": "Alice2"}
 
@@ -1229,7 +1160,7 @@ class TestSaveLLMResultsSpeakerNameRefresh:
         )
         result_dict["stats"] = {"speaker_inference_source": "cache_hit"}
 
-        _save_llm_results(
+        mock_cm.publish(
             task_id="t-cache-hit-consistent",
             platform="youtube",
             media_id="media-cache-hit-consistent",
@@ -1241,14 +1172,7 @@ class TestSaveLLMResultsSpeakerNameRefresh:
             },
         )
 
-        structured_calls = [
-            c for c in mock_cm.save_llm_result.call_args_list
-            if c.kwargs.get("llm_type") == "structured"
-        ]
-        assert structured_calls == [], (
-            "an already-consistent cache-hit mapping must not trigger a "
-            "redundant write"
-        )
+        assert mock_cm.writes("structured") == [], "a consistent display must not be rewritten"
 
     def test_cache_hit_source_old_format_dialogs_still_skip_refresh(self, monkeypatch):
         """H6 companion: the documented legacy-format limitation still
@@ -1273,7 +1197,7 @@ class TestSaveLLMResultsSpeakerNameRefresh:
         )
         result_dict["stats"] = {"speaker_inference_source": "cache_hit"}
 
-        _save_llm_results(
+        mock_cm.publish(
             task_id="t-cache-hit-old-format",
             platform="youtube",
             media_id="media-cache-hit-old-format",
@@ -1285,11 +1209,7 @@ class TestSaveLLMResultsSpeakerNameRefresh:
             },
         )
 
-        structured_calls = [
-            c for c in mock_cm.save_llm_result.call_args_list
-            if c.kwargs.get("llm_type") == "structured"
-        ]
-        assert structured_calls == []
+        assert mock_cm.writes("structured") == []
 
     def test_llm_source_still_refreshes(self, monkeypatch):
         """Sanity check for the gate above: an explicit source="llm" tag
@@ -1314,7 +1234,7 @@ class TestSaveLLMResultsSpeakerNameRefresh:
         )
         result_dict["stats"] = {"speaker_inference_source": "llm"}
 
-        _save_llm_results(
+        mock_cm.publish(
             task_id="t-llm-source-refresh",
             platform="youtube",
             media_id="media-llm-source-refresh",
@@ -1326,12 +1246,7 @@ class TestSaveLLMResultsSpeakerNameRefresh:
             },
         )
 
-        structured_calls = [
-            c for c in mock_cm.save_llm_result.call_args_list
-            if c.kwargs.get("llm_type") == "structured"
-        ]
-        assert len(structured_calls) == 1
-        saved = structured_calls[0].kwargs["content"]
+        saved, = mock_cm.writes("structured")
         assert saved["dialogs"][0]["speaker"] == "Alice_new"
 
     def test_llm_source_self_heals_when_mapping_equal_but_dialogs_diverged(
@@ -1365,7 +1280,7 @@ class TestSaveLLMResultsSpeakerNameRefresh:
         )
         result_dict["stats"] = {"speaker_inference_source": "llm"}
 
-        _save_llm_results(
+        mock_cm.publish(
             task_id="t-llm-mapping-equal-dialogs-drift",
             platform="youtube",
             media_id="media-llm-equal-drift",
@@ -1377,15 +1292,8 @@ class TestSaveLLMResultsSpeakerNameRefresh:
             },
         )
 
-        structured_calls = [
-            c for c in mock_cm.save_llm_result.call_args_list
-            if c.kwargs.get("llm_type") == "structured"
-        ]
-        assert len(structured_calls) == 1, (
-            "mapping 整体相等不能作为跳过刷新的依据——dialogs 展示名早已与它"
-            "不一致，必须逐条比对才能发现并自愈"
-        )
-        assert structured_calls[0].kwargs["content"]["dialogs"][0]["speaker"] == "Alice"
+        saved, = mock_cm.writes("structured")
+        assert saved["dialogs"][0]["speaker"] == "Alice"
 
     def test_mixed_missing_speaker_id_skips_refresh_without_partial_commit(
         self, monkeypatch,
@@ -1421,7 +1329,7 @@ class TestSaveLLMResultsSpeakerNameRefresh:
         )
         result_dict["stats"] = {"speaker_inference_source": "llm"}
 
-        _save_llm_results(
+        mock_cm.publish(
             task_id="t-mixed-schema-skip",
             platform="youtube",
             media_id="media-mixed-schema",
@@ -1433,16 +1341,8 @@ class TestSaveLLMResultsSpeakerNameRefresh:
             },
         )
 
-        structured_calls = [
-            c for c in mock_cm.save_llm_result.call_args_list
-            if c.kwargs.get("llm_type") == "structured"
-        ]
-        assert structured_calls == [], (
-            "任何一条 dialog 无法解析都必须整体跳过，不能只刷新可解析的那部分"
-            "——顶层 mapping 与部分旧姓名 dialog 会内部自相矛盾"
-        )
-        # 跳过不算失败：已经由 infer() 写盘的新 mapping 不回滚。
-        mock_cm.invalidate_speaker_mapping.assert_not_called()
+        assert mock_cm.writes("structured") == [], "malformed dialogs must not be partially refreshed"
+        assert self.cache.get_cache(**mock_cm.variant, exact_variant=True)["llm_processed"]["dialogs"] == existing_snapshot["llm_processed"]["dialogs"]
 
     def test_mixed_dict_and_non_dict_dialogs_skips_refresh_without_persisting(
         self, monkeypatch,
@@ -1479,7 +1379,7 @@ class TestSaveLLMResultsSpeakerNameRefresh:
         )
         result_dict["stats"] = {"speaker_inference_source": "llm"}
 
-        _save_llm_results(
+        mock_cm.publish(
             task_id="t-mixed-dict-non-dict-skip",
             platform="youtube",
             media_id="media-mixed-dict-non-dict",
@@ -1491,15 +1391,8 @@ class TestSaveLLMResultsSpeakerNameRefresh:
             },
         )
 
-        structured_calls = [
-            c for c in mock_cm.save_llm_result.call_args_list
-            if c.kwargs.get("llm_type") == "structured"
-        ]
-        assert structured_calls == [], (
-            "a malformed non-dict entry mixed into dialogs must skip the "
-            "refresh entirely, not persist a partial rewrite"
-        )
-        mock_cm.invalidate_speaker_mapping.assert_not_called()
+        assert mock_cm.writes("structured") == [], "non-object dialogs must not be partially refreshed"
+        assert self.cache.get_cache(**mock_cm.variant, exact_variant=True)["llm_processed"]["dialogs"] == existing_snapshot["llm_processed"]["dialogs"]
 
     def test_speaker_id_not_covered_by_new_mapping_skips_refresh_without_partial_commit(
         self, monkeypatch,
@@ -1529,7 +1422,7 @@ class TestSaveLLMResultsSpeakerNameRefresh:
         )
         result_dict["stats"] = {"speaker_inference_source": "llm"}
 
-        _save_llm_results(
+        mock_cm.publish(
             task_id="t-unresolved-speaker-id-skip",
             platform="youtube",
             media_id="media-unresolved-speaker-id",
@@ -1541,12 +1434,8 @@ class TestSaveLLMResultsSpeakerNameRefresh:
             },
         )
 
-        structured_calls = [
-            c for c in mock_cm.save_llm_result.call_args_list
-            if c.kwargs.get("llm_type") == "structured"
-        ]
-        assert structured_calls == []
-        mock_cm.invalidate_speaker_mapping.assert_not_called()
+        assert mock_cm.writes("structured") == []
+        assert self.cache.get_cache(**mock_cm.variant, exact_variant=True)["llm_processed"]["dialogs"] == existing_snapshot["llm_processed"]["dialogs"]
 
 
 def _deploy_lock_blocked(path) -> bool:

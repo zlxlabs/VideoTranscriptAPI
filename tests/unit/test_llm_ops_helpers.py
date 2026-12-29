@@ -11,9 +11,13 @@ All console output must be in English only (no emoji, no Chinese).
 """
 
 import copy
+from pathlib import Path
+from unittest.mock import MagicMock, Mock
 
 import pytest
-from unittest.mock import MagicMock
+
+from video_transcript_api.api.services import llm_ops
+from video_transcript_api.cache.cache_manager import CacheManager
 
 from video_transcript_api.api.services.llm_ops import (
     _prepare_llm_content,
@@ -29,6 +33,60 @@ from video_transcript_api.utils.llm_status import (
     SummaryStatus,
     artifact_layer_validity,
 )
+
+
+class PublicationCase:
+    """Seed exact inputs, then inspect the real staged writes and committed bytes."""
+
+    def __init__(self, cache, monkeypatch, existing=None):
+        self.cache = cache
+        self.existing = existing or {}
+        self.artifact_write = Mock(wraps=cache.write_llm_artifact)
+        self.status_write = Mock(wraps=cache.write_llm_status)
+        self.read = Mock(wraps=cache.get_cache_strict)
+        monkeypatch.setattr(llm_ops, "cache_manager", cache)
+        monkeypatch.setattr(cache, "write_llm_artifact", self.artifact_write)
+        monkeypatch.setattr(cache, "write_llm_status", self.status_write)
+        monkeypatch.setattr(cache, "get_cache_strict", self.read)
+
+    def publish(self, *, platform, media_id, use_speaker_recognition, result_dict, **kwargs):
+        self.variant = dict(platform=platform, media_id=media_id, use_speaker_recognition=use_speaker_recognition)
+        original = self.existing.get("transcript_data", "raw source")
+        self.lineage = self.cache.save_cache(
+            **self.variant, url="https://example.com/publication", transcript_data=original,
+            transcript_type="funasr" if isinstance(original, dict) else "capswriter",
+        )["files_loc"]
+        seed = {name: self.existing[name] for name in ("llm_calibrated", "llm_summary", "llm_processed", "llm_status")
+                if name in self.existing}
+        if seed:
+            with self.cache.stage_llm_publication(**self.variant, expected_files_loc=self.lineage) as staged:
+                for key, layer in {"llm_calibrated": "calibrated", "llm_summary": "summary", "llm_processed": "structured"}.items():
+                    if key in seed:
+                        self.cache.write_llm_artifact(staged, layer, seed[key])
+                if "llm_status" in seed:
+                    self.cache.write_llm_status(staged, seed["llm_status"])
+        self.artifact_write.reset_mock()
+        self.status_write.reset_mock()
+        result = _save_llm_results(
+            **self.variant, result_dict={**result_dict, "expected_files_loc": self.lineage}, **kwargs,
+        )
+        self.publication = Path(self.status_write.call_args.args[0])
+        return result
+
+    def writes(self, layer):
+        return [args[2] for args, _ in self.artifact_write.call_args_list if args[1] == layer]
+
+    def status(self):
+        return self.status_write.call_args.args[1]
+
+
+@pytest.fixture
+def publication_cache(tmp_path):
+    with_cache = CacheManager(str(tmp_path / "cache"))
+    try:
+        yield with_cache
+    finally:
+        with_cache.close()
 
 
 class TestPrepareLLMContent:
@@ -334,7 +392,16 @@ class TestRecalibrateSummaryValidity:
         )
 
 
-class TestSaveLLMResultsSummaryStatus:
+class _PublicationTests:
+    @pytest.fixture(autouse=True)
+    def _bind_publication_cache(self, publication_cache):
+        self.cache = publication_cache
+
+    def _patch_cache_manager(self, monkeypatch, existing=None):
+        return PublicationCase(self.cache, monkeypatch, existing)
+
+
+class TestSaveLLMResultsSummaryStatus(_PublicationTests):
     """Test _save_llm_results branching on the new summary_status three-state model.
 
     Regression coverage for the root-cause bug: the old code derived
@@ -348,26 +415,13 @@ class TestSaveLLMResultsSummaryStatus:
     short texts.
     """
 
-    def _patch_cache_manager(self, monkeypatch):
-        from video_transcript_api.api.services import llm_ops
-
-        mock_cm = MagicMock()
-        monkeypatch.setattr(llm_ops, "cache_manager", mock_cm)
-        return mock_cm
-
-    def _summary_calls(self, mock_cm):
-        return [
-            c for c in mock_cm.save_llm_result.call_args_list
-            if c.kwargs.get("llm_type") == "summary"
-        ]
-
     def test_legacy_skip_summary_flag_saves_calibrated_text_as_summary(self, monkeypatch):
         """Regression test for the dead-code bug: a legacy caller (no
         summary_status key) with skip_summary=True/summary_success=False must
         still write the calibrated text as a stand-in summary."""
         mock_cm = self._patch_cache_manager(monkeypatch)
 
-        _save_llm_results(
+        mock_cm.publish(
             task_id="legacy1",
             platform="youtube",
             media_id="abc",
@@ -385,16 +439,14 @@ class TestSaveLLMResultsSummaryStatus:
             summary_backfill=False,
         )
 
-        summary_calls = self._summary_calls(mock_cm)
-        assert len(summary_calls) == 1
-        assert summary_calls[0].kwargs["content"] == "calibrated body"
+        assert mock_cm.writes("summary") == ["calibrated body"]
 
     def test_summary_status_failed_does_not_copy_calibrated_text(self, monkeypatch):
         """status=failed must NOT fabricate a summary file from the calibrated
         text -- that's exactly the honesty violation being fixed."""
         mock_cm = self._patch_cache_manager(monkeypatch)
 
-        _save_llm_results(
+        mock_cm.publish(
             task_id="fail1",
             platform="youtube",
             media_id="abc",
@@ -413,14 +465,14 @@ class TestSaveLLMResultsSummaryStatus:
             summary_backfill=False,
         )
 
-        assert self._summary_calls(mock_cm) == []
+        assert mock_cm.writes("summary") == []
 
     def test_summary_status_skipped_short_saves_calibrated_text(self, monkeypatch):
         """status=skipped_short keeps the existing behavior: calibrated text
         stands in for the summary."""
         mock_cm = self._patch_cache_manager(monkeypatch)
 
-        _save_llm_results(
+        mock_cm.publish(
             task_id="skip1",
             platform="youtube",
             media_id="abc",
@@ -439,14 +491,12 @@ class TestSaveLLMResultsSummaryStatus:
             summary_backfill=False,
         )
 
-        summary_calls = self._summary_calls(mock_cm)
-        assert len(summary_calls) == 1
-        assert summary_calls[0].kwargs["content"] == "calibrated body"
+        assert mock_cm.writes("summary") == ["calibrated body"]
 
     def test_summary_status_generated_saves_real_summary(self, monkeypatch):
         mock_cm = self._patch_cache_manager(monkeypatch)
 
-        _save_llm_results(
+        mock_cm.publish(
             task_id="gen1",
             platform="youtube",
             media_id="abc",
@@ -465,17 +515,12 @@ class TestSaveLLMResultsSummaryStatus:
             summary_backfill=False,
         )
 
-        summary_calls = self._summary_calls(mock_cm)
-        assert len(summary_calls) == 1
-        assert summary_calls[0].kwargs["content"] == "a real summary"
+        assert mock_cm.writes("summary") == ["a real summary"]
 
-    def test_writes_llm_status_json_via_save_llm_status(self, monkeypatch):
-        """_save_llm_results must call cache_manager.save_llm_status with the
-        calibration/summary status extracted from stats, on every save (both
-        processing paths)."""
+    def test_publishes_calibration_and_summary_status(self, monkeypatch):
         mock_cm = self._patch_cache_manager(monkeypatch)
 
-        _save_llm_results(
+        mock_cm.publish(
             task_id="status1",
             platform="youtube",
             media_id="abc",
@@ -497,8 +542,8 @@ class TestSaveLLMResultsSummaryStatus:
             summary_backfill=False,
         )
 
-        mock_cm.save_llm_status.assert_called_once()
-        call_kwargs = mock_cm.save_llm_status.call_args.kwargs
+        mock_cm.status_write.assert_called_once()
+        call_kwargs = mock_cm.status()
         assert call_kwargs["calibration_status"] == CalibrationStatus.FULL
         assert call_kwargs["calibration_stats"] == {"total_segments": 2}
         assert call_kwargs["summary_status"] == SummaryStatus.GENERATED
@@ -510,7 +555,7 @@ class TestSaveLLMResultsSummaryStatus:
         prior summary_status instead of erasing it."""
         mock_cm = self._patch_cache_manager(monkeypatch)
 
-        _save_llm_results(
+        mock_cm.publish(
             task_id="preserve1",
             platform="youtube",
             media_id="abc",
@@ -529,14 +574,12 @@ class TestSaveLLMResultsSummaryStatus:
             summary_backfill=False,
         )
 
-        # Calibrate-only, no backfill: summary file itself is untouched...
-        assert self._summary_calls(mock_cm) == []
-        # ...and the status file write must pass summary_status=None (preserve, not erase).
-        mock_cm.save_llm_status.assert_called_once()
-        assert mock_cm.save_llm_status.call_args.kwargs["summary_status"] is None
+        assert mock_cm.writes("summary") == []
+        mock_cm.status_write.assert_called_once()
+        assert mock_cm.status()["summary_status"] is None
 
 
-class TestSaveLLMResultsLayeredCacheSuppression:
+class TestSaveLLMResultsLayeredCacheSuppression(_PublicationTests):
     """Test the "don't overwrite an already-satisfied layer" protection added
     for per-task processing depth (processing_options.calibrate/summarize).
 
@@ -545,31 +588,12 @@ class TestSaveLLMResultsLayeredCacheSuppression:
     already existed before this round started.
     """
 
-    def _patch_cache_manager(self, monkeypatch):
-        from video_transcript_api.api.services import llm_ops
-
-        mock_cm = MagicMock()
-        monkeypatch.setattr(llm_ops, "cache_manager", mock_cm)
-        return mock_cm
-
-    def _calibrated_calls(self, mock_cm):
-        return [
-            c for c in mock_cm.save_llm_result.call_args_list
-            if c.kwargs.get("llm_type") == "calibrated"
-        ]
-
-    def _summary_calls(self, mock_cm):
-        return [
-            c for c in mock_cm.save_llm_result.call_args_list
-            if c.kwargs.get("llm_type") == "summary"
-        ]
-
-    def test_default_processing_options_never_probes_cache(self, monkeypatch):
+    def test_default_processing_options_validate_and_publish(self, monkeypatch):
         """Omitting processing_options runs the unconditional pre-write strict
         validation and still writes both calibrated and summary layers."""
         mock_cm = self._patch_cache_manager(monkeypatch)
 
-        _save_llm_results(
+        mock_cm.publish(
             task_id="t1",
             platform="youtube",
             media_id="abc",
@@ -588,15 +612,12 @@ class TestSaveLLMResultsLayeredCacheSuppression:
             summary_backfill=False,
         )
 
-        mock_cm.get_cache_strict.assert_called_once_with(
-            "youtube",
-            "abc",
-            use_speaker_recognition=False,
-            exact_variant=True,
-            include_optional_card=False,
+        mock_cm.read.assert_called_once_with(
+            "youtube", "abc", use_speaker_recognition=False,
+            exact_variant=True, include_optional_card=False,
         )
-        assert len(self._calibrated_calls(mock_cm)) == 1
-        assert len(self._summary_calls(mock_cm)) == 1
+        assert mock_cm.writes("calibrated") == ["calibrated body"]
+        assert mock_cm.writes("summary") == ["a summary"]
 
     def test_calibrate_false_with_existing_calibrated_file_suppresses_write(
         self, monkeypatch
@@ -605,13 +626,12 @@ class TestSaveLLMResultsLayeredCacheSuppression:
         must NOT overwrite llm_calibrated.txt, and must pass
         calibration_status=None to save_llm_status (preserve the real status,
         not the disabled placeholder this round's skip_calibration produced)."""
-        mock_cm = self._patch_cache_manager(monkeypatch)
-        mock_cm.get_cache_strict.return_value = {
+        mock_cm = self._patch_cache_manager(monkeypatch, {
             "llm_calibrated": "existing REAL calibrated text",
             "llm_summary": "existing summary",
-        }
+        })
 
-        result = _save_llm_results(
+        result = mock_cm.publish(
             task_id="t2",
             platform="youtube",
             media_id="abc",
@@ -631,11 +651,12 @@ class TestSaveLLMResultsLayeredCacheSuppression:
             processing_options={"calibrate": False, "summarize": True},
         )
 
-        assert self._calibrated_calls(mock_cm) == []
-        assert len(self._summary_calls(mock_cm)) == 1  # summary was requested, still written
-        mock_cm.save_llm_status.assert_called_once()
-        assert mock_cm.save_llm_status.call_args.kwargs["calibration_status"] is None
-        assert mock_cm.save_llm_status.call_args.kwargs["calibration_stats"] is None
+        assert mock_cm.writes("calibrated") == []
+        assert (mock_cm.publication / "llm_calibrated.txt").read_bytes() == b"existing REAL calibrated text"
+        assert mock_cm.writes("summary") == ["fresh summary"]
+        mock_cm.status_write.assert_called_once()
+        assert mock_cm.status()["calibration_status"] is None
+        assert mock_cm.status()["calibration_stats"] is None
         assert result["calibration_status"] is None
 
     def test_calibrate_false_no_existing_file_writes_disabled_placeholder(
@@ -646,9 +667,8 @@ class TestSaveLLMResultsLayeredCacheSuppression:
         be written (it's the only "calibrated" artifact this task will ever
         produce) and calibration_status=DISABLED must be persisted."""
         mock_cm = self._patch_cache_manager(monkeypatch)
-        mock_cm.get_cache_strict.return_value = {}  # nothing exists yet
 
-        result = _save_llm_results(
+        result = mock_cm.publish(
             task_id="t3",
             platform="youtube",
             media_id="abc",
@@ -668,9 +688,7 @@ class TestSaveLLMResultsLayeredCacheSuppression:
             processing_options={"calibrate": False, "summarize": False},
         )
 
-        calibrated_calls = self._calibrated_calls(mock_cm)
-        assert len(calibrated_calls) == 1
-        assert calibrated_calls[0].kwargs["content"] == "formatted passthrough text"
+        assert mock_cm.writes("calibrated") == ["formatted passthrough text"]
         assert result["calibration_status"] == CalibrationStatus.DISABLED
 
     def test_summarize_false_no_existing_summary_marks_disabled_no_write(
@@ -679,10 +697,9 @@ class TestSaveLLMResultsLayeredCacheSuppression:
         """summarize=False + no prior summary file -> DISABLED status, and
         (unlike skipped_short) the calibrated text must NOT be copied in as a
         stand-in summary file."""
-        mock_cm = self._patch_cache_manager(monkeypatch)
-        mock_cm.get_cache_strict.return_value = {"llm_calibrated": "some calibrated text"}
+        mock_cm = self._patch_cache_manager(monkeypatch, {"llm_calibrated": "some calibrated text"})
 
-        result = _save_llm_results(
+        result = mock_cm.publish(
             task_id="t4",
             platform="youtube",
             media_id="abc",
@@ -702,12 +719,10 @@ class TestSaveLLMResultsLayeredCacheSuppression:
             processing_options={"calibrate": True, "summarize": False},
         )
 
-        assert self._summary_calls(mock_cm) == []
+        assert mock_cm.writes("summary") == []
         assert result["summary_status"] == SummaryStatus.DISABLED
-        mock_cm.save_llm_status.assert_called_once()
-        assert mock_cm.save_llm_status.call_args.kwargs["summary_status"] == (
-            SummaryStatus.DISABLED
-        )
+        mock_cm.status_write.assert_called_once()
+        assert mock_cm.status()["summary_status"] == SummaryStatus.DISABLED
 
     def test_summarize_false_with_existing_summary_preserves_old_value(
         self, monkeypatch
@@ -716,13 +731,12 @@ class TestSaveLLMResultsLayeredCacheSuppression:
         an earlier full run) -> must NOT overwrite, and must pass
         summary_status=None to preserve the existing GENERATED value rather
         than stamping DISABLED over it."""
-        mock_cm = self._patch_cache_manager(monkeypatch)
-        mock_cm.get_cache_strict.return_value = {
-            "llm_calibrated": "old calibrated text",
-            "llm_summary": "old real summary",
-        }
+        mock_cm = self._patch_cache_manager(monkeypatch, {
+            "llm_calibrated": "old calibrated text", "llm_summary": "old real summary",
+            "llm_status": {"summary_status": SummaryStatus.GENERATED},
+        })
 
-        result = _save_llm_results(
+        result = mock_cm.publish(
             task_id="t5",
             platform="youtube",
             media_id="abc",
@@ -742,19 +756,20 @@ class TestSaveLLMResultsLayeredCacheSuppression:
             processing_options={"calibrate": True, "summarize": False},
         )
 
-        assert self._summary_calls(mock_cm) == []
+        assert mock_cm.writes("summary") == []
+        assert (mock_cm.publication / "llm_summary.txt").read_bytes() == b"old real summary"
         assert result["summary_status"] is None
-        mock_cm.save_llm_status.assert_called_once()
-        assert mock_cm.save_llm_status.call_args.kwargs["summary_status"] is None
+        mock_cm.status_write.assert_called_once()
+        assert mock_cm.status()["summary_status"] is None
 
     def test_recalibrate_bypasses_suppression_even_if_layer_exists(self, monkeypatch):
         """calibrate_only=True (the /api/recalibrate endpoint) never sets
         processing_options, so it defaults to calibrate=True -- the
         suppression guard must never engage for it, preserving the existing
         "recalibrate always overwrites" contract."""
-        mock_cm = self._patch_cache_manager(monkeypatch)
+        mock_cm = self._patch_cache_manager(monkeypatch, {"llm_calibrated": "old calibrated text"})
 
-        _save_llm_results(
+        mock_cm.publish(
             task_id="t6",
             platform="youtube",
             media_id="abc",
@@ -775,14 +790,11 @@ class TestSaveLLMResultsLayeredCacheSuppression:
             # recalibrate call site in tasks.py.
         )
 
-        mock_cm.get_cache_strict.assert_called_once_with(
-            "youtube",
-            "abc",
-            use_speaker_recognition=False,
-            exact_variant=True,
-            include_optional_card=False,
+        mock_cm.read.assert_called_once_with(
+            "youtube", "abc", use_speaker_recognition=False,
+            exact_variant=True, include_optional_card=False,
         )
-        assert len(self._calibrated_calls(mock_cm)) == 1
+        assert mock_cm.writes("calibrated") == ["recalibrated body"]
 
     def test_structured_data_none_does_not_crash_when_not_suppressed(self, monkeypatch):
         """codex-review R4 #1: structured_data can legitimately be None when
@@ -801,7 +813,7 @@ class TestSaveLLMResultsLayeredCacheSuppression:
         whatever already exists in the cache untouched) without raising."""
         mock_cm = self._patch_cache_manager(monkeypatch)
 
-        result = _save_llm_results(
+        result = mock_cm.publish(
             task_id="t7",
             platform="youtube",
             media_id="abc",
@@ -826,15 +838,11 @@ class TestSaveLLMResultsLayeredCacheSuppression:
             # matching the real recalibrate call site (suppression bypassed).
         )
 
-        structured_calls = [
-            c for c in mock_cm.save_llm_result.call_args_list
-            if c.kwargs.get("llm_type") == "structured"
-        ]
-        assert structured_calls == []
+        assert mock_cm.writes("structured") == []
         assert result["calibration_status"] == CalibrationStatus.DISABLED
 
 
-class TestSaveLLMResultsCalibrationNoneStillPersists:
+class TestSaveLLMResultsCalibrationNoneStillPersists(_PublicationTests):
     """codex-review R4 #2: total calibration failure (calibration_status=NONE)
     must still persist the fallback formatted-original text the processor
     returns -- skipping the save entirely (the old behavior) means the view
@@ -844,23 +852,10 @@ class TestSaveLLMResultsCalibrationNoneStillPersists:
     recorded as NONE -- "an artifact exists" and "calibration succeeded" are
     two different facts."""
 
-    def _patch_cache_manager(self, monkeypatch):
-        from video_transcript_api.api.services import llm_ops
-
-        mock_cm = MagicMock()
-        monkeypatch.setattr(llm_ops, "cache_manager", mock_cm)
-        return mock_cm
-
-    def _calibrated_calls(self, mock_cm):
-        return [
-            c for c in mock_cm.save_llm_result.call_args_list
-            if c.kwargs.get("llm_type") == "calibrated"
-        ]
-
     def test_calibration_none_still_saves_fallback_calibrated_text(self, monkeypatch):
         mock_cm = self._patch_cache_manager(monkeypatch)
 
-        result = _save_llm_results(
+        result = mock_cm.publish(
             task_id="none1",
             platform="youtube",
             media_id="abc",
@@ -879,16 +874,10 @@ class TestSaveLLMResultsCalibrationNoneStillPersists:
             summary_backfill=False,
         )
 
-        calibrated_calls = self._calibrated_calls(mock_cm)
-        assert len(calibrated_calls) == 1
-        assert calibrated_calls[0].kwargs["content"] == "fallback formatted original text"
-        # Status stays honestly NONE -- the artifact existing doesn't mean
-        # calibration succeeded.
+        assert mock_cm.writes("calibrated") == ["fallback formatted original text"]
         assert result["calibration_status"] == CalibrationStatus.NONE
-        mock_cm.save_llm_status.assert_called_once()
-        assert mock_cm.save_llm_status.call_args.kwargs["calibration_status"] == (
-            CalibrationStatus.NONE
-        )
+        mock_cm.status_write.assert_called_once()
+        assert mock_cm.status()["calibration_status"] == CalibrationStatus.NONE
 
     def test_calibration_none_skipped_short_still_saves_summary_standin(
         self, monkeypatch
@@ -899,7 +888,7 @@ class TestSaveLLMResultsCalibrationNoneStillPersists:
         to regenerate it forever."""
         mock_cm = self._patch_cache_manager(monkeypatch)
 
-        _save_llm_results(
+        mock_cm.publish(
             task_id="none2",
             platform="youtube",
             media_id="abc",
@@ -918,12 +907,7 @@ class TestSaveLLMResultsCalibrationNoneStillPersists:
             summary_backfill=False,
         )
 
-        summary_calls = [
-            c for c in mock_cm.save_llm_result.call_args_list
-            if c.kwargs.get("llm_type") == "summary"
-        ]
-        assert len(summary_calls) == 1
-        assert summary_calls[0].kwargs["content"] == "fallback formatted original text"
+        assert mock_cm.writes("summary") == ["fallback formatted original text"]
 
     def test_calibration_none_with_speaker_recognition_still_saves_structured_data(
         self, monkeypatch
@@ -933,7 +917,7 @@ class TestSaveLLMResultsCalibrationNoneStillPersists:
         mock_cm = self._patch_cache_manager(monkeypatch)
 
         structured = {"dialogs": [{"speaker": "S0", "text": "raw fallback"}]}
-        _save_llm_results(
+        mock_cm.publish(
             task_id="none3",
             platform="youtube",
             media_id="abc",
@@ -953,22 +937,17 @@ class TestSaveLLMResultsCalibrationNoneStillPersists:
             summary_backfill=False,
         )
 
-        structured_calls = [
-            c for c in mock_cm.save_llm_result.call_args_list
-            if c.kwargs.get("llm_type") == "structured"
-        ]
-        assert len(structured_calls) == 1
-        assert structured_calls[0].kwargs["content"]["dialogs"] == structured["dialogs"]
+        saved, = mock_cm.writes("structured")
+        assert saved["dialogs"] == structured["dialogs"]
 
     def test_calibration_none_suppressed_still_skips_save(self, monkeypatch):
         """NONE this round but the calibrated layer already existed and this
         round didn't request (re)calibration -> suppression still wins, the
         existing real layer must not be clobbered by this round's NONE
         fallback text."""
-        mock_cm = self._patch_cache_manager(monkeypatch)
-        mock_cm.get_cache_strict.return_value = {"llm_calibrated": "existing REAL calibrated text"}
+        mock_cm = self._patch_cache_manager(monkeypatch, {"llm_calibrated": "existing REAL calibrated text"})
 
-        _save_llm_results(
+        mock_cm.publish(
             task_id="none4",
             platform="youtube",
             media_id="abc",
@@ -988,7 +967,8 @@ class TestSaveLLMResultsCalibrationNoneStillPersists:
             processing_options={"calibrate": False, "summarize": True},
         )
 
-        assert self._calibrated_calls(mock_cm) == []
+        assert mock_cm.writes("calibrated") == []
+        assert (mock_cm.publication / "llm_calibrated.txt").read_bytes() == b"existing REAL calibrated text"
 
 
 class TestRestoreCachedSummaryForNotification:
@@ -1373,7 +1353,7 @@ class TestPrepareLLMContentPlainStructured:
         assert result == "text only"
 
 
-class TestSaveLLMResultsPlainStructuredProvenance:
+class TestSaveLLMResultsPlainStructuredProvenance(_PublicationTests):
     """T8 S4: structured save gate extension + plain_structured provenance.
 
     Plain structured artifacts must be persisted with a top-level
@@ -1381,19 +1361,6 @@ class TestSaveLLMResultsPlainStructuredProvenance:
     ._is_plain_structured_artifact keys off it for switch-off fallback),
     while FunASR / speaker-recognition artifacts must NEVER carry that key.
     """
-
-    def _patch_cache_manager(self, monkeypatch):
-        from video_transcript_api.api.services import llm_ops
-
-        mock_cm = MagicMock()
-        monkeypatch.setattr(llm_ops, "cache_manager", mock_cm)
-        return mock_cm
-
-    def _structured_calls(self, mock_cm):
-        return [
-            c for c in mock_cm.save_llm_result.call_args_list
-            if c.kwargs.get("llm_type") == "structured"
-        ]
 
     def _result_dict(self):
         return {
@@ -1419,7 +1386,7 @@ class TestSaveLLMResultsPlainStructuredProvenance:
     def test_plain_structured_active_saves_with_mode_provenance(self, monkeypatch):
         mock_cm = self._patch_cache_manager(monkeypatch)
 
-        _save_llm_results(
+        mock_cm.publish(
             task_id="plain1",
             platform="youtube",
             media_id="abc",
@@ -1430,16 +1397,14 @@ class TestSaveLLMResultsPlainStructuredProvenance:
             plain_structured_active=True,
         )
 
-        structured_calls = self._structured_calls(mock_cm)
-        assert len(structured_calls) == 1
-        content = structured_calls[0].kwargs["content"]
+        content, = mock_cm.writes("structured")
         assert content["mode"] == "plain_structured"
-        assert structured_calls[0].kwargs["use_speaker_recognition"] is False
+        assert mock_cm.cache.get_cache(**mock_cm.variant, exact_variant=True)["use_speaker_recognition"] == 0
 
     def test_speaker_artifact_never_carries_mode(self, monkeypatch):
         mock_cm = self._patch_cache_manager(monkeypatch)
 
-        _save_llm_results(
+        mock_cm.publish(
             task_id="spk1",
             platform="bilibili",
             media_id="BV1",
@@ -1449,16 +1414,15 @@ class TestSaveLLMResultsPlainStructuredProvenance:
             summary_backfill=False,
         )
 
-        structured_calls = self._structured_calls(mock_cm)
-        assert len(structured_calls) == 1
-        assert "mode" not in structured_calls[0].kwargs["content"]
+        content, = mock_cm.writes("structured")
+        assert "mode" not in content
 
     def test_both_flags_true_still_no_mode(self, monkeypatch):
         """Pathological combination (speaker task somehow flagged as plain
         structured): the speaker artifact must not be mislabeled."""
         mock_cm = self._patch_cache_manager(monkeypatch)
 
-        _save_llm_results(
+        mock_cm.publish(
             task_id="spk2",
             platform="bilibili",
             media_id="BV2",
@@ -1469,9 +1433,8 @@ class TestSaveLLMResultsPlainStructuredProvenance:
             plain_structured_active=True,
         )
 
-        structured_calls = self._structured_calls(mock_cm)
-        assert len(structured_calls) == 1
-        assert "mode" not in structured_calls[0].kwargs["content"]
+        content, = mock_cm.writes("structured")
+        assert "mode" not in content
 
     def test_plain_task_without_active_flag_keeps_old_gate(self, monkeypatch):
         """Plain task that did NOT route structured this round (switch off or
@@ -1479,7 +1442,7 @@ class TestSaveLLMResultsPlainStructuredProvenance:
         before T8."""
         mock_cm = self._patch_cache_manager(monkeypatch)
 
-        _save_llm_results(
+        mock_cm.publish(
             task_id="plain2",
             platform="youtube",
             media_id="abc",
@@ -1489,10 +1452,10 @@ class TestSaveLLMResultsPlainStructuredProvenance:
             summary_backfill=False,
         )
 
-        assert self._structured_calls(mock_cm) == []
+        assert mock_cm.writes("structured") == []
 
 
-class TestNameRestorationNoOpOnPlainStructuredArtifact:
+class TestNameRestorationNoOpOnPlainStructuredArtifact(_PublicationTests):
     """T8 review R1 F1: speaker-name restoration must be a no-op on plain
     structured artifacts.
 
@@ -1549,11 +1512,6 @@ class TestNameRestorationNoOpOnPlainStructuredArtifact:
         artifact_before = copy.deepcopy(artifact)
 
         result = llm_ops._refresh_speaker_names_in_existing_structured_artifact(
-            task_id="plain-refresh",
-            expected_files_loc="plain-generation",
-            platform="youtube",
-            media_id="abc",
-            use_speaker_recognition=False,
             existing_snapshot={"llm_processed": artifact},
             new_speaker_mapping={"Speaker1": "Alice"},
             # "llm" is the most permissive source (a real fresh inference);
@@ -1566,8 +1524,7 @@ class TestNameRestorationNoOpOnPlainStructuredArtifact:
         assert artifact == artifact_before, (
             "the plain structured artifact must be left byte-for-byte untouched"
         )
-        mock_cm.save_llm_result.assert_not_called()
-        mock_cm.invalidate_speaker_mapping.assert_not_called()
+        assert not mock_cm.mock_calls
 
     def test_restore_real_names_returns_original_objects(self, monkeypatch):
         from video_transcript_api.api.services import llm_ops
@@ -1604,8 +1561,7 @@ class TestNameRestorationNoOpOnPlainStructuredArtifact:
         itself still happens with the plain_structured provenance marker."""
         from video_transcript_api.api.services import llm_ops
 
-        mock_cm = MagicMock()
-        monkeypatch.setattr(llm_ops, "cache_manager", mock_cm)
+        mock_cm = self._patch_cache_manager(monkeypatch)
         spy_restore = MagicMock(
             wraps=llm_ops._restore_real_names_after_identity_fallback
         )
@@ -1637,7 +1593,7 @@ class TestNameRestorationNoOpOnPlainStructuredArtifact:
             },
         }
 
-        _save_llm_results(
+        mock_cm.publish(
             task_id="plain-nocall",
             platform="youtube",
             media_id="abc",
@@ -1650,10 +1606,5 @@ class TestNameRestorationNoOpOnPlainStructuredArtifact:
 
         assert spy_restore.call_count == 0
         assert spy_refresh.call_count == 0
-        # Sanity: the plain structured save path was genuinely exercised.
-        structured_calls = [
-            c for c in mock_cm.save_llm_result.call_args_list
-            if c.kwargs.get("llm_type") == "structured"
-        ]
-        assert len(structured_calls) == 1
-        assert structured_calls[0].kwargs["content"]["mode"] == "plain_structured"
+        content, = mock_cm.writes("structured")
+        assert content["mode"] == "plain_structured"
