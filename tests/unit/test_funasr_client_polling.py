@@ -546,7 +546,8 @@ def test_chunked_queue_full_finalize_twice_then_success(monkeypatch, tmp_path):
     assert ws.sent_types.count("upload_chunk") == 6     # still no re-transmit
 
 
-def test_chunked_finalize_session_lost_falls_back_to_reupload(monkeypatch, tmp_path):
+@pytest.mark.parametrize("error", ["task_expired", "task_not_found", "session_not_found"])
+def test_chunked_finalize_session_lost_falls_back_to_reupload(monkeypatch, tmp_path, error):
     clock = FakeClock()
     chunk_acks = [{"type": "chunk_received", "data": {"progress": 100}} for _ in range(6)]
     s1 = FakeWS([
@@ -554,8 +555,8 @@ def test_chunked_finalize_session_lost_falls_back_to_reupload(monkeypatch, tmp_p
         {"type": "upload_ready", "data": {"task_id": "tc"}},
         *chunk_acks,
         {"type": "queue_full", "data": {"task_id": "tc", "retry_after": 10}},
-        # session evicted on server -> finalize fails
-        {"type": "error", "data": {"error": "task_not_found"}},
+        # The task or upload session is no longer available.
+        {"type": "error", "data": {"error": error}},
     ])
     s2 = FakeWS([
         WELCOME,
@@ -566,7 +567,33 @@ def test_chunked_finalize_session_lost_falls_back_to_reupload(monkeypatch, tmp_p
     out = run(client, big_file(tmp_path))
 
     assert out == result_payload("recovered")
-    assert s2.sent_types[0] == "upload_request"  # full resubmit by file_hash
+    assert clock.sleeps == [10, 1]  # Queue backoff, then the poll-miss resubmit delay.
+    assert s1.sent_types == ["upload_request", *["upload_chunk"] * 6, "finalize_upload"]
+    assert s2.sent == [s1.sent[0]]  # Same upload request (including file_hash), then cache hit.
+
+
+@pytest.mark.parametrize("retry_after", [None, 10], ids=["after-chunk", "after-finalize"])
+@pytest.mark.parametrize("error", ["file_hash_mismatch", "upload_error"])
+def test_small_upload_fatal_error_raises_without_resubmitting(monkeypatch, tmp_path, error, retry_after):
+    clock = FakeClock()
+    responses = [WELCOME, {"type": "upload_ready", "data": {"task_id": "tc"}}, CHUNK_RECEIVED]
+    if retry_after is not None:
+        responses.append({"type": "queue_full", "data": {"retry_after": retry_after}})
+    responses.append({"type": "error", "data": {"error": error}})
+    first = FakeWS(responses)
+    second = FakeWS([WELCOME, {"type": "task_complete", "data": {"result": result_payload()}}])
+    client, opened = make_client(monkeypatch, [first, second], clock)
+
+    with pytest.raises(FunASRFatal, match=error):
+        run(client, small_file(tmp_path))
+
+    assert opened == [first]
+    assert second.sent == []
+    expected_types = ["upload_request", "upload_chunk"]
+    if retry_after is not None:
+        expected_types.append("finalize_upload")
+    assert first.sent_types == expected_types
+    assert clock.sleeps == ([] if retry_after is None else [retry_after])
 
 
 # --------------------------------------------------------------------------- #

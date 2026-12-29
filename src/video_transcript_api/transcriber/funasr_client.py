@@ -77,7 +77,7 @@ _RETRY_AFTER_MIN, _RETRY_AFTER_MAX = 1, 60
 
 # 终态集合（停轮询）
 _TERMINAL_FAIL = {"failed", "timed_out", "cancelled"}
-_POLL_MISS_ERRORS = {"task_expired", "task_not_found"}
+_POLL_MISS_ERRORS = {"task_expired", "task_not_found", "session_not_found"}
 _TERMS_MAX_ITEMS = 50
 _TERMS_MAX_ITEM_LENGTH = 64
 _TERMS_MAX_TOTAL_LENGTH = 1024
@@ -535,7 +535,7 @@ class FunASRSpeakerClient:
 
         分片场景下 server 在 queue_full 时保留 session + 已落地文件（按 task_id 存
         handler 级，跨连接存活），客户端只需重发轻量的 finalize_upload 即可重新走准入，
-        避免重传整个大文件。session 丢失（error）则交由上层凭 file_hash 整体重投。
+        避免重传文件。只有会话或任务丢失才由上层凭 file_hash 整体重投，其他错误直接失败。
 
         异常: FunASRPollMiss（session 丢失→重投）/ FunASRFatal / FunASRTimeout
         """
@@ -554,11 +554,6 @@ class FunASRSpeakerClient:
                 }, deadline)
                 response = await self.receive_message(deadline, phase="finalize_upload")
                 continue
-
-            if response.get("type") == "error":
-                data = response.get("data", {}) or {}
-                logger.info(f"finalize 失败({data.get('error')})，凭 file_hash 重投")
-                raise FunASRPollMiss(data.get("error", "finalize_failed"))
 
             outcome = self._post_upload_outcome(response, task_id)
             if outcome["kind"] == "task" and outcome["task_id"] is None:
