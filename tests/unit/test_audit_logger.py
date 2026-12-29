@@ -63,6 +63,68 @@ def audit_logger(tmp_db):
     return AuditLogger(db_path=tmp_db)
 
 
+@pytest.mark.parametrize("upgrade", [False, True])
+def test_usage_record_persists_optional_user_id(tmp_path, upgrade):
+    from video_transcript_api.utils.logging.usage_recorder import UsageRecorder
+
+    db = tmp_path / "audit.db"
+    audit = AuditLogger(db)
+    if upgrade:
+        with audit._get_cursor() as cursor:
+            cursor.execute("DROP INDEX idx_llm_usage_user_time")
+            cursor.execute("ALTER TABLE llm_usage DROP COLUMN user_id")
+            cursor.execute(
+                "INSERT INTO llm_usage(task_id, stage, model, created_at) VALUES ('old', 'summary', 'm', '2020-01-01')"
+            )
+        audit.close()
+        audit = AuditLogger(db)
+    recorder = UsageRecorder(audit)
+    assert recorder.record(
+        task_id="new", user_id="user-1", stage="summary", model="m",
+        prompt_tokens=1, completion_tokens=2, total_tokens=3,
+        duration_ms=10, usage_missing=False,
+    )
+    with audit._get_cursor() as cursor:
+        assert cursor.execute("SELECT task_id, user_id FROM llm_usage ORDER BY id").fetchall() == (
+            [("old", None), ("new", "user-1")] if upgrade else [("new", "user-1")]
+        )
+    audit.close()
+
+
+def test_legacy_audit_import_logs_and_rolls_back_on_sql_error(tmp_path, audit_logger, monkeypatch):
+    from unittest.mock import Mock
+
+    legacy_path = tmp_path / "legacy.db"
+    legacy = AuditLogger(legacy_path)
+    assert legacy.log_api_call("test-key", "user", "/api/transcribe", task_id="legacy-task")
+    legacy.archive_task_snapshot({"task_id": "legacy-task", "title": "Historical", "status": "success"})
+    with legacy._get_cursor() as cursor:
+        cursor.execute(
+            "INSERT INTO llm_usage(task_id, stage, model, created_at) VALUES ('legacy-task', 'summary', 'm', '2020-01-01')"
+        )
+    legacy.close()
+    original_bytes = legacy_path.read_bytes()
+
+    with audit_logger._get_cursor() as cursor:
+        cursor.execute("""CREATE TRIGGER reject_import BEFORE INSERT ON llm_usage
+                        BEGIN SELECT RAISE(ABORT, 'import denied'); END""")
+    logged = Mock()
+    monkeypatch.setattr("video_transcript_api.utils.logging.audit_logger.logger", logged)
+    with pytest.raises(sqlite3.IntegrityError, match="import denied"):
+        audit_logger.import_legacy_db(legacy_path)
+    logged.exception.assert_called_once_with("legacy-audit-db-migration-failed source={}", legacy_path)
+    with audit_logger._get_cursor() as cursor:
+        for table in ("api_audit_logs", "task_audit_snapshots", "llm_usage"):
+            assert cursor.execute(f"SELECT COUNT(*) FROM {table}").fetchone() == (0,)
+        assert cursor.execute("SELECT 1 FROM sqlite_schema WHERE name='migration_meta'").fetchone() is None
+        cursor.execute("DROP TRIGGER reject_import")
+    audit_logger.import_legacy_db(legacy_path)
+    with audit_logger._get_cursor() as cursor:
+        for table in ("api_audit_logs", "task_audit_snapshots", "llm_usage"):
+            assert cursor.execute(f"SELECT COUNT(*) FROM {table}").fetchone() == (1,)
+    assert legacy_path.read_bytes() == original_bytes
+
+
 # ============================================================
 # SQL Parameterization Tests
 # ============================================================

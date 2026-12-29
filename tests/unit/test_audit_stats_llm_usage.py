@@ -249,11 +249,8 @@ class TestLLMUsageCrossTenantIsolation:
         assert llm_usage["total"]["total_tokens"] == 150
 
 
-class TestRuntimeContextDualDBIsolation:
-    """#427: RuntimeContext LLM usage write path and /api/audit/stats read path
-    must point to the exact configured audit_db, leaving default audit.db empty."""
-
-    def test_runtime_writes_configured_db_and_stats_reads_same_db(self, tmp_path, monkeypatch):
+class TestRuntimeContextMainDB:
+    def test_runtime_writes_main_db_and_stats_reads_same_db(self, tmp_path, monkeypatch):
         from llm_compat import ChatResult, TokenUsage
         from video_transcript_api.api.context import RuntimeContext, bind_runtime, unbind_runtime
         from video_transcript_api.api.routes import audit
@@ -289,6 +286,12 @@ class TestRuntimeContextDualDBIsolation:
         runtime.start()
         token = bind_runtime(runtime)
         try:
+            assert runtime.cache_manager.db_path.name == "cache.db"
+            assert runtime.audit_logger.db_path == str(runtime.cache_manager.db_path)
+            assert not custom_db_path.exists()
+            task_id = runtime.cache_manager.create_task(
+                "https://example.com/usage", submitted_by="legacy_user"
+            )["task_id"]
             fake_sync = type("FakeSync", (), {})()
             fake_sync.chat = lambda *args, **kwargs: ChatResult(
                 content="calibrated",
@@ -298,7 +301,7 @@ class TestRuntimeContextDualDBIsolation:
             with patch(
                 "video_transcript_api.llm.llm.get_sync_client",
                 return_value=fake_sync,
-            ), usage_context.set_context(task_id="rt-task-1", stage="calibration"):
+            ), usage_context.set_context(task_id=task_id, stage="calibration"):
                 runtime.llm_coordinator.llm_client.call(
                     model="test-calibrate-model",
                     system_prompt="s",
@@ -309,9 +312,9 @@ class TestRuntimeContextDualDBIsolation:
                 cursor.execute("SELECT COUNT(*) FROM llm_usage")
                 assert cursor.fetchone()[0] == 0
 
-            with runtime.audit_logger._get_cursor() as cursor:
-                cursor.execute("SELECT task_id, total_tokens FROM llm_usage")
-                assert cursor.fetchall() == [("rt-task-1", 150)]
+            with runtime.cache_manager._get_cursor() as cursor:
+                cursor.execute("SELECT task_id, total_tokens, user_id FROM llm_usage")
+                assert [tuple(row) for row in cursor.fetchall()] == [(task_id, 150, "legacy_user")]
 
             async def _fake_verify_token():
                 return {

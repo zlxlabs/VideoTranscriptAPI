@@ -4,6 +4,7 @@ Console output is ASCII English only.
 """
 
 import os
+import sqlite3
 import subprocess
 import sys
 from pathlib import Path
@@ -159,6 +160,70 @@ def test_context_and_services_import_without_a_cycle():
     )
     assert reverse.returncode == 0, reverse.stderr
     assert "import-ok" in reverse.stdout
+
+
+def test_runtime_imports_legacy_audit_once_without_touching_source(tmp_path):
+    from contextlib import closing
+
+    from video_transcript_api.api.context import RuntimeContext
+    from video_transcript_api.utils.logging.audit_logger import AuditLogger
+
+    config = _minimal_config(tmp_path)
+    legacy_path = Path(config["storage"]["audit_db"])
+    legacy = AuditLogger(legacy_path)
+    legacy.close()
+    with closing(sqlite3.connect(legacy_path)) as source:
+        # Leave the committed data in WAL, as after an interrupted old process.
+        source.execute("PRAGMA wal_autocheckpoint=0")
+        source.executescript("""
+            DROP INDEX idx_llm_usage_user_time;
+            ALTER TABLE llm_usage DROP COLUMN user_id;
+            INSERT INTO api_audit_logs (id, api_key_masked, endpoint, user_id, task_id, wechat_webhook)
+                VALUES (17, 'legacy-key', '/api/transcribe', 'owner', 'task-old', 'webhook');
+            INSERT INTO task_audit_snapshots (task_id, title, status, content_expired, observability_json)
+                VALUES ('task-old', 'Archived task', 'success', 1, '{"counters":{"cache_hit":1}}');
+            INSERT INTO llm_usage (id, task_id, stage, model, total_tokens, created_at)
+                VALUES (21, 'task-old', 'summary', 'legacy-model', 10, '2025-07-01');
+        """)
+        legacy_wal = legacy_path.with_name("audit.db-wal")
+        before = legacy_path.read_bytes(), legacy_wal.read_bytes()
+        main_path = Path(config["storage"]["cache_dir"]) / "cache.db"
+        for _ in range(2):
+            runtime = RuntimeContext(config)
+            runtime.start()
+            try:
+                assert Path(runtime.audit_logger.db_path).samefile(main_path)
+                with closing(sqlite3.connect(main_path)) as main:
+                    for table in ("api_audit_logs", "task_audit_snapshots", "llm_usage"):
+                        columns = ", ".join(row[1] for row in source.execute(f"PRAGMA table_info({table})"))
+                        expected = source.execute(f"SELECT {columns} FROM {table}").fetchall()
+                        assert len(expected) == 1
+                        assert main.execute(f"SELECT {columns} FROM {table}").fetchall() == expected
+                    assert main.execute("SELECT user_id FROM llm_usage").fetchall() == [(None,)]
+            finally:
+                runtime.close()
+            assert (legacy_path.read_bytes(), legacy_wal.read_bytes()) == before
+
+
+def test_runtime_does_not_import_main_db_through_a_hardlink(tmp_path):
+    from video_transcript_api.api.context import RuntimeContext
+
+    config = _minimal_config(tmp_path)
+    first = RuntimeContext(config)
+    first.start()
+    first.audit_logger.log_api_call("example-key", "owner", "/api/transcribe")
+    main_path = first.cache_manager.db_path
+    first.close()
+
+    Path(config["storage"]["audit_db"]).hardlink_to(main_path)
+    second = RuntimeContext(config)
+    second.start()
+    try:
+        with second.audit_logger._get_cursor() as cursor:
+            assert cursor.execute("SELECT COUNT(*) FROM api_audit_logs").fetchone() == (1,)
+            assert cursor.execute("SELECT COUNT(*) FROM migration_meta").fetchone() == (0,)
+    finally:
+        second.close()
 
 
 def test_runtime_start_stop_drains_fifo_then_shutdown_sentinel(tmp_path, bind_test_runtime):

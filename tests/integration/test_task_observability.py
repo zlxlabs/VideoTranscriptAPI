@@ -208,8 +208,7 @@ def _new_transcription_task(tmp_path, name, request,
                             url="https://youtube.com/watch?v=fixture-media",
                             media_id="fixture-media", status=TaskStatus.PROCESSING):
     cache_manager = CacheManager(str(tmp_path / name / "cache"))
-    audit_logger = AuditLogger(str(tmp_path / name / "audit.db"))
-    cache_manager.audit_logger = audit_logger
+    audit_logger = AuditLogger(cache_manager.db_path)
     request.addfinalizer(audit_logger.close)
     request.addfinalizer(cache_manager.close)
     task_id = cache_manager.create_task(url=url, platform="youtube", media_id=media_id)["task_id"]
@@ -279,11 +278,9 @@ def test_full_cache_hit_is_persisted_and_reported_by_cli(tmp_path, request):
 def test_notes_worker_snapshot_survives_cache_cleanup_and_cli_reports_real_failure(
     tmp_path,
 ):
-    audit_path = tmp_path / "audit.db"
     cache_manager = CacheManager(str(tmp_path / "cache"))
-    cache_path = cache_manager.db_path
-    audit_logger = AuditLogger(str(audit_path))
-    cache_manager.audit_logger = audit_logger
+    cache_path = audit_path = cache_manager.db_path
+    audit_logger = AuditLogger(audit_path)
     usage = UsageRecorder(audit_logger)
     created_tasks = []
     try:
@@ -459,12 +456,9 @@ def test_audit_v5_migration_preserves_rows_and_is_idempotent(tmp_path):
     second.close()
 
 
-def test_startup_repair_archives_observation_without_backfilling_notes_from_media(
-    tmp_path,
-):
-    cache_manager = CacheManager(str(tmp_path / "cache.db"))
-    audit_logger = AuditLogger(str(tmp_path / "audit.db"))
-    cache_manager.audit_logger = audit_logger
+def test_terminal_archive_persists_observation_without_copying_notes_from_media(tmp_path):
+    cache_manager = CacheManager(str(tmp_path / "cache"))
+    audit_logger = AuditLogger(cache_manager.db_path)
     try:
         generation = cache_manager.save_cache(
             platform="youtube",
@@ -489,10 +483,9 @@ def test_startup_repair_archives_observation_without_backfilling_notes_from_medi
         task_id = cache_manager.create_task(
             url="https://example.com/repair", platform="youtube", media_id="repair"
         )["task_id"]
-        cache_manager.update_task_status(
+        assert cache_manager.update_task_status(
             task_id,
             TaskStatus.FAILED,
-            skip_archive=True,
             terminal_snapshot={
                 "observability": {
                     "stages": {
@@ -506,7 +499,6 @@ def test_startup_repair_archives_observation_without_backfilling_notes_from_medi
                 },
             },
         )
-        assert audit_logger.repair_task_snapshots(cache_manager) == 1
         snapshot = audit_logger.get_task_snapshot(task_id)
         assert snapshot["created_at"] is not None
         assert json.loads(snapshot["observability_json"]) == {

@@ -89,7 +89,12 @@ def main():
         return
     if args.output_dir is None:
         parser.error("--output-dir is required for backups")
-    sources = args.db if args.db is not None else [args.data_dir / "cache" / "cache.db", args.data_dir / "audit.db"]
+    sources = args.db
+    if sources is None:
+        sources = [args.data_dir / "cache" / "cache.db"]
+        legacy = args.data_dir / "audit.db"
+        if legacy.is_file():
+            sources.append(legacy)
     for source in sources:
         if not source.is_file():
             raise FileNotFoundError(f"Database not found: {source}")

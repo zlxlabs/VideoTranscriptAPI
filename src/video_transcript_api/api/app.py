@@ -68,16 +68,6 @@ class NoCacheStaticFiles(StaticFiles):
         return response
 
 
-def _repair_all_task_snapshots(audit_logger, cache_manager) -> int:
-    """Backfill all legacy terminal rows through bounded 500-row operations."""
-    total = 0
-    while True:
-        repaired = audit_logger.repair_task_snapshots(cache_manager, limit=500)
-        total += repaired
-        if audit_logger.repair_scan_complete:
-            return total
-
-
 async def _close_runtime_in_order(
     runtime,
     stop_background_owners=None,
@@ -159,11 +149,8 @@ async def _run_maintenance_step(runtime, logger, label: str, func, *args, **kwar
 
     Deliberately not used for steps whose return value drives control flow,
     whose failure must suppress a later step, or whose exception must reach
-    the caller. ``repair_task_snapshots`` is the suppression case:
-    ``cleanup_task_status`` deletes the live terminal row once the audit
-    snapshot is the remaining history, so a failed repair skips that deletion
-    instead of being swallowed here. The orphan-recovery retry relies on
-    propagation to keep ``recovery_pending`` set for the next cycle.
+    the caller. Orphan recovery relies on propagation to keep
+    ``recovery_pending`` set for the next cycle.
 
     Returns the step's return value, or None when the step failed.
     """
@@ -183,11 +170,9 @@ async def _periodic_maintenance(config: dict) -> None:
 
     - storage.cache_retention_days：缓存（转录产物）保留天数，0 表示永久保留
     - storage.task_status_retention_days：task_status 表终态（success/failed）
-      任务记录保留天数，0 表示永久保留。task_status 行同时被两个下游消费方
-      依赖：/view/{view_token} 链接解析（get_view_data_by_token）。历史查询
-      使用 audit.db 自有快照，不再依赖 task_status；清理前会归档快照并清空
-      其中的 live view_token。该值仍不能短于 cache_retention_days，避免正文
-      尚存时分享链接提前失效
+      任务记录保留天数，0 表示永久保留。分享链接依赖任务状态行，
+      审计历史依赖主库里的审计快照。该值不能短于 cache_retention_days，
+      避免正文尚存时分享链接提前失效。
     - storage.audit_log_retention_days：审计日志保留天数，0 表示永久保留
 
     同一次维护周期内，cleanup_old_cache 与 cleanup_task_status 共用同一个
@@ -196,17 +181,6 @@ async def _periodic_maintenance(config: dict) -> None:
     数秒甚至更久，若 cleanup_task_status 随后再独立取一次更晚的 now，两者
     cutoff 不一致，落在窗口内的记录会出现"缓存判定保留、任务判定删除"，
     打破"task_status 至少活得跟 cache 一样久"的不变式（codex-review R10 #1）。
-
-    repair_task_snapshots（终态审计快照回填）不受保留期开关控制，但和
-    cleanup_task_status 不是互相独立的步骤：状态清理会删掉终态行，审计
-    快照是剩下的历史。修复失败时本轮跳过状态清理。
-    三个保留期若全部配置为 0（永久保留、都不清理），本函数此前会在
-    下面直接整体 return、连带这个循环体都
-    不会跑，导致 repair 也停摆：真启动时的一次性 _repair_all_task_snapshots
-    仍会在 startup_event() 里跑一次，但进程长期运行期间新产生的、需要回填
-    快照的终态行会永远等不到下一次周期性修复（本地 Codex review 发现）。
-    因此这里只用 cleanup_enabled 控制"是否执行按保留期删除"这几步，循环体
-    本身与 repair 调用永远执行，不受它影响。
     """
     logger = get_logger()
     storage = config.get("storage", {})
@@ -222,8 +196,7 @@ async def _periodic_maintenance(config: dict) -> None:
         )
     else:
         logger.info(
-            "缓存、任务状态与审计日志保留期均未配置（永久保留），周期性删除已"
-            "禁用；定期审计快照修复仍会按 24h 周期继续运行"
+            "缓存、任务状态与审计日志保留期均未配置（永久保留），周期性删除已禁用"
         )
     max_wallclock_seconds = config["concurrent"]["task_wallclock_seconds"]
     next_daily_sweep = time.monotonic()
@@ -337,22 +310,6 @@ async def _periodic_maintenance(config: dict) -> None:
                             f"留待下一轮维护重试: {sorted(still_pending)}"
                         )
 
-            snapshot_repair_failed = False
-            try:
-                repaired = await runtime.run_maintenance(
-                    get_audit_logger().repair_task_snapshots,
-                    get_cache_manager(),
-                    500,
-                )
-            except Exception as exc:
-                snapshot_repair_failed = True
-                repaired = None
-                logger.exception(
-                    "维护步骤失败（已跳过，后续步骤继续）: repair_task_snapshots: "
-                    f"{type(exc).__name__}: {exc}"
-                )
-            if repaired:
-                logger.info(f"定期修复：检查并归档 {repaired} 条终态任务审计快照")
             if cache_days > 0:
                 deleted = await _run_maintenance_step(
                     get_runtime(),
@@ -364,22 +321,8 @@ async def _periodic_maintenance(config: dict) -> None:
                 )
                 if deleted:
                     logger.info(f"定期清理：删除 {deleted} 条超过 {cache_days} 天的缓存记录")
-            if snapshot_repair_failed:
-                # 快照存在性不由这一步保证：cleanup_task_status 在删除临界区
-                # 里先 archive_task_snapshot() 再 DELETE task_status（见该方法
-                # 的 "archive -> expire -> delete" 说明），删行必然伴随快照
-                # 落地，与 repair_task_snapshots 是否运行、每轮补了几批无关。
-                # 这里跳过只是不在一轮里叠加第二个 cache.db 写步骤，留待下个
-                # 周期重试。
-                logger.warning(
-                    "snapshot-repair-failed-skip-status-cleanup: "
-                    "repair_task_snapshots failed; skipping cleanup_task_status "
-                    "for this sweep so a failed repair pass is not stacked with "
-                    "an additional cache.db deletion pass"
-                )
-            elif task_status_days > 0:
-                # 公开正文分享链路依赖 task_status；audit history 已改由
-                # audit.db 快照独立保存元数据，不再延长 live view_token 寿命。
+            if task_status_days > 0:
+                # Keep live links at least as long as cached content.
                 retention_floor_days = cache_days
                 deleted = await _run_maintenance_step(
                     get_runtime(),
@@ -399,7 +342,6 @@ async def _periodic_maintenance(config: dict) -> None:
                     "cleanup_old_logs",
                     get_audit_logger().cleanup_old_logs,
                     audit_days,
-                    get_cache_manager().task_exists,
                 )
                 if deleted:
                     logger.info(f"定期清理：删除 {deleted} 条超过 {audit_days} 天的审计日志")
@@ -612,17 +554,6 @@ def create_app(
         )
         notify_thread.start()
         app.state.runtime.terminal_notify_thread = notify_thread
-
-        try:
-            repaired = _repair_all_task_snapshots(
-                get_audit_logger(), get_cache_manager()
-            )
-            if repaired:
-                logger.info(f"启动修复：检查并归档 {repaired} 条终态任务审计快照")
-        except Exception as exc:
-            # Task rows remain authoritative and are never deleted on failure;
-            # the daily bounded repair will retry.
-            logger.exception("启动审计快照修复失败: {}", exc)
 
         # 设置 LLM 模块默认配置（用于 JSON 结构化输出）
         set_default_config(config)

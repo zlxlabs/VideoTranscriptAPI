@@ -516,19 +516,14 @@ class TestMaintenanceStepIsolation:
         )
         assert "cleanup_expired_local_upload_receiving" in logged
 
-    def test_snapshot_repair_failure_skips_status_cleanup(
-        self, monkeypatch
-    ):
-        """A failed snapshot repair must not be followed by task-status deletion."""
+    def test_status_cleanup_failure_does_not_block_audit_cleanup(self, monkeypatch):
+        """Atomic status cleanup failures stay visible and do not stop the sweep."""
         cache_manager = MagicMock(name="cache_manager")
         cache_manager.cleanup_old_cache.return_value = 3
-        cache_manager.cleanup_task_status.return_value = 4
+        cache_manager.cleanup_task_status.side_effect = RuntimeError("snapshot archive unavailable")
         cache_manager.reconcile_runtime_orphaned_tasks.return_value = 0
         cache_manager.cleanup_expired_local_upload_receiving.return_value = 0
         audit_logger = MagicMock(name="audit_logger")
-        audit_logger.repair_task_snapshots.side_effect = RuntimeError(
-            "snapshot archive unavailable"
-        )
         audit_logger.cleanup_old_logs.return_value = 2
         runtime = MagicMock(name="runtime")
         runtime.inflight_registry.all_task_ids.return_value = set()
@@ -561,16 +556,11 @@ class TestMaintenanceStepIsolation:
         cache_manager.cleanup_expired_local_upload_receiving.assert_called_once()
         cache_manager.cleanup_old_cache.assert_called_once()
         audit_logger.cleanup_old_logs.assert_called_once()
-        cache_manager.cleanup_task_status.assert_not_called()
-        warnings = " ".join(
-            " ".join(str(arg) for arg in call.args)
-            for call in logger_double.warning.call_args_list
-        )
-        assert "snapshot-repair-failed-skip-status-cleanup" in warnings
+        cache_manager.cleanup_task_status.assert_called_once()
         logged = " ".join(
             str(call.args[0]) for call in logger_double.exception.call_args_list
         )
-        assert "RuntimeError" in logged
+        assert "cleanup_task_status: RuntimeError: snapshot archive unavailable" in logged
 
 
 class TestStartupWithStaleReceivingRow:

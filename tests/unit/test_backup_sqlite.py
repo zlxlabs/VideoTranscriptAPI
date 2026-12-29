@@ -67,13 +67,22 @@ def test_default_paths_and_missing_database(tmp_path):
         conn.execute("CREATE TABLE cache_data (value TEXT)")
     output = tmp_path / "out"
     result = run("--data-dir", data, "--output-dir", output)
-    assert result.returncode != 0 and "audit.db" in result.stderr
-    assert not output.exists()
+    assert result.returncode == 0, result.stderr
+    [backup] = output.glob("*.sqlite3")
+    assert backup.name.startswith("cache-")
+    with sqlite3.connect(backup) as conn:
+        assert conn.execute("SELECT * FROM cache_data").fetchall() == []
+    assert not audit.exists()
+    cache.unlink()
+    result = run("--data-dir", data, "--output-dir", output)
+    assert result.returncode != 0 and "cache.db" in result.stderr
+    with sqlite3.connect(cache) as conn:
+        conn.execute("CREATE TABLE cache_data (value TEXT)")
     with sqlite3.connect(audit) as conn:
         conn.execute("CREATE TABLE audit_data (value TEXT)")
     result = run("--data-dir", data, "--output-dir", output)
     assert result.returncode == 0, result.stderr
-    assert len(list(output.glob("cache-*.sqlite3"))) == 1
+    assert len(list(output.glob("cache-*.sqlite3"))) == 2
     assert len(list(output.glob("audit-*.sqlite3"))) == 1
 
 

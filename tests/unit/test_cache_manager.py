@@ -587,7 +587,6 @@ class TestSaveLLMResult:
             task["task_id"],
             TaskStatus.SUCCESS,
             chapters_status="generated",
-            skip_archive=True,
         )
         assert ok is True
         row = cm.get_task_by_id(task["task_id"])
@@ -1042,13 +1041,11 @@ class TestGetTaskByViewTokenSkipsExpiredCandidates:
             cm, url, TaskStatus.PROCESSING, "2026-01-01 01:00:00"
         )
 
-        class _FakeAuditLogger:
-            def get_task_snapshot(self, task_id):
-                if task_id == expired_success["task_id"]:
-                    return {"content_expired": True}
-                return None
-
-        cm.audit_logger = _FakeAuditLogger()
+        with cm._get_cursor() as cursor:
+            cursor.execute(
+                "UPDATE task_audit_snapshots SET content_expired=1, view_token=NULL WHERE task_id=?",
+                (expired_success["task_id"],),
+            )
 
         result = cm.get_task_by_view_token(expired_success["view_token"])
 
@@ -1068,13 +1065,12 @@ class TestGetTaskByViewTokenSkipsExpiredCandidates:
         )
         expired_ids = {task_a["task_id"], task_b["task_id"]}
 
-        class _FakeAuditLogger:
-            def get_task_snapshot(self, task_id):
-                if task_id in expired_ids:
-                    return {"content_expired": True}
-                return None
-
-        cm.audit_logger = _FakeAuditLogger()
+        with cm._get_cursor() as cursor:
+            cursor.executemany(
+                "INSERT INTO task_audit_snapshots(task_id, status, content_expired) VALUES (?, 'success', 1) "
+                "ON CONFLICT(task_id) DO UPDATE SET content_expired=1, view_token=NULL",
+                [(task_id,) for task_id in expired_ids],
+            )
 
         result = cm.get_task_by_view_token(task_a["view_token"])
 
@@ -1111,13 +1107,11 @@ class TestListTasksByViewTokenSkipsExpiredCandidates:
         task_a = self._create_task(cm, url, submitted_by="user-a")
         task_b = self._create_task(cm, url, submitted_by="user-b")
 
-        class _FakeAuditLogger:
-            def get_task_snapshot(self, task_id):
-                if task_id == task_a["task_id"]:
-                    return {"content_expired": True}
-                return None
-
-        cm.audit_logger = _FakeAuditLogger()
+        with cm._get_cursor() as cursor:
+            cursor.execute(
+                "INSERT INTO task_audit_snapshots(task_id, status, content_expired) VALUES (?, 'success', 1)",
+                (task_a["task_id"],),
+            )
 
         result = cm.list_tasks_by_view_token(task_a["view_token"])
 
@@ -1128,14 +1122,12 @@ class TestListTasksByViewTokenSkipsExpiredCandidates:
             task_b["task_id"]: "user-b",
         }
 
-    def test_no_audit_logger_wired_returns_all_rows_unfiltered(self, cm):
-        """cache_manager.audit_logger 为 None（未接线，如部分测试/工具脚本
-        场景）时不过滤，保留此前的行为——与 get_task_by_view_token 对
-        audit_logger 缺失场景的处理方式一致，不新增第二套语义。"""
-        url = "https://example.com/vid-r1-no-audit-logger"
+    def test_pending_tasks_need_no_audit_snapshot_to_prove_ownership(self, cm):
+        url = "https://example.com/vid-r1-no-audit-snapshot"
         task_a = self._create_task(cm, url, submitted_by="user-a")
 
-        assert cm.audit_logger is None
+        with cm._get_cursor() as cursor:
+            assert cursor.execute("SELECT 1 FROM task_audit_snapshots").fetchone() is None
         result = cm.list_tasks_by_view_token(task_a["view_token"])
 
         assert {row["task_id"] for row in result} == {task_a["task_id"]}
@@ -1714,7 +1706,7 @@ class TestUpdateTaskProgress:
     def test_terminal_row_rejects_progress_overwrite(self, cm):
         task = cm.create_task(url="https://example.com/progress-terminal")
         assert cm.update_task_status(
-            task["task_id"], TaskStatus.SUCCESS, skip_archive=True
+            task["task_id"], TaskStatus.SUCCESS
         ) is True
         before = cm.get_task_by_id(task["task_id"])
 

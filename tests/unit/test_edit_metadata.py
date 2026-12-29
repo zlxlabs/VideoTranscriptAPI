@@ -1,7 +1,7 @@
 """Unit tests for POST /api/edit_metadata (vta-261031).
 
 Strategy: real FastAPI TestClient + real CacheManager (tmp sqlite) + real
-AuditLogger (tmp audit.db). Only the auth Depends (verify_token) and the
+AuditLogger (using the cache database). Only the auth Depends (verify_token) and the
 UserManager permission answer are faked per test; ownership and all media
 constraints run against the real database rows.
 
@@ -59,7 +59,6 @@ _URL = "https://www.youtube.com/watch?v=vta261031"
 @pytest.fixture()
 def cache_manager(tmp_path):
     cm = CacheManager(str(tmp_path / "cache"))
-    cm.audit_logger = AuditLogger(str(tmp_path / "audit.db"))
     yield cm
     cm.close()
 
@@ -131,7 +130,7 @@ def _build_client(monkeypatch, cache_manager, *, user_info, has_permission=True)
     fake_user_manager.check_permission.return_value = has_permission
     monkeypatch.setattr(metadata_route, "user_manager", fake_user_manager)
     monkeypatch.setattr(metadata_route, "cache_manager", cache_manager)
-    monkeypatch.setattr(metadata_route, "audit_logger", cache_manager.audit_logger)
+    monkeypatch.setattr(metadata_route, "audit_logger", AuditLogger(cache_manager.db_path))
 
     app = FastAPI()
     app.include_router(metadata_route.router)

@@ -1,12 +1,11 @@
 """Cache statistics and retention cleanup for :class:`CacheManager`."""
 
 import datetime
-import json
 import shutil
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from ..utils.logging import setup_logger
+from ..utils.logging import AuditLogger, setup_logger
 from ..utils.task_status import TaskStatus
 
 logger = setup_logger("cache_manager")
@@ -411,9 +410,7 @@ class _CleanupMixin:
         处理中、或崩溃后等待启动恢复扫描（recover_orphaned_tasks）的任务。
 
         下游消费方保护：task_status 行被 /view/{view_token} 的解析链路依赖；
-        审计历史已由 audit.db 自有快照承载。删除前严格完成快照归档与 capability
-        过期标记，因此审计保留期不再延长正文访问期。调用方传入
-        cache_retention_days 时：
+        审计快照与正文访问期分开保留。调用方传入 cache_retention_days 时：
         - 传入值 > 0 且 retention_days 短于它：把生效保留期钳制到该值
           （取二者较大值），并记 warning；
         - 传入值 <= 0（对应下游消费方之一永久保留）：直接跳过清理并记
@@ -431,15 +428,9 @@ class _CleanupMixin:
         比较，避免依赖 sqlite3 模块的隐式 datetime adapter（该 adapter 从
         Python 3.12 起已弃用），做法与 AuditLogger.cleanup_old_logs 一致。
 
-        删除与快照的先后是一条不变式，不依赖 repair_task_snapshots 的批次
-        进度：每行的归档、capability 作废、删行都在同一个
-        `_terminal_archive_lock` + `BEGIN IMMEDIATE` 临界区里依次完成，
-        `archive_task_snapshot()` 抛错就让 cache.db 回滚、行原样保留。因此
-        "这一行被删掉"必然蕴含"audit.db 里已经有该任务的快照"，无论修复步骤
-        是否运行过、每轮只补了几批（每轮 500 行上限）。快照存在 audit.db、
-        删行发生在 cache.db，跨库无法在一条 DELETE 里表达"快照已存在"谓词；
-        先查 audit.db 再决定删不删反而把退休正确性重新绑回修复批次的推进。
-        没有 audit_logger 时这里直接抛 RuntimeError，不静默删行。
+        Each task is retired independently so SQLite releases the write lock
+        between rows. The expired snapshot, task and pending notification
+        changes commit together.
 
         Args:
             retention_days: 保留天数，早于 (当前 UTC 时间 - retention_days) 的
@@ -483,6 +474,7 @@ class _CleanupMixin:
                 effective_now - datetime.timedelta(days=retention_days)
             ).strftime('%Y-%m-%d %H:%M:%S')
 
+            now_sql = self._utc_sql_timestamp(effective_now)
             deleted_count = 0
             abandoned_notification_count = 0
             # Keyset pagination advances past protected rows too; otherwise a
@@ -503,130 +495,43 @@ class _CleanupMixin:
                     break
 
                 for task_id in task_ids:
-                    with self._terminal_archive_lock:
-                        if self.audit_logger is None:
-                            raise RuntimeError(
-                                "audit logger is required before deleting terminal tasks"
-                            )
-                        connection = self._get_connection()
-                        cursor = connection.cursor()
-                        task = None
-                        expired_this_attempt = False
-                        pending_notifications = []
-                        try:
-                            # Lock cache.db before reading or archiving. A
-                            # second process must not retain a stale task dict
-                            # and revive its snapshot after this process has
-                            # revoked the capability and deleted the task.
-                            cursor.execute("BEGIN IMMEDIATE")
-                            cursor.execute(
-                                "SELECT * FROM task_status WHERE task_id=? "
-                                "AND status IN (?, ?) "
-                                "AND COALESCE(completed_at, created_at) < ?",
-                                (
-                                    task_id,
-                                    TaskStatus.SUCCESS,
-                                    TaskStatus.FAILED,
-                                    cutoff,
-                                ),
-                            )
-                            row = cursor.fetchone()
-                            if row is None:
-                                connection.rollback()
-                                continue
-                            if self._has_active_local_upload_for_task(
-                                cursor, task_id, self._utc_sql_timestamp(effective_now)
-                            ):
-                                connection.rollback()
-                                continue
-                            cursor.execute(
-                                "SELECT attempts, channel_sent "
-                                "FROM task_terminal_notifications "
-                                "WHERE task_id=? AND notified_at IS NULL",
-                                (task_id,),
-                            )
-                            pending_notifications = [
-                                dict(notification) for notification in cursor.fetchall()
-                            ]
-                            task = dict(row)
-                            for field in ("processing_options", "terminal_snapshot"):
-                                if task.get(field):
-                                    try:
-                                        task[field] = json.loads(task[field])
-                                    except (TypeError, json.JSONDecodeError):
-                                        task[field] = None
-                            # archive -> clear live capability -> delete. The
-                            # cache write lock covers the cross-DB sequence;
-                            # failures keep the task available for retry.
-                            self.audit_logger.archive_task_snapshot(task)
-                            # Z2 (PR3 review hardening, this round): capture
-                            # expire_task_snapshot's return value instead of
-                            # assuming a real transition happened. A retried
-                            # cleanup attempt on a task whose snapshot was
-                            # already expired by an earlier, crash-interrupted
-                            # run (task_status row still present,
-                            # content_expired already 1) makes this call a
-                            # no-op -- it must NOT be treated as "this attempt
-                            # revoked the capability", or a later failure
-                            # below would trigger compensation that resurrects
-                            # an already-dead capability (see expire_task_
-                            # snapshot's own docstring for the full story).
-                            expired_this_attempt = self.audit_logger.expire_task_snapshot(task_id)
-                            cursor.execute(
-                                "DELETE FROM task_status WHERE task_id=? "
-                                "AND status IN (?, ?) "
-                                "AND COALESCE(completed_at, created_at) < ?",
-                                (task_id, TaskStatus.SUCCESS, TaskStatus.FAILED, cutoff),
-                            )
-                            deleted_count += cursor.rowcount
-                            cursor.execute(
-                                "DELETE FROM task_terminal_notifications "
-                                "WHERE task_id=? AND notified_at IS NULL",
-                                (task_id,),
-                            )
-                            abandoned_notification_count += cursor.rowcount
-                            connection.commit()
-                            for notification in pending_notifications:
-                                logger.error(
-                                    "NOTIFY-ABANDONED-RETENTION task_id={} attempts={} channel_sent={}",
-                                    task_id,
-                                    notification["attempts"],
-                                    notification["channel_sent"],
-                                )
-                        except Exception:
-                            connection.rollback()
-                            # audit.db commits independently. If capability
-                            # expiry succeeded but cache deletion failed, the
-                            # still-live task remains authoritative and its
-                            # snapshot must be compensated back to live. A
-                            # normal retry never revives an expired snapshot --
-                            # expired_this_attempt (Z2) is now True only when
-                            # *this* call performed the live -> expired
-                            # transition, so an already-expired-before-this-
-                            # attempt snapshot is correctly left alone here.
-                            if expired_this_attempt:
-                                try:
-                                    # Reacquire the cross-process write lock
-                                    # before checking and restoring. Otherwise
-                                    # another cleaner can delete the task
-                                    # between the check and compensation.
-                                    cursor.execute("BEGIN IMMEDIATE")
-                                    cursor.execute(
-                                        "SELECT 1 FROM task_status WHERE task_id=?",
-                                        (task_id,),
-                                    )
-                                    if cursor.fetchone() is not None and task is not None:
-                                        self.audit_logger.restore_live_task_snapshot(task)
-                                    connection.commit()
-                                except Exception:
-                                    connection.rollback()
-                                    logger.exception(
-                                        "Failed to restore audit snapshot for retained task {}",
-                                        task_id,
-                                    )
-                            raise
-                        finally:
-                            cursor.close()
+                    with self._get_cursor() as cursor:
+                        cursor.execute("BEGIN IMMEDIATE")
+                        cursor.execute(
+                            "SELECT * FROM task_status WHERE task_id=? "
+                            "AND status IN (?, ?) "
+                            "AND COALESCE(completed_at, created_at) < ?",
+                            (task_id, TaskStatus.SUCCESS, TaskStatus.FAILED, cutoff),
+                        )
+                        row = cursor.fetchone()
+                        if row is None or self._has_active_local_upload_for_task(cursor, task_id, now_sql):
+                            continue
+                        cursor.execute(
+                            "SELECT attempts, channel_sent FROM task_terminal_notifications "
+                            "WHERE task_id=? AND notified_at IS NULL",
+                            (task_id,),
+                        )
+                        pending_notifications = cursor.fetchall()
+                        AuditLogger.write_task_snapshot(cursor, dict(row), content_expired=True)
+                        cursor.execute("DELETE FROM task_status WHERE task_id=?", (task_id,))
+                        deleted = cursor.rowcount
+                        cursor.execute(
+                            "DELETE FROM task_terminal_notifications WHERE task_id=? AND notified_at IS NULL",
+                            (task_id,),
+                        )
+                        abandoned = cursor.rowcount
+                        cursor.execute(
+                            "DELETE FROM view_token_issued_source WHERE view_token=? "
+                            "AND NOT EXISTS (SELECT 1 FROM task_status WHERE view_token=?)",
+                            (row["view_token"], row["view_token"]),
+                        )
+                    deleted_count += deleted
+                    abandoned_notification_count += abandoned
+                    for notification in pending_notifications:
+                        logger.error(
+                            "NOTIFY-ABANDONED-RETENTION task_id={} attempts={} channel_sent={}",
+                            task_id, notification["attempts"], notification["channel_sent"],
+                        )
                 last_task_id = task_ids[-1]
                 if len(task_ids) < 500:
                     break
@@ -635,10 +540,6 @@ class _CleanupMixin:
                 f"清理了 {deleted_count} 条超过 {retention_days} 天的终态任务状态记录；"
                 f"作废 {abandoned_notification_count} 条待投递终态通知记录"
             )
-            with self._get_cursor() as cursor:
-                cursor.execute("DELETE FROM view_token_issued_source WHERE NOT EXISTS "
-                               "(SELECT 1 FROM task_status WHERE task_status.view_token = "
-                               "view_token_issued_source.view_token)")
             return deleted_count
 
         except Exception as e:

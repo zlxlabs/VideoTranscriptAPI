@@ -88,20 +88,16 @@ async def test_task_status_read_error_and_missing_row(task, monkeypatch):
     assert [call.kwargs["status_code"] for call in audit.log_api_call.call_args_list] == [500, 404, 404]
 
 
-def test_terminal_write_survives_post_commit_read_error(task):
+def test_terminal_write_does_not_need_a_post_commit_task_read(task):
     cm, task_id = task
     conn = cm._get_connection()
-    denied, messages = [], []
+    denied = []
     deny_task_read(conn, after_commit=True, on_deny=lambda: denied.append(conn.in_transaction))
-    sink = logger.add(messages.append, level="ERROR")
-    try:
-        assert cm.update_task_status(task_id, "success") is True
-    finally:
-        logger.remove(sink)
-    assert denied == [False]
-    assert any(msg.record["exception"] and task_id in msg.record["message"] for msg in messages)
+    assert cm.update_task_status(task_id, "success") is True
+    assert denied == []
     conn.set_authorizer(None)
     assert cm.get_task_by_id(task_id)["status"] == "success"
+    assert conn.execute("SELECT status FROM task_audit_snapshots WHERE task_id=?", (task_id,)).fetchone()[0] == "success"
     assert [(row["task_id"], row["status"]) for row in cm.list_unattempted_terminal_notifications()] == [
         (task_id, "success"),
     ]
@@ -109,7 +105,7 @@ def test_terminal_write_survives_post_commit_read_error(task):
 
 def test_terminal_cas_loss_unlocks_before_diagnostic_read(task, tmp_path):
     cm, task_id = task
-    assert cm.update_task_status(task_id, "success", skip_archive=True)
+    assert cm.update_task_status(task_id, "success")
     lock_path = tmp_path / "busy.lock"
     lock_path.touch()
     assert acquire_for_task(task_id, str(lock_path))

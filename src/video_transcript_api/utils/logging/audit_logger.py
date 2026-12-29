@@ -10,8 +10,7 @@ import re
 import threading
 import json
 import math
-from contextlib import nullcontext
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional, Dict, Any, List
@@ -21,6 +20,9 @@ logger = setup_logger("audit_logger")
 
 # Schema 版本号，每次表结构变更时递增
 CURRENT_SCHEMA_VERSION = 6
+_DATA_DIR = Path(__file__).resolve().parents[4] / "data"
+DEFAULT_LEGACY_AUDIT_DB = _DATA_DIR / "audit.db"
+LEGACY_AUDIT_IMPORT = "legacy_audit_db"
 
 
 class AuditLogger:
@@ -35,22 +37,14 @@ class AuditLogger:
         初始化审计日志记录器
 
         Args:
-            db_path: SQLite数据库文件路径，默认为 data/audit.db
+            db_path: SQLite database path, defaulting to data/cache/cache.db.
         """
         if db_path is None:
-            project_root = Path(__file__).resolve().parents[4]
-            data_dir = project_root / "data"
-            data_dir.mkdir(parents=True, exist_ok=True)
-            db_path = data_dir / "audit.db"
+            db_path = _DATA_DIR / "cache" / "cache.db"
+            db_path.parent.mkdir(parents=True, exist_ok=True)
 
         self.db_path = str(db_path)
         self._local = threading.local()
-        # Keyset（seek）分页游标：上一轮 repair_task_snapshots 扫到的最后一条
-        # 记录的 (completed_at, task_id)；None 表示从头开始（见
-        # repair_task_snapshots 与 CacheManager.list_terminal_tasks 的详细
-        # 动机说明——取代此前的持久 OFFSET，避免并发删除导致的跳页/饥饿）。
-        self._repair_after: Optional[tuple] = None
-        self.repair_scan_complete = False
         self._init_database()
         logger.info(f"审计日志记录器初始化完成，数据库路径: {self.db_path}")
 
@@ -89,21 +83,92 @@ class AuditLogger:
 
     def _init_database(self):
         """初始化数据库表结构并执行必要的 schema 迁移"""
+        with self._get_cursor() as cursor:
+            cursor.execute("BEGIN IMMEDIATE")
+            self.init_schema(cursor)
+
+    @classmethod
+    def init_schema(cls, cursor):
+        """Upgrade the audit tables on the caller's transaction."""
+        cursor.execute("CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL)")
+        version = cls._get_schema_version(cursor)
+        cls._migrate_v1(cursor)
+        cls._migrate_v2(cursor)
+        cls._migrate_v3(cursor)
+        cls._migrate_v4(cursor)
+        cls._migrate_v5(cursor)
+        cls._migrate_v6(cursor)
+        cls._ensure_llm_usage_nullable_tokens(cursor)
+
+        # Keep the snapshot schema version readable by offline reporters.
+        if "user_id" not in {row[1] for row in cursor.execute("PRAGMA table_info(llm_usage)")}:
+            cursor.execute("ALTER TABLE llm_usage ADD COLUMN user_id TEXT")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_llm_usage_user_time ON llm_usage(user_id, created_at)")
+        if version < CURRENT_SCHEMA_VERSION:
+            cls._set_schema_version(cursor, CURRENT_SCHEMA_VERSION)
+
+    def import_legacy_db(self, legacy_path: str | Path) -> None:
+        """Copy one read-only legacy database; commit its receipt with the data."""
+        source = Path(legacy_path)
         try:
-            with self._get_cursor() as cursor:
-                # 创建 schema 版本表
-                cursor.execute('''
-                    CREATE TABLE IF NOT EXISTS schema_version (
-                        version INTEGER NOT NULL
+            with closing(sqlite3.connect(self.db_path, uri=True)) as conn, conn:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute("CREATE TABLE IF NOT EXISTS migration_meta (name TEXT PRIMARY KEY)")
+                if conn.execute(
+                    "SELECT 1 FROM migration_meta WHERE name = ?", (LEGACY_AUDIT_IMPORT,)
+                ).fetchone():
+                    return
+                if not source.exists() or source.samefile(self.db_path):
+                    return
+
+                conn.execute("ATTACH DATABASE ? AS legacy", (source.resolve().as_uri() + "?mode=ro",))
+                tables = {
+                    row[0] for row in conn.execute("SELECT name FROM legacy.sqlite_schema WHERE type = 'table'")
+                }
+                version = 0
+                if "schema_version" in tables:
+                    row = conn.execute("SELECT version FROM legacy.schema_version").fetchone()
+                    if row is not None:
+                        version = row[0]
+                for table, introduced, added_columns in (
+                    ("api_audit_logs", 1, {"wechat_webhook"}),
+                    ("task_audit_snapshots", 4, {"chapters_status", "created_at", "observability_json"}),
+                    ("llm_usage", 3, {"user_id"}),
+                ):
+                    if table not in tables and version < introduced and table != "api_audit_logs":
+                        continue
+                    source_columns = {row[1] for row in conn.execute(f"PRAGMA legacy.table_info({table})")}
+                    columns = [
+                        row[1] for row in conn.execute(f"PRAGMA main.table_info({table})")
+                        if row[1] not in added_columns or row[1] in source_columns
+                    ]
+                    # Keep legacy IDs on a fresh target; in a populated target
+                    # allocate new IDs for append-only events to avoid collisions.
+                    if "id" in columns and conn.execute(
+                        "SELECT 1 FROM main.sqlite_sequence WHERE name = ?", (table,)
+                    ).fetchone():
+                        columns.remove("id")
+                    names = ", ".join(f'"{name}"' for name in columns)
+                    projection = ", ".join(f'l."{name}"' for name in columns)
+                    conflict = ""
+                    if table == "task_audit_snapshots":
+                        # A legacy tombstone must still revoke access if the
+                        # same task already has a snapshot in the main DB.
+                        conflict = (
+                            "ON CONFLICT(task_id) DO UPDATE SET view_token=NULL, content_expired=1 "
+                            "WHERE excluded.content_expired=1"
+                        )
+                    conn.execute(
+                        f"INSERT INTO main.{table} ({names}) "
+                        f"SELECT {projection} FROM legacy.{table} l WHERE 1 {conflict}"
                     )
-                ''')
-                self._check_and_migrate(cursor)
-                logger.info("API审计日志数据库初始化完成")
-        except Exception as e:
-            logger.error(f"初始化审计日志数据库失败: {str(e)}")
+                conn.execute("INSERT INTO migration_meta (name) VALUES (?)", (LEGACY_AUDIT_IMPORT,))
+        except (OSError, sqlite3.Error, TypeError):
+            logger.exception("legacy-audit-db-migration-failed source={}", source)
             raise
 
-    def _get_schema_version(self, cursor) -> int:
+    @staticmethod
+    def _get_schema_version(cursor) -> int:
         """获取当前 schema 版本号
 
         Args:
@@ -116,7 +181,8 @@ class AuditLogger:
         row = cursor.fetchone()
         return row[0] if row else 0
 
-    def _set_schema_version(self, cursor, version: int):
+    @staticmethod
+    def _set_schema_version(cursor, version: int):
         """设置 schema 版本号
 
         Args:
@@ -126,41 +192,9 @@ class AuditLogger:
         cursor.execute("DELETE FROM schema_version")
         cursor.execute("INSERT INTO schema_version (version) VALUES (?)", (version,))
 
-    def _check_and_migrate(self, cursor):
-        """检查 schema 版本并按需执行迁移
-
-        Args:
-            cursor: 数据库游标
-        """
-        version = self._get_schema_version(cursor)
-
-        if version < 1:
-            self._migrate_v1(cursor)
-
-        if version < 2:
-            self._migrate_v2(cursor)
-
-        if version < 3:
-            self._migrate_v3(cursor)
-
-        if version < 4:
-            self._migrate_v4(cursor)
-
-        if version < 5:
-            self._migrate_v5(cursor)
-
-        if version < 6:
-            self._migrate_v6(cursor)
-
-        self._ensure_llm_usage_nullable_tokens(cursor)
-
-        if version < CURRENT_SCHEMA_VERSION:
-            self._set_schema_version(cursor, CURRENT_SCHEMA_VERSION)
-            logger.info(f"Schema 迁移完成: v{version} -> v{CURRENT_SCHEMA_VERSION}")
-
-    def _migrate_v1(self, cursor):
-        """v1 迁移：创建初始表结构和索引"""
-        logger.info("执行 schema 迁移 v1: 创建审计日志表")
+    @staticmethod
+    def _migrate_v1(cursor):
+        """Create API call history and its indexes."""
 
         cursor.execute('''
             CREATE TABLE IF NOT EXISTS api_audit_logs (
@@ -183,17 +217,16 @@ class AuditLogger:
         cursor.execute('CREATE INDEX IF NOT EXISTS idx_request_time ON api_audit_logs(request_time)')
         cursor.execute('CREATE INDEX IF NOT EXISTS idx_endpoint ON api_audit_logs(endpoint)')
 
-    def _migrate_v2(self, cursor):
-        """v2 迁移：新增 wechat_webhook 列，用于记录任务提交时使用的通知 webhook 地址"""
-        logger.info("执行 schema 迁移 v2: 新增 wechat_webhook 列")
-        cursor.execute(
-            "ALTER TABLE api_audit_logs ADD COLUMN wechat_webhook TEXT"
-        )
+    @staticmethod
+    def _migrate_v2(cursor):
+        if "wechat_webhook" not in {row[1] for row in cursor.execute("PRAGMA table_info(api_audit_logs)")}:
+            cursor.execute("ALTER TABLE api_audit_logs ADD COLUMN wechat_webhook TEXT")
         cursor.execute(
             "CREATE INDEX IF NOT EXISTS idx_wechat_webhook ON api_audit_logs(wechat_webhook)"
         )
 
-    def _migrate_v3(self, cursor):
+    @staticmethod
+    def _migrate_v3(cursor):
         """v3 迁移：新增 llm_usage 表，记录 LLM 调用 token 用量（按任务/阶段审计）
 
         每行对应一次 LLMClient.call() 调用，记录 prompt/completion/total token
@@ -201,7 +234,6 @@ class AuditLogger:
         仍写入一行（token 列记 NULL），并通过 usage_missing 标记，避免与确切
         0 token 混淆或静默丢弃。
         """
-        logger.info("执行 schema 迁移 v3: 创建 llm_usage 表")
         cursor.execute('''
             CREATE TABLE IF NOT EXISTS llm_usage (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -223,7 +255,8 @@ class AuditLogger:
             'CREATE INDEX IF NOT EXISTS idx_llm_usage_created_at ON llm_usage(created_at)'
         )
 
-    def _migrate_v4(self, cursor):
+    @staticmethod
+    def _migrate_v4(cursor):
         """Create audit-owned immutable task metadata snapshots."""
         cursor.execute('''
             CREATE TABLE IF NOT EXISTS task_audit_snapshots (
@@ -256,9 +289,9 @@ class AuditLogger:
             "CREATE INDEX IF NOT EXISTS idx_snapshot_author ON task_audit_snapshots(author)"
         )
 
-    def _migrate_v5(self, cursor):
+    @staticmethod
+    def _migrate_v5(cursor):
         """v5: task_audit_snapshots.chapters_status for chapter outline honesty model."""
-        logger.info("执行 schema 迁移 v5: task_audit_snapshots.chapters_status")
         cursor.execute("PRAGMA table_info(task_audit_snapshots)")
         columns = [col[1] for col in cursor.fetchall()]
         if "chapters_status" not in columns:
@@ -266,7 +299,8 @@ class AuditLogger:
                 "ALTER TABLE task_audit_snapshots ADD COLUMN chapters_status TEXT"
             )
 
-    def _migrate_v6(self, cursor):
+    @staticmethod
+    def _migrate_v6(cursor):
         """Persist task start time and allowlisted terminal observations."""
         cursor.execute("PRAGMA table_info(task_audit_snapshots)")
         columns = {row[1] for row in cursor.fetchall()}
@@ -276,7 +310,8 @@ class AuditLogger:
                     f"ALTER TABLE task_audit_snapshots ADD COLUMN {column} TEXT"
                 )
 
-    def _ensure_llm_usage_nullable_tokens(self, cursor):
+    @staticmethod
+    def _ensure_llm_usage_nullable_tokens(cursor):
         """Relax NOT NULL on llm_usage token columns in place, keeping schema v6.
 
         Keeping schema_version at 6 avoids breaking external read-only reporters
@@ -358,31 +393,27 @@ class AuditLogger:
 
     def archive_task_snapshot(self, task: Dict[str, Any]) -> None:
         """Idempotently copy task metadata without reviving revoked capabilities."""
-        self._write_task_snapshot(task, revive_expired=False)
+        with self._get_cursor() as cursor:
+            self.write_task_snapshot(cursor, task)
 
-    def restore_live_task_snapshot(self, task: Dict[str, Any]) -> None:
-        """Compensate a failed deletion after confirming the task still exists."""
-        self._write_task_snapshot(task, revive_expired=True)
-
-    def _write_task_snapshot(
-        self, task: Dict[str, Any], *, revive_expired: bool
+    @staticmethod
+    def write_task_snapshot(
+        cursor, task: Dict[str, Any], *, content_expired: bool = False
     ) -> None:
+        """Archive on the caller's transaction without reviving revoked capabilities."""
         task_id = task.get("task_id")
         if not task_id:
             raise ValueError("task snapshot requires task_id")
         options = task.get("processing_options")
         if options is not None and not isinstance(options, str):
             options = json.dumps(options, ensure_ascii=False, sort_keys=True)
-        if revive_expired:
-            view_token_update = "excluded.view_token"
-            expired_update = "0"
-        else:
-            view_token_update = (
-                "CASE WHEN task_audit_snapshots.content_expired=1 "
-                "THEN NULL ELSE excluded.view_token END"
-            )
-            expired_update = "task_audit_snapshots.content_expired"
         terminal = task.get("terminal_snapshot")
+        if isinstance(terminal, str):
+            try:
+                terminal = json.loads(terminal)
+            except json.JSONDecodeError:
+                logger.warning("Invalid terminal_snapshot JSON for task {}", task_id)
+                terminal = None
         if not isinstance(terminal, dict):
             terminal = {}
         result = terminal.get("result")
@@ -451,67 +482,42 @@ class AuditLogger:
             if allowlisted_observation
             else None
         )
-        with self._get_cursor() as cursor:
-            cursor.execute(f'''
-                INSERT INTO task_audit_snapshots
-                (task_id, view_token, title, author, platform, status,
-                 calibration_status, summary_status, chapters_status, submitted_by,
-                 processing_options, created_at, completed_at, observability_json,
-                 content_expired, archived_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, CURRENT_TIMESTAMP)
-                ON CONFLICT(task_id) DO UPDATE SET
-                    view_token={view_token_update},
-                    title=excluded.title,
-                    author=excluded.author,
-                    platform=excluded.platform,
-                    status=excluded.status,
-                    calibration_status=excluded.calibration_status,
-                    summary_status=excluded.summary_status,
-                    chapters_status=excluded.chapters_status,
-                    submitted_by=excluded.submitted_by,
-                    processing_options=excluded.processing_options,
-                    created_at=COALESCE(excluded.created_at, task_audit_snapshots.created_at),
-                    completed_at=excluded.completed_at,
-                    observability_json=COALESCE(excluded.observability_json, task_audit_snapshots.observability_json),
-                    content_expired={expired_update},
-                    archived_at=CURRENT_TIMESTAMP
-            ''', (
-                task_id, task.get("view_token"), task.get("title"), task.get("author"),
-                task.get("platform"), task.get("status") or "unknown",
-                task.get("calibration_status"), task.get("summary_status"),
-                task.get("chapters_status"),
-                task.get("submitted_by"), options, task.get("created_at"),
-                task.get("completed_at"), observation_json,
-            ))
+        cursor.execute('''
+            INSERT INTO task_audit_snapshots
+            (task_id, view_token, title, author, platform, status,
+             calibration_status, summary_status, chapters_status, submitted_by,
+             processing_options, created_at, completed_at, observability_json,
+             content_expired, archived_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+            ON CONFLICT(task_id) DO UPDATE SET
+                view_token=CASE WHEN task_audit_snapshots.content_expired=1
+                                THEN NULL ELSE excluded.view_token END,
+                title=excluded.title,
+                author=excluded.author,
+                platform=excluded.platform,
+                status=excluded.status,
+                calibration_status=excluded.calibration_status,
+                summary_status=excluded.summary_status,
+                chapters_status=excluded.chapters_status,
+                submitted_by=excluded.submitted_by,
+                processing_options=excluded.processing_options,
+                created_at=COALESCE(excluded.created_at, task_audit_snapshots.created_at),
+                completed_at=excluded.completed_at,
+                observability_json=COALESCE(excluded.observability_json, task_audit_snapshots.observability_json),
+                content_expired=MAX(excluded.content_expired, task_audit_snapshots.content_expired),
+                archived_at=CURRENT_TIMESTAMP
+        ''', (
+            task_id, None if content_expired else task.get("view_token"),
+            task.get("title"), task.get("author"),
+            task.get("platform"), task.get("status") or "unknown",
+            task.get("calibration_status"), task.get("summary_status"),
+            task.get("chapters_status"),
+            task.get("submitted_by"), options, task.get("created_at"),
+            task.get("completed_at"), observation_json, int(content_expired),
+        ))
 
     def expire_task_snapshot(self, task_id: str) -> bool:
-        """Remove the live capability before deleting its task row.
-
-        Z2 (PR3 review hardening, this round): the WHERE clause now
-        requires the snapshot to still be live (COALESCE(content_expired,
-        0) = 0), and the return value reports whether *this call* actually
-        performed the live -> expired transition (rowcount > 0) versus a
-        no-op on an already-expired (or nonexistent) row. This call used
-        to be unconditional and void -- cache_manager.py's cleanup loop
-        set `expired_this_attempt = True` right after calling it,
-        regardless of whether a real transition happened. On a retried
-        cleanup attempt where a task's snapshot had already been expired
-        by an earlier, crash-interrupted run (task_status row still
-        present, content_expired already 1), this call is a pure no-op,
-        but the caller still believed *this* attempt was the one that
-        revoked the capability. If the subsequent DELETE FROM task_status
-        then failed too, the failure-compensation branch would call
-        restore_live_task_snapshot(revive_expired=True) and resurrect a
-        capability that was legitimately already dead -- breaking
-        revocation monotonicity. Callers must use this return value (not
-        just "no exception raised") to decide whether compensation is
-        appropriate.
-
-        Returns:
-            bool: True if this call transitioned the snapshot from live to
-            expired; False if it was already expired or the row doesn't
-            exist (idempotent no-op).
-        """
+        """Revoke a snapshot's capability and report whether it was live."""
         with self._get_cursor() as cursor:
             cursor.execute(
                 "UPDATE task_audit_snapshots "
@@ -535,82 +541,6 @@ class AuditLogger:
             result["processing_options"] = json.loads(result["processing_options"])
         result["content_expired"] = bool(result["content_expired"])
         return result
-
-    def repair_task_snapshots(self, cache_manager, limit: int = 500) -> int:
-        """Idempotently archive a bounded batch of terminal tasks.
-
-        跨进程复活过期 view_token 的窗口（本地 codex review 追加发现，见
-        docs/sessions/260716-pr3x-gate/REVIEW-LOG.md 的核实结论）：`tasks`
-        由上面 `list_terminal_tasks` 一次性拉取，其中每个 task dict 都是
-        "那一刻" cache.db 的快照。若在本方法遍历这批任务、真正调用
-        `archive_task_snapshot` 之前的这段时间里，另一个进程/协程已经完整
-        跑完 `cache_manager.cleanup_task_status`（归档→expire→删除 task_status
-        行）*并且* `cleanup_old_logs` 的墓碑清理也已把这个 task_id 的
-        `task_audit_snapshots` 行彻底删除（该行确实会被删——见
-        `AuditLogger.cleanup_old_logs`，`content_expired=1` 不是永久保留，
-        只是多一层 `task_exists` 门槛），那么这里 `get_task_snapshot` 会看到
-        `None`（而不是一条 `content_expired=1` 的墓碑），从而误判"从未归档过"，
-        用手里这份过时的 task dict（仍带着已被吊销的 view_token）重新
-        INSERT 出一条 `content_expired=0` 的快照——复活一个已经吊销的
-        view_token。
-
-        修复：不再信任 `list_terminal_tasks` 早先拉取的 task dict，归档前
-        用 `cache_manager.get_task_by_id` 重新确认任务此刻是否仍然存在。
-        cache.db/audit.db 是两个独立文件，做不到真正跨库事务，这里只能
-        把"过时快照"的窗口从"整批任务的遍历耗时"收紧到"这一条任务归档前的
-        一次重新查询"——重新查询后仍可能存在极小的 TOCTOU 窗口，但这已经是
-        跨数据库场景下能做到的最小正确修法（与 cleanup_task_status 自身
-        "归档前重新 SELECT 一次任务行"的既有模式一致）。若重新查询发现任务
-        已经不存在，直接跳过：任务已被删除意味着它的快照要么已经被
-        cleanup_task_status 正确归档+expire 过，要么本来就不需要被归档。
-
-        跳页/饥饿（本地 codex review 第 4 轮 T3）：`_repair_after` 是一个
-        keyset（seek）游标——上一轮最后一条记录的 (排序键, task_id)，不是
-        行号。`cleanup_task_status` 与本方法按同一个顺序（排序键, task_id
-        升序）扫描，且总是删除排在前面（更旧）的行；keyset 游标只表达
-        "排在这个值之后"，与游标之前的行是否被删除无关，因此不会像持久
-        OFFSET 那样因为集合整体左移而把一整批尚未扫描过的任务永久跳过
-        （详见 CacheManager.list_terminal_tasks 的 docstring）。500 上限与
-        "snapshot 已存在即跳过归档"的既有语义不变；一轮扫完（返回行数 <
-        limit）后游标归零，下一次从头重新扫描。
-
-        游标取值不能是原始 completed_at（本地 codex review 第 5 轮 F1
-        修复）：completed_at 允许 NULL（历史遗留行），若直接用它构造游标，
-        某一页恰好在 completed_at IS NULL 的行结束时会存下 (None,
-        task_id)——下一轮 CacheManager.list_terminal_tasks 的 SQL 行值
-        比较遇到 NULL 恒为 unknown，返回空集，被误判为"整轮扫描完成"，
-        导致这条 NULL 行之后的所有终态任务永久饿死（错误证据/回归测试见
-        test_repair_keyset_cursor_survives_null_completed_at）。这里改用
-        `completed_at or created_at or ""`，与 CacheManager 侧
-        `COALESCE(completed_at, created_at, '')` 是同一个排序键表达式的
-        Python 等价写法——两处任何一处单独修都不足以根治：只修 SQL 侧，
-        游标本身仍可能是 None，一样触发上述空集误判；只修游标构造，
-        SQL 比较仍用原始 completed_at 列，其余 NULL 行依旧会被永久排除。
-        """
-        lock_factory = getattr(cache_manager, "terminal_archive_lock", None)
-        with lock_factory() if lock_factory else nullcontext():
-            bounded = min(max(limit, 1), 500)
-            tasks = cache_manager.list_terminal_tasks(
-                limit=bounded, after=self._repair_after
-            )
-            archived = 0
-            for task in tasks:
-                task_id = task["task_id"]
-                snapshot = self.get_task_snapshot(task_id)
-                if snapshot is None:
-                    current_task = cache_manager.get_task_by_id(task_id)
-                    if current_task is not None:
-                        self.archive_task_snapshot(current_task)
-                        archived += 1
-            if len(tasks) < bounded:
-                self._repair_after = None
-                self.repair_scan_complete = True
-            else:
-                last_task = tasks[-1]
-                sort_key = last_task.get("completed_at") or last_task.get("created_at") or ""
-                self._repair_after = (sort_key, last_task["task_id"])
-                self.repair_scan_complete = False
-            return archived
 
     def _mask_api_key(self, api_key: str) -> str:
         """
@@ -842,7 +772,7 @@ class AuditLogger:
             logger.error(f"获取最近API调用记录失败: {str(e)}")
             return []
 
-    def cleanup_old_logs(self, days: int = 90, task_exists=None) -> int:
+    def cleanup_old_logs(self, days: int = 90) -> int:
         """
         清理指定天数之前的日志记录（api_audit_logs + llm_usage，同一 cutoff）
 
@@ -865,7 +795,7 @@ class AuditLogger:
             usage_deleted = 0
             snapshots_deleted = 0
 
-            # Bound every transaction so cleanup does not monopolize audit.db.
+            # Bound every transaction to leave room for other main database writers.
             for table, time_column in (
                 ("api_audit_logs", "request_time"),
                 ("llm_usage", "created_at"),
@@ -885,66 +815,25 @@ class AuditLogger:
                     if count < 500:
                         break
 
-            # A snapshot belongs to audit history and is also the tombstone
-            # that revokes a view capability across an interrupted cache
-            # deletion, so its deletion must respect the same retention
-            # cutoff as api_audit_logs/llm_usage above -- gated, again, by
-            # the task_exists() check below (a task that's still alive is
-            # never touched).
-            #
-            # This used to be two independently-triggered branches:
-            #   1. content_expired=1 (properly tombstoned by
-            #      cleanup_task_status) with no remaining api_audit_logs
-            #      reference -- unbounded by age.
-            #   2. archived_at older than cutoff, regardless of
-            #      content_expired (H5, local codex review round 7): catches
-            #      snapshots that never got properly tombstoned (content_
-            #      expired stuck at 0).
-            # M1 (local codex review round 10): branch 1 being age-unbounded
-            # was a retention bypass -- a task whose audit-log write failed
-            # (never referenced in api_audit_logs to begin with, the exact
-            # scenario the G1 fix protects) could have its snapshot
-            # tombstoned and then deleted via branch 1 within moments of
-            # being archived, long before storage.audit_log_retention_days
-            # elapses. The fix requires branch 1 to also respect the
-            # retention cutoff -- at which point it becomes a strict subset
-            # of branch 2 (which already ignores content_expired/ref state
-            # and only checks the cutoff), so the two branches collapse into
-            # a single age check: content_expired and the api_audit_logs
-            # reference no longer gate snapshot deletion at all, only
-            # archived_at vs. the retention cutoff does. Keeping the old
-            # OR'd-but-now-redundant condition around would just be dead
-            # weight that misleads future readers into thinking tombstoned
-            # snapshots can still be deleted early.
-            snapshot_offset = 0
-            while True:
+            # Standalone audit fixtures have no task table to establish that
+            # an old snapshot is safe to remove.
+            with self._get_cursor() as cursor:
+                has_tasks = cursor.execute(
+                    "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='task_status'"
+                ).fetchone() is not None
+            while has_tasks:
                 with self._get_cursor() as cursor:
                     cursor.execute('''
-                        SELECT s.task_id
-                        FROM task_audit_snapshots s
-                        WHERE s.archived_at < ?
-                        ORDER BY s.task_id
-                        LIMIT 500 OFFSET ?
-                    ''', (cutoff_date, snapshot_offset))
-                    candidates = [row[0] for row in cursor.fetchall()]
-                if not candidates:
-                    break
-                removable = (
-                    [task_id for task_id in candidates if not task_exists(task_id)]
-                    if task_exists is not None
-                    else []
-                )
-                if removable:
-                    placeholders = ",".join("?" for _ in removable)
-                    with self._get_cursor() as cursor:
-                        cursor.execute(
-                            f"DELETE FROM task_audit_snapshots "
-                            f"WHERE task_id IN ({placeholders})",
-                            removable,
+                        DELETE FROM task_audit_snapshots WHERE task_id IN (
+                            SELECT s.task_id FROM task_audit_snapshots s
+                            WHERE s.archived_at < ?
+                              AND NOT EXISTS (SELECT 1 FROM task_status t WHERE t.task_id = s.task_id)
+                            LIMIT 500
                         )
-                        snapshots_deleted += cursor.rowcount
-                snapshot_offset += len(candidates) - len(removable)
-                if len(candidates) < 500:
+                    ''', (cutoff_date,))
+                    count = cursor.rowcount
+                snapshots_deleted += count
+                if count < 500:
                     break
 
             deleted_count = audit_deleted + usage_deleted + snapshots_deleted

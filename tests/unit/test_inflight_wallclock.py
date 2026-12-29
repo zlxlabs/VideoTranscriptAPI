@@ -365,7 +365,12 @@ class TestMaintenanceWiresWallclock:
         assert cm.get_task_by_id(task_id)["status"] == "failed"
         assert registry.size("llm") == 0
         logger.exception.assert_called_once()
-        audit.repair_task_snapshots.assert_called_once()
+        with cm._get_cursor() as cursor:
+            snapshot = cursor.execute(
+                "SELECT status FROM task_audit_snapshots WHERE task_id=?", (task_id,),
+            ).fetchone()
+            assert tuple(snapshot) == ("failed",)
+        audit.cleanup_old_logs.assert_not_called()
         cm.close()
 
     def test_maintenance_runs_wallclock_before_orphan_reconcile(self, monkeypatch, tmp_path):

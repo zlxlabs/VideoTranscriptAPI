@@ -1,6 +1,6 @@
 """SQLite schema creation and migration for :class:`CacheManager`."""
 
-from ..utils.logging import setup_logger
+from ..utils.logging import AuditLogger, setup_logger
 
 logger = setup_logger("cache_manager")
 
@@ -174,6 +174,8 @@ class _SchemaMixin:
         # 执行数据库迁移
         self._migrate_database()
         with self._get_cursor() as cursor:
+            cursor.execute("BEGIN IMMEDIATE")
+            AuditLogger.init_schema(cursor)
             task_columns = {
                 row[1] for row in cursor.execute("PRAGMA table_info(task_status)").fetchall()
             }

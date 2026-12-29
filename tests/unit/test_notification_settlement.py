@@ -21,7 +21,6 @@ from src.video_transcript_api.api.services.terminal_status import (
 )
 from src.video_transcript_api.api.services.view_token_resolver import ViewTokenResolver
 from src.video_transcript_api.cache.cache_manager import CacheManager
-from src.video_transcript_api.utils.logging.audit_logger import AuditLogger
 from src.video_transcript_api.utils.notifications.router import NotificationRouter
 from src.video_transcript_api.utils.task_status import TaskStatus
 
@@ -156,7 +155,6 @@ def test_single_declared_unassembled_stays_pending_for_replay(cm):
 
 
 def test_retention_discards_pending_notification_and_expires_old_view_token(cm, tmp_path):
-    cm.audit_logger = AuditLogger(str(tmp_path / "audit.db"))
     wechat = _make_channel("wechat", send_ok=False)
     router = _router_with([wechat])
     url = "https://example.test/expired-pending"

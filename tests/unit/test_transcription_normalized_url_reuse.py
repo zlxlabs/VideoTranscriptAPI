@@ -12,7 +12,6 @@ from video_transcript_api.api.context import RuntimeContext, bind_runtime, unbin
 from video_transcript_api.api.routes import tasks as tasks_routes
 from video_transcript_api.cache.cache_manager import CacheManager
 from video_transcript_api.utils import busy_lock
-from video_transcript_api.utils.logging.audit_logger import AuditLogger
 from video_transcript_api.utils.url_parser import ParsedURL
 
 
@@ -345,9 +344,6 @@ def test_transcribe_route_isolates_download_source_and_redacts_logs(tmp_path, mo
         }
     )
     runtime.start()
-    runtime.audit_logger.close()
-    runtime.audit_logger = AuditLogger(str(tmp_path / "audit.db"))
-    runtime.cache_manager.audit_logger = runtime.audit_logger
 
     app = FastAPI()
     app.state.runtime = runtime
