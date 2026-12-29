@@ -15,6 +15,8 @@
 ≥3.12 显式 skip；skip 不等于守住回归，见 design.md I6。
 """
 
+import asyncio
+import base64
 import hashlib
 import json
 import os
@@ -678,8 +680,13 @@ def test_final_result_returns_and_writes_products_on_python311(tmp_path):
 
     # The fake server consumed the SDK's real serialized frame and answered the
     # real UUID, then deliberately kept the connection open.
-    assert len(payload["frames"]) == 1, payload["frames"]
-    frame = payload["frames"][0]
+    # Streaming may emit multiple non-final frames before the final frame.
+    assert payload["frames"], payload["frames"]
+    assert all(frame["encoding"] == "flac" for frame in payload["frames"])
+    assert all(frame["task_id"] == payload["task_id"] for frame in payload["frames"])
+    assert all(frame["is_final"] is False and frame["samples_total"] is None
+               for frame in payload["frames"][:-1])
+    frame = payload["frames"][-1]
     assert frame["is_final"] is True and frame["encoding"] == "flac"
     assert frame["samples_total"] == _EXPECTED_SAMPLES_TOTAL
     assert frame["task_id"] == payload["task_id"]
@@ -830,3 +837,134 @@ def test_connection_refused_in_the_budget_reattach_tick_fails_fast(tmp_path):
         f"connection_lost took {payload['elapsed']}s (>= {_REFUSED_FAST_FAIL_S}s); "
         f"the call hung until the auto budget expired: {payload['message']}"
     )
+
+
+def _patterned_pcm(size: int) -> bytes:
+    """Deterministic sample-aligned payload shared with the fake ffmpeg."""
+    return bytes(index % 251 for index in range(size))
+
+
+_FAKE_FFMPEG = """\
+#!{python}
+import os
+import sys
+
+args = sys.argv[1:]
+if "pipe:0" in args:
+    pcm = sys.stdin.buffer.read()
+    if not pcm:
+        sys.stderr.write("fake ffmpeg encoder received no PCM\\n")
+        raise SystemExit(1)
+    sys.stdout.buffer.write(pcm)
+elif "-i" in args:
+    size = int(os.environ["CAPSWRITER_FAKE_PCM_BYTES"])
+    sys.stdout.buffer.write(bytes(i % 251 for i in range(size)))
+else:
+    sys.stderr.write("unexpected fake ffmpeg argv: %r\\n" % (args,))
+    raise SystemExit(2)
+sys.stdout.buffer.flush()
+"""
+
+
+class _StreamingProbeSocket:
+    """Records SDK audio frames and answers only after the final frame."""
+
+    def __init__(self):
+        self.frames = []
+        self.transport = self._Transport()
+        self._final = asyncio.Event()
+        self._task_id = None
+
+    class _Transport:
+        def abort(self):
+            return None
+
+    async def send(self, message):
+        frame = json.loads(message)
+        self.frames.append(frame)
+        if frame.get("is_final"):
+            self._task_id = frame["task_id"]
+            self._final.set()
+
+    async def recv(self):
+        await self._final.wait()
+        return json.dumps(
+            {
+                "type": "result",
+                "is_final": True,
+                "task_id": self._task_id,
+                "text": "ok",
+                "tokens": ["ok"],
+                "timestamps": [0.0],
+                "duration": 1.0,
+            }
+        )
+
+
+class _StreamingProbeConnection:
+    def __init__(self, socket):
+        self.socket = socket
+
+    async def __aenter__(self):
+        return self.socket
+
+    async def __aexit__(self, *_exc):
+        return False
+
+
+def test_streaming_pcm_sends_multiple_non_final_frames_before_final(tmp_path, monkeypatch):
+    """PCM larger than two wire frames must not collapse into one final packet.
+
+    ``_stream_audio`` stays real. A fake ffmpeg decoder emits s24le PCM and the
+    encoder role copies it, so the production flac chunking path is what splits
+    the bytes. The EOF read is the final frame, therefore more than two frames
+    of PCM are required before ``len(non_final_frames) >= 2`` can hold. Removing
+    ``send_chunk`` (one whole-buffer final frame) fails that assertion.
+    """
+    pcm_size = sdk_client._CHUNK_BYTES * 3
+    assert pcm_size % 3 == 0
+    expected_pcm = _patterned_pcm(pcm_size)
+    expected_samples = pcm_size // 3
+
+    fake_ffmpeg = tmp_path / "ffmpeg"
+    fake_ffmpeg.write_text(_FAKE_FFMPEG.format(python=sys.executable), encoding="utf-8")
+    fake_ffmpeg.chmod(0o755)
+    monkeypatch.setenv("CAPSWRITER_FAKE_PCM_BYTES", str(pcm_size))
+    monkeypatch.setattr(
+        sdk_client.shutil,
+        "which",
+        lambda name: str(fake_ffmpeg) if name == "ffmpeg" else None,
+    )
+
+    async def healthy(_url):
+        body = b'{"protocol_version": 2, "encodings": ["flac"]}'
+        return 200, body
+
+    probe = _StreamingProbeSocket()
+    monkeypatch.setattr(sdk_client, "_get_health", healthy)
+    monkeypatch.setattr(
+        sdk_client.websockets,
+        "connect",
+        lambda _url, **_kwargs: _StreamingProbeConnection(probe),
+    )
+
+    media = tmp_path / "wide.wav"
+    media.write_bytes(b"container-bytes-are-not-decoded")
+    transcript = sdk_client.transcribe_file_sync(
+        media, "ws://127.0.0.1:9", encoding="flac"
+    )
+
+    assert transcript.text == "ok"
+    frames = probe.frames
+    non_final = frames[:-1]
+    final = frames[-1]
+    assert len(non_final) >= 2
+    assert final["is_final"] is True
+    assert all(frame["is_final"] is False for frame in non_final)
+    assert all(frame.get("samples_total") is None for frame in non_final)
+    assert all(frame["encoding"] == "flac" for frame in frames)
+    assert len({frame["task_id"] for frame in frames}) == 1
+    assert [frame["is_final"] for frame in frames].index(True) == len(frames) - 1
+    assert final["samples_total"] == expected_samples
+    streamed = b"".join(base64.b64decode(frame["data"]) for frame in frames)
+    assert streamed == expected_pcm
