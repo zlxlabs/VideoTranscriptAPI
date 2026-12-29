@@ -25,9 +25,8 @@ def _seed_task(
     summary_language: str = "zh-CN",
 ):
   cache_root = tmp_path / "cache"
-  audit_path = tmp_path / "audit.db"
   cm = CacheManager(cache_dir=str(cache_root))
-  audit = AuditLogger(str(audit_path))
+  db_path = cm.db_path
 
   generation = cm.save_cache(
     platform="youtube",
@@ -63,22 +62,11 @@ def _seed_task(
     use_speaker_recognition=False,
     platform="youtube",
     media_id=media_id,
+    submitted_by="user-1",
   )
   created_task_id = task["task_id"]
-  cm.update_task_status(created_task_id, "success", summary_status=SummaryStatus.GENERATED)
-
-  audit.archive_task_snapshot(
-    {
-      "task_id": created_task_id,
-      "view_token": task["view_token"],
-      "title": "Title",
-      "author": "Author",
-      "platform": "youtube",
-      "status": "success",
-      "summary_status": SummaryStatus.GENERATED,
-      "submitted_by": "user-1",
-      "completed_at": "2026-08-24 12:00:00",
-    }
+  assert cm.update_task_status(
+    created_task_id, "success", title="Title", author="Author", summary_status=SummaryStatus.GENERATED,
   )
 
   # Pad original transcript file to target band without changing summary ratio much
@@ -87,9 +75,8 @@ def _seed_task(
   padded = original_text + ("x" * max(0, original_length_band - len(original_text)))
   transcript_path.write_text(padded, encoding="utf-8")
 
-  audit.close()
   cm.close()
-  return created_task_id, cache_root, audit_path
+  return created_task_id, cache_root, db_path
 
 
 def test_compute_summary_ratio_stats_fixture(tmp_path):
@@ -103,11 +90,10 @@ def test_compute_summary_ratio_stats_fixture(tmp_path):
   )
 
   cache_root = tmp_path / "cache"
-  audit_path = tmp_path / "audit.db"
   cache_db = cache_root / "cache.db"
 
   result = compute_summary_ratio_stats(
-    audit_db_path=str(audit_path),
+    audit_db_path=str(cache_db),
     cache_db_path=str(cache_db),
     cache_root=cache_root,
     days=30,
@@ -130,7 +116,7 @@ def test_over_hardcap_counted(tmp_path):
 
   cache_root = tmp_path / "cache"
   result = compute_summary_ratio_stats(
-    audit_db_path=str(tmp_path / "audit.db"),
+    audit_db_path=str(cache_root / "cache.db"),
     cache_db_path=str(cache_root / "cache.db"),
     cache_root=cache_root,
     days=30,
@@ -157,7 +143,7 @@ def test_over_hardcap_uses_summary_provenance_language(
 
   cache_root = tmp_path / "cache"
   result = compute_summary_ratio_stats(
-    audit_db_path=str(tmp_path / "audit.db"),
+    audit_db_path=str(cache_root / "cache.db"),
     cache_db_path=str(cache_root / "cache.db"),
     cache_root=cache_root,
     days=30,
@@ -166,12 +152,19 @@ def test_over_hardcap_uses_summary_provenance_language(
   assert result["bands"]["M"]["over_hardcap"] == expected_over_hardcap
 
 
-def test_summary_ratio_endpoint_ok_when_audit_db_config_missing(tmp_path, bound_test_runtime):
-  """Config may omit storage.audit_db; the route must use get_audit_logger().db_path."""
-  cache_root = tmp_path / "cache"
-  cache_root.mkdir()
+@pytest.mark.parametrize("legacy_configured", [False, True])
+def test_summary_ratio_endpoint_reads_main_db(tmp_path, bound_test_runtime, legacy_configured):
+  _, cache_root, db_path = _seed_task(
+    tmp_path, task_id="main-db", media_id="main-db", original_text="transcript",
+    summary_text="summary", original_length_band=2000,
+  )
   cm = CacheManager(cache_dir=str(cache_root))
-  al = AuditLogger(str(tmp_path / "audit.db"))
+  assert cm.db_path == db_path
+  storage = {}
+  if legacy_configured:
+    legacy_db = tmp_path / "audit.db"
+    AuditLogger(legacy_db).close()
+    storage["audit_db"] = str(legacy_db)
 
   async def _fake_verify_token():
     return {
@@ -189,16 +182,15 @@ def test_summary_ratio_endpoint_ok_when_audit_db_config_missing(tmp_path, bound_
   app.dependency_overrides[verify_token] = _fake_verify_token
 
   try:
-    with patch.object(audit, "get_config", return_value={"storage": {}}), \
-         patch.object(audit, "get_audit_logger", return_value=al), \
+    with patch.object(audit, "get_config", return_value={"storage": storage}), \
          patch.object(audit, "get_cache_manager", return_value=cm):
       client = TestClient(app)
       resp = client.get("/api/audit/summary-ratio")
   finally:
-    al.close()
     cm.close()
 
   assert resp.status_code == 200
   body = resp.json()
   assert body["code"] == 200
-  assert "bands" in body["data"]
+  assert body["data"]["sampled_tasks"] == 1
+  assert body["data"]["bands"]["S"]["n"] == 1
