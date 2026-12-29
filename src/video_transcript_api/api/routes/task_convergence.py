@@ -7,6 +7,7 @@ per-request language, so attaching to a running task cannot mix languages.
 from __future__ import annotations
 
 import datetime
+import hashlib
 import json
 from typing import Any, Callable, Literal
 
@@ -23,6 +24,13 @@ ConvergenceLayer = Literal["notes", "summary", "recalibrate"]
 # Recalibration and ordinary transcription can have identical processing
 # options. Keep the operation in the opaque ID, not in the feature gates.
 RECALIBRATE_TASK_ID_PREFIX = "task_recalibrate_"
+
+
+def recalibrate_task_id_prefix(lineage: str) -> str:
+    """Return the task ID prefix scoping recalibration coalescing to ``lineage``."""
+    if not lineage:
+        raise ValueError("recalibration lineage must be non-empty")
+    return f"{RECALIBRATE_TASK_ID_PREFIX}{hashlib.sha256(lineage.encode('utf-8')).hexdigest()[:12]}_"
 
 _ALREADY_EXISTS_MESSAGES: dict[ConvergenceLayer, str] = {
     "notes": "详细笔记已存在",
@@ -138,16 +146,18 @@ def _find_inflight_layer_task(
     variant: bool,
     user_id: str | None,
     webhooks: dict[str, Any],
+    expected_lineage: str | None = None,
 ) -> str | None:
     if layer == "notes":
         return find_inflight_notes_task(cursor, view_token)
     if layer == "summary":
         return find_inflight_summary_task(cursor, view_token)
+    prefix = recalibrate_task_id_prefix(expected_lineage or "")
     # Compare the resolved destinations as mappings, not JSON text. SQL NULL
     # is a legacy row with live defaults, not a stored empty destination map.
     return _find_inflight_task(
         cursor, view_token,
-        lambda row: row["task_id"].startswith(RECALIBRATE_TASK_ID_PREFIX)
+        lambda row: row["task_id"].startswith(prefix)
         and bool(row["use_speaker_recognition"]) == variant
         and row["submitted_by"] == user_id
         and row["notify_targets"] is not None
@@ -321,11 +331,12 @@ def admit_or_converge_task(
             cursor.execute("BEGIN IMMEDIATE")
             try:
                 child_view_token = admit_upload(cursor, view_token, user_id, cache_data)
+                expected_lineage: str | None = None
                 if layer == "recalibrate":
-                    _require_current_lineage(cursor, cache_data)
+                    expected_lineage = _require_current_lineage(cursor, cache_data)["lineage"]
                 inflight_task_id = _find_inflight_layer_task(
                     layer, cursor, view_token, bool(cache_data.get("use_speaker_recognition")),
-                    user_id, webhooks,
+                    user_id, webhooks, expected_lineage=expected_lineage,
                 )
             except HTTPException:
                 raise

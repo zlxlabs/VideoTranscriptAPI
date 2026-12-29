@@ -610,7 +610,7 @@ def _submit_recalibration(
     from ..context import get_inflight_registry
 
     task_id = (
-        task_convergence.RECALIBRATE_TASK_ID_PREFIX
+        task_convergence.recalibrate_task_id_prefix(expected_files_loc)
         + cache_manager.generate_task_id().removeprefix("task_")
     )
     inflight_registry = get_inflight_registry()

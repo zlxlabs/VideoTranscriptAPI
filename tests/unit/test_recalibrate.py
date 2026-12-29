@@ -19,6 +19,7 @@ from unittest.mock import MagicMock
 import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
+from video_transcript_api.api.routes.task_convergence import recalibrate_task_id_prefix
 from video_transcript_api.i18n import t
 from tests.unit.test_llm_ops_helpers import PublicationCase, publication_cache
 
@@ -1703,7 +1704,8 @@ class TestRecalibrateQueueBackpressure:
 
             assert resp.status_code == 503
 
-            new_task = cache_manager.get_task_by_id("task_recalibrate_full")
+            lineage = cache_manager.get_cache(platform="youtube", media_id="abc123", use_speaker_recognition=False, exact_variant=True)["lineage"]
+            new_task = cache_manager.get_task_by_id(f"{recalibrate_task_id_prefix(lineage)}full")
             assert new_task is not None, "the raw INSERT must still have created the task row"
             assert new_task["status"] == TaskStatus.FAILED
             assert "LLM 队列已满" in (new_task.get("error_message") or "")
@@ -1895,7 +1897,8 @@ class TestRecalibrateNonCapacityExceptions:
 
             assert resp.status_code == 500
 
-            new_task = cache_manager.get_task_by_id("task_recalibrate_format")
+            lineage = cache_manager.get_cache(platform="youtube", media_id="abc123", use_speaker_recognition=False, exact_variant=True)["lineage"]
+            new_task = cache_manager.get_task_by_id(f"{recalibrate_task_id_prefix(lineage)}format")
             assert new_task is not None, "the raw INSERT must still have created the task row"
             assert new_task["status"] == TaskStatus.FAILED
             assert "转录数据格式化失败" in (new_task.get("error_message") or "")
@@ -1978,7 +1981,8 @@ class TestRecalibrateNonCapacityExceptions:
 
             assert resp.status_code == 500
 
-            new_task = cache_manager.get_task_by_id("task_recalibrate_enqueue")
+            lineage = cache_manager.get_cache(platform="youtube", media_id="abc123", use_speaker_recognition=False, exact_variant=True)["lineage"]
+            new_task = cache_manager.get_task_by_id(f"{recalibrate_task_id_prefix(lineage)}enqueue")
             assert new_task is not None, "the raw INSERT must still have created the task row"
             assert new_task["status"] == TaskStatus.FAILED
             assert "任务加入队列失败" in (new_task.get("error_message") or "")
@@ -2215,6 +2219,36 @@ class TestRecalibrateInflightRegistryAdmission:
             payload = llm_queue.get_nowait()
             assert payload["task_id"] == task_id
             assert payload["expected_files_loc"] == replacement["files_loc"]
+        finally:
+            cache_manager.close()
+
+    def test_new_lineage_does_not_coalesce_onto_older_inflight_recalibration(self, tmp_path, monkeypatch):
+        from video_transcript_api.api.context import _InflightTaskRegistry
+        from video_transcript_api.cache.cache_manager import CacheManager
+
+        cache_manager = CacheManager(str(tmp_path / "cache"))
+        try:
+            view_token = self._seed_original_task(cache_manager)
+            llm_queue = queue.Queue()
+            client = self._build_client(
+                cache_manager, monkeypatch, llm_queue=llm_queue,
+                inflight_registry=_InflightTaskRegistry({"transcription": 1, "llm": 2}),
+            )
+            variant = dict(platform="youtube", media_id="abc123", use_speaker_recognition=False)
+            lineage_v1 = cache_manager.get_cache(**variant, exact_variant=True)["lineage"]
+            v1_data = client.post("/api/recalibrate", json={"view_token": view_token}).json()["data"]
+            assert v1_data["task_id"].startswith(recalibrate_task_id_prefix(lineage_v1))
+            lineage_v2 = cache_manager.save_cache(
+                **variant, url="https://www.youtube.com/watch?v=abc123",
+                transcript_data="replacement transcript", transcript_type="capswriter",
+            )["files_loc"]
+            assert lineage_v2 != lineage_v1
+            v2_body = client.post("/api/recalibrate", json={"view_token": view_token}).json()
+            assert v2_body["code"] == 202
+            assert "coalesced" not in v2_body["data"]
+            assert v2_body["data"]["task_id"] != v1_data["task_id"]
+            assert v2_body["data"]["task_id"].startswith(recalibrate_task_id_prefix(lineage_v2))
+            assert [llm_queue.get_nowait()["expected_files_loc"] for _ in range(2)] == [lineage_v1, lineage_v2]
         finally:
             cache_manager.close()
 
