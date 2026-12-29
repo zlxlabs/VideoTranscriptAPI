@@ -12,6 +12,7 @@ import os
 import socket
 import sqlite3
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -347,6 +348,22 @@ def setup_global_notifiers():
     init_all_notifiers()
     yield
     shutdown_all_notifiers()
+
+
+@pytest.fixture
+def bind_test_runtime():
+    """Bind a test-owned runtime or resource double without starting an app."""
+    from video_transcript_api.api import context
+
+    @contextmanager
+    def bind(runtime, *, context_module=context):
+        token = context_module.bind_runtime(runtime)
+        try:
+            yield runtime
+        finally:
+            context_module.unbind_runtime(token)
+
+    return bind
 
 
 @pytest.fixture(autouse=True)

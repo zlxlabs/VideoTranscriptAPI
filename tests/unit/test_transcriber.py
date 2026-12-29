@@ -11,8 +11,10 @@ Covers:
 All console output must be in English only (no emoji, no Chinese).
 """
 
+import ast
 import os
 import sys
+from importlib.util import resolve_name
 import tempfile
 import unittest
 from pathlib import Path
@@ -25,7 +27,6 @@ from video_transcript_api.api.config_validation import validate_config
 from video_transcript_api.errors import EmptyTranscriptError
 from video_transcript_api.transcriber import Transcriber
 from video_transcript_api.transcriber import capswriter_client as cc
-from video_transcript_api.transcriber import transcriber as transcriber_module
 from video_transcript_api.utils import asr_monitor as asr_monitor_module
 from video_transcript_api.utils.asr_monitor import start_asr_monitor
 
@@ -59,7 +60,6 @@ def test_sdk_and_monitor_use_the_same_canonical_endpoint(tmp_path, monkeypatch):
     used to give the SDK port 6016 and the monitor port 80.
     """
     validated = _startup_config(tmp_path, {"server_url": "wss://asr.example"})
-    monkeypatch.setattr(transcriber_module, "get_workspace_dir", lambda: str(tmp_path))
     sdk_urls = []
 
     def _sdk_stub(path, url, **kwargs):
@@ -84,7 +84,6 @@ def test_sdk_and_monitor_use_the_same_canonical_endpoint(tmp_path, monkeypatch):
 def test_disabled_capswriter_endpoint_is_never_used(tmp_path, monkeypatch):
     """#457: ``enabled: false`` is a real switch, not a credential-only flag:
     a disabled endpoint is never handed to the SDK."""
-    monkeypatch.setattr(transcriber_module, "get_workspace_dir", lambda: str(tmp_path))
     sdk_calls = []
     monkeypatch.setattr(cc, "transcribe_file_sync", lambda *a, **k: sdk_calls.append(a))
 
@@ -92,7 +91,7 @@ def test_disabled_capswriter_endpoint_is_never_used(tmp_path, monkeypatch):
         Transcriber(
             config={
                 "capswriter": {"enabled": False, "server_url": "ws://asr.local"},
-                "storage": {},
+                "storage": {"workspace_dir": str(tmp_path)},
             }
         )
 
@@ -105,7 +104,6 @@ def test_transcriber_accepts_explicit_output_dir_and_preserves_workspace_default
     """#423: explicit output_dir routes CapsWriter products there; default stays workspace."""
     workspace = tmp_path / "workspace"
     task_dir = tmp_path / "task_dir"
-    monkeypatch.setattr(transcriber_module, "get_workspace_dir", lambda: str(workspace))
     monkeypatch.setattr(cc, "load_config", lambda: {"storage": {}, "capswriter": {}})
     monkeypatch.setattr(cc.Config, "generate_funasr_compat", True)
 
@@ -139,11 +137,39 @@ def test_transcriber_accepts_explicit_output_dir_and_preserves_workspace_default
     assert (task_dir / "task-explicit_funasr.json").is_file()
     assert not workspace.exists() or list(workspace.iterdir()) == []
 
+    cfg["storage"] = {"workspace_dir": str(workspace)}
     default_transcriber = Transcriber(config=cfg)
     assert default_transcriber.output_dir == str(workspace)
     assert default_transcriber.capswriter_client.output_dir == str(workspace)
     default_transcriber.transcribe(str(audio), output_base="task-default")
     assert (workspace / "task-default.txt").is_file()
+
+    second_workspace = tmp_path / "second_workspace"
+    second = Transcriber(config={**cfg, "storage": {"workspace_dir": str(second_workspace)}})
+    second.transcribe(str(audio), output_base="second-default")
+    assert (second_workspace / "second-default.txt").is_file()
+    assert not (workspace / "second-default.txt").exists()
+
+
+def test_transcriber_does_not_import_api():
+    package_dir = Path(__file__).resolve().parents[2] / "src/video_transcript_api/transcriber"
+    violations = []
+    for path in package_dir.rglob("*.py"):
+        package = ".".join(("video_transcript_api", "transcriber", *path.relative_to(package_dir).parts[:-1]))
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                names = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                module = resolve_name("." * node.level + (node.module or ""), package)
+                names = [module, *(f"{module}.{alias.name}" for alias in node.names)]
+            else:
+                continue
+            for name in names:
+                parts = name.removeprefix("src.").split(".")
+                if parts[:2] == ["video_transcript_api", "api"]:
+                    violations.append(f"{path}:{node.lineno}: {name}")
+    assert not violations, violations
 
 
 class TestTranscriber(unittest.TestCase):
@@ -157,7 +183,7 @@ class TestTranscriber(unittest.TestCase):
                 "server_url": "ws://localhost:6006"
             },
             "storage": {
-                "output_dir": self.temp_dir
+                "workspace_dir": self.temp_dir
             }
         }
 
