@@ -92,6 +92,27 @@ def test_llm_job_mapping_round_trip_preserves_presence_and_extensions():
     assert job.task_id == "typed-job"
 
 
+def test_llm_job_direct_construction_omits_default_fields():
+    from video_transcript_api.api.services.llm_handoff import LLMJob
+
+    direct = LLMJob(task_id="t1")
+    assert dict(direct) == {"task_id": "t1"}
+    assert direct.to_dict() == {"task_id": "t1"}
+    assert "calibrate_only" not in direct
+    assert "url" not in direct
+
+    explicit = LLMJob.from_mapping({"task_id": "t1", "calibrate_only": False})
+    assert dict(explicit) == {"task_id": "t1", "calibrate_only": False}
+    assert "calibrate_only" in explicit and explicit["calibrate_only"] is False
+
+    with_non_default = LLMJob(task_id="t1", transcript="hi", extra={"ext": 1})
+    assert dict(with_non_default) == {"task_id": "t1", "transcript": "hi", "ext": 1}
+
+    explicit_empty = LLMJob(task_id="t1", _payload_keys=())
+    assert dict(explicit_empty) == {}
+    assert explicit_empty.task_id == "t1"
+
+
 @pytest.mark.parametrize(
     ("payload", "error"),
     [
@@ -101,12 +122,16 @@ def test_llm_job_mapping_round_trip_preserves_presence_and_extensions():
     ],
 )
 def test_transcription_handoff_publishes_llm_job_only_for_valid_task_id(monkeypatch, payload, error):
+    from video_transcript_api.i18n import t
+
     output = queue.Queue()
     cache_manager = MagicMock()
     register = MagicMock()
+    finalize = MagicMock()
     monkeypatch.setattr(transcription, "llm_task_queue", output)
     monkeypatch.setattr(transcription, "cache_manager", cache_manager)
     monkeypatch.setattr(transcription, "_register_llm_handoff", register)
+    monkeypatch.setattr(transcription, "finalize_terminal_status_and_notify", finalize)
     kwargs = {
         "calibrating_status_kwargs": {}, "task_notifier": None,
         "log_context": "test", "observability": {},
@@ -115,11 +140,20 @@ def test_transcription_handoff_publishes_llm_job_only_for_valid_task_id(monkeypa
     if error:
         with pytest.raises(ValueError, match=f"^{error}$"):
             _handoff_to_llm_stage("handoff", payload, **kwargs)
+        finalize.assert_called_once_with(
+            "handoff",
+            TaskStatus.FAILED,
+            error_message=t("error.task_failure.calibrating_status_write_failed", error=error),
+            terminal_snapshot={"observability": {}},
+            cache_manager=cache_manager,
+            notify_via=None,
+        )
         cache_manager.update_task_status.assert_not_called()
         register.assert_not_called()
         assert output.empty()
     else:
         assert _handoff_to_llm_stage("handoff", payload, **kwargs) is None
+        finalize.assert_not_called()
         cache_manager.update_task_status.assert_called_once_with("handoff", TaskStatus.CALIBRATING)
         register.assert_called_once_with("handoff")
         job = output.get_nowait()

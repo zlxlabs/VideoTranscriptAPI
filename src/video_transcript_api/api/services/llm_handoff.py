@@ -59,14 +59,24 @@ class LLMJob(Mapping[str, Any]):
     cache_dir: str | None = None
     extra: Mapping[str, Any] = field(default_factory=dict)
     # Preserve key order and distinguish omitted keys from explicit None/False.
-    _payload_keys: tuple[str, ...] = field(default=(), repr=False)
+    _payload_keys: tuple[str, ...] | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         if not isinstance(self.task_id, str) or not self.task_id.strip():
             raise ValueError("llm-job-missing-task-id")
         object.__setattr__(self, "extra", MappingProxyType(dict(self.extra)))
-        if not self._payload_keys:
-            object.__setattr__(self, "_payload_keys", tuple(dict.fromkeys((*_LLM_JOB_FIELDS, *self.extra))))
+        if self._payload_keys is None:
+            derived_keys = (
+                "task_id",
+                *(
+                    name
+                    for name in _LLM_JOB_FIELDS
+                    if name != "task_id"
+                    and getattr(self, name) != _LLM_JOB_FIELD_DEFAULTS[name]
+                ),
+                *self.extra,
+            )
+            object.__setattr__(self, "_payload_keys", tuple(dict.fromkeys(derived_keys)))
 
     @classmethod
     def from_mapping(cls, payload: Mapping[str, Any]) -> Self:
@@ -95,6 +105,11 @@ class LLMJob(Mapping[str, Any]):
 _LLM_JOB_FIELDS = tuple(
     info.name for info in fields(LLMJob) if info.name not in {"extra", "_payload_keys"}
 )
+_LLM_JOB_FIELD_DEFAULTS = {
+    info.name: info.default
+    for info in fields(LLMJob)
+    if info.name not in {"task_id", "extra", "_payload_keys"}
+}
 
 
 def _register_llm_handoff(task_id: str) -> None:
@@ -192,9 +207,30 @@ def _handoff_to_llm_stage(
     llm_task_queue = _facade.llm_task_queue
     finalize_terminal_status_and_notify = _facade.finalize_terminal_status_and_notify
 
-    job = LLMJob.from_mapping(llm_payload)
-    if job.task_id != task_id:
-        raise ValueError("llm-job-task-id-mismatch")
+    try:
+        job = LLMJob.from_mapping(llm_payload)
+        if job.task_id != task_id:
+            raise ValueError("llm-job-task-id-mismatch")
+    except ValueError as validation_exc:
+        logger.exception(
+            f"LLM 交接载荷校验失败，放弃交接（{log_context}）: "
+            f"{task_id}, 错误: {validation_exc}"
+        )
+        try:
+            finalize_terminal_status_and_notify(
+                task_id,
+                TaskStatus.FAILED,
+                error_message=t(
+                    "error.task_failure.calibrating_status_write_failed",
+                    error=str(validation_exc),
+                ),
+                terminal_snapshot={"observability": observability},
+                cache_manager=cache_manager,
+                notify_via=task_notifier,
+            )
+        except Exception:
+            logger.exception(f"收敛 failed 终态写入也失败（{log_context}）: {task_id}")
+        raise
 
     if job.platform == "local_upload":
         # The LLM queue consumer can start as soon as put() publishes. Retire
