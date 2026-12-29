@@ -718,7 +718,7 @@ def _pipeline_environment(monkeypatch, downloader):
     return cache, queue
 
 
-def test_process_transcription_subtitle_hit_skips_download_and_asr(monkeypatch):
+def test_process_transcription_subtitle_hit_skips_download_and_asr(monkeypatch, bound_test_runtime):
     segments = _cues()
     downloader = _PipelineBilibiliDownloader(
         SubtitleResult(
@@ -756,7 +756,7 @@ def test_process_transcription_subtitle_hit_skips_download_and_asr(monkeypatch):
 
 
 def test_process_transcription_subtitle_miss_falls_back_to_asr(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, bound_test_runtime
 ):
     media = tmp_path / "audio.m4a"
     media.write_bytes(b"mock-audio")
@@ -801,7 +801,7 @@ def test_process_transcription_subtitle_miss_falls_back_to_asr(
 
 @pytest.mark.parametrize("with_download_url", [False, True], ids=["speaker", "download_url"])
 def test_process_transcription_asr_only_routes_never_probe_subtitles(
-    monkeypatch, with_download_url
+    monkeypatch, with_download_url, bound_test_runtime
 ):
     downloader = _PipelineBilibiliDownloader(
         SubtitleResult(text="must not be consumed")

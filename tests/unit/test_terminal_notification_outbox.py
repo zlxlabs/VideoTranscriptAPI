@@ -556,7 +556,9 @@ class TestSuccessNotificationOrder:
                 "chapters_status": "disabled",
             },
         )
-        monkeypatch.setattr(llm_ops.llm_coordinator, "process", lambda **kwargs: {})
+        coordinator = MagicMock()
+        coordinator.process.return_value = {}
+        monkeypatch.setattr(llm_ops, "llm_coordinator", coordinator)
         llm_ops._handle_llm_task(llm_task)
         return task_id
 

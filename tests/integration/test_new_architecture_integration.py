@@ -16,14 +16,14 @@ def test_coordinator_initialization():
 
 
 def _run_coordinator_init_cases():
-    """构造 coordinator 并断言配置确实被读入（__main__ 入口需要 bool）"""
+    """Construct a coordinator and verify that configuration reaches it."""
     print("\nTesting coordinator initialization...")
 
     try:
-        from video_transcript_api.api.context import get_config
         from video_transcript_api.llm import LLMCoordinator
+        from video_transcript_api.utils.logging import load_config
 
-        config = get_config()
+        config = load_config()
         cache_dir = config.get("storage", {}).get("cache_dir", "./data/cache")
 
         coordinator = LLMCoordinator(
@@ -39,7 +39,7 @@ def _run_coordinator_init_cases():
         print(f"   - Cache dir: {cache_dir}")
         print(f"   - Calibrate model: {coordinator.config.calibrate_model}")
 
-        return True
+        return coordinator
     except Exception as e:
         print(f"[FAIL] Coordinator initialization failed: {e}")
         import traceback
@@ -47,20 +47,22 @@ def _run_coordinator_init_cases():
         return False
 
 
-def test_process_interface():
-    """Test process interface"""
-    assert _run_process_interface_cases()
+def test_process_interface(bound_test_runtime):
+    """The coordinator exposed by a running runtime supports processing."""
+    from video_transcript_api.api.context import get_llm_coordinator
+
+    bound_test_runtime.start()
+    try:
+        assert _run_process_interface_cases(get_llm_coordinator())
+    finally:
+        bound_test_runtime.close()
 
 
-def _run_process_interface_cases():
-    """检查 process 接口存在且可调用（__main__ 入口需要 bool）"""
+def _run_process_interface_cases(coordinator):
+    """Check that the coordinator provides a callable process method."""
     print("\nTesting process interface...")
 
     try:
-        from video_transcript_api.api.context import get_llm_coordinator
-
-        coordinator = get_llm_coordinator()
-
         # Check if interface exists
         assert hasattr(coordinator, 'process'), "Missing process method"
         assert callable(coordinator.process), "process 不可调用"
@@ -83,8 +85,9 @@ if __name__ == "__main__":
 
     results = []
 
-    results.append(("Coordinator Init", _run_coordinator_init_cases()))
-    results.append(("Interface Test", _run_process_interface_cases()))
+    coordinator = _run_coordinator_init_cases()
+    results.append(("Coordinator Init", bool(coordinator)))
+    results.append(("Interface Test", _run_process_interface_cases(coordinator)))
 
     print("\n" + "=" * 60)
     print("Test Summary")

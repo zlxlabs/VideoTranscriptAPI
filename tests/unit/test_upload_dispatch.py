@@ -150,7 +150,7 @@ def test_dispatcher_fails_stale_local_mapping_before_processing_or_executor_subm
     ],
 )
 def test_local_media_admission_rejects_before_asr_and_never_uses_url_downloader(
-    tmp_path, monkeypatch, probe_result, probe_error, expected_code
+    tmp_path, monkeypatch, probe_result, probe_error, expected_code, bound_test_runtime
 ):
     task_id = f"task_{uuid.uuid4().hex}"
     temp_manager = TempFileManager(str(tmp_path / "temp"))

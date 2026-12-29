@@ -151,7 +151,7 @@ def test_notes_and_chapters_are_generation_layers(tmp_path):
     assert names == {"notes", "chapters"}
 
 
-def test_resubmit_queues_summary_and_logs_language_mismatch(language_config, monkeypatch):
+def test_resubmit_queues_summary_and_logs_language_mismatch(language_config, monkeypatch, bound_test_runtime):
     """Re-submitting a zh-CN summary under language=en must backfill summary."""
     import video_transcript_api.api.services.transcription as transcription
     from video_transcript_api.utils.llm_status import (
@@ -244,7 +244,7 @@ def test_resubmit_queues_summary_and_logs_language_mismatch(language_config, mon
     assert "layer=summary" in message
 
 
-def test_generate_notes_allows_language_mismatch(tmp_path, monkeypatch, language_config):
+def test_generate_notes_allows_language_mismatch(tmp_path, monkeypatch, language_config, bound_test_runtime):
     """Existing notes in another language must be allowed to regenerate."""
     import asyncio
     import queue as queue_mod

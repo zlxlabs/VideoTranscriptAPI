@@ -377,6 +377,7 @@ def bound_test_runtime(tmp_path, monkeypatch, bind_test_runtime):
     from video_transcript_api.utils.tempfile_manager import TempFileManager
 
     config = copy.deepcopy(load_config())
+    config["api"]["auth_token"] = "test-runtime-token"
     config["storage"].update(
         cache_dir=str(tmp_path / "runtime-cache"),
         temp_dir=str(tmp_path / "runtime-temp"),

@@ -16,6 +16,8 @@ import re
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+
+pytestmark = pytest.mark.usefixtures("bound_test_runtime")
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from video_transcript_api.i18n import t

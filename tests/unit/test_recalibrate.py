@@ -1564,6 +1564,7 @@ def _deploy_lock_blocked(path) -> bool:
     return False
 
 
+@pytest.mark.usefixtures("bound_test_runtime")
 class TestRecalibrateRouteTaskStatusRow:
     """POST /api/recalibrate creates a new task_status row via a raw INSERT
     that bypasses cache_manager.create_task(). gate review found that INSERT
@@ -1725,6 +1726,7 @@ class TestRecalibrateRouteTaskStatusRow:
             cache_manager.close()
 
 
+@pytest.mark.usefixtures("bound_test_runtime")
 class TestRecalibrateQueueBackpressure:
     """M2 (local codex review round 10, findings b + c): recalibrate's async
     route called the synchronous queue.Queue.put(llm_task) with no timeout --
@@ -1894,6 +1896,7 @@ class TestRecalibrateQueueBackpressure:
             cache_manager.close()
 
 
+@pytest.mark.usefixtures("bound_test_runtime")
 class TestRecalibrateNonCapacityExceptions:
     """T1 (local codex review round 14): the window between the raw INSERT
     landing the task row (status='processing') and the LLM queue accepting
@@ -2341,6 +2344,7 @@ class TestRecalibrateInflightRegistryAdmission:
             cache_manager.close()
 
 
+@pytest.mark.usefixtures("bound_test_runtime")
 class TestRecalibrateOwnership:
     """K1（本地 codex review 第 8 轮）：POST /api/recalibrate 此前只检查
     通用 recalibrate 权限 + view_token 是否存在，不核验原任务归属——任何

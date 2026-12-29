@@ -71,7 +71,7 @@ def _youtube_api_downloader(media):
 
 
 @pytest.fixture
-def harness(tmp_path, monkeypatch):
+def harness(tmp_path, monkeypatch, bound_test_runtime):
     cm = CacheManager(cache_dir=str(tmp_path / "cache"))
     queue = SimpleNamespace(items=[], completed=0)
     queue.put = queue.items.append

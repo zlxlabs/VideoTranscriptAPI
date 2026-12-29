@@ -98,7 +98,7 @@ def _make_youtube_downloader(*, use_api_server, subtitle_result=None, api_result
 
 
 @pytest.fixture
-def patched_env(monkeypatch):
+def patched_env(monkeypatch, bound_test_runtime):
     cache = _RecordingCacheManager()
     queue = _DummyQueue()
     monkeypatch.setattr(svc, "cache_manager", cache)
