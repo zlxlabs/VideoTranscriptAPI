@@ -255,15 +255,11 @@ class _SDKConnection:
 def _patch_sdk_transport(monkeypatch, audio_path, connect):
     """Replace only the SDK transport/metrics seams, keep the SDK code paths."""
 
-    async def _transcode(path, encoding):
-        return b"transcoded-flac-bytes"
-
-    async def _count_decoded_samples(data, encoding):
-        return 16000
+    async def _stream_audio(path, encoding, send_chunk):
+        return b"transcoded-flac-bytes", 16000
 
     monkeypatch.setattr(sdk_client, "_get_health", _healthy_health_check)
-    monkeypatch.setattr(sdk_client, "_transcode", _transcode)
-    monkeypatch.setattr(sdk_client, "_count_decoded_samples", _count_decoded_samples)
+    monkeypatch.setattr(sdk_client, "_stream_audio", _stream_audio)
     monkeypatch.setattr(sdk_client.websockets, "connect", connect)
     audio_path.write_bytes(b"pretend audio")
     return audio_path

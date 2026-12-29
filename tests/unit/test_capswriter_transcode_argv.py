@@ -36,7 +36,7 @@ class _CapturedArgv(Exception):
 def _capture_transcode_argv(monkeypatch, encoding: str) -> tuple[str, ...]:
     """Capture the actual decoder subprocess arguments before it starts."""
     monkeypatch.setattr(
-        sdk_client, "shutil", SimpleNamespace(which=lambda name: FAKE_FFMPEG)
+        sdk_client, "shutil", SimpleNamespace(which=lambda name: FAKE_FFMPEG if name == "ffmpeg" else None)
     )
     calls = []
 
