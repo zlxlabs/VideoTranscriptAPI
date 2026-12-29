@@ -612,6 +612,9 @@ def test_two_round_recalibrate_uses_new_calibrated_across_view_and_exports(
     from video_transcript_api.api.services import llm_ops
     from video_transcript_api.llm.coordinator import LLMCoordinator
     from video_transcript_api.llm.core.speaker_inferencer import SpeakerInferencer
+    from video_transcript_api.utils.llm_status import (
+        TRANSCRIPT_SOURCE_FINGERPRINT_KEY, transcript_source_fingerprint,
+    )
     from video_transcript_api.utils.task_status import TaskStatus
 
     use_speaker = mode == "funasr"
@@ -731,10 +734,13 @@ def test_two_round_recalibrate_uses_new_calibrated_across_view_and_exports(
 
         coordinator.llm_client.call = MagicMock(side_effect=_fake_llm_call)
 
+        source = cm.get_cache_strict(platform, media_id, use_speaker_recognition=use_speaker, exact_variant=True)
+
         def _run_round(task_id, *, switch_on, calibrate_only, transcription_data):
             task_payload = {
                 "task_id": task_id,
                 "expected_files_loc": saved["files_loc"],
+                TRANSCRIPT_SOURCE_FINGERPRINT_KEY: transcript_source_fingerprint(source["transcript_data"]),
                 "url": url,
                 "display_url": url,
                 "platform": platform,

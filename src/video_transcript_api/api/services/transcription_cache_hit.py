@@ -1,8 +1,7 @@
 """阶段 2：分层缓存命中判定、部分层回补排队与缓存全命中通知。
 
-自 ``process_transcription`` 内联的「``if cache_data:``」整段拆出，行为与原实现
-逐字等价：分层命中判定矩阵、部分层回补的排队载荷组装、以及缓存全命中时
-「先写终态并检查 CAS、赢了才发通知」的收口都在这里。
+Cache validity comes from ``utils.llm_status``. This module applies the
+request's processing options and owns the resulting completion or handoff.
 
 门面访问约定：``logger`` / ``cache_manager`` / ``FunASRSpeakerClient`` /
 ``finalize_terminal_status_and_notify`` / ``_handoff_to_llm_stage`` 都是
@@ -281,7 +280,7 @@ def _try_handle_cache_hit(
         skip_summary = not summary_layer_satisfied or summary_text == calibrated_text
         cached_share_card = None
         cache_dir_for_card = cache_data.get("file_path")
-        if cache_dir_for_card:
+        if cache_dir_for_card and summary_layer_satisfied:
             from ...utils.rendering.og_card import load_share_card
 
             cached_share_card = load_share_card(cache_dir_for_card)
@@ -458,9 +457,14 @@ def _try_handle_cache_hit(
     timeline_segments_kind = None
     if need_chapters and not replacing_pending:
         processed = cache_data.get("llm_processed") or {}
-        if isinstance(processed, dict) and isinstance(
-            processed.get("dialogs"), list
-        ) and processed["dialogs"]:
+        if (
+            isinstance(processed, dict) and isinstance(processed.get("dialogs"), list)
+            and processed["dialogs"]
+            and artifact_layer_source_matches(
+                cache_data, layer="calibration", structured=True,
+                current_transcript_fingerprint=current_transcript_fingerprint,
+            )
+        ):
             timeline_segments_seed = processed["dialogs"]
             timeline_segments_kind = "cached_dialogs"
         else:

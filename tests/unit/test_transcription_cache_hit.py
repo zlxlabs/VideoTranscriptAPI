@@ -233,7 +233,7 @@ def test_summary_layer_validity_matrix():
         is LayerValidity.REDO
     )
     with pytest.raises(ValueError, match="unknown layer"):
-        artifact_layer_validity({}, layer="chapters")
+        artifact_layer_validity({}, layer="unknown")
 
 
 def test_transcript_fingerprint_mismatch_marks_calibration_and_summary_redo(
@@ -589,6 +589,9 @@ def test_per_layer_fingerprint_isolation_and_speaker_parity(monkeypatch, tmp_pat
 
 @pytest.mark.parametrize("case", ["current", "stale", "legacy"])
 def test_published_generation_has_consistent_consumers(case, monkeypatch, tmp_path):
+    import json
+    from pathlib import Path
+
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
 
@@ -633,7 +636,9 @@ def test_published_generation_has_consistent_consumers(case, monkeypatch, tmp_pa
                 transcript_source_fingerprint(original),
             )
         for layer, payload in {
-            **artifacts, "chapters": {"chapters": [{"title": "Chapter one"}], "source": chapter_source},
+            **artifacts,
+            "chapters": {"chapters": [{"title": "Chapter one"}], "source": chapter_source},
+            "structured": {"dialogs": [{"text": "Structured version one"}]},
         }.items():
             assert manager.save_llm_result(
                 **variant, expected_files_loc=generation, llm_type=layer, content=payload,
@@ -642,6 +647,12 @@ def test_published_generation_has_consistent_consumers(case, monkeypatch, tmp_pa
             **variant, expected_files_loc=generation, base_status=source_stamps,
             calibration_status="full", summary_status="generated",
             notes_status="generated", chapters_status="generated",
+        )
+        headline = "Version one share card"
+        (Path(manager.cache_dir) / generation / "llm_share_card.json").write_text(
+            json.dumps({"version": 1, "headline": headline, "points": ["Cached point"],
+                        "generated_at": "2026-12-28T00:00:00+00:00"}),
+            encoding="utf-8",
         )
         task = manager.create_task(**variant, url=url)
         manager.update_task_status(task["task_id"], "success")
@@ -663,6 +674,8 @@ def test_published_generation_has_consistent_consumers(case, monkeypatch, tmp_pa
             options = queued[0]["processing_options"]
             assert all(options[key] is True for key in ("calibrate", "summarize", "chapters"))
             assert queued[0]["transcript"] == original
+            assert queued[0]["timeline_segments_kind"] == "segments"
+            assert queued[0]["timeline_segments"][0]["text"] == original
         for layer in ("summary", "notes"):
             assert task_convergence._is_fresh_layer_generated(layer, snapshot) is current
 
@@ -678,6 +691,10 @@ def test_published_generation_has_consistent_consumers(case, monkeypatch, tmp_pa
         app = FastAPI()
         app.include_router(views.router)
         with TestClient(app) as client:
+            page = client.get(f"/view/{token}")
+            assert page.status_code == 200
+            assert (headline in page.text) is current
+            assert view["transcript"] in page.text
             for layer, text in artifacts.items():
                 for path in (f"/view/{token}?raw={layer}", f"/view/{token}?page={layer}", f"/export/{token}/{layer}"):
                     response = client.get(path)

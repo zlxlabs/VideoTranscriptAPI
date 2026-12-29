@@ -54,6 +54,8 @@ from ...utils.llm_status import (
     ChaptersStatus,
     LayerValidity,
     NotesStatus,
+    SummaryStatus,
+    artifact_layer_source_matches,
     artifact_layer_validity,
     derive_calibration_status_from_stats,
 )
@@ -234,8 +236,15 @@ def _read_export_content(view_data: Dict[str, Any], export_type: str) -> Optiona
         selected = view_data.get("transcript")
         return selected if isinstance(selected, str) and selected.strip() else None
     if export_type in ("summary", "notes") and export_type in view_data:
-        # Do not reopen an artifact the resolver withheld from the page.
-        return view_data[export_type]
+        selected = view_data[export_type]
+        snapshot = view_data.get("artifact_snapshot")
+        if (
+            export_type == "summary" and view_data.get("summary_state") == SummaryStatus.SKIPPED_SHORT
+            and artifact_layer_validity(snapshot, layer="summary") is LayerValidity.SATISFIED
+        ):
+            # Short-input summaries historically export the current fallback body.
+            return snapshot["llm_summary"]
+        return selected
     key = "transcript_raw_text" if export_type == "transcript" else f"llm_{export_type}"
     snapshot = view_data.get("artifact_snapshot")
     if snapshot is not None:
@@ -1352,7 +1361,10 @@ def _storage_read_response(exc: StorageReadError) -> Response:
 def _share_card_from_snapshot(snapshot: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """Validate an optional card without reopening the snapshot's JSON file."""
     data = snapshot.get("llm_share_card")
-    if not data or data.get("version") != SHARE_CARD_FORMAT_VERSION or _validate_card(data):
+    if (
+        not data or data.get("version") != SHARE_CARD_FORMAT_VERSION or _validate_card(data)
+        or not artifact_layer_source_matches(snapshot, layer="summary")
+    ):
         return None
     generated_at = data.get("generated_at")
     if not isinstance(generated_at, str) or not generated_at.strip():

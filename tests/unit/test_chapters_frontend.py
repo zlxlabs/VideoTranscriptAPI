@@ -301,21 +301,28 @@ class TestChaptersDataIsland:
         assert '<span class="chapter-anchor-time">~00:10</span>' in view_data["calibrated_html"]
         assert json.loads((tmp_path / "llm_chapters.json").read_text(encoding="utf-8")) == payload
 
-    def test_mismatched_fingerprint_marks_jump_not_ok(self, tmp_path: Path):
+    @pytest.mark.parametrize("declared_source", [True, False])
+    def test_mismatched_fingerprint_marks_jump_not_ok(self, tmp_path: Path, declared_source):
         from video_transcript_api.api.routes.views import _prepare_success_view
 
-        payload = _chapters_payload("stale-fingerprint")
+        old_dialogs = _sample_dialogs()
+        old_dialogs[0]["text"] = "Different original text"
+        payload = _chapters_payload(_fingerprint_for(old_dialogs))
+        if not declared_source:
+            payload["source"].pop("kind")
         payload["chapters"][0]["start_time"] = None
         view_data = _build_view_task(tmp_path, payload)
         _prepare_success_view(view_data)
 
-        chapters = json.loads(view_data["chapters_data"])
-        assert len(chapters) == 2
-        assert all(ch["jump_ok"] is False for ch in chapters)
-        assert chapters[0]["start_time"] is None
-        # Titles still visible in the data island.
-        assert chapters[0]["title"] == "Intro"
-        # No inline anchors without jump ability.
+        if declared_source:
+            assert view_data["chapters_data"] is None
+        else:
+            # Unknown legacy source: keep the text, not the unsafe jumps.
+            chapters = json.loads(view_data["chapters_data"])
+            assert len(chapters) == 2
+            assert all(ch["jump_ok"] is False for ch in chapters)
+            assert chapters[0]["start_time"] is None
+            assert chapters[0]["title"] == "Intro"
         calibrated_html = view_data.get("calibrated_html") or ""
         assert "chapter-anchor" not in calibrated_html
 
