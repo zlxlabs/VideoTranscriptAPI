@@ -13,6 +13,7 @@ from video_transcript_api.api.services import llm_ops
 from video_transcript_api.cache.cache_manager import CacheManager
 from video_transcript_api.llm.coordinator import LLMCoordinator
 from video_transcript_api.utils.llm_status import CalibrationStatus, ChaptersStatus, SummaryStatus
+from video_transcript_api.utils.logging import load_config
 from video_transcript_api.utils.task_status import TaskStatus
 
 
@@ -34,6 +35,7 @@ def cache_manager(tmp_path):
 def test_llm_task_publishes_before_success_without_followup(
     tmp_path, monkeypatch, cache_manager, legacy_setting, calibrate, expected_status,
 ):
+    monkeypatch.setitem(load_config(), "language", "en")
     platform, media_id = "youtube", "llm-publication"
     url = f"https://example.com/{media_id}"
     title = "LLM publication test"
@@ -61,6 +63,7 @@ def test_llm_task_publishes_before_success_without_followup(
         "summary_model": "test-model",
         "min_summary_threshold": 10,
         "min_chapters_threshold": 10,
+        "summary_budget": {"s_target_min": 100, "s_target_max": 200, "s_hard_cap_max": 400},
     }}
     if legacy_setting:
         config["llm"]["async_calibration_backfill"] = True
@@ -86,8 +89,14 @@ def test_llm_task_publishes_before_success_without_followup(
                 {"id": int(match[1]), "text": match[2]}
                 for match in re.finditer(r"^\[(\d+)\](?:\[[^\]\n]*\])*:\s*(.+)$", kwargs["user_prompt"], re.M)
             ]}
+        elif task_type == "speaker_contradiction_scan":
+            structured_output = {"contradictions": []}
         elif task_type == "summary":
-            text = "The discussion covered how training costs and compute constraints affect new AI projects."
+            text = (
+                "The discussion covered how training costs and compute constraints affect new AI projects. "
+                "The speakers compared recent changes in the cost of running experiments and discussed why "
+                "access to compute still shapes which teams can take a project from prototype to production."
+            )
         elif task_type == "share_card":
             structured_output = {"version": 1, "headline": "Training costs", "points": ["Compute constraints"]}
         elif task_type == "chapters":
@@ -101,24 +110,32 @@ def test_llm_task_publishes_before_success_without_followup(
             raise AssertionError(f"Unexpected LLM task type: {task_type}")
         return SimpleNamespace(text=text, structured_output=structured_output, usage=None)
 
-    files = ("llm_status.json", "llm_calibrated.txt", "llm_summary.txt", "llm_chapters.json")
+    files = (
+        "llm_status.json", "llm_calibrated.txt", "llm_processed.json",
+        "llm_summary.txt", "llm_chapters.json", "speaker_mapping.json",
+    )
 
     def read_published_bytes():
         return {name: (artifact_dir / name).read_bytes() for name in files}
 
-    at_notification = []
+    before_success = []
+    update_task_status = cache_manager.update_task_status
 
-    def record_notification(**kwargs):
-        at_notification.append((cache_manager.get_task_by_id(task_id), read_published_bytes()))
-        return {"wechat": True}
+    def record_success(task_id, status, **kwargs):
+        if status == TaskStatus.SUCCESS:
+            before_success.append(read_published_bytes())
+        return update_task_status(task_id, status, **kwargs)
 
     llm_queue = queue.Queue(maxsize=16)
+    router = Mock()
+    router.notify_task_status.return_value = {"wechat": True}
+    monkeypatch.setattr(cache_manager, "update_task_status", record_success)
     monkeypatch.setattr(coordinator.llm_client, "call", respond)
     monkeypatch.setattr(llm_ops, "llm_coordinator", coordinator)
     monkeypatch.setattr(llm_ops, "llm_task_queue", llm_queue)
     monkeypatch.setattr(llm_ops, "cache_manager", cache_manager)
     monkeypatch.setattr(llm_ops, "config", config)
-    monkeypatch.setattr(llm_ops, "get_notification_router", lambda: SimpleNamespace(notify_task_status=record_notification))
+    monkeypatch.setattr(llm_ops, "get_notification_router", lambda: router)
     llm_queue.put_nowait({
         "task_id": task_id, "platform": platform, "media_id": media_id,
         "url": url, "video_title": title, "expected_files_loc": snapshot["files_loc"],
@@ -133,7 +150,9 @@ def test_llm_task_publishes_before_success_without_followup(
     assert calls.count("summary") == calls.count("chapters") == 1
     assert llm_queue.empty()
     assert llm_queue.unfinished_tasks == 0
-    [(row, published)] = at_notification
+    router.notify_task_status.assert_called_once()
+    [published] = before_success
+    row = cache_manager.get_task_by_id(task_id)
     assert row["status"] == TaskStatus.SUCCESS
     assert row["calibration_status"] == expected_status
     status = json.loads(published["llm_status.json"])
