@@ -2166,7 +2166,7 @@ class TestHistoryTimezoneAndAliasIdentity:
         ]
 
 
-def test_storage_scope_is_consistent_across_authenticated_responses(history_client):
+def test_storage_scope_is_consistent_across_authenticated_responses(history_client, bound_test_runtime):
     import hashlib
     client, _ = history_client
     expected = hashlib.sha256(b"test-user").hexdigest()[:16]
@@ -2177,7 +2177,7 @@ def test_storage_scope_is_consistent_across_authenticated_responses(history_clie
 
 
 @pytest.mark.parametrize("user_id", [None, "", 123, ["invalid"]])
-def test_missing_or_non_string_user_has_no_storage_scope(history_client, user_id):
+def test_missing_or_non_string_user_has_no_storage_scope(history_client, user_id, bound_test_runtime):
     from video_transcript_api.api.services.transcription import verify_token
     client, _ = history_client
     client.app.dependency_overrides[verify_token] = lambda: {"user_id": user_id, "api_key": _API_KEY}

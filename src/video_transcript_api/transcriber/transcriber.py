@@ -17,17 +17,6 @@ from .capswriter_client import CapsWriterClient, Config as ClientConfig
 
 logger = setup_logger("transcriber")
 
-_workspace_dir_cache = None
-
-
-def get_workspace_dir():
-    global _workspace_dir_cache
-    if _workspace_dir_cache is None:
-        from ..api.context import get_workspace_dir as _get_workspace_dir_impl
-
-        _workspace_dir_cache = _get_workspace_dir_impl()
-    return _workspace_dir_cache
-
 
 class Transcriber:
     """
@@ -43,9 +32,13 @@ class Transcriber:
             raise ValueError("output_dir must not be empty")
 
         self.config = config
-        self.output_dir = (
-            str(output_dir) if output_dir is not None else get_workspace_dir()
-        )
+        if output_dir is None:
+            storage = self.config.get("storage")
+            workspace = storage.get("workspace_dir") if isinstance(storage, dict) else None
+            if not isinstance(workspace, str) or not workspace.strip():
+                raise ValueError("storage.workspace_dir must be a non-empty string")
+            output_dir = workspace
+        self.output_dir = str(output_dir)
         self.max_retries = config.get("capswriter", {}).get("max_retries", 3)
         self.retry_delay = config.get("capswriter", {}).get("retry_delay", 5)
 

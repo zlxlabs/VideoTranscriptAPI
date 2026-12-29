@@ -543,7 +543,7 @@ def mock_cache_manager():
 
 
 def test_http_ex_holder_returns_503_then_release_restores_202(
-    monkeypatch, tmp_path, mock_cache_manager,
+    monkeypatch, tmp_path, mock_cache_manager, bound_test_runtime,
 ):
     """E2E: deploy-side exclusive flock yields HTTP 503; release restores 202.
 

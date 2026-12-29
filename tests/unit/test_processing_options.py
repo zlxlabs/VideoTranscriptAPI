@@ -274,6 +274,7 @@ def mock_notification_router():
 
 @pytest.fixture()
 def client(
+    bound_test_runtime,
     mock_audit_logger,
     mock_cache_manager,
     mock_task_queue,

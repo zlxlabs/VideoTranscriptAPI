@@ -436,7 +436,7 @@ def test_reopened_task_replay_uses_persisted_targets_after_user_change(
 
 @pytest.mark.parametrize("replay_first", [False, True], ids=["inline", "replay-first"])
 def test_process_transcription_notify_via_reaches_both_real_channels(
-    cm, delivery, monkeypatch, replay_first,
+    cm, delivery, monkeypatch, replay_first, bound_test_runtime,
 ):
     """Exercise the real local _TaskNotifier adapter; no notify_via mock."""
     from video_transcript_api.api.services import terminal_status

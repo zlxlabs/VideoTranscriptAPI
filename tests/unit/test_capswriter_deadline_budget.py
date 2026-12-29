@@ -211,7 +211,7 @@ def test_generic_overridden_download_leaves_duration_none(tmp_path):
     assert downloader.last_media_duration is None
 
 
-def test_transcription_reads_duration_from_actual_downloader(monkeypatch):
+def test_transcription_reads_duration_from_actual_downloader(monkeypatch, bound_test_runtime):
     """当 download_downloader 为 None 时，media_duration 取自 create_downloader 新建的实例。"""
     from video_transcript_api.api.services import transcription as tx
     fake_dl = _ProbeDownloader.__new__(_ProbeDownloader)

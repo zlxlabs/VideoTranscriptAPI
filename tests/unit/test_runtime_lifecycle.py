@@ -54,6 +54,33 @@ def _minimal_config(tmp_path: Path) -> dict:
     }
 
 
+@pytest.mark.parametrize(
+    "resource",
+    [
+        "cache_manager", "audit_logger", "usage_recorder", "user_manager",
+        "temp_manager", "llm_coordinator", "task_queue", "executor",
+        "llm_queue", "llm_executor", "inflight_registry", "config", "workspace_dir",
+    ],
+)
+def test_runtime_resource_access_requires_binding(resource, tmp_path, bind_test_runtime):
+    from video_transcript_api.api import context
+
+    accessor = getattr(context, f"get_{resource}")
+    with pytest.raises(RuntimeError, match="runtime-context-not-bound"):
+        accessor()
+
+    runtime = context.RuntimeContext(_minimal_config(tmp_path))
+    with bind_test_runtime(runtime):
+        runtime.start()
+        try:
+            assert accessor() is getattr(runtime, resource)
+        finally:
+            runtime.close()
+
+    with pytest.raises(RuntimeError, match="runtime-context-not-bound"):
+        accessor()
+
+
 def test_import_server_does_not_require_config(tmp_path):
     script = "import video_transcript_api.api.server; print('import-ok')"
     env = {

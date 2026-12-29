@@ -24,7 +24,7 @@ from video_transcript_api.utils.task_status import TaskStatus
 
 
 @pytest.fixture
-def notes_cache(tmp_path):
+def notes_cache(tmp_path, bound_test_runtime):
     manager = CacheManager(str(tmp_path / "cache"))
     yield manager
     manager.close()

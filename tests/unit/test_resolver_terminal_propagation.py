@@ -38,7 +38,7 @@ class _RaisingDownloader:
 
 
 @pytest.fixture
-def patched_env(monkeypatch):
+def patched_env(monkeypatch, bound_test_runtime):
     """Stub out singletons so the function reaches the metadata stage on cache miss."""
     fake_cache = MagicMock()
     fake_cache.get_cache_strict.return_value = None  # force cache miss

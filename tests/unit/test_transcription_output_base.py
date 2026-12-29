@@ -66,7 +66,6 @@ def _setup_real_capswriter_harness(tmp_path, monkeypatch, *, outcome):
 
         llm_queue.put = _fail_put
 
-    monkeypatch.setattr(transcriber_module, "get_workspace_dir", lambda: str(workspace))
     monkeypatch.setattr(cc, "load_config", lambda: {"storage": {}, "capswriter": {}})
     monkeypatch.setattr(cc.Config, "generate_funasr_compat", True)
 
@@ -88,7 +87,10 @@ def _setup_real_capswriter_harness(tmp_path, monkeypatch, *, outcome):
 
     def _build_transcriber(*args, **kwargs):
         instance = transcriber_module.Transcriber(
-            config={"capswriter": {"server_url": "ws://127.0.0.1:6006"}, "storage": {}},
+            config={
+                "capswriter": {"server_url": "ws://127.0.0.1:6006"},
+                "storage": {"workspace_dir": str(workspace)},
+            },
             *args,
             **kwargs,
         )
@@ -119,7 +121,7 @@ def _setup_real_capswriter_harness(tmp_path, monkeypatch, *, outcome):
 @pytest.mark.parametrize("route", ["standard", "download_url", "youtube_fast_path"])
 @pytest.mark.parametrize("outcome", ["success", "cache_failure", "llm_failure"])
 def test_non_upload_capswriter_paths_isolate_artifacts_to_task_dir(
-    tmp_path, monkeypatch, route, outcome
+    tmp_path, monkeypatch, route, outcome, bound_test_runtime
 ):
     """#423: standard, download_url, and youtube fast path write txt/JSON to task_dir, not workspace."""
     workspace, tm, cache, observed_artifacts = _setup_real_capswriter_harness(
@@ -201,7 +203,6 @@ def test_missing_task_dir_fails_fast_with_visibility_code(tmp_path, monkeypatch)
     )
 
     workspace = tmp_path / "shared_workspace"
-    monkeypatch.setattr(transcriber_module, "get_workspace_dir", lambda: str(workspace))
 
     class _MissingDirTM:
         def get_task_dir(self, _task_id):

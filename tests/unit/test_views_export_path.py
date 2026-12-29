@@ -313,7 +313,7 @@ def test_raw_export_emits_stable_error_code_headers(tmp_path):
 
 
 @pytest.fixture
-def persisted_view(tmp_path, monkeypatch):
+def persisted_view(tmp_path, monkeypatch, bound_test_runtime):
     cache = CacheManager(str(tmp_path / "cache"))
     audit_log = AuditLogger(str(tmp_path / "audit.db"))
     cache.audit_logger = audit_log

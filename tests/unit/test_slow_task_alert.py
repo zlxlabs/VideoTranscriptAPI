@@ -236,7 +236,7 @@ def test_deadline_and_terminal_race_never_alerts_after_cancel(channels, monkeypa
         assert task_id not in slow_alert._TASKS
 
 
-def test_media_duration_recorded_in_terminal_snapshot(tmp_path, monkeypatch):
+def test_media_duration_recorded_in_terminal_snapshot(tmp_path, monkeypatch, bound_test_runtime):
     from video_transcript_api.api.services import llm_ops, transcription
     from video_transcript_api.cache.cache_manager import CacheManager
     from video_transcript_api.downloaders.models import DownloadInfo, VideoMetadata

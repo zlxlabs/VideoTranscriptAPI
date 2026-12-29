@@ -147,7 +147,9 @@ class FakeQueue:
 # ---------------------------------------------------------------------------
 
 @pytest.fixture
-def wired(tmp_path, monkeypatch):
+def wired(tmp_path, monkeypatch, bound_test_runtime, bind_test_runtime):
+    from src.video_transcript_api.api import context
+
     tm = TempFileManager(str(tmp_path / "temp"), retention_hours=24)
     downloader = FakeDownloader(tm)
 
@@ -157,7 +159,7 @@ def wired(tmp_path, monkeypatch):
     # explicitly; the admission truth boundary lives in
     # tests/unit/test_transcription_audio_admission.py.
     monkeypatch.setattr(tx, "_ensure_audio_track", lambda path: None)
-    monkeypatch.setattr(tx, "get_temp_manager", lambda: tm)
+    bound_test_runtime.temp_manager = tm
     monkeypatch.setattr(tx, "create_downloader", lambda url: downloader)
     monkeypatch.setattr(tx, "Transcriber", FakeTranscriber)
     monkeypatch.setattr(tx, "cache_manager", FakeCache(("t-success", "t-fail")))
@@ -165,7 +167,8 @@ def wired(tmp_path, monkeypatch):
     monkeypatch.setattr(tx, "get_notification_router", lambda: FakeRouter())
 
     FakeTranscriber.raise_it = False
-    yield tm, downloader
+    with bind_test_runtime(bound_test_runtime, context_module=context):
+        yield tm, downloader
     FakeTranscriber.raise_it = False
 
 

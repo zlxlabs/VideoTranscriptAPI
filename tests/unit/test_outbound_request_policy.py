@@ -378,7 +378,7 @@ def test_feishu_refuses_non_official_host(monkeypatch):
     assert channel.send_text("hello", webhook="https://evil.example/hook") is False
 
 
-def test_transcribe_short_link_parse_leaves_event_loop_thread():
+def test_transcribe_short_link_parse_leaves_event_loop_thread(bound_test_runtime):
     """Short-link expansion on /api/transcribe does not run on the loop thread."""
     seen = {}
 

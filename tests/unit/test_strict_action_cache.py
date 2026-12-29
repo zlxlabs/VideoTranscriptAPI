@@ -225,7 +225,7 @@ def test_corrupt_or_mistyped_declared_layer_fails_closed_without_writing(cm, mon
     assert set(resolver.get_cache_by_view_token_strict(token)) == {"task_info"}
 
 
-def test_missing_declared_artifact_is_allowed(cm, monkeypatch):
+def test_missing_declared_artifact_is_allowed(cm, monkeypatch, bound_test_runtime):
     import queue
     import video_transcript_api.api.context as context_module
 
@@ -283,7 +283,7 @@ def test_missing_own_variant_ignores_corrupt_sibling(cm, monkeypatch):
     assert _task_count(cm) == before
 
 
-def test_corrupt_share_card_does_not_block_write_routes(cm, monkeypatch):
+def test_corrupt_share_card_does_not_block_write_routes(cm, monkeypatch, bound_test_runtime):
     import queue
     import video_transcript_api.api.context as context_module
 

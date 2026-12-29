@@ -142,9 +142,9 @@ BASE_CACHE_DATA = {
 
 
 @pytest.fixture
-def patch_runtime(monkeypatch):
+def patch_runtime(monkeypatch, bound_test_runtime):
     queue = DummyQueue()
-    monkeypatch.setattr(transcription, "llm_task_queue", queue)
+    bound_test_runtime.llm_queue = queue
 
     def fail_create_downloader(url):
         raise AssertionError("create_downloader should not be called on cache hit")

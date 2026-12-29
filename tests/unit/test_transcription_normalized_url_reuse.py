@@ -42,7 +42,7 @@ class _RecordingDownloader:
         return None
 
 
-def test_bilibili_normalized_url_is_reused_for_metadata_and_download_info(monkeypatch):
+def test_bilibili_normalized_url_is_reused_for_metadata_and_download_info(monkeypatch, bound_test_runtime):
     """A b23 URL resolved once by URLParser must not reach downstream downloaders."""
     fake_cache = MagicMock()
     fake_cache.get_cache_strict.return_value = None
@@ -78,7 +78,7 @@ def test_bilibili_normalized_url_is_reused_for_metadata_and_download_info(monkey
     assert downloader.download_info_urls == [NORMALIZED_URL]
 
 
-def test_preparsed_bilibili_url_skips_parser_and_preserves_original_notification(monkeypatch):
+def test_preparsed_bilibili_url_skips_parser_and_preserves_original_notification(monkeypatch, bound_test_runtime):
     """The API-resolved canonical URL is authoritative for worker processing."""
     fake_cache = MagicMock()
     fake_cache.get_cache_strict.return_value = None
@@ -132,7 +132,7 @@ def test_preparsed_bilibili_url_skips_parser_and_preserves_original_notification
 
 
 def test_process_transcription_isolates_native_and_download_urls_without_log_leak(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, bound_test_runtime
 ):
     """Native and separate download_url runs stay isolated across cache, tasks, and logs."""
     cache = CacheManager(cache_dir=str(tmp_path / "cache"))

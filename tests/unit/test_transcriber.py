@@ -11,8 +11,10 @@ Covers:
 All console output must be in English only (no emoji, no Chinese).
 """
 
+import ast
 import os
 import sys
+from importlib.util import resolve_name
 import tempfile
 import unittest
 from pathlib import Path
@@ -25,7 +27,6 @@ from video_transcript_api.api.config_validation import validate_config
 from video_transcript_api.errors import EmptyTranscriptError
 from video_transcript_api.transcriber import Transcriber
 from video_transcript_api.transcriber import capswriter_client as cc
-from video_transcript_api.transcriber import transcriber as transcriber_module
 from video_transcript_api.utils import asr_monitor as asr_monitor_module
 from video_transcript_api.utils.asr_monitor import start_asr_monitor
 
@@ -59,7 +60,6 @@ def test_sdk_and_monitor_use_the_same_canonical_endpoint(tmp_path, monkeypatch):
     used to give the SDK port 6016 and the monitor port 80.
     """
     validated = _startup_config(tmp_path, {"server_url": "wss://asr.example"})
-    monkeypatch.setattr(transcriber_module, "get_workspace_dir", lambda: str(tmp_path))
     sdk_urls = []
 
     def _sdk_stub(path, url, **kwargs):
@@ -84,7 +84,6 @@ def test_sdk_and_monitor_use_the_same_canonical_endpoint(tmp_path, monkeypatch):
 def test_disabled_capswriter_endpoint_is_never_used(tmp_path, monkeypatch):
     """#457: ``enabled: false`` is a real switch, not a credential-only flag:
     a disabled endpoint is never handed to the SDK."""
-    monkeypatch.setattr(transcriber_module, "get_workspace_dir", lambda: str(tmp_path))
     sdk_calls = []
     monkeypatch.setattr(cc, "transcribe_file_sync", lambda *a, **k: sdk_calls.append(a))
 
@@ -92,7 +91,7 @@ def test_disabled_capswriter_endpoint_is_never_used(tmp_path, monkeypatch):
         Transcriber(
             config={
                 "capswriter": {"enabled": False, "server_url": "ws://asr.local"},
-                "storage": {},
+                "storage": {"workspace_dir": str(tmp_path)},
             }
         )
 
@@ -105,7 +104,6 @@ def test_transcriber_accepts_explicit_output_dir_and_preserves_workspace_default
     """#423: explicit output_dir routes CapsWriter products there; default stays workspace."""
     workspace = tmp_path / "workspace"
     task_dir = tmp_path / "task_dir"
-    monkeypatch.setattr(transcriber_module, "get_workspace_dir", lambda: str(workspace))
     monkeypatch.setattr(cc, "load_config", lambda: {"storage": {}, "capswriter": {}})
     monkeypatch.setattr(cc.Config, "generate_funasr_compat", True)
 
@@ -139,11 +137,99 @@ def test_transcriber_accepts_explicit_output_dir_and_preserves_workspace_default
     assert (task_dir / "task-explicit_funasr.json").is_file()
     assert not workspace.exists() or list(workspace.iterdir()) == []
 
+    cfg["storage"] = {"workspace_dir": str(workspace)}
     default_transcriber = Transcriber(config=cfg)
     assert default_transcriber.output_dir == str(workspace)
     assert default_transcriber.capswriter_client.output_dir == str(workspace)
     default_transcriber.transcribe(str(audio), output_base="task-default")
     assert (workspace / "task-default.txt").is_file()
+
+    second_workspace = tmp_path / "second_workspace"
+    second = Transcriber(config={**cfg, "storage": {"workspace_dir": str(second_workspace)}})
+    second.transcribe(str(audio), output_base="second-default")
+    assert (second_workspace / "second-default.txt").is_file()
+    assert not (workspace / "second-default.txt").exists()
+
+
+@pytest.mark.parametrize("storage", [None, {}, {"workspace_dir": None},
+                                   {"workspace_dir": 123}, {"workspace_dir": " "}])
+def test_invalid_default_workspace_fails_before_directory_creation(storage, monkeypatch):
+    ensure_dir = MagicMock()
+    monkeypatch.setattr("video_transcript_api.transcriber.transcriber.ensure_dir", ensure_dir)
+    with pytest.raises(ValueError, match="workspace_dir"):
+        Transcriber(config={"storage": storage})
+    ensure_dir.assert_not_called()
+
+
+def _api_import_violations(package_dir):
+    violations = []
+    for path in package_dir.rglob("*.py"):
+        package = ".".join(("video_transcript_api", "transcriber", *path.relative_to(package_dir).parts[:-1]))
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            names = []
+            dynamic = False
+            if isinstance(node, ast.Import):
+                names = [alias.name for alias in node.names]
+                dynamic = any(alias.name == "importlib" or alias.name.startswith("importlib.") or alias.name == "__import__" or alias.asname in {"importlib", "__import__"} for alias in node.names)
+            elif isinstance(node, ast.ImportFrom):
+                module = resolve_name("." * node.level + (node.module or ""), package)
+                names = [module, *(f"{module}.{alias.name}" for alias in node.names)]
+                dynamic = (module == "importlib" or module.startswith("importlib.")
+                           or any(alias.name == "__import__" or alias.asname in {"importlib", "__import__"} for alias in node.names))
+            elif isinstance(node, ast.Name):
+                dynamic = node.id in {"importlib", "__import__"}
+            elif isinstance(node, ast.Attribute):
+                dynamic = node.attr == "__import__"
+            forbidden = any(name.removeprefix("src.").split(".")[:2] == ["video_transcript_api", "api"] for name in names)
+            if dynamic or forbidden:
+                violations.append(f"{path}:{node.lineno}: {ast.unparse(node)}")
+    return violations
+
+
+def test_transcriber_does_not_import_api():
+    package_dir = Path(__file__).resolve().parents[2] / "src/video_transcript_api/transcriber"
+    violations = _api_import_violations(package_dir)
+    assert not violations, violations
+
+
+@pytest.mark.parametrize("statement", [
+    'importlib.import_module("video_transcript_api.api.config")',
+    '__import__("video_transcript_api.api")',
+    'from importlib import import_module; import_module("video_transcript_api.api.config")',
+    'from importlib import import_module as im; im("video_transcript_api.api")',
+    'import importlib as il; il.import_module("video_transcript_api.api.context")',
+    'from importlib import import_module; import_module("..api.context", package="video_transcript_api.transcriber")',
+    'from importlib import import_module as im; im("..api.context", "video_transcript_api.transcriber")',
+    'import video_transcript_api.api',
+    'from video_transcript_api import api',
+    'import src.video_transcript_api.api.context',
+    'from src.video_transcript_api.api import context',
+    'from .. import api',
+    'from ..api import context',
+    'import importlib.util as util',
+    'from importlib import *',
+    'from importlib.util import find_spec',
+    'from builtins import __import__ as loader',
+    'builtins.__import__("anything")',
+    'm = importlib.import_module',
+    'importlib.import_module(name="..api", package=__package__)',
+    '__import__',
+])
+def test_api_import_boundary_detects_imports(tmp_path, statement):
+    (tmp_path / "example.py").write_text(statement, encoding="utf-8")
+    assert _api_import_violations(tmp_path)
+
+
+@pytest.mark.parametrize("statement", [
+    'import video_transcript_api.utils',
+    'from ..utils import logging',
+    'from .segments import parse_time_to_seconds',
+    'message = "importlib __import__ video_transcript_api.api"',
+])
+def test_api_import_boundary_allows_other_imports(tmp_path, statement):
+    (tmp_path / "example.py").write_text(statement, encoding="utf-8")
+    assert _api_import_violations(tmp_path) == []
 
 
 class TestTranscriber(unittest.TestCase):
@@ -157,7 +243,7 @@ class TestTranscriber(unittest.TestCase):
                 "server_url": "ws://localhost:6006"
             },
             "storage": {
-                "output_dir": self.temp_dir
+                "workspace_dir": self.temp_dir
             }
         }
 
