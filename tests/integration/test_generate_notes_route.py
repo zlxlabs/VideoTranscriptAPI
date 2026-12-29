@@ -17,6 +17,8 @@ from video_transcript_api.api.context import _InflightTaskRegistry
 from video_transcript_api.api.routes import task_convergence
 from video_transcript_api.api.services.transcription import GenerateNotesRequest
 from video_transcript_api.cache.cache_manager import CacheManager
+from video_transcript_api.llm.processors.notes_processor import compute_notes_anchor_fingerprint
+from video_transcript_api.transcriber.segments import normalize_segments
 from video_transcript_api.utils.llm_status import CalibrationStatus, ChaptersStatus, NotesStatus
 from video_transcript_api.utils.task_status import TaskStatus
 
@@ -48,28 +50,33 @@ def _seed_notes_source(
     *,
     chapters_status=ChaptersStatus.GENERATED,
     notes_status=None,
+    media_id="notes-media",
+    url="https://example.com/notes",
+    title="Notes demo",
 ):
     task = cache_manager.create_task(
-        url="https://example.com/notes",
+        url=url,
         platform="youtube",
-        media_id="notes-media",
+        media_id=media_id,
         submitted_by="notes-owner",
         notify_targets={"wechat": "parent-notes-target"},
     )
+    timeline = {"segments": [{"text": "source transcript", "start": 0, "end": 1000}]}
     generation = cache_manager.save_cache(
         platform="youtube",
-        url="https://example.com/notes",
-        media_id="notes-media",
+        url=url,
+        media_id=media_id,
         use_speaker_recognition=False,
         transcript_data="source transcript",
         transcript_type="capswriter",
-        title="Notes demo",
+        extra_json_data=timeline,
+        title=title,
         author="Owner",
         description="Demo description",
     )["files_loc"]
-    cache_manager.save_llm_result(
+    assert cache_manager.save_llm_result(
         platform="youtube",
-        media_id="notes-media",
+        media_id=media_id,
         use_speaker_recognition=False,
         expected_files_loc=generation,
         llm_type="chapters",
@@ -78,7 +85,7 @@ def _seed_notes_source(
             "source": {
                 "kind": "segments",
                 "segment_count": 1,
-                "fingerprint": "fingerprint",
+                "fingerprint": compute_notes_anchor_fingerprint(normalize_segments(timeline)),
             },
             "chapters": [
                 {
@@ -92,7 +99,7 @@ def _seed_notes_source(
     )
     cache_manager.save_llm_status(
         platform="youtube",
-        media_id="notes-media",
+        media_id=media_id,
         use_speaker_recognition=False,
         expected_files_loc=generation,
         chapters_status=chapters_status,
@@ -101,7 +108,7 @@ def _seed_notes_source(
     if notes_status == NotesStatus.GENERATED:
         cache_manager.save_llm_result(
             platform="youtube",
-            media_id="notes-media",
+            media_id=media_id,
             use_speaker_recognition=False,
             expected_files_loc=generation,
             llm_type="notes",
@@ -168,27 +175,22 @@ def _call_generate_notes(tasks_route, view_token, **request_fields):
     )
 
 
-def test_generate_notes_rejects_chapters_for_replaced_timeline(notes_cache, monkeypatch):
-    from video_transcript_api.llm.processors.notes_processor import compute_notes_anchor_fingerprint
-    from video_transcript_api.transcriber.segments import normalize_segments
-
+@pytest.mark.parametrize("timeline_present", [True, False])
+def test_generate_notes_rejects_chapters_for_replaced_timeline(notes_cache, monkeypatch, timeline_present):
     task = _seed_notes_source(notes_cache, notes_status=NotesStatus.GENERATED)
     variant = {"platform": "youtube", "media_id": "notes-media", "use_speaker_recognition": False}
-    snapshot = notes_cache.get_cache_strict(**variant, exact_variant=True)
-    old_segments = normalize_segments({"segments": [{"text": "Source v1", "start": 0, "end": 1000}]})
-    source = snapshot["llm_chapters"]["source"]
-    source["fingerprint"] = compute_notes_anchor_fingerprint(old_segments)
-    assert source["fingerprint"]
-    assert notes_cache.save_llm_result(
-        **variant, expected_files_loc=snapshot["files_loc"],
-        llm_type="chapters", content=snapshot["llm_chapters"],
-    )
     notes_cache.save_cache(
         **variant, url="https://example.com/notes", transcript_data="Source v2",
         transcript_type="capswriter", extra_json_data={
             "segments": [{"text": "Source v2", "start": 0, "end": 1000}],
         },
     )
+    snapshot = notes_cache.get_cache_strict(**variant, exact_variant=True)
+    if not timeline_present:
+        (Path(snapshot["file_path"]) / "transcript_capswriter.json").unlink()
+        snapshot = notes_cache.get_cache_strict(**variant, exact_variant=True)
+        assert "segments" not in snapshot
+    assert not task_convergence._is_fresh_layer_generated("notes", snapshot)
     tasks_route, llm_queue = _configure_notes_route(notes_cache, monkeypatch)
     with pytest.raises(HTTPException) as exc_info:
         _call_generate_notes(tasks_route, task["view_token"])
@@ -613,41 +615,11 @@ def test_generate_notes_full_registry_still_converges_without_503(
     assert llm_queue.empty()
     assert full_registry.try_register("llm", "still-full-after-ready") is False
 
-    pending = notes_cache.create_task(
-        url="https://example.com/notes-inflight-capacity",
-        platform="youtube",
+    pending = _seed_notes_source(
+        notes_cache,
         media_id="notes-inflight-capacity",
-        submitted_by="notes-owner",
-    )
-    generation = notes_cache.save_cache(
-        platform="youtube",
         url="https://example.com/notes-inflight-capacity",
-        media_id="notes-inflight-capacity",
-        use_speaker_recognition=False,
-        transcript_data="source transcript",
-        transcript_type="capswriter",
         title="Notes inflight",
-        author="Owner",
-        description="Demo description",
-    )["files_loc"]
-    notes_cache.save_llm_result(
-        platform="youtube",
-        media_id="notes-inflight-capacity",
-        use_speaker_recognition=False,
-        expected_files_loc=generation,
-        llm_type="chapters",
-        content={
-            "format_version": "v1",
-            "source": {"kind": "segments", "segment_count": 1, "fingerprint": "fp"},
-            "chapters": [{"title": "Chapter", "gist": "Gist", "start_seg": 0, "end_seg": 0}],
-        },
-    )
-    notes_cache.save_llm_status(
-        platform="youtube",
-        media_id="notes-inflight-capacity",
-        use_speaker_recognition=False,
-        expected_files_loc=generation,
-        chapters_status=ChaptersStatus.GENERATED,
     )
     with notes_cache._get_cursor() as cursor:
         cursor.execute(

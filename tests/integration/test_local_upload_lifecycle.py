@@ -26,6 +26,8 @@ from video_transcript_api.api.services.transcription import verify_token
 from video_transcript_api.api.context import bind_runtime, unbind_runtime
 from video_transcript_api.api.services.view_token_resolver import ViewTokenResolver
 from video_transcript_api.cache.cache_manager import CacheManager
+from video_transcript_api.llm.processors.notes_processor import compute_notes_anchor_fingerprint
+from video_transcript_api.transcriber.segments import normalize_segments
 from video_transcript_api.utils.llm_status import ChaptersStatus, NotesStatus, SummaryStatus
 from video_transcript_api.utils.tempfile_manager import TempFileManager
 
@@ -96,16 +98,33 @@ def _make_upload(
         byte_size=128,
         sha256="c" * 64,
     )
+    transcript = "actual transcript body"
+    timeline = {"segments": [{"text": transcript, "start": 0, "end": 1000}]}
     published = cache.save_cache(
         platform="local_upload",
         url="https://source.example.test/media?id=7",
         media_id=media_id,
         use_speaker_recognition=False,
-        transcript_data="actual transcript body",
+        transcript_data=transcript,
         transcript_type="capswriter",
+        extra_json_data=timeline,
         title=title,
         author="",
         description="",
+    )
+    assert cache.save_llm_result(
+        platform="local_upload",
+        media_id=media_id,
+        use_speaker_recognition=False,
+        llm_type="chapters",
+        expected_files_loc=published["files_loc"],
+        content={
+            "source": {
+                "kind": "segments",
+                "fingerprint": compute_notes_anchor_fingerprint(normalize_segments(timeline)),
+            },
+            "chapters": [{"index": 0, "title": "Intro", "start_seg": 0, "end_seg": 0}],
+        },
     )
     if include_summary:
         cache.save_llm_result(

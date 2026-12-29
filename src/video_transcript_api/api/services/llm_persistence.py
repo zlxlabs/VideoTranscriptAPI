@@ -22,6 +22,8 @@ from ...i18n import get_language
 from ...utils.llm_status import (
     CALIBRATION_GENERATION_KEY,
     CALIBRATION_TRANSCRIPT_FINGERPRINT_KEY,
+    CHAPTERS_SKIP_STATUSES,
+    CHAPTERS_TRANSCRIPT_FINGERPRINT_KEY,
     SUMMARY_TRANSCRIPT_FINGERPRINT_KEY,
     TRANSCRIPT_SOURCE_FINGERPRINT_KEY,
     CalibrationStatus,
@@ -29,6 +31,7 @@ from ...utils.llm_status import (
     SummaryStatus,
     calibration_content_matches_published,
     mint_calibration_generation,
+    snapshot_transcript_fingerprint,
 )
 
 
@@ -767,14 +770,23 @@ def _save_llm_results(
                 )
         if calibrated_saved:
             status_base[CALIBRATION_GENERATION_KEY] = calibration_generation
-        for layer_saved, layer_fp_key in (
-            (calibrated_saved, CALIBRATION_TRANSCRIPT_FINGERPRINT_KEY),
-            (summary_saved, SUMMARY_TRANSCRIPT_FINGERPRINT_KEY),
+        chapter_skipped = effective_chapters_status in CHAPTERS_SKIP_STATUSES
+        for updated, layer_fp_key, fingerprint in (
+            (calibrated_saved, CALIBRATION_TRANSCRIPT_FINGERPRINT_KEY, transcript_source_fp),
+            (summary_saved, SUMMARY_TRANSCRIPT_FINGERPRINT_KEY, transcript_source_fp),
+            (
+                chapters_saved or chapter_skipped,
+                CHAPTERS_TRANSCRIPT_FINGERPRINT_KEY,
+                transcript_source_fp or (
+                    snapshot_transcript_fingerprint(publication_snapshot or {})
+                    if chapter_skipped else None
+                ),
+            ),
         ):
-            if not layer_saved:
+            if not updated:
                 continue
-            if transcript_source_fp is not None:
-                status_base[layer_fp_key] = transcript_source_fp
+            if fingerprint is not None:
+                status_base[layer_fp_key] = fingerprint
             elif layer_fp_key in status_base:
                 status_base.pop(layer_fp_key, None)
                 clear_fields.append(layer_fp_key)

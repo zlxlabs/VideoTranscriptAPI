@@ -223,10 +223,11 @@ CALIBRATION_GENERATION_KEY = "calibration_generation"
 TRANSCRIPT_SOURCE_FINGERPRINT_KEY = "transcript_source_fingerprint"
 CALIBRATION_TRANSCRIPT_FINGERPRINT_KEY = "calibration_transcript_fingerprint"
 SUMMARY_TRANSCRIPT_FINGERPRINT_KEY = "summary_transcript_fingerprint"
+CHAPTERS_TRANSCRIPT_FINGERPRINT_KEY = "chapters_transcript_fingerprint"
 LAYER_TRANSCRIPT_FINGERPRINT_KEYS = {
     "calibration": CALIBRATION_TRANSCRIPT_FINGERPRINT_KEY,
     "summary": SUMMARY_TRANSCRIPT_FINGERPRINT_KEY,
-    "chapters": "chapters_transcript_fingerprint",
+    "chapters": CHAPTERS_TRANSCRIPT_FINGERPRINT_KEY,
     "notes": "notes_transcript_fingerprint",
 }
 
@@ -322,6 +323,8 @@ class LayerValidity(StrEnum):
     REDO = "redo"
 
 
+CHAPTERS_SKIP_STATUSES = (ChaptersStatus.SKIPPED_SHORT, ChaptersStatus.SKIPPED_NO_TIMELINE)
+
 _TRUSTED_TERMINAL_LAYER_STATUSES = {
     "calibration": frozenset({CalibrationStatus.FULL, CalibrationStatus.PARTIAL}),
     "summary": frozenset({SummaryStatus.GENERATED, SummaryStatus.SKIPPED_SHORT}),
@@ -349,7 +352,7 @@ def artifact_layer_source_matches(
     cache_data, *, layer: str, current_transcript_fingerprint: str | None = None,
     structured: bool = False,
 ) -> bool:
-    """Reject explicit conflicts; absent or incomparable legacy stamps are not conflicts."""
+    """Match available provenance; require proof for a declared chapter anchor."""
     status = _mapping(cache_data.get("llm_status"))
     stored_fp = status.get(LAYER_TRANSCRIPT_FINGERPRINT_KEYS[layer])
     if stored_fp is None:
@@ -362,14 +365,18 @@ def artifact_layer_source_matches(
             return False
 
     if layer != "calibration":
+        from ..cache.cache_manager import generation_layer_language
         from ..i18n import get_language
 
         provenance = _mapping(status.get("artifact_provenance"))
+        record = None
         if provenance.get("schema_version") == "artifact-provenance-v1":
-            record = _mapping(_mapping(provenance.get("layers")).get(layer))
-            language = record.get("language")
-            if isinstance(language, str) and language and language != get_language():
-                return False
+            record = _mapping(provenance.get("layers")).get(layer)
+        if (
+            (isinstance(record, dict) or cache_data.get(_LAYER_ARTIFACT_KEYS[layer]))
+            and generation_layer_language(record) != get_language()
+        ):
+            return False
 
     if layer == "notes":
         # Notes consume the chapter anchors and cannot outlive that source.
@@ -380,7 +387,11 @@ def artifact_layer_source_matches(
     if layer == "chapters":
         chapter_source = _mapping(_mapping(cache_data.get("llm_chapters")).get("source"))
         kind = chapter_source.get("kind")
-        segments = None
+        fingerprint = chapter_source.get("fingerprint")
+        if not kind or not fingerprint:
+            return True  # Historical chapters may not declare an anchor source.
+        if isinstance(kind, str):
+            kind = kind.lower()
         if kind in ("dialogs", "cached_dialogs", "structured", "plain_structured"):
             if not artifact_layer_source_matches(
                 cache_data, layer="calibration", structured=True,
@@ -390,12 +401,13 @@ def artifact_layer_source_matches(
             segments = processed.get("dialogs")
         elif kind in ("segments", "timeline"):
             segments = cache_data.get("segments")
-        if isinstance(segments, list) and segments and chapter_source.get("fingerprint"):
-            from ..llm.processors.notes_processor import compute_notes_anchor_fingerprint
+        else:
+            return False
+        if not isinstance(segments, list):
+            return False
+        from ..llm.processors.notes_processor import compute_notes_anchor_fingerprint
 
-            return not _fingerprints_conflict(
-                chapter_source["fingerprint"], compute_notes_anchor_fingerprint(segments),
-            )
+        return compute_notes_anchor_fingerprint(segments) == fingerprint
     return True
 
 
@@ -411,15 +423,24 @@ def artifact_layer_validity(
         raise ValueError(f"artifact_layer_validity: unknown layer {layer!r}")
     if not isinstance(cache_data, dict):
         return LayerValidity.REDO
-    status = _mapping(cache_data.get("llm_status")).get(f"{layer}_status")
+    status_data = _mapping(cache_data.get("llm_status"))
+    status = status_data.get(f"{layer}_status")
     if status == "disabled":
         return LayerValidity.DISABLED
-    if language_mismatch or not artifact_layer_source_matches(
+    if language_mismatch:
+        return LayerValidity.REDO
+    if layer == "chapters" and status in CHAPTERS_SKIP_STATUSES:
+        # A skip has no chapter artifact of its own. A retained chapter file
+        # from an older run is not evidence for or against this skip.
+        stored = status_data.get(CHAPTERS_TRANSCRIPT_FINGERPRINT_KEY)
+        if stored is None:
+            return LayerValidity.SATISFIED  # Legacy, unstamped skip.
+        current = current_transcript_fingerprint or snapshot_transcript_fingerprint(cache_data)
+        return LayerValidity.SATISFIED if stored == current else LayerValidity.REDO
+    if not artifact_layer_source_matches(
         cache_data, layer=layer, current_transcript_fingerprint=current_transcript_fingerprint,
     ):
         return LayerValidity.REDO
-    if layer == "chapters" and status in (ChaptersStatus.SKIPPED_SHORT, ChaptersStatus.SKIPPED_NO_TIMELINE):
-        return LayerValidity.SATISFIED
     value = cache_data.get(_LAYER_ARTIFACT_KEYS[layer])
     if layer == "chapters":
         has_artifact = isinstance(value, dict) and bool(value.get("chapters"))

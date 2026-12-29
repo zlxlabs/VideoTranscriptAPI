@@ -1096,7 +1096,13 @@ def _prepare_success_view(view_data: Dict[str, Any]) -> Dict[str, Any]:
         view_data["summary_html"] = render_markdown_to_html(view_data["summary"])
     if view_data.get("notes") and view_data.get("notes_state") == NotesStatus.GENERATED:
         rendered_notes = render_markdown_to_html(view_data["notes"])
-        notes_anchor_chapters = load_notes_anchor_chapters(chapters_payload)
+        # Notes headings align with their chapter source, not the status or
+        # jumpability of the transcript's chapter navigation.
+        notes_anchor_chapters = (
+            load_notes_anchor_chapters(snapshot.get("llm_chapters"))
+            if chapters_payload is not None or artifact_layer_source_matches(snapshot, layer="chapters")
+            else None
+        )
         view_data["notes_html"] = _add_notes_chapter_anchors(
             rendered_notes, notes_anchor_chapters
         )
@@ -1166,11 +1172,8 @@ def _prepare_success_view(view_data: Dict[str, Any]) -> Dict[str, Any]:
                     "calibration_status"
                 ) or _derive_legacy_calibration_status(cal_stats)
 
-        # 5. Chapters data island (T11): only when status is GENERATED and
-        # llm_chapters.json exists. Fingerprint mismatch keeps the data island
-        # but marks every chapter jump_ok=False so the frontend never offers
-        # a stale #dlg-{start_seg} jump. jump_ok chapters also get inline
-        # .chapter-anchor headers in the transcript rendering below.
+        # Chapter navigation requires a generated artifact without source conflicts.
+        # Legacy chapters can still render without a safe jump target.
         if chapters_status == ChaptersStatus.GENERATED:
             if chapters_payload is not None:
                 try:

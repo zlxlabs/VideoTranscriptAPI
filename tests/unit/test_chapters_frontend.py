@@ -326,6 +326,16 @@ class TestChaptersDataIsland:
         calibrated_html = view_data.get("calibrated_html") or ""
         assert "chapter-anchor" not in calibrated_html
 
+    @pytest.mark.parametrize("dialogs", [[], [{"text": " "}]])
+    def test_declared_chapters_hide_when_dialog_fingerprint_cannot_be_reproduced(self, tmp_path, dialogs):
+        from video_transcript_api.api.routes.views import _prepare_success_view
+
+        payload = _chapters_payload(_fingerprint_for(_sample_dialogs()))
+        view_data = _build_view_task(tmp_path, payload, dialogs=dialogs)
+        _prepare_success_view(view_data)
+
+        assert view_data["chapters_data"] is None
+
     def test_non_generated_status_has_no_data_island(self, tmp_path: Path):
         from video_transcript_api.api.routes.views import _prepare_success_view
 
@@ -362,8 +372,10 @@ class TestChaptersDataIsland:
             "hello one hello two", encoding="utf-8"
         )
         # No llm_processed.json -> no #dlg-* anchors on the page.
+        payload = _chapters_payload(fp)
+        payload["source"]["kind"] = "segments"
         (tmp_path / "llm_chapters.json").write_text(
-            json.dumps(_chapters_payload(fp), ensure_ascii=False), encoding="utf-8"
+            json.dumps(payload, ensure_ascii=False), encoding="utf-8"
         )
         _write_status(tmp_path, ChaptersStatus.GENERATED)
 

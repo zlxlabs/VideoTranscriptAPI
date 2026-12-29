@@ -236,6 +236,79 @@ def test_summary_layer_validity_matrix():
         artifact_layer_validity({}, layer="unknown")
 
 
+@pytest.mark.parametrize("provenance", [{}, {"schema_version": "artifact-provenance-v1", "layers": {
+    "summary": {"language": ""}, "chapters": {}, "notes": {},
+}}])
+def test_legacy_generation_language_must_match_service_language(monkeypatch, provenance):
+    from video_transcript_api.utils.logging.logger import load_config
+
+    cache = {
+        "llm_status": {
+            "summary_status": "generated", "chapters_status": "generated",
+            "notes_status": "generated", "calibration_status": "full",
+            "artifact_provenance": provenance,
+        },
+        "llm_summary": "Summary",
+        "llm_chapters": {"chapters": [{"title": "Chapter"}]},
+        "llm_notes": "Notes",
+        "llm_calibrated": "Calibration",
+    }
+    layers = ("summary", "chapters", "notes")
+    monkeypatch.setitem(load_config(), "language", "zh-CN")
+    for layer in layers:
+        assert artifact_layer_validity(cache, layer=layer) is LayerValidity.SATISFIED
+
+    monkeypatch.setitem(load_config(), "language", "en")
+    for layer in layers:
+        assert artifact_layer_validity(cache, layer=layer) is LayerValidity.REDO
+    assert artifact_layer_validity(cache, layer="calibration") is LayerValidity.SATISFIED
+
+
+@pytest.mark.parametrize("skip", [ChaptersStatus.SKIPPED_SHORT, ChaptersStatus.SKIPPED_NO_TIMELINE])
+def test_published_chapter_skip_is_only_valid_for_its_transcript(tmp_path, monkeypatch, skip):
+    import json
+    from pathlib import Path
+
+    from video_transcript_api.api.services import llm_ops
+    from video_transcript_api.cache.cache_manager import CacheManager
+    from video_transcript_api.utils.llm_status import (
+        CHAPTERS_TRANSCRIPT_FINGERPRINT_KEY, transcript_source_fingerprint,
+    )
+
+    manager = CacheManager(str(tmp_path / "cache"))
+    monkeypatch.setattr(llm_ops, "cache_manager", manager)
+    variant = {"platform": "youtube", "media_id": "chapter-skip", "use_speaker_recognition": False}
+
+    def publish(text):
+        return manager.save_cache(
+            **variant, url="https://www.youtube.com/watch?v=chapter-skip",
+            transcript_type="capswriter", transcript_data=text,
+        )
+
+    try:
+        original = "Short transcript"
+        generation = publish(original)["files_loc"]
+        llm_ops._save_llm_results(
+            **variant, task_id="chapter-skip", calibrate_only=False,
+            result_dict={"expected_files_loc": generation, "chapters_status": skip},
+            processing_options={"calibrate": False, "summarize": False, "chapters": True},
+        )
+        snapshot = manager.get_cache_strict(**variant, exact_variant=True)
+        status_file = Path(snapshot["file_path"]) / "llm_status.json"
+        persisted = json.loads(status_file.read_bytes())
+        assert persisted["chapters_status"] == skip
+        assert persisted[CHAPTERS_TRANSCRIPT_FINGERPRINT_KEY] == transcript_source_fingerprint(original)
+        assert "llm_chapters" not in snapshot
+        assert artifact_layer_validity(snapshot, layer="chapters") is LayerValidity.SATISFIED
+
+        assert publish("Replacement transcript")["files_loc"] != generation
+        replaced = manager.get_cache_strict(**variant, exact_variant=True)
+        assert replaced["llm_status"][CHAPTERS_TRANSCRIPT_FINGERPRINT_KEY] == persisted[CHAPTERS_TRANSCRIPT_FINGERPRINT_KEY]
+        assert artifact_layer_validity(replaced, layer="chapters") is LayerValidity.REDO
+    finally:
+        manager.close()
+
+
 def test_transcript_fingerprint_mismatch_marks_calibration_and_summary_redo(
     monkeypatch,
 ):
