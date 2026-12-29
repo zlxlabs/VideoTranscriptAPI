@@ -32,13 +32,7 @@ from ..services.transcription import (
 )
 from ..services.view_token_resolver import load_action_cache
 from ...errors import StorageReadError
-from ...utils.llm_status import (
-    CALIBRATION_PENDING_TASK_ID_KEY,
-    CalibrationStatus,
-    ChaptersStatus,
-    LayerValidity,
-    artifact_layer_validity,
-)
+from ...utils.llm_status import ChaptersStatus
 from ...cache.variant_isolation import (
     generation_from_exact_snapshot,
     resolve_media_storage_identity,
@@ -449,36 +443,6 @@ async def get_task_status(
     # 实现在 task_status_view（tasks.py 已超文件体积 ratchet，禁止净增长）。
     return await get_task_status_impl(
         task_id, request, wait, user_info.get("user_id"), user_info.get("api_key")
-    )
-
-
-@router.get("/webhook-stats")
-async def get_webhook_stats(user_info: dict = Depends(verify_token)):
-    return TranscribeResponse(
-        code=200,
-        message="限流器已迁移至 wecom-notifier，不再提供详细统计",
-        data={
-            "deprecated": True,
-            "message": "Rate limiter has been migrated to wecom-notifier package",
-            "suggestion": "Rate limiting is now handled automatically by wecom-notifier",
-        },
-    )
-
-
-@router.get("/webhook-status")
-async def get_webhook_status_info(
-    webhook_url: str,
-    user_info: dict = Depends(verify_token),
-):
-    return TranscribeResponse(
-        code=200,
-        message="限流器已迁移至 wecom-notifier，不再提供详细状态",
-        data={
-            "deprecated": True,
-            "webhook_url": webhook_url[:50] + "..." if len(webhook_url) > 50 else webhook_url,
-            "message": "Webhook status is now managed by wecom-notifier package",
-            "suggestion": "All webhooks are automatically rate-limited by wecom-notifier",
-        },
     )
 
 
@@ -1121,22 +1085,6 @@ async def generate_notes(
     from ..context import get_inflight_registry, get_llm_queue
 
     inflight_registry = get_inflight_registry()
-    if llm_status.get("calibration_status") == CalibrationStatus.PENDING:
-        all_task_ids_fn = getattr(inflight_registry, "all_task_ids", None)
-        inflight_task_ids = all_task_ids_fn() if callable(all_task_ids_fn) else ()
-        if (
-            artifact_layer_validity(
-                cache_data,
-                layer="calibration",
-                inflight_task_ids=inflight_task_ids,
-            )
-            is LayerValidity.INFLIGHT
-        ):
-            logger.warning(
-                f"notes-blocked-by-pending-backfill view_token={view_token} "
-                f"pending_task_id={llm_status.get(CALIBRATION_PENDING_TASK_ID_KEY)}"
-            )
-            raise ApiError(409, "notes_pending_backfill")
 
     platform = cache_data.get("platform")
     media_id = cache_data.get("media_id")

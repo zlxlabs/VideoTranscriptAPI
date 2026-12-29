@@ -1,4 +1,4 @@
-"""RuntimeContext start/stop with the prioritized LLM queue.
+"""RuntimeContext lifespan and queue lifecycle tests.
 
 Console output is ASCII English only.
 """
@@ -53,7 +53,7 @@ def _run_import(
 
 
 def _run_lifespan_probe(
-    tmp_path: Path, busy_lock_value: str | None
+    tmp_path: Path, busy_lock_value: str | None, *, config: dict | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Start the real FastAPI lifespan (create_app + TestClient) in a bare process.
 
@@ -62,7 +62,9 @@ def _run_lifespan_probe(
     import json
 
     config_file = tmp_path / "probe-config.json"
-    config_file.write_text(json.dumps(_minimal_config(tmp_path)), encoding="utf-8")
+    if config is None:
+        config = _minimal_config(tmp_path)
+    config_file.write_text(json.dumps(config), encoding="utf-8")
     script = (
         "import json\n"
         "from fastapi.testclient import TestClient\n"
@@ -124,14 +126,25 @@ def test_busy_lock_posture_near_miss_spelling_fails_the_real_lifespan(tmp_path):
     assert "lifespan-started" not in completed.stdout
 
 
-def test_context_and_fast_track_import_without_a_cycle():
+def test_lifespan_starts_with_retired_async_calibration_enabled(tmp_path):
+    config = _minimal_config(tmp_path)
+    config["llm"]["async_calibration_backfill"] = True
+
+    completed = _run_lifespan_probe(tmp_path, "disabled", config=config)
+
+    assert completed.returncode == 0, completed.stderr
+    assert "lifespan-started" in completed.stdout
+    combined = completed.stdout + completed.stderr
+    assert combined.count("deprecated-async-calibration-backfill") == 1
+
+
+def test_context_and_services_import_without_a_cycle():
     forward = _run_import(
         "import video_transcript_api.api.context as context\n"
-        "from video_transcript_api.api.services.fast_track import PrioritizedLLMQueue\n"
         "import queue\n"
         "legacy = context.get_llm_queue()\n"
-        "assert isinstance(legacy, PrioritizedLLMQueue)\n"
-        "assert isinstance(legacy, queue.Queue)\n"
+        "assert type(legacy) is queue.Queue\n"
+        "assert legacy.maxsize == context.LLM_QUEUE_MAXSIZE\n"
         "assert context.get_llm_queue() is legacy\n"
         "print('import-ok')\n"
     )
@@ -141,45 +154,40 @@ def test_context_and_fast_track_import_without_a_cycle():
     reverse = _run_import(
         "import video_transcript_api.api.services as services\n"
         "import video_transcript_api.api.context as context\n"
-        "from video_transcript_api.api.services.fast_track import PrioritizedLLMQueue\n"
         "assert services.process_llm_queue.__name__ == 'process_llm_queue'\n"
         "assert context.RuntimeContext.__name__ == 'RuntimeContext'\n"
-        "assert PrioritizedLLMQueue.__name__ == 'PrioritizedLLMQueue'\n"
         "print('import-ok')\n"
     )
     assert reverse.returncode == 0, reverse.stderr
     assert "import-ok" in reverse.stdout
 
 
-def test_runtime_start_stop_drains_priority_order_then_shutdown_sentinel(tmp_path):
+def test_runtime_start_stop_drains_fifo_then_shutdown_sentinel(tmp_path):
     """Only this thread calls get() on llm_queue.
 
     close() enqueues the shutdown sentinel; the same thread drains it
     afterwards. No background consumer shares the queue.
     """
-    from video_transcript_api.api.context import RuntimeContext
-    from video_transcript_api.api.services.fast_track import (
-        PRIORITY_BACKFILL,
-        PrioritizedLLMQueue,
-    )
+    import queue
+
+    from video_transcript_api.api.context import LLM_QUEUE_MAXSIZE, RuntimeContext
 
     runtime = RuntimeContext(_minimal_config(tmp_path))
     runtime.start()
     try:
-        assert isinstance(runtime.llm_queue, PrioritizedLLMQueue)
+        assert type(runtime.llm_queue) is queue.Queue
+        assert runtime.llm_queue.maxsize == LLM_QUEUE_MAXSIZE
         assert runtime.llm_thread is None
 
-        runtime.llm_queue.put_nowait(
-            {"task_id": "backfill-1", "queue_priority": PRIORITY_BACKFILL}
-        )
-        runtime.llm_queue.put_nowait({"task_id": "normal-1"})
+        runtime.llm_queue.put_nowait({"task_id": "first"})
+        runtime.llm_queue.put_nowait({"task_id": "second"})
 
         first = runtime.llm_queue.get_nowait()
         runtime.llm_queue.task_done()
         second = runtime.llm_queue.get_nowait()
         runtime.llm_queue.task_done()
-        assert first["task_id"] == "normal-1"
-        assert second["task_id"] == "backfill-1"
+        assert first["task_id"] == "first"
+        assert second["task_id"] == "second"
         assert runtime.llm_queue.unfinished_tasks == 0
 
         assert runtime.close() is True

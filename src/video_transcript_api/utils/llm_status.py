@@ -16,7 +16,7 @@
     utils/task_status.py 的先例)。
 """
 
-from collections.abc import Collection, Mapping
+from collections.abc import Mapping
 import hashlib
 import json
 import re
@@ -30,14 +30,13 @@ class CalibrationStatus(StrEnum):
 
     两条校对路径(纯文本按分段 segment、结构化按分块 chunk)统计口径不同,
     但完成度都收敛到 FULL/PARTIAL/NONE,方便下游(通知、落盘、前端警告条)统一消费。
-    PENDING 与 SummaryStatus.PENDING / ChaptersStatus.PENDING 对称,表示校对阶段
-    尚未执行完成,不由 derive_calibration_status 派生。
+    PENDING is retained for historical artifacts only.
     """
 
     FULL = "full"        # 全部内容成功由 LLM 校对，没有任何原文兜底
     PARTIAL = "partial"  # 部分内容降级为原文或低质量输出，部分正常
     NONE = "none"         # 全部内容降级为原文（LLM 校对完全失败）
-    PENDING = "pending"   # 校对阶段尚未执行完成（任务仍在处理中）
+    PENDING = "pending"
     DISABLED = "disabled"  # 用户通过 processing_options.calibrate=False 主动关闭校对
                             # （区别于 NONE：NONE 是"尝试了但失败"，DISABLED 是"根本没尝试"）
 
@@ -61,8 +60,7 @@ def derive_calibration_status(
             （结构化 chunk 口径的 partial / 纯文本 segment 口径的 low_quality）。
 
     Returns:
-        CalibrationStatus: 按锁定口径返回 FULL/PARTIAL/NONE（DISABLED 与 PENDING 只能由
-        调用方直接赋值，与本函数无关）。
+        CalibrationStatus: Calibration attempts yield only FULL, PARTIAL or NONE.
     """
     if total_units <= 0:
         # 没有任何校对单元，谈不上完成度。
@@ -221,8 +219,6 @@ def calibration_content_matches_published(
 
 
 ARTIFACT_VALIDITY_NOT_SATISFIED = "artifact-validity-not-satisfied"
-CALIBRATION_BACKFILL_INFLIGHT_PREFIX = "calibration-backfill:"
-CALIBRATION_PENDING_TASK_ID_KEY = "calibration_pending_task_id"
 CALIBRATION_GENERATION_KEY = "calibration_generation"
 TRANSCRIPT_SOURCE_FINGERPRINT_KEY = "transcript_source_fingerprint"
 CALIBRATION_TRANSCRIPT_FINGERPRINT_KEY = "calibration_transcript_fingerprint"
@@ -304,17 +300,13 @@ class LayerValidity(StrEnum):
 
     * ``SATISFIED``: trusted terminal status + non-empty cached text + matching
       language.
-    * ``INFLIGHT``: ``calibration_status == pending`` AND an active inflight
-      registration matching this exact pending round (task_id + generation)
-      is present in ``inflight_task_ids``.
     * ``DISABLED``: user explicitly turned the layer off; callers decide
       whether to keep it closed (recalibrate) or run it (explicit request).
-    * ``REDO``: unmatched/stale PENDING, FAILED, NONE, missing/unrecognized
+    * ``REDO``: historical PENDING, FAILED, NONE, missing/unrecognized
       status, missing/empty artifact, or language mismatch.
     """
 
     SATISFIED = "satisfied"
-    INFLIGHT = "inflight"
     DISABLED = "disabled"
     REDO = "redo"
 
@@ -335,18 +327,6 @@ _LAYER_ARTIFACT_KEYS = {
 }
 
 
-def calibration_backfill_inflight_id(
-    task_id: str | None,
-    files_loc: str | None = None,
-) -> str | None:
-    """Build the process-local inflight key bound to one backfill round."""
-    if not isinstance(task_id, str) or not task_id.strip():
-        return None
-    if not isinstance(files_loc, str) or not files_loc.strip():
-        return None
-    return f"{CALIBRATION_BACKFILL_INFLIGHT_PREFIX}{files_loc.strip()}:{task_id.strip()}"
-
-
 def _has_non_empty_artifact(cache_data, layer: str) -> bool:
     if not isinstance(cache_data, dict):
         return False
@@ -358,15 +338,13 @@ def artifact_layer_validity(
     cache_data,
     *,
     layer: str,
-    inflight_task_ids: Collection[str] | None = None,
     language_mismatch: bool = False,
     current_transcript_fingerprint: str | None = None,
 ) -> LayerValidity:
     """Single judge deciding whether cached calibration/summary layers need redo.
 
     Reads only the current media/variant's honest status (never infers
-    completion from file presence alone) plus same-round inflight registration
-    for PENDING calibration (#417 #442) and optional transcript source
+    completion from file presence alone) plus the optional transcript source
     fingerprint (#504).
     """
     if layer not in _TRUSTED_TERMINAL_LAYER_STATUSES:
@@ -393,24 +371,6 @@ def artifact_layer_validity(
         and current_transcript_fingerprint != ""
         and stored_fp != current_transcript_fingerprint
     ):
-        return LayerValidity.REDO
-
-    if layer == "calibration" and status == CalibrationStatus.PENDING:
-        pending_task_id = (
-            status_obj.get(CALIBRATION_PENDING_TASK_ID_KEY)
-            if isinstance(status_obj, dict)
-            else None
-        )
-        files_loc = (
-            cache_data.get("files_loc") if isinstance(cache_data, dict) else None
-        )
-        expected_id = calibration_backfill_inflight_id(pending_task_id, files_loc)
-        if (
-            expected_id is not None
-            and inflight_task_ids
-            and expected_id in inflight_task_ids
-        ):
-            return LayerValidity.INFLIGHT
         return LayerValidity.REDO
 
     if language_mismatch:
