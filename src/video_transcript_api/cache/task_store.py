@@ -4,10 +4,10 @@ import datetime
 import json
 import secrets
 import uuid
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional
 
 from ..errors import StorageReadError
-from ..utils.logging import setup_logger
+from ..utils.logging import AuditLogger, setup_logger
 from ..utils.url_parser import normalize_share_url
 from ..utils.task_status import TaskStatus
 from .variant_isolation import resolve_media_storage_identity
@@ -16,100 +16,6 @@ logger = setup_logger("cache_manager")
 
 
 class _TaskStoreMixin:
-
-    def list_terminal_tasks(
-        self,
-        *,
-        limit: int = 500,
-        after: Optional[Tuple[Optional[str], str]] = None,
-    ) -> List[Dict[str, Any]]:
-        """Return at most 500 terminal tasks for audit repair/archive.
-
-        Keyset（seek）分页，取代此前的持久 OFFSET（codex review 第 4 轮 T3，
-        见 AuditLogger.repair_task_snapshots 调用侧的详细动机说明）。
-
-        根治动机：OFFSET 是"数第几行"，其含义依赖于查询时集合的当前顺序；
-        `cleanup_task_status` 会按 `COALESCE(completed_at, created_at)` 从旧
-        到新删除终态任务——与本方法的排序完全同向。若 repair 上一轮停在
-        OFFSET=500，下一轮维护周期开始前 cleanup 恰好删掉了最旧的一批行，
-        剩余集合会整体左移：原本排在第 500~999 位的任务现在变成排在第
-        300~799 位（差值等于被删的行数），resume 时用的还是旧 OFFSET=500，
-        实际会从"新顺序下的第 500 位"续扫——把第 300~499 位这一整段任务
-        （在被删除之前，它们原本排在第 500~699 位，此前从未被扫到过）
-        永久跳过，直到游标绕回 0 重新整轮扫描（若真的会绕回的话）。
-
-        Keyset 分页把"续扫位置"表达成一个具体的值（上一页最后一条记录的
-        排序键、task_id），而不是行号：`WHERE (排序键, task_id) > (?, ?)`
-        天然只依赖"排在这个值之后"这一关系，与集合中排在这个值*之前*的行
-        是否被删除完全无关——cleanup 删掉的行永远只会让"已经在游标之前"
-        的这一段变短，绝不会导致游标之后的行被跳过。
-
-        SQLite 行值（row value）比较自 3.15.0（2016）起支持；本项目部署
-        目标 `python:3.11-slim`（Debian bookworm）自带 SQLite 3.40+，本地
-        开发环境验证为 3.50.4（`sqlite3.sqlite_version_info`），均远高于
-        该门槛，故直接使用行值比较写法，不需要展开成
-        `排序键 > ? OR (排序键 = ? AND task_id > ?)` 的等价形式。
-
-        排序键为什么是 COALESCE(completed_at, created_at, '') 而不是原始
-        completed_at（本地 codex review 第 5 轮 F1 修复）：completed_at
-        列本身允许 NULL（历史遗留行/迁移边缘场景），而 SQLite 行值比较
-        一旦遇到 NULL 就恒为 unknown（WHERE 中视为 false）。若排序键仍是
-        原始 completed_at：(a) 某一页最后一行恰好 completed_at IS NULL
-        时，调用方按约定取该行的排序键作为下一页游标，得到 (NULL,
-        task_id)——下一页 `(completed_at, task_id) > (NULL, ?)` 对任何行
-        都不成立，返回空集，被误判为"整轮扫描完成"；(b) 即便游标本身非
-        NULL，只要集合中还有别的 completed_at IS NULL 的行，它们与非
-        NULL 游标比较同样恒为 unknown，会被永久排除在所有后续页面之外。
-        与 `cleanup_task_status` 同口径改用 COALESCE 后，NULL 行会有一个
-        确定、可比较的排序键（回退到 created_at，理论上不应为空的
-        NOT-NULL-by-convention 列；用 '' 再兜底一层防御性极端情形），彻底
-        消除这两类"NULL 打断 keyset 游标"的场景。
-
-        Args:
-            limit: 期望返回的最大行数，仍钳制到 [1, 500]（与此前的 500 上限
-                语义保持一致）。
-            after: 上一页最后一条记录的 (排序键, task_id)；排序键即
-                COALESCE(completed_at, created_at, '') 的值，不是原始
-                completed_at。为 None 时从头开始扫描（游标归零后的首轮）。
-
-        Returns:
-            按 COALESCE(completed_at, created_at, ''), task_id 升序排列的
-            任务字典列表。
-        """
-        # 排序键/比较键统一用 COALESCE(completed_at, created_at, '') ——
-        # 与 cleanup_task_status 同口径（见其 SQL），既处理历史遗留的
-        # completed_at IS NULL 终态行，也兜底 created_at 本身异常为空的
-        # 极端情形。SQLite 行值比较遇 NULL 时结果恒为 unknown（WHERE 中
-        # 视为 false）：若仅在 ORDER BY 侧兜底、WHERE 侧仍用原始
-        # completed_at 比较，NULL 行依然会在游标非 NULL 后被永久排除；
-        # 若仅在 WHERE 侧兜底、ORDER BY 侧不兜底，则返回顺序与比较基准
-        # 不一致，keyset 语义整体失效。两处必须同一个表达式（本地 codex
-        # review 第 5 轮 F1）。
-        sort_key = "COALESCE(completed_at, created_at, '')"
-        bounded = min(max(int(limit), 1), 500)
-        with self._get_cursor() as cursor:
-            if after is not None:
-                after_completed_at, after_task_id = after
-                cursor.execute(
-                    "SELECT task_id FROM task_status WHERE status IN (?, ?) "
-                    f"AND ({sort_key}, task_id) > (?, ?) "
-                    f"ORDER BY {sort_key}, task_id LIMIT ?",
-                    (
-                        TaskStatus.SUCCESS,
-                        TaskStatus.FAILED,
-                        after_completed_at,
-                        after_task_id,
-                        bounded,
-                    ),
-                )
-            else:
-                cursor.execute(
-                    "SELECT task_id FROM task_status WHERE status IN (?, ?) "
-                    f"ORDER BY {sort_key}, task_id LIMIT ?",
-                    (TaskStatus.SUCCESS, TaskStatus.FAILED, bounded),
-                )
-            task_ids = [row[0] for row in cursor.fetchall()]
-        return [task for task_id in task_ids if (task := self.get_task_by_id(task_id))]
 
     def generate_task_id(self) -> str:
         """生成全局唯一任务ID"""
@@ -266,7 +172,6 @@ class _TaskStoreMixin:
                           calibration_status: str = None, summary_status: str = None,
                           chapters_status: str = None,
                           terminal_snapshot: Optional[dict] = None,
-                          skip_archive: bool = False,
                           suppress_terminal_notification: bool = False,
                           progress: Optional[dict] = None) -> bool:
         """
@@ -304,16 +209,6 @@ class _TaskStoreMixin:
                 （HTTP 建行后清理路径）据此表达「这个终态不该通知用户」；
                 写完之后 DB 里没有任何可投递的行，不存在「先插 pending 再标
                 sent」那个自找的崩溃窗口。
-            skip_archive: 为 True 时跳过终态写入附带的同步审计快照归档
-                （archive_task_snapshot）。默认 False 与原有行为一致：正常终态写入
-                仍同步归档，保证 /api/audit/history 等查询可以立即看到
-                新完成的任务。仅关闭清算（drain_non_terminal_tasks_on_
-                shutdown）传 True：关闭路径与仍在跑的维护线程（如
-                repair_task_snapshots）共享 _terminal_archive_lock，同步归档可能
-                被它阻塞，从根上避开这个锁竞争窗口；跳过的
-                归档由下次启动的 repair_task_snapshots 补录（它对已存在
-                快照的任务直接跳过，天然幂等）。（本地 codex review
-                第 7 轮 H3）
         """
         try:
             # 将空字符串转换为 None，避免存储无意义的空字符串
@@ -324,6 +219,8 @@ class _TaskStoreMixin:
             )
 
             with self._get_cursor() as cursor:
+                if status in (TaskStatus.SUCCESS, TaskStatus.FAILED):
+                    cursor.execute("BEGIN IMMEDIATE")
                 # 构建更新语句
                 update_fields = ["status = ?"]
                 params = [status]
@@ -413,6 +310,8 @@ class _TaskStoreMixin:
                            WHERE root_task_id = ? AND terminal_at IS NULL""",
                         (task_id, task_id, task_id),
                     )
+                    cursor.execute("SELECT * FROM task_status WHERE task_id = ?", (task_id,))
+                    AuditLogger.write_task_snapshot(cursor, dict(cursor.fetchone()))
                 if not updated:
                     logger.info(
                         f"任务状态更新被终态黏性拦截(已是终态,跳过): {task_id} -> {status}"
@@ -428,25 +327,6 @@ class _TaskStoreMixin:
                             (task_id,),
                         )
 
-            # Cross-database writes cannot be atomic. Persist the task terminal
-            # state first, then best-effort its audit-owned snapshot. A failed
-            # snapshot never deletes the task row; startup/maintenance repair
-            # can safely retry this idempotent upsert. skip_archive=True (shutdown
-            # drain, see the Args docstring above) deliberately skips this
-            # synchronous archive step to avoid contending on
-            # _terminal_archive_lock with an in-flight maintenance call.
-            if (
-                updated
-                and status in (TaskStatus.SUCCESS, TaskStatus.FAILED)
-                and not skip_archive
-            ):
-                with self._terminal_archive_lock:
-                    try:
-                        task = self.get_task_by_id(task_id)
-                        if task is not None and self.audit_logger is not None:
-                            self.audit_logger.archive_task_snapshot(task)
-                    except Exception:
-                        logger.exception("终态任务审计快照归档失败，将由修复任务重试: {}", task_id)
             return updated
 
         except Exception as e:
@@ -516,132 +396,43 @@ class _TaskStoreMixin:
         return task
 
     def get_task_by_view_token(self, view_token: str) -> Optional[Dict[str, Any]]:
-        """
-        根据view_token获取任务信息
-
-        排序策略分三段，不穷举具体状态值，避免状态机演进（新增状态）时腐化：
-        - success 永远最高优先级（优先返回成功状态的任务）
-        - failed 永远垫底，避免旧的失败记录掩盖同一 view_token 下更新的、
-          仍在处理中（queued/processing/calibrating 等）或已成功的任务
-        - 其余任何状态（不管是当前已知的还是未来新增的）统一排在中间优先级，
-          组内按 created_at DESC 排序，返回最新的一条
-        （具体排序表达式见类级常量 _TASK_STATUS_PRIORITY_ORDER_BY）
-
-        K4 修复（本地 codex review 第 8 轮）：此前只取排序后的第一条候选，
-        若它的审计快照标记 content_expired 就直接整体返回 None——但同一个
-        view_token 下可能存在排序更靠后、仍然有效（未过期）的兄弟任务
-        （例如清理流程在"标记过期"与"物理删除"之间崩溃残留、或新任务复用了
-        同一 view_token），这条过期候选会把它们一并遮蔽，本该可见的有效
-        任务因此查不到。现在改为按排序依次遍历候选，过期的跳过继续看下一
-        条，全部过期（或压根没有候选）才返回 None——既保持既有排序语义，
-        又不再让单条过期兄弟行拖垮整个 view_token 的可见性。
-
-        Args:
-            view_token: 查看token
-
-        Returns:
-            Dict: 任务信息
-        """
+        """Resolve the highest-priority live task for a shared view token."""
         if not view_token or view_token.startswith("upload_"):
             return None
         try:
             with self._get_cursor() as cursor:
-                # success 最高优先级；failed 垫底；其余状态居中按最新排序。
-                # 不加 LIMIT 1：需要在过期候选上跳过继续看下一条，见上方
-                # K4 修复说明。
                 cursor.execute(f"""
                     SELECT * FROM task_status
-                    WHERE view_token = ?
-                    ORDER BY
-                        {self._TASK_STATUS_PRIORITY_ORDER_BY}
+                    WHERE view_token = ? AND {self._LIVE_TASK_PREDICATE}
+                    ORDER BY {self._TASK_STATUS_PRIORITY_ORDER_BY}
+                    LIMIT 1
                 """, (view_token,))
-                for row in cursor.fetchall():
-                    task = dict(row)
-                    if self.audit_logger is not None:
-                        snapshot = self.audit_logger.get_task_snapshot(task["task_id"])
-                        if snapshot and snapshot.get("content_expired"):
-                            logger.warning(
-                                "跳过已撤销的候选任务，继续查找同 view_token 下的有效任务: "
-                                "task_id={}", task["task_id"]
-                            )
-                            continue
-                    return task
-                return None
+                row = cursor.fetchone()
+                return dict(row) if row is not None else None
 
         except Exception as e:
             logger.error("STORAGE_READ_FAILED lookup task by view token: {}", e)
             raise StorageReadError(retryable=True) from e
 
+    # Legacy cleanup could leave a live task row beside a revoked snapshot.
+    _LIVE_TASK_PREDICATE = """NOT EXISTS (
+        SELECT 1 FROM task_audit_snapshots s
+        WHERE s.task_id = task_status.task_id AND s.content_expired = 1
+    )"""
+
     def list_tasks_by_view_token(self, view_token: str) -> List[Dict[str, Any]]:
-        """按 view_token 枚举 cache.db task_status 里的全部任务行（任意状态，
-        含尚未终态的 queued/processing/calibrating 等），只投影归属判定需要
-        的最小字段。
-
-        用途：routes/audit.py::get_task_summary 的 view_token 归属校验
-        （本地 codex review 第 5 轮 F2）。此前该校验只兜底
-        `task_audit_snapshots` 里同一 view_token 下的其它任务——但那张表
-        只有任务终态归档后才有对应行（见 AuditLogger.archive_task_snapshot
-        的调用时机：任务完成时/repair_task_snapshots 补录）。同一
-        view_token 下，若当前用户自己提交的任务尚未终态（还在排队/处理
-        中），它在 task_audit_snapshots 里完全没有行，仅存在于这里
-        （cache.db 的 task_status），旧的两级归属检查会漏掉它，导致合法
-        提交者查询自己尚在处理中的任务摘要时被误判为 403。
-
-        R1（PR3 review hardening）：跳过已撤销（content_expired）的候选行，
-        与 get_task_by_view_token 对同一份 task_status 结果集的处理方式
-        （上方方法的 K4 修复）保持同一语义——撤销时 AuditLogger.expire_
-        task_snapshot 会把 task_audit_snapshots 里对应行的 view_token 置
-        NULL、content_expired 置 1，但 cache.db 这张 task_status 表不受
-        影响，撤销后残留的行仍然带着原 submitted_by。若不过滤，这行残留
-        证据会被 routes/audit.py::check_view_token_ownership 当作"正面
-        归属证据"采信，让已撤销任务的提交者继续凭共享 view_token 读取
-        （甚至触发 recalibate）该 view_token 下其他人仍然有效的任务。
-
-        轻量性：`view_token` 列已有索引 `idx_view_token`（见
-        `_init_database`），且一个 view_token 下的任务行数通常是个位数
-        （同 URL/同 platform+media_id 重复提交才会复用同一个 view_token，
-        见 create_task 的查重策略），不会是全表扫描或大结果集；逐行查一次
-        审计快照的开销可忽略。
-
-        Args:
-            view_token: 查看token
-
-        Returns:
-            List[Dict]: 每条为 {"task_id": str, "submitted_by": Optional[str]}，
-            已跳过 content_expired 的行，按 task_status 表的自然顺序返回，
-            不保证排序（调用方只需要做成员归属判定，不关心顺序）。
-            查询或快照读取失败时抛出 StorageReadError，禁止使用不完整的归属证据。
-        """
+        """Return live ownership evidence, including tasks not yet terminal."""
         try:
             with self._get_cursor() as cursor:
                 cursor.execute(
-                    "SELECT task_id, submitted_by FROM task_status WHERE view_token = ?",
+                    "SELECT task_id, submitted_by FROM task_status "
+                    f"WHERE view_token = ? AND {self._LIVE_TASK_PREDICATE}",
                     (view_token,),
                 )
-                rows = cursor.fetchall()
-
-            results = []
-            for row in rows:
-                task_id, submitted_by = row[0], row[1]
-                if self.audit_logger is not None:
-                    snapshot = self.audit_logger.get_task_snapshot(task_id)
-                    if snapshot and snapshot.get("content_expired"):
-                        logger.warning(
-                            "跳过已撤销的候选任务，不作为 view_token 归属证据: "
-                            "task_id={}", task_id
-                        )
-                        continue
-                results.append({"task_id": task_id, "submitted_by": submitted_by})
-            return results
+                return [dict(row) for row in cursor.fetchall()]
         except Exception as e:
             logger.error("STORAGE_READ_FAILED list tasks by view token: {}", e)
             raise StorageReadError(retryable=True) from e
-
-    def task_exists(self, task_id: str) -> bool:
-        """Check task existence for cross-database cleanup; database errors propagate."""
-        with self._get_cursor() as cursor:
-            cursor.execute("SELECT 1 FROM task_status WHERE task_id=?", (task_id,))
-            return cursor.fetchone() is not None
 
     def update_task_llm_config(self, task_id: str, llm_config: Dict[str, Any]) -> bool:
         """

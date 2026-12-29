@@ -108,10 +108,7 @@ def _task_attribution_condition(user_id: Optional[str]) -> tuple[str, list]:
     （routes/tasks.py）从不检查这个返回值。一旦"提交类端点"那一行审计日志
     写失败，任务依然有完整、正确归属的 task_audit_snapshots 快照（
     submitted_by 由 create_task() 从调用方的内存态 user_id 直接写入，不
-    依赖审计日志是否写成功），但因为 a 侧压根没有这一行，以 a 为驱动表的
-    查询里根本不存在这一行可供 JOIN——任务永久从提交者的历史/过滤选项里
-    消失，repair_task_snapshots 也只补快照、不补（也补不出，因为
-    wechat_webhook 等字段从未存过 cache.db）日志行，无法自愈。
+    依赖审计日志是否写成功），但以 a 为驱动表会漏掉没有提交审计行的任务。
 
     修复：所有三处查询翻转为 `FROM task_audit_snapshots s LEFT JOIN
     api_audit_logs a`，s.submitted_by 成为唯一权威判定，不再要求 a 存在。
@@ -147,10 +144,8 @@ def _normalize_history_status(status: Optional[str]) -> str:
 async def get_audit_stats(days: int = 30, user_info: dict = Depends(verify_token)):
     """获取 API 调用统计与 LLM token 用量统计（按 days 时间窗口）。
 
-    user_stats 已按 user_id 过滤，天然只反映调用方自己的数据。llm_usage
-    则不同：llm_usage 表没有 user_id 列（token 用量按任务/阶段审计，不是
-    按用户维度设计的），usage_recorder.get_stats() 聚合的是全库所有调用方
-    的用量总和。多用户模式下，若不加区分地把这份全局聚合返回给任意认证
+    user_stats 已按 user_id 过滤，天然只反映调用方自己的数据。现有的
+    llm_usage 响应仍聚合全库用量（包括没有 user_id 的历史行）。多用户模式下，若不加区分地把这份全局聚合返回给任意认证
     通过的用户，会把其他租户的调用规模/成本信息泄露给彼此（ci-gate
     review）——因此只对能代表"系统所有者"视角的调用方暴露：
     - 单用户模式（未配置多用户表，只用 fallback token 登录）：压根不存在
@@ -201,8 +196,6 @@ async def get_summary_ratio_stats(
 
     try:
         app_config = get_config()
-        storage = app_config.get("storage", {})
-        audit_db_path = storage.get("audit_db") or get_audit_logger().db_path
         cache_manager = get_cache_manager()
         cache_db_path = str(cache_manager.db_path)
         cache_root = Path(cache_manager.cache_dir)
@@ -212,7 +205,7 @@ async def get_summary_ratio_stats(
 
         data = await asyncio.to_thread(
             compute_summary_ratio_stats,
-            audit_db_path=audit_db_path,
+            audit_db_path=cache_db_path,
             cache_db_path=cache_db_path,
             cache_root=cache_root,
             days=days,
@@ -273,7 +266,7 @@ async def get_history(
     user_info: dict = Depends(verify_token),
 ):
     """
-    查询 audit.db 自有任务快照；不连接 cache.db。
+    查询主库里的任务审计快照。
 
     默认只返回已完成（completed）的任务，支持按日期、webhook、平台、频道过滤。
     """
@@ -435,16 +428,9 @@ async def get_history(
     #     字段（video_url/wechat_webhook/api_key_masked/更精确的
     #     request_time）——即使这一行缺失，s 本身仍然入选。
     #   分支二（兼容路径，此前唯一的路径）：FROM api_audit_logs a，仅在
-    #     NOT EXISTS 对应快照时才纳入。这条分支必须保留：快照要到任务
-    #     first 归档（成功/失败）时才会出现，见 CacheManager.
-    #     update_task_status 里对 archive_task_snapshot 的调用点；一个
-    #     已提交但从未归档过快照的任务（例如仍在排队，或
-    #     archive_task_snapshot 反复失败）此前也会在 status=all 时出现
-    #     （test_left_join_null_task_included_when_status_all 锁死的既有
-    #     行为），分支一覆盖不到这类"压根没有快照"的任务。NOT EXISTS 防止
-    #     与分支一重复计数同一个 task_id：快照一旦存在，任务的去留完全由
-    #     分支一的归属判定决定，不能被分支二用"存在审计行"重新捞回来
-    #     （那样会让不属于自己、且未通过归属判定的任务绕过判定重新出现）。
+    #     NOT EXISTS 对应快照时才纳入，例如仍在排队或升级前没有归档的
+    #     历史任务。NOT EXISTS 防止同一个任务被两条路径重复计数，也避免
+    #     审计行绕过快照上的归属判定。
     join_sql, join_params = _submission_log_join_condition()
     attribution_sql, attribution_params = _task_attribution_condition(user_id)
     endpoint_placeholders = ",".join("?" for _ in SUBMISSION_ENDPOINTS)
@@ -566,11 +552,10 @@ async def get_history(
     exec_params = cte_params + params
 
     def _run_query():
-        # Read only audit.db; snapshots are audit-owned.
         conn = sqlite3.connect(audit_logger.db_path)
-        conn.execute("PRAGMA journal_mode=WAL")
         try:
             conn.execute("PRAGMA query_only = 1")
+            conn.execute("BEGIN")
 
             cur = conn.cursor()
             cur.execute(count_sql, exec_params)

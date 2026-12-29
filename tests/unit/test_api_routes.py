@@ -567,8 +567,10 @@ class TestTranscribeQueueBackpressure:
 
             assert resp.status_code == 503
 
-            rows = cache_manager.list_terminal_tasks(limit=10)
-            assert len(rows) == 1, "the task create_task() wrote must have landed as a terminal row"
+            with cache_manager._get_cursor() as cursor:
+                rows = cursor.execute("SELECT task_id, status FROM task_audit_snapshots").fetchall()
+            assert len(rows) == 1, "the created task must have landed as an audit snapshot"
+            assert rows[0]["status"] == TaskStatus.FAILED
             new_task = cache_manager.get_task_by_id(rows[0]["task_id"])
             assert new_task["status"] == TaskStatus.FAILED
             assert "队列已满" in new_task["error_message"]
@@ -696,8 +698,10 @@ class TestTranscribeGenericQueueException:
 
             assert resp.status_code == 500
 
-            rows = cache_manager.list_terminal_tasks(limit=10)
-            assert len(rows) == 1, "the task create_task() wrote must have landed as a terminal row"
+            with cache_manager._get_cursor() as cursor:
+                rows = cursor.execute("SELECT task_id, status FROM task_audit_snapshots").fetchall()
+            assert len(rows) == 1, "the created task must have landed as an audit snapshot"
+            assert rows[0]["status"] == TaskStatus.FAILED
             new_task = cache_manager.get_task_by_id(rows[0]["task_id"])
             assert new_task["status"] == TaskStatus.FAILED
             assert "任务加入队列失败" in new_task["error_message"]

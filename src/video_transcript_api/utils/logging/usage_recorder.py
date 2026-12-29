@@ -48,6 +48,10 @@ class UsageRecorder:
         # AuditLogger 内部连接按线程隔离已是线程安全的，这里额外加锁是为了
         # 保护 record() 方法本身在同一线程内的可重入调用不产生竞态（防御性）
         self._lock = threading.Lock()
+        with self._audit_logger._get_cursor() as cursor:
+            self._has_task_table = cursor.execute(
+                "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='task_status'"
+            ).fetchone() is not None
 
     def record(
         self,
@@ -60,11 +64,13 @@ class UsageRecorder:
         total_tokens: Optional[int],
         duration_ms: int,
         usage_missing: bool,
+        user_id: Optional[str] = None,
     ) -> bool:
         """记录一次 LLM 调用的 token 用量
 
         Args:
             task_id: 任务 ID，缺失时记为 'unknown'
+            user_id: 调用方；未传时，从主库中的任务提交者获取。
             stage: 调用阶段（calibration/summary/speaker_inference/validation 等），
                 缺失时记为 'unknown'
             model: 实际使用的模型名，缺失时记为 'unknown'
@@ -87,12 +93,17 @@ class UsageRecorder:
 
             with self._lock:
                 with self._audit_logger._get_cursor() as cursor:
+                    user_sql = "?"
+                    user_params = (user_id,)
+                    if user_id is None and task_id is not None and self._has_task_table:
+                        user_sql = "(SELECT submitted_by FROM task_status WHERE task_id = ?)"
+                        user_params = (task_id,)
                     cursor.execute(
-                        """
+                        f"""
                         INSERT INTO llm_usage
                         (task_id, stage, model, prompt_tokens, completion_tokens,
-                         total_tokens, duration_ms, usage_missing, created_at)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                         total_tokens, duration_ms, usage_missing, created_at, user_id)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, {user_sql})
                         """,
                         (
                             resolved_task_id,
@@ -104,6 +115,7 @@ class UsageRecorder:
                             duration_ms,
                             1 if usage_missing else 0,
                             created_at,
+                            *user_params,
                         ),
                     )
             return True

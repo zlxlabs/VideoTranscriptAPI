@@ -293,11 +293,12 @@ data/temp/
 ### 审计日志
 
 - 记录 API 端点、请求/响应时间、处理耗时、状态码、用户信息
-- **LLM token 用量审计**（`audit.db` schema v3，`llm_usage` 表）：每次 `LLMClient.call()` 调用记一行，含 `task_id`/`stage`（calibration/summary/speaker_inference/validation 等）/`model`/prompt·completion·total tokens/耗时；provider 未回报用量时仍写入一行并标记 `usage_missing`，避免静默丢弃。json_object 模式的 Self-Correction 重试触发多次真实 API 往返时，桥接槽按顺序累积全部快照并对 token 求和落一行（而非只记最后一次）；只要有任一次尝试缺失 usage，该行仍会标记 `usage_missing=True`，已知部分求和仅作为下界参考，不会被误标为完整数据。标题生成（通用下载器场景）已改走 `LLMClient.call()`，计入用量统计
+- API 审计日志、LLM 用量和任务审计快照与任务状态同库存储在 `storage.cache_dir` 下的 `cache.db`（默认 `data/cache/cache.db`）。旧拆库升级见 [SQLite 备份与迁移](operations/sqlite-backup.md)。
+- **LLM token 用量审计**（`llm_usage` 表）：每次 `LLMClient.call()` 调用记一行，含 `task_id`/`stage`（calibration/summary/speaker_inference/validation 等）/`model`/prompt·completion·total tokens/耗时；provider 未回报用量时仍写入一行并标记 `usage_missing`，避免静默丢弃。json_object 模式的 Self-Correction 重试触发多次真实 API 往返时，桥接槽按顺序累积全部快照并对 token 求和落一行（而非只记最后一次）；只要有任一次尝试缺失 usage，该行仍会标记 `usage_missing=True`，已知部分求和仅作为下界参考，不会被误标为完整数据。标题生成（通用下载器场景）已改走 `LLMClient.call()`，计入用量统计
 - `llm_usage` 全局聚合（按 stage/总计）不区分调用方用户；多用户模式下仅系统所有者视角（单 token 回退模式，或多用户模式下的 legacy fallback token）可见，避免跨租户泄露调用规模/成本信息，见 `GET /api/audit/stats`
-- **任务审计快照**（`audit.db` schema v4，`task_audit_snapshots` 表）：终态任务以幂等 upsert 归档标题、平台、提交者、处理选项和状态。升级启动时会用每批最多 500 条的 repair 操作循环完成全部旧终态任务回填，再对外服务；周期维护继续补偿运行期失败。任务清理在 `cache.db` 跨进程写锁覆盖下严格执行“复检资格 → 归档 → 清空 `view_token` 并标记 `content_expired` → 删除任务行”；任一步失败都保留任务供后续 cleanup 重试。若删除失败且任务行仍在，会补偿恢复快照 capability；若进程在标记过期后、删除任务行前中断，普通 archive/repair 不会复活已撤销的 capability，下一次 cleanup 会幂等地继续删除任务行。尚未标记内容过期的快照即使暂时没有审计行引用也会保留，避免后续调用审计重新引用该任务时缺失历史；已过期快照仅在最后一条审计引用和对应任务行都消失后清理，不延长正文或转录访问期。
-- **公开 capability fail-closed**：`view_token` 查询同时检查 audit-owned 快照；快照一旦标记 `content_expired`，即使进程在删除 `task_status` 前中断，公开查看也立即返回未找到，不会在跨库恢复窗口重新开放。
-- 查询接口：`GET /api/audit/stats`（含 `llm_usage` 按 stage 聚合 + 总计）、`GET /api/audit/calls`、`GET /api/audit/history`（只查询 `audit.db` 的终态日志和快照，不再按请求 `ATTACH cache.db`；状态过滤仅接受 `success`、`failed`、`all`，并返回 `content_expired`）
+- **任务审计快照**（`task_audit_snapshots` 表）：终态写入与快照归档共用事务。`RuntimeContext.start()` 在导入旧库后一次性回填缺失的旧终态快照。任务清理把资格复检、快照归档并撤销 `view_token`、删除任务行放在同一事务内，失败会回滚。快照保留用于审计，不延长正文或转录访问期。
+- **公开 capability fail-closed**：`view_token` 查询会检查同库审计快照中的 `content_expired`；即使存在从旧拆库迁移过来的已撤销快照与任务行，公开查看也返回未找到。
+- 查询接口：`GET /api/audit/stats`、`GET /api/audit/calls`、`GET /api/audit/history`（查询 `cache.db` 中的审计日志和任务快照，无需挂载另一数据库）。
 
 ### 多渠道通知
 

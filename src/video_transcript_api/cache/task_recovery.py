@@ -195,7 +195,7 @@ class _TaskRecoveryMixin:
 
     def _fail_non_terminal_tasks(
         self, *, reason: str, error_message: str, restrict_to_task_ids: Optional[frozenset] = None,
-        deadline_seconds: Optional[float] = None, skip_archive: bool = False,
+        deadline_seconds: Optional[float] = None,
         created_before: Optional[str] = None, exclude_task_ids: Optional[set] = None,
     ) -> int:
         """共享的逐任务终态写入循环，供 recover_orphaned_tasks()（启动恢复）与
@@ -237,10 +237,6 @@ class _TaskRecoveryMixin:
                 用法——启动期阻塞是可接受的既有特性，不在本次改动范围内。
                 预算耗尽时尚未处理的任务保持非终态，由下一次启动的孤儿恢复
                 兜底（语义闭环已经存在，见 recover_orphaned_tasks 的文档）。
-            skip_archive: 透传给 update_task_status 的同名参数（见其文档）。
-                关闭清算传 True，避开与仍在跑的维护线程共享的
-                _terminal_archive_lock 竞争；跳过的归档由下次启动的
-                repair_task_snapshots 补录。
             created_before: 可选的 created_at 上界（字符串，格式与
                 cleanup_task_status 的 cutoff 相同：SQLite
                 CURRENT_TIMESTAMP 的 "YYYY-MM-DD HH:MM:SS" UTC 文本，
@@ -363,7 +359,6 @@ class _TaskRecoveryMixin:
                         "reason": reason,
                         "recovered_at": recovered_at,
                     },
-                    skip_archive=skip_archive,
                 )
                 if updated:
                     count += 1
@@ -390,7 +385,7 @@ class _TaskRecoveryMixin:
         改为显式 task_id 快照）：启动时这一次性调用（app.py::
         startup_event）不需要它——此刻进程刚起、内存队列必然为空，DB
         里任何非终态行都保证是上一个进程崩溃遗留的僵尸，全部扫描安全。
-        但如果这次调用本身抛异常（如 audit.db/cache.db 锁争用），
+        但如果这次调用本身抛异常（如主库锁争用），
         startup_event 只会记日志、置位 RuntimeContext.recovery_pending
         后继续启动——遗留的非终态任务在服务正常运行期间会永久悬挂，
         除非有后续机制重试。app.py::_periodic_maintenance 提供了这个
@@ -455,19 +450,9 @@ class _TaskRecoveryMixin:
         比"任务永久卡在非终态、客户端轮询到超时"的默认结果更好，因此接受
         这个取舍（详见 _finish_close 的说明）。
 
-        总预算与跳过同步归档（本地 codex review 第 7 轮 H3）：此前本方法
-        无期限地逐任务处理——非终态任务量大、或单个任务的终态写入被拖慢
-        （如磁盘 IO 抖动），都可能长时间阻塞 aclose()，违反"aclose 有界
-        返回"的既定约束；且终态写入默认会同步归档审计快照
-        （update_task_status 内部持有 _terminal_archive_lock），若此刻
-        恰好有一次维护调用（如 repair_task_snapshots）正持有同一把锁，
-        关闭清算会被它阻塞。两个问题的修复：deadline_seconds 给整个清算
-        循环设置总预算，逐任务处理前检查剩余预算，超时立即停止（未清算的
-        任务保持非终态，由下一次启动的孤儿恢复兜底，语义闭环已经存在）；
-        终态写入固定跳过同步归档（_fail_non_terminal_tasks 内部
-        skip_archive=True），从根上避开 _terminal_archive_lock 的竞争——
-        跳过的归档同样由下次启动的 repair_task_snapshots 补录（它对已存在
-        快照的任务直接跳过，天然幂等）。
+        The same SQLite busy-time budget covers the terminal update and audit
+        snapshot. Tasks left non-terminal after the deadline are recovered on
+        the next start.
 
         本方法自身只做同步阻塞查询，不接触网络/线程；调用方决定是否需要
         兜底捕获异常（关闭路径应当兜底以保证进程能退出，其他调用方——
@@ -489,10 +474,6 @@ class _TaskRecoveryMixin:
                 reason="shutdown_drain",
                 error_message="Task interrupted by service shutdown",
                 deadline_seconds=deadline_seconds,
-                # 关闭路径固定跳过同步审计快照归档，避开与仍在跑的维护
-                # 线程共享的 _terminal_archive_lock 竞争——归档交给下次
-                # 启动的 repair_task_snapshots 补录（见上方类文档说明）。
-                skip_archive=True,
             )
             if count:
                 logger.warning(

@@ -392,7 +392,10 @@ def bound_test_runtime(tmp_path, monkeypatch, bind_test_runtime):
         runtime = runtime_context.RuntimeContext(config)
     with ExitStack() as stack:
         runtime.temp_manager = TempFileManager(config["storage"]["temp_dir"])
-        audit_logger = AuditLogger(config["storage"]["audit_db"])
+        cache = CacheManager(config["storage"]["cache_dir"])
+        stack.callback(cache.close)
+        runtime.cache_manager = cache
+        audit_logger = AuditLogger(cache.db_path)
         stack.callback(audit_logger.close)
         runtime.audit_logger = audit_logger
         runtime.usage_recorder = UsageRecorder(audit_logger)
@@ -400,10 +403,6 @@ def bound_test_runtime(tmp_path, monkeypatch, bind_test_runtime):
             users_config_path=str(tmp_path / "runtime-users.json"), fallback_config=runtime.config
         )
         runtime.workspace_dir = config["storage"]["workspace_dir"]
-        cache = CacheManager(config["storage"]["cache_dir"])
-        stack.callback(cache.close)
-        cache.audit_logger = audit_logger
-        runtime.cache_manager = cache
         with bind_test_runtime(runtime):
             yield runtime
 

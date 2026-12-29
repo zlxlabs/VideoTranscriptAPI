@@ -4,9 +4,12 @@ Console output is ASCII English only.
 """
 
 import os
+import sqlite3
 import subprocess
 import sys
 from pathlib import Path
+
+import pytest
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
@@ -159,6 +162,169 @@ def test_context_and_services_import_without_a_cycle():
     )
     assert reverse.returncode == 0, reverse.stderr
     assert "import-ok" in reverse.stdout
+
+
+def test_runtime_imports_legacy_audit_once_without_touching_source(tmp_path):
+    from contextlib import closing
+
+    from video_transcript_api.api.context import RuntimeContext
+    from video_transcript_api.cache.cache_manager import CacheManager
+    from video_transcript_api.utils.logging.audit_logger import AuditLogger
+
+    config = _minimal_config(tmp_path)
+    cache = CacheManager(config["storage"]["cache_dir"])
+    with closing(sqlite3.connect(cache.db_path)) as main, main:
+        main.execute("""
+            INSERT INTO task_status (task_id, view_token, url, status, title)
+            VALUES ('task-old', 'stale-view', 'https://example.com', 'success', 'Live title')
+        """)
+    cache.close()
+    legacy_path = Path(config["storage"]["audit_db"])
+    legacy = AuditLogger(legacy_path)
+    legacy.close()
+    with closing(sqlite3.connect(legacy_path)) as source:
+        # Leave the committed data in WAL, as after an interrupted old process.
+        source.execute("PRAGMA wal_autocheckpoint=0")
+        source.executescript("""
+            DROP INDEX idx_llm_usage_user_time;
+            ALTER TABLE llm_usage DROP COLUMN user_id;
+            INSERT INTO api_audit_logs (id, api_key_masked, endpoint, user_id, task_id, wechat_webhook)
+                VALUES (17, 'legacy-key', '/api/transcribe', 'owner', 'task-old', 'webhook');
+            INSERT INTO task_audit_snapshots (task_id, title, status, content_expired, observability_json)
+                VALUES ('task-old', 'Archived task', 'success', 1, '{"counters":{"cache_hit":1}}');
+            INSERT INTO llm_usage (id, task_id, stage, model, total_tokens, created_at)
+                VALUES (21, 'task-old', 'summary', 'legacy-model', 10, '2025-07-01');
+        """)
+        legacy_wal = legacy_path.with_name("audit.db-wal")
+        before = legacy_path.read_bytes(), legacy_wal.read_bytes()
+        main_path = Path(config["storage"]["cache_dir"]) / "cache.db"
+        for _ in range(2):
+            runtime = RuntimeContext(config)
+            runtime.start()
+            try:
+                assert Path(runtime.audit_logger.db_path).samefile(main_path)
+                with closing(sqlite3.connect(main_path)) as main:
+                    for table in ("api_audit_logs", "task_audit_snapshots", "llm_usage"):
+                        columns = ", ".join(row[1] for row in source.execute(f"PRAGMA table_info({table})"))
+                        expected = source.execute(f"SELECT {columns} FROM {table}").fetchall()
+                        assert len(expected) == 1
+                        assert main.execute(f"SELECT {columns} FROM {table}").fetchall() == expected
+                    assert main.execute("SELECT user_id FROM llm_usage").fetchall() == [(None,)]
+            finally:
+                runtime.close()
+            assert (legacy_path.read_bytes(), legacy_wal.read_bytes()) == before
+
+
+def test_runtime_backfills_only_missing_legacy_terminal_snapshots_once(tmp_path):
+    from contextlib import closing
+
+    from video_transcript_api.api.context import RuntimeContext
+    from video_transcript_api.cache.cache_manager import CacheManager
+
+    config = _minimal_config(tmp_path)
+    cache = CacheManager(config["storage"]["cache_dir"])
+    with closing(sqlite3.connect(cache.db_path)) as main:
+        main.executescript("""
+            INSERT INTO task_status (task_id, view_token, url, status, terminal_snapshot)
+            VALUES ('old-ok', 'live-view', 'https://example.com', 'success',
+                    '{"result":{"notes_status":"generated","transcript":"not audit data"}}'),
+                   ('old-failed', 'failed-view', 'https://example.com', 'failed', NULL),
+                   ('old-queued', 'queued-view', 'https://example.com', 'queued', NULL);
+        """)
+        cache.close()
+        first = RuntimeContext(config)
+        first.start()
+        try:
+            assert main.execute("""
+                SELECT task_id, status, view_token, observability_json
+                FROM task_audit_snapshots ORDER BY task_id
+            """).fetchall() == [
+                ("old-failed", "failed", "failed-view", None),
+                ("old-ok", "success", "live-view", '{"notes_status": "generated"}'),
+            ]
+            assert main.execute("SELECT name FROM migration_meta").fetchall() == [("legacy_terminal_snapshots",)]
+            main.execute("UPDATE task_audit_snapshots SET archived_at = '2000-01-01'")
+            main.commit()
+        finally:
+            first.close()
+
+        # A terminal row written outside the new terminal writer must not cause a second migration.
+        with main:
+            main.execute("""
+                INSERT INTO task_status (task_id, view_token, url, status)
+                VALUES ('after-upgrade', 'later-view', 'https://example.com', 'failed')
+            """)
+        second = RuntimeContext(config)
+        second.start()
+        try:
+            assert main.execute("""
+                SELECT task_id, archived_at FROM task_audit_snapshots
+                WHERE task_id IN ('old-ok', 'old-failed', 'after-upgrade') ORDER BY task_id
+            """).fetchall() == [("old-failed", "2000-01-01"), ("old-ok", "2000-01-01")]
+            assert main.execute("SELECT name FROM migration_meta").fetchall() == [("legacy_terminal_snapshots",)]
+        finally:
+            second.close()
+
+
+def test_runtime_aborts_start_and_rolls_back_if_backfill_receipt_fails(tmp_path):
+    from contextlib import closing
+
+    from loguru import logger
+
+    from video_transcript_api.api.context import RuntimeContext
+    from video_transcript_api.cache.cache_manager import CacheManager
+
+    config = _minimal_config(tmp_path)
+    cache = CacheManager(config["storage"]["cache_dir"])
+    with closing(sqlite3.connect(cache.db_path)) as main:
+        main.executescript("""
+            INSERT INTO task_status (task_id, view_token, url, status)
+            VALUES ('old-ok', 'live-view', 'https://example.com', 'success');
+            CREATE TABLE migration_meta (name TEXT PRIMARY KEY);
+            CREATE TRIGGER deny_backfill_receipt BEFORE INSERT ON migration_meta
+            WHEN NEW.name = 'legacy_terminal_snapshots'
+            BEGIN
+                SELECT CASE WHEN NOT EXISTS (SELECT 1 FROM task_audit_snapshots WHERE task_id = 'old-ok')
+                    THEN RAISE(ABORT, 'receipt attempted before snapshot') END;
+                SELECT RAISE(ABORT, 'backfill receipt write failed');
+            END;
+        """)
+        cache.close()
+        runtime = RuntimeContext(config)
+        messages = []
+        sink = logger.add(messages.append, level="ERROR")
+        try:
+            with pytest.raises(sqlite3.IntegrityError, match="backfill receipt write failed"):
+                runtime.start()
+            assert not runtime.started
+            assert any("legacy-terminal-snapshot-backfill-failed" in message for message in messages)
+            assert main.execute("SELECT task_id FROM task_audit_snapshots").fetchall() == []
+            assert main.execute("SELECT name FROM migration_meta").fetchall() == []
+            assert main.execute("SELECT status FROM task_status WHERE task_id = 'old-ok'").fetchone() == ("success",)
+        finally:
+            logger.remove(sink)
+            runtime.close()
+
+
+def test_runtime_does_not_import_main_db_through_a_hardlink(tmp_path):
+    from video_transcript_api.api.context import RuntimeContext
+
+    config = _minimal_config(tmp_path)
+    first = RuntimeContext(config)
+    first.start()
+    first.audit_logger.log_api_call("example-key", "owner", "/api/transcribe")
+    main_path = first.cache_manager.db_path
+    first.close()
+
+    Path(config["storage"]["audit_db"]).hardlink_to(main_path)
+    second = RuntimeContext(config)
+    second.start()
+    try:
+        with second.audit_logger._get_cursor() as cursor:
+            assert cursor.execute("SELECT COUNT(*) FROM api_audit_logs").fetchone() == (1,)
+            assert cursor.execute("SELECT name FROM migration_meta").fetchall() == [("legacy_terminal_snapshots",)]
+    finally:
+        second.close()
 
 
 def test_runtime_start_stop_drains_fifo_then_shutdown_sentinel(tmp_path, bind_test_runtime):

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Scan audit.db for suspected truncated summary LLM calls.
+"""Scan the SQLite task and audit database for suspected truncated summary LLM calls.
 
 Heuristic (pre-finish_reason): stage=summary, completion_tokens >= threshold,
 created after cutoff. Joins task_audit_snapshots for view_token/title when present.
@@ -17,7 +17,7 @@ import sys
 from pathlib import Path
 
 
-DEFAULT_DB = Path(__file__).resolve().parents[1] / "data" / "audit.db"
+DEFAULT_DB = Path(__file__).resolve().parents[1] / "data" / "cache" / "cache.db"
 DEFAULT_SINCE = "2026-08-24 18:00:00"
 DEFAULT_MIN_COMPLETION_TOKENS = 2400
 
@@ -25,11 +25,12 @@ DEFAULT_MIN_COMPLETION_TOKENS = 2400
 def _resolve_db_path(path: str | None) -> Path:
     if path:
         return Path(path)
-    repo_db = DEFAULT_DB
-    if repo_db.exists():
-        return repo_db
-    fallback = Path(__file__).resolve().parents[2] / "VideoTranscriptAPI" / "data" / "audit.db"
-    return fallback
+    if DEFAULT_DB.is_file():
+        return DEFAULT_DB
+    checkout_parent = Path(__file__).resolve().parents[2]
+    if checkout_parent.name == "VideoTranscriptAPI-worktrees":
+        checkout_parent = checkout_parent.parent
+    return checkout_parent / "VideoTranscriptAPI" / "data" / "cache" / "cache.db"
 
 
 def scan_truncated_summaries(
@@ -38,7 +39,7 @@ def scan_truncated_summaries(
     since: str,
     min_completion_tokens: int,
 ) -> list[dict]:
-    conn = sqlite3.connect(str(db_path))
+    conn = sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
     try:
         cursor = conn.execute(
@@ -99,7 +100,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--db",
         default=None,
-        help=f"Path to audit.db (default: {DEFAULT_DB} or main repo fallback)",
+        help=f"SQLite database, including an explicit legacy audit backup (default: {DEFAULT_DB} or main repo cache.db)",
     )
     parser.add_argument(
         "--since",
@@ -118,8 +119,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     db_path = _resolve_db_path(args.db)
-    if not db_path.exists():
-        print(f"audit.db not found: {db_path}", file=sys.stderr)
+    if not db_path.is_file():
+        print(f"SQLite database file not found: {db_path}", file=sys.stderr)
         return 1
 
     rows = scan_truncated_summaries(
