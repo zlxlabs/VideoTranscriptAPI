@@ -216,8 +216,8 @@ def test_transcriber_does_not_import_api():
     'from importlib import import_module; import_module("video_transcript_api.api.config")',
     'from importlib import import_module as im; im("video_transcript_api.api")',
     'import importlib as il; il.import_module("video_transcript_api.api.context")',
-    'from importlib import import_module; import_module("..api.context", package="video_transcript_api.transcriber.transcriber")',
-    'from importlib import import_module as im; im("..api.context", "video_transcript_api.transcriber.transcriber")',
+    'from importlib import import_module; import_module("..api.context", package="video_transcript_api.transcriber")',
+    'from importlib import import_module as im; im("..api.context", "video_transcript_api.transcriber")',
     'import video_transcript_api.api',
     'from video_transcript_api import api',
 ])
