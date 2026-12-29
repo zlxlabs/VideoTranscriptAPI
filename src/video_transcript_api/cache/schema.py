@@ -21,12 +21,20 @@ class _SchemaMixin:
                     media_id TEXT NOT NULL,
                     use_speaker_recognition BOOLEAN NOT NULL DEFAULT 0,
                     files_loc TEXT NOT NULL,
+                    lineage TEXT,
                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                     UNIQUE(platform, media_id, use_speaker_recognition)
                 )
             ''')
             
+            video_columns = {
+                row[1] for row in cursor.execute("PRAGMA table_info(video_cache)")
+            }
+            if "lineage" not in video_columns:
+                cursor.execute("ALTER TABLE video_cache ADD COLUMN lineage TEXT")
+            cursor.execute("UPDATE video_cache SET lineage = files_loc WHERE lineage IS NULL")
+
             # 新增任务状态表
             cursor.execute('''
                 CREATE TABLE IF NOT EXISTS task_status (

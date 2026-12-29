@@ -134,255 +134,30 @@ def structured_artifact_is_refreshable(
 
 def _refresh_speaker_names_in_existing_structured_artifact(
     *,
-    task_id: str,
-    platform: str,
-    media_id: str,
-    use_speaker_recognition: bool,
-    expected_files_loc: str,
     existing_snapshot: Optional[dict],
     new_speaker_mapping: Any,
     speaker_inference_source: Optional[str] = None,
     new_speaker_inference_meta: Any = None,
-) -> None:
-    """补层刷新：calibrate=False 但 infer_speaker_names=True 时，说话人姓名
-    推断这一轮会产出全新的 speaker_mapping（并已经由 SpeakerInferencer.infer()
-    在本函数运行之前，就先行落盘到 speaker_mapping.json——见该函数的
-    save_speaker_mapping 调用），但 _save_llm_results 的 suppress_calibration
-    保护为了不让本轮未经校对的占位文本覆盖已有的、真正校对过的
-    llm_processed.json，把整个 structured_data 保存都跳过了——这导致查看页
-    实际渲染用的 dialogs[i]["speaker"]（渲染时直接读这个字段，见
-    utils/rendering/dialog_renderer.py::_render_from_structured_data，不会
-    动态回查 speaker_mapping）永远停留在上一次真实校对时解析出的旧姓名，
-    "仅补姓名"这一轮的推断结果对用户来说等于没生效（本地 Codex review
-    发现，第 3 轮）。
+) -> Optional[dict]:
+    """Prepare a complete display-name refresh without changing calibrated text.
 
-    本轮（第 4 轮）重做的一处：旧实现按"旧 speaker_mapping 反查显示名"
-    （{display_name: raw_label}）为 key 定位每条 dialog 对应的原始标签，
-    两个不同原始标签共享同一个旧显示名时（如都无法识别、退化成同一个
-    通用占位名，或两位嘉宾恰好同名）会用 dict 覆盖语义丢掉其中一个，导致
-    该原始标签名下的全部 dialog 被按另一个原始标签的新姓名错误覆盖——
-    真实发生过的"张冠李戴"数据损坏，而不只是理论风险。改为直接读取每条
-    dialog 自带的 "speaker_id" 字段（SpeakerAwareProcessor._normalize_dialog
-    现在会随 "speaker"（显示名）一起保留这个原始标签，schema 演进见该处
-    改动），完全不需要反查，天然不会碰撞。
-
-    旧格式兼容：若既有 dialogs 是本次 schema 演进之前产出的（不带
-    speaker_id），没有原始标签可以精确定位，不做有损猜测——跳过刷新，
-    仅记录一条 warning 说明限制（展示名会在下次完整处理/重新校对、产出
-    新schema 的 structured_data 时自然更新）。这种情况不算"刷新失败"：
-    重试也无法让一份已经不带 speaker_id 的旧产物凭空长出这个字段，继续
-    保留（已经由 infer() 写盘的）新 mapping 不会有任何害处，回滚只会让
-    每次请求都白白重烧一次推断 token。
-
-    本轮（第 6 轮，local codex review G4）新增 speaker_inference_source
-    门槛：旧实现只按"新旧 mapping 是否相等"判断是否刷新——LLM 调用的瞬时
-    故障（网络抖动/限流/超时）在 SpeakerInferencer.infer() 里会退化为
-    identity fallback（{label: label}），这个 identity mapping 几乎总是
-    不同于已有的、真正推断过的好 mapping，会被"新旧不等就刷新"误判成
-    合法更新，直接把已经展示的真名覆盖成"说话人N"占位符，而任务本身仍以
-    success 收尾（调用方 _save_llm_results 不知道这次刷新其实是在拿一份
-    没有任何真实推断依据的结果搞破坏）。"identity_fallback"（LLM 异常/无
-    有效样本/allow_llm=False/说话人列表为空）在这里直接跳过，不触碰既有
-    产物；缺省 None（未显式传入）视为放行——生产环境唯一调用方（下方
-    _save_llm_results）现在总会显式传入这个字段，宽松默认只是为了兼容
-    手工构造调用参数的既有单测，它们本身模拟的就是"本轮真实推断成功"
-    这一场景。
-
-    第 7 轮（H6）修正 "cache_hit" 的处理：此前 "cache_hit"（命中已持久化的
-    speaker_mapping.json，本轮未发起新的 LLM 调用）与 identity_fallback
-    一样被无条件跳过，理由是"既有产物理论上早已与它一致"——但这个假设
-    并不总成立：speaker_mapping.json（映射的权威存储）与
-    llm_processed.json 内嵌的 dialogs 展示姓名，是两份独立持久化的产物，
-    可能因历史部分写入、推断阈值变化等原因各自独立漂移，一旦分叉，旧的
-    "无条件跳过"会让这个分叉永久存在、没有任何自愈机会。现在 cache_hit
-    仍然零 LLM 成本（本轮确实没有发起新的推断调用），但会往下走到与
-    "llm" 来源完全相同的按 speaker_id 逐条比对逻辑：姓名一致则不产生
-    多余写入，一旦发现某条 dialog 的展示姓名与刚读到的权威映射不一致，
-    照样执行刷新——这正是 cache_hit 命中的映射本该反映的真实状态。
-
-    第 8 轮（K5，本地 codex review）：把决策逻辑整体重构为单一的"是否可
-    刷新 -> 是否已经一致 -> 全量原子写入"三段判定，修正三个同源缺陷（都
-    是决策逻辑碎片化的产物，此前分散在函数各处、各自独立判断）：
-
-    (a) 此前 "整份 mapping 相等即跳过" 这条捷径只对非 cache_hit 来源
-        （即 "llm"/None）保留，理由是"本轮确实刚推断，mapping 不变蕴含
-        逐条比对结果也不会变"——但这个假设同样不成立：dialogs 与
-        speaker_mapping 是两份独立持久化的产物，即便本轮 llm 推断出的
-        新 mapping 恰好与旧 mapping 相等，也不能反推 dialogs 展示名此刻
-        已经与它一致（可能是更早一轮 llm 推断成功但展示刷新失败后，
-        mapping 通过其它路径被重新写成同一个值）。现在彻底删除这条捷径，
-        所有来源统一走下面的逐条 speaker_id 比对来判定是否需要刷新，不
-        再看 mapping 整体相等性。
-
-    (b) 此前"是否刷新"由 any()（任意一条 dialog 的姓名变了就整体判定为
-        "changed"）驱动，但换算 refreshed_dialogs 时，缺 speaker_id 或
-        speaker_id 不在新映射里的 dialog 会被跳过、保留旧姓名——而顶层
-        speaker_mapping 仍会整份替换成新映射。这会造成部分提交：产物里
-        一部分 dialog 的展示名对应新映射，另一部分仍对应已被替换掉的旧
-        映射，内部自相矛盾。现在改为先做一次前置校验：只有当"所有相关
-        dialog 都带有非空 speaker_id，且该 speaker_id 都能在新映射里解析
-        出姓名"时才认为整体可刷新（refreshable）；只要有一条不满足，就
-        整体跳过、不做任何改动（不是失败，语义等同旧格式兼容分支：新
-        speaker_mapping 仍会保留，展示名留到下次完整处理时随新 schema 一
-        并更新）。可刷新时才继续判断是否存在展示名分叉（divergent），
-        分叉时才发生一次全量原子写入——不会再出现只改一部分 dialog、
-        mapping 却整份替换的中间态。
-
-    (c) 此前刷新写入失败时，不分来源一律 cache_manager.invalidate_
-        speaker_mapping() 回滚——但 "cache_hit" 来源读到的 mapping 是历史
-        上已经真实推断、成功持久化过的有效资产，本轮并未产生新的 LLM
-        计算；回滚（删除 speaker_mapping.json）会让下一次相同
-        input_fingerprint 的请求被错误地判定为缓存未命中，被迫重新真实
-        调用一次 LLM，只为找回一份其实一直有效的旧结果。现在回滚只保留
-        给 "llm"（含默认 None，视为本轮新持久化）来源；"cache_hit" 来源
-        写入失败时保留原有效 mapping 不动，只如实 raise 上报"这次展示
-        刷新失败了"，不静默声称成功，也不牵连本该继续有效的历史资产——
-        与上面 (b) 的"跳过不算失败，不回滚"要严格区分：这里是"确实尝试
-        写入且真正失败"，仍然要 raise，只是不删 mapping。
-
-    第 9-10 轮（V5/G2，PR3 review hardening 二轮）曾在这里加过"无既有产物
-    可刷新时，把本轮 structured_data 当首份产物首次落盘"的分支，并给它配
-    过一道"既有校对必须确认 FULL 才允许落盘"的门槛（G2）。本轮（H2，增量
-    复核）整段移除，原因：
-
-    (a) G2 的 FULL 门槛判错了对象——它核验的是旧 llm_calibrated 文本是否
-        完整，不是本轮 structured_data 的来源是否经过校对；suppress_
-        calibration=True 恒等于"本轮走 skip_calibration=True 的未校对
-        原文"，即便旧校对确认 FULL，把这份原文当结构化产物落盘仍会被
-        DialogRenderer 无条件优先渲染，用生肉覆盖/伪装已经完整的校对
-        成果，FULL 门槛没能挡住这个问题。
-
-    (b) V5 引入这个分支要解的"结构化产物永远缺失、每次请求都重新排队
-        推断、纯烧 LLM token"死循环，已经由 transcription.py 的 X1 修复
-        （PR3 review hardening 三轮）在源头解决：当校对层已经真正满足
-        （calibrated_layer_satisfied）时，结构化产物单纯缺失不再触发
-        need_speaker_names 重排队（见 transcription.py 对应注释），
-        所以这里不需要靠"首次落盘"自愈。
-
-    (c) 结构化产物缺失时，DialogRenderer 本就会回退到 llm_calibrated.txt
-        的平文本渲染（见 utils/rendering/dialog_renderer.py 的
-        "structured" -> "normal" 策略回退），用户仍能看到已完成的校对
-        内容，不是功能缺失，只是这一轮"仅补姓名"的推断结果这次不落盘。
-
-    现在没有旧产物可"刷新"时，统一记一条 info 日志说明跳过，不做任何
-    写入——与"structured_data 非 dict"的既有跳过语义完全一致，也不再需要
-    额外的 structured_data 参数。真正的"这份媒体的第一份结构化产物"，
-    仍然只能通过 `not suppress_calibration`（真实完整校对轮）那条完整
-    保存分支产生。
-
-    第 11 轮（J2，本地增量复核第 3 轮）：把"是否可刷新"的前置校验（此前
-    分散在这里的 has_raw_labels/unresolvable 两段几乎重复的判定）抽成
-    独立的模块级函数 structured_artifact_is_refreshable，与
-    transcription.py 排队侧判断"要不要排队 need_speaker_names"时用的
-    schema 层判定共用同一份实现——此前排队侧只查
-    isinstance(cached_structured_for_names, dict)，比这里真正尝试写入前
-    的判定宽松得多，"存在但不可刷新"（空 dict、缺字段、旧 schema、混合
-    schema、空 dialogs）的产物会被排队侧误判为可刷新，排队后真烧一次
-    LLM 推断，这里再静默跳过、结果永远不可见。这个函数把校验拆成
-    schema 层（结构形状，排队侧可判）与 mapping 层（speaker_id 能否在
-    权威映射里解析出姓名，只有真正持有映射的这里才判得了）两层，本函数
-    调用时传入 new_speaker_mapping，两层都会被校验。
-
-    Args:
-        existing_snapshot: cache_manager.get_cache(...) 的既有缓存快照
-            （调用方已确认非空，因为 suppress_calibration=True 蕴含
-            calibrated_exists_before=True，即 existing_snapshot 曾经非空）。
-        new_speaker_mapping: 本轮协调器产出的 structured_data["speaker_mapping"]，
-            类型未经调用方校验，可能不是 dict（防御性处理）。
-        speaker_inference_source: SpeakerAwareProcessor.process() 透传的
-            SpeakerInferencer.infer() 返回值里的 "source" 字段
-            （"llm"/"cache_hit"/"identity_fallback"/None），见上方说明。
-        new_speaker_inference_meta: 本轮协调器产出的
-            structured_data["speaker_inference_meta"]（说话人推断 meta，
-            含 confidence_level/guess_name/basis）。非空 dict 时随刷新一并
-            写入产物，避免补层刷新后新名配旧 meta（v9）。
-
-    Raises:
-        OSError: 展示产物刷新真正尝试写入且失败
-            （cache_manager.save_llm_result 返回 False）。调用方
-            （_save_llm_results）没有包 try/except，异常会照原样传播到
-            _handle_llm_task 的外层异常处理，把本次任务标记为 failed。
+    The publisher commits the returned payload together with the authoritative
+    mapping. A cache hit may still need a refresh if older display names differ.
+    Legacy dialogs without usable IDs and identity fallbacks are left alone.
     """
-    # 被测试 monkeypatch 的门面属性：函数体内动态读取，禁止顶层早绑定。
     from . import llm_ops as _facade
 
     logger = _facade.logger
-    cache_manager = _facade.cache_manager
 
     if speaker_inference_source == "identity_fallback":
-        logger.info(
-            f"说话人姓名补层：本轮映射来源为 {speaker_inference_source}"
-            f"（非本轮真实 LLM 推断），跳过刷新展示产物，避免用占位映射"
-            f"覆盖已有好名字: {platform}/{media_id}"
-        )
-        return
-
-    def _write_structured_artifact(content: dict, *, log_verb: str) -> None:
-        """全量原子写入 + 失败回滚（K5 修复 (c) 的落地位置），供"按新映射
-        刷新既有产物"分支调用（H2 移除了曾经共用这份逻辑的"无旧产物、
-        首次落盘"分支，见本函数 docstring）。写盘失败时，"llm"（含默认
-        None）来源要回滚早于本函数已经落盘的 speaker_mapping.json，让
-        下一次请求视为缓存未命中、自然重新触发完整推断；"cache_hit" 来源
-        读到的是历史上已经真实有效的旧映射，回滚只会让下次相同指纹被迫
-        重新调用一次 LLM，因此只如实上报失败、不动它。"""
-        save_ok = cache_manager.save_llm_result(
-            platform=platform,
-            media_id=media_id,
-            use_speaker_recognition=use_speaker_recognition, expected_files_loc=expected_files_loc,
-            llm_type="structured",
-            content=content,
-        )
-        if save_ok:
-            logger.info(
-                f"说话人姓名补层已{log_verb}展示产物: "
-                f"{platform}/{media_id}/llm_processed.json"
-            )
-            return
-        if speaker_inference_source == "cache_hit":
-            logger.error(
-                f"说话人姓名补层{log_verb}展示产物失败（cache_hit 来源，保留"
-                f"原有效 mapping 不回滚，避免下次相同指纹被迫重新调用 LLM）: "
-                f"{platform}/{media_id}"
-            )
-        else:
-            logger.error(f"SPEAKER-REFRESH-FAILED task_id={task_id} {platform}/{media_id} artifact=llm_processed.json")
-            cache_manager.invalidate_speaker_mapping(
-                platform, media_id, expected_files_loc=expected_files_loc,
-                use_speaker_recognition=use_speaker_recognition,
-            )
-        raise OSError(f"说话人姓名补层{log_verb}展示产物失败: {task_id}")
+        return None
 
     old_structured = (existing_snapshot or {}).get("llm_processed")
-    if not isinstance(old_structured, dict):
-        # H2（增量复核）：没有旧产物可"刷新"时不再把本轮 skip_calibration=True
-        # 产出的未校对原文当首份产物落盘（此前的 V5/G2 分支，已整段移除，
-        # 理由详见本函数 docstring）。结构化产物缺失时 DialogRenderer 本就
-        # 回退到 llm_calibrated.txt 的平文本渲染，用户不会因此丢失已完成的
-        # 校对内容；这份媒体真正的首份结构化产物，只能来自真实完整校对轮
-        # （not suppress_calibration）的完整保存分支。
-        logger.info(f"说话人姓名补层：无既有结构化产物可刷新，跳过: {platform}/{media_id}")
-        return
-    if not isinstance(new_speaker_mapping, dict):
-        return  # 本轮没有可用的新映射，无需刷新
-
-    # J2 修复（本地增量复核第 3 轮）：可刷新性前置校验统一收口到
-    # structured_artifact_is_refreshable——与 transcription.py 排队侧的
-    # schema 层判定共用同一份实现（该函数 docstring 有完整分层说明），不
-    # 再各自维护一套"存在但不可刷新"的校验逻辑（旧格式缺 speaker_id、
-    # 混合 schema、空 dialogs 等，此前分散成 has_raw_labels/unresolvable
-    # 两段几乎重复的判定）。这里额外传入 new_speaker_mapping，叠加排队侧
-    # 看不到的 mapping 层校验（speaker_id 必须能在本轮新映射里解析出
-    # 姓名）。任何一层没通过都整体跳过、不做任何改动——不是失败，不回
-    # 滚、不 raise：新 speaker_mapping 仍会保留，展示名留到下次完整处理
-    # （重新校对）时随新 schema 一并更新。
+    if not isinstance(old_structured, dict) or not isinstance(new_speaker_mapping, dict):
+        return None
     if not structured_artifact_is_refreshable(old_structured, new_speaker_mapping):
-        logger.warning(
-            f"说话人姓名补层：既有结构化产物不满足刷新前置条件（缺 "
-            f"speaker_mapping/dialogs 字段、dialogs 为空、存在缺失或未被"
-            f"本轮新映射覆盖的 speaker_id，或是 schema 演进前的旧格式），"
-            f"跳过刷新展示产物: {platform}/{media_id}"
-        )
-        return
+        logger.warning("Speaker refresh skipped: existing dialogs cannot all be resolved")
+        return None
 
     # 只在非 dict 的畸形条目上原样透传（理论防御，正常产物不会出现）；
     # 分叉判定只看这些结构完整的候选。
@@ -398,8 +173,7 @@ def _refresh_speaker_names_in_existing_structured_artifact(
         for d in relevant_dialogs
     )
     if not divergent:
-        logger.info(f"说话人姓名补层：新旧姓名一致，无需刷新展示产物: {platform}/{media_id}")
-        return
+        return None
 
     # 全量原子写入：既然已确认全部可解析，直接按新映射重写每一条相关
     # dialog 的展示名，不再是"部分改、部分不改"。
@@ -414,10 +188,7 @@ def _refresh_speaker_names_in_existing_structured_artifact(
     }
     if isinstance(new_speaker_inference_meta, dict) and new_speaker_inference_meta:
         refreshed_structured["speaker_inference_meta"] = new_speaker_inference_meta
-    # 刷新真正尝试写入且失败时的回滚语义（K5 修复 (c)，按来源区分，与上面
-    # 三处"跳过不算失败"的 return 严格区分——这里是真正尝试写入、真正
-    # 失败）统一走 _write_structured_artifact。
-    _write_structured_artifact(refreshed_structured, log_verb="刷新")
+    return refreshed_structured
 
 
 def _replace_speaker_labels_in_text(text: str, name_replacements: Dict[str, str]) -> str:

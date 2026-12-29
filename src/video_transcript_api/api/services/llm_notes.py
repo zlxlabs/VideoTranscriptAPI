@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Optional
 
 from ...cache.cache_manager import language_mismatched_generation_layers
-from ...cache.variant_isolation import CacheGenerationMismatch
+from ...cache.variant_isolation import CacheGenerationMismatch, resolve_variant_artifact_dir
 from ...errors import StorageReadError
 from ...i18n import get_language
 from ...llm.core.usage_context import set_context
@@ -137,18 +137,23 @@ def _handle_notes_generation(
     use_speaker_recognition = bool(llm_task.get("use_speaker_recognition", False))
     if not platform or not media_id:
         raise ValueError("Detailed notes task requires platform and media_id")
-    cache_dir = (cache_manager.cache_dir / expected_files_loc).resolve()
-    if not cache_dir.is_relative_to(cache_manager.cache_dir.resolve()):
-        raise CacheGenerationMismatch(
-            f"CACHE-GENERATION-MISMATCH: cache_dir outside cache root: {cache_dir!r}"
+    variant = dict(use_speaker_recognition=use_speaker_recognition)
+    with cache_manager.media_lock(platform, media_id):
+        cache_dir = resolve_variant_artifact_dir(
+            cache_manager, platform, media_id, **variant,
+            expected_files_loc=expected_files_loc, caller="_handle_notes_generation",
         )
-
-    notes_status_snapshot = cache_manager.get_cache_strict(
-        platform,
-        media_id,
-        use_speaker_recognition=use_speaker_recognition, exact_variant=True,
-        include_optional_card=False,
-    )
+        if cache_dir is None:
+            raise FileNotFoundError(f"exact cache variant not found for {platform}/{media_id}")
+        cache_dir = cache_dir.resolve()
+        if not cache_dir.is_relative_to(cache_manager.cache_dir.resolve()):
+            raise CacheGenerationMismatch(
+                f"CACHE-GENERATION-MISMATCH: cache_dir outside cache root: {cache_dir!r}"
+            )
+        notes_status_snapshot = cache_manager.get_cache_strict(
+            platform, media_id, **variant, exact_variant=True, include_optional_card=False,
+        )
+        expected_files_loc = notes_status_snapshot["lineage"] or notes_status_snapshot["files_loc"]
     for layer_name, old_language, new_language in language_mismatched_generation_layers(
         notes_status_snapshot,
     ):
@@ -186,6 +191,7 @@ def _handle_notes_generation(
 
     write_notes_progress(0, chapter_count)
 
+    committing = False
     try:
         notes_processor = NotesProcessor(
             llm_client=llm_coordinator.llm_client,
@@ -210,50 +216,38 @@ def _handle_notes_generation(
                 )
                 raise RuntimeError(error_message)
 
-        # Keep the commit-time anchor recheck, notes artifact write, and honest
-        # status merge in the existing per-media critical section. Normal
-        # chapters writers use this same lock, so they cannot change the source
-        # snapshot between this check and the notes commit.
+        committing = True
         with inflight_result_guard(cache_manager, task_id), cache_manager.media_lock(platform, media_id):
+            current = resolve_variant_artifact_dir(
+                cache_manager, platform, media_id, **variant,
+                expected_files_loc=expected_files_loc, caller="_handle_notes_generation",
+            )
+            if current is None:
+                raise FileNotFoundError(f"exact cache variant not found for {platform}/{media_id}")
+            notes_cache = cache_manager.get_cache_strict(
+                platform, media_id, **variant, exact_variant=True, include_optional_card=False,
+            )
             _validate_notes_commit_fingerprint(
-                cache_dir=cache_dir,
+                cache_dir=current,
                 generated_fingerprint=notes_result.fingerprint,
             )
-            notes_cache = cache_manager.get_cache_strict(
-                platform,
-                media_id,
-                use_speaker_recognition=use_speaker_recognition, exact_variant=True,
-                include_optional_card=False,
-            )
-            if not cache_manager.save_llm_result(
-                platform=platform,
-                media_id=media_id,
-                use_speaker_recognition=use_speaker_recognition, expected_files_loc=expected_files_loc,
-                llm_type="notes",
-                content=notes_result.text,
-            ):
-                raise OSError("Failed to persist detailed notes artifact")
-
-            notes_layers = dict(
-                _provenance_layers((notes_cache or {}).get("llm_status"))
-            )
+            notes_layers = dict(_provenance_layers(notes_cache.get("llm_status")))
             notes_record = notes_layers.get("notes")
-            if not isinstance(notes_record, dict):
-                notes_record = {}
-            else:
-                notes_record = dict(notes_record)
-            notes_record["language"] = get_language()
-            notes_layers["notes"] = notes_record
-            cache_manager.save_llm_status(
-                platform=platform,
-                media_id=media_id,
-                use_speaker_recognition=use_speaker_recognition,
-                notes_status=NotesStatus.GENERATED, expected_files_loc=expected_files_loc,
-                artifact_provenance={
-                    "schema_version": "artifact-provenance-v1",
-                    "layers": notes_layers,
-                },
-            )
+            notes_layers["notes"] = {
+                **(notes_record if isinstance(notes_record, dict) else {}),
+                "language": get_language(),
+            }
+            with cache_manager.stage_llm_publication(
+                platform, media_id, **variant, expected_files_loc=expected_files_loc,
+            ) as staged:
+                cache_manager.write_llm_artifact(staged, "notes", notes_result.text)
+                cache_manager.write_llm_status(staged, {
+                    "notes_status": NotesStatus.GENERATED,
+                    "artifact_provenance": {
+                        "schema_version": "artifact-provenance-v1",
+                        "layers": notes_layers,
+                    },
+                })
         notes_outcome["notes_status"] = NotesStatus.GENERATED
         status_written = finalize_terminal_status_and_notify(
             task_id,
@@ -304,7 +298,7 @@ def _handle_notes_generation(
     except (CacheGenerationMismatch, StorageReadError):
         raise
     except Exception:
-        if notes_outcome.get("notes_status") != NotesStatus.GENERATED:
+        if not committing:
             try:
                 publish_inflight_result(
                     cache_manager, task_id, cache_manager.save_llm_status,
