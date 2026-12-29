@@ -12,7 +12,7 @@ import os
 import socket
 import sqlite3
 import sys
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 import pytest
@@ -390,21 +390,22 @@ def bound_test_runtime(tmp_path, monkeypatch, bind_test_runtime):
     with monkeypatch.context() as patcher:
         patcher.setattr(runtime_context, "setup_logger", lambda *args, **kwargs: logger)
         runtime = runtime_context.RuntimeContext(config)
-    runtime.temp_manager = TempFileManager(config["storage"]["temp_dir"])
-    runtime.audit_logger = AuditLogger(config["storage"]["audit_db"])
-    runtime.usage_recorder = UsageRecorder(runtime.audit_logger)
-    runtime.user_manager = UserManager(
-        users_config_path=str(tmp_path / "runtime-users.json"), fallback_config=runtime.config
-    )
-    runtime.workspace_dir = config["storage"]["workspace_dir"]
-    cache = CacheManager(config["storage"]["cache_dir"])
-    cache.audit_logger = runtime.audit_logger
-    runtime.cache_manager = cache
-    try:
+    with ExitStack() as stack:
+        runtime.temp_manager = TempFileManager(config["storage"]["temp_dir"])
+        audit_logger = AuditLogger(config["storage"]["audit_db"])
+        stack.callback(audit_logger.close)
+        runtime.audit_logger = audit_logger
+        runtime.usage_recorder = UsageRecorder(audit_logger)
+        runtime.user_manager = UserManager(
+            users_config_path=str(tmp_path / "runtime-users.json"), fallback_config=runtime.config
+        )
+        runtime.workspace_dir = config["storage"]["workspace_dir"]
+        cache = CacheManager(config["storage"]["cache_dir"])
+        stack.callback(cache.close)
+        cache.audit_logger = audit_logger
+        runtime.cache_manager = cache
         with bind_test_runtime(runtime):
             yield runtime
-    finally:
-        cache.close()
 
 
 @pytest.fixture(autouse=True)
