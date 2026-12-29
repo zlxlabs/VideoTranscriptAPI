@@ -950,7 +950,8 @@ def test_chapter_seed_segments_ignores_corrupt_share_card(tmp_path, monkeypatch)
             title="Chapter Video",
             extra_json_data={
                 "segments": [
-                    {"start_time": 0.0, "end_time": 5.0, "text": "Chapter seed segment"}
+                    {"start_time": 0.0, "end_time": 5.0, "text": "Chapter seed segment"},
+                    {"start_time": 5.0, "end_time": 10.0, "text": "Second seed segment"},
                 ]
             },
         )
@@ -972,7 +973,7 @@ def test_chapter_seed_segments_ignores_corrupt_share_card(tmp_path, monkeypatch)
 
         assert source_kind == "segments"
         assert segments is not None
-        assert len(segments) == 1
+        assert len(segments) == 2
         assert segments[0]["text"] == "Chapter seed segment"
     finally:
         cm.close()

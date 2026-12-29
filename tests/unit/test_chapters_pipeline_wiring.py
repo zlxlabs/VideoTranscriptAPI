@@ -545,6 +545,8 @@ class TestRecalibrateChaptersSkipGate:
                 "dialogs": [
                     {"speaker": "A", "start_time": 0.0, "end_time": 1.0,
                      "text": "x"},
+                    {"speaker": "A", "start_time": 1.0, "end_time": 2.0,
+                     "text": "y"},
                 ],
             },
         }
@@ -644,6 +646,7 @@ class TestRecalibrateChaptersSkipGate:
         # chapters actually runs: timeline seed resolved from cached dialogs
         assert captured["timeline_segments"] == [
             {"speaker": "A", "start_time": 0.0, "end_time": 1.0, "text": "x"},
+            {"speaker": "A", "start_time": 1.0, "end_time": 2.0, "text": "y"},
         ]
 
     def test_non_recalibrate_chapters_requested_still_runs(self, monkeypatch):
@@ -792,7 +795,10 @@ class TestResolveChaptersTimeline:
         mock_cm = MagicMock()
         mock_cm.get_cache_strict.return_value = {
             "llm_processed": {
-                "dialogs": [{"text": "d0", "start_time": "00:00:01"}],
+                "dialogs": [
+                    {"text": "d0", "start_time": "00:00:01"},
+                    {"text": "d1", "start_time": "00:00:02"},
+                ],
             },
             "file_path": "/tmp/x",
         }
