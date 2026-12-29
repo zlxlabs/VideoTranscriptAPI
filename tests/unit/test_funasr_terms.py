@@ -101,10 +101,15 @@ def batch(task_id="t1", result=RESULT):
     }
 
 
-def uploaded_session(events, task_id="t1", result=RESULT, welcome_message=None):
+def uploaded_session(events, task_id="t1", result=RESULT, welcome_message=None, total_chunks=1):
+    chunk_acks = [
+        {"type": "chunk_received", "data": {"progress": (index + 1) * 100 / total_chunks}}
+        for index in range(total_chunks)
+    ]
     return FakeWS([
         welcome_message or welcome(),
         {"type": "upload_ready", "data": {"task_id": task_id}},
+        *chunk_acks,
         {"type": "upload_complete", "data": {}},
         batch(task_id, result),
     ], events)
@@ -220,9 +225,11 @@ def test_capabilities_url_preserves_server_path(server_url, expected):
 
 
 @pytest.mark.parametrize("send_terms", [None, False], ids=["unspecified", "disabled"])
-@pytest.mark.parametrize("file_size", [1024, 5 * 1024 * 1024 + 1], ids=["single", "chunked"])
+@pytest.mark.parametrize(
+    ("file_size", "total_chunks"), [(1024, 1), (5 * 1024 * 1024 + 1, 6)], ids=["small", "large"]
+)
 def test_disabled_terms_keep_upload_request_unchanged(
-    monkeypatch, tmp_path, send_terms, file_size
+    monkeypatch, tmp_path, send_terms, file_size, total_chunks
 ):
     events = []
     result = {
@@ -230,20 +237,7 @@ def test_disabled_terms_keep_upload_request_unchanged(
         "speakers": ["A"],
         "metadata": {"context_applied": False, "terms_count": 0},
     }
-    if file_size == 1024:
-        ws = uploaded_session(events, result=result)
-    else:
-        chunk_acks = [
-            {"type": "chunk_received", "data": {"progress": (index + 1) * 100 / 6}}
-            for index in range(6)
-        ]
-        ws = FakeWS([
-            welcome(),
-            {"type": "upload_ready", "data": {"task_id": "t1"}},
-            *chunk_acks,
-            {"type": "upload_complete", "data": {}},
-            batch("t1", result),
-        ], events)
+    ws = uploaded_session(events, result=result, total_chunks=total_chunks)
     client = make_client(
         monkeypatch,
         tmp_path,
@@ -261,13 +255,12 @@ def test_disabled_terms_keep_upload_request_unchanged(
         "file_name": "audio.mp3",
         "file_size": file_size,
         "file_hash": hashlib.md5(b"a" * file_size).hexdigest(),
+        "chunk_size": 1024 * 1024,
+        "total_chunks": total_chunks,
+        "upload_mode": "chunked",
         "output_format": "json",
         "force_refresh": False,
     }
-    if file_size > 1024 * 1024:
-        expected_data["chunk_size"] = 1024 * 1024
-        expected_data["total_chunks"] = 6
-        expected_data["upload_mode"] = "chunked"
     assert request == {
         "type": "upload_request",
         "data": expected_data,
@@ -483,6 +476,7 @@ def test_existing_task_reconnect_only_polls_without_reprobe_or_reupload(monkeypa
     first = FakeWS([
         welcome(),
         {"type": "upload_ready", "data": {"task_id": "t1"}},
+        {"type": "chunk_received", "data": {"progress": 100}},
         {"type": "upload_complete", "data": {}},
         ConnectionError("dropped"),
     ], events)

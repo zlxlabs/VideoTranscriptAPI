@@ -7,7 +7,7 @@ These tests pin the new client contract against the funASR server's
 "async polling contract + admission control" update:
 
   upload --> task_id --> task_status_batch polling (drop tolerant)
-  queue_full       -> back off per retry_after, full resubmit (no fatal)
+  queue_full       -> back off per retry_after, finalize or resubmit by phase
   task_expired/... -> poll-miss, resubmit by file_hash
   connection drop  -> reconnect & resume polling, NO re-upload
   terminal set     -> completed/failed/timed_out/cancelled all recognized
@@ -17,8 +17,10 @@ The websocket layer is faked (FakeWS) and the clock is faked (FakeClock)
 so no real sleeping or network happens. All console logging is English only.
 """
 
-import json
 import asyncio
+import base64
+import hashlib
+import json
 import threading
 import time
 from types import SimpleNamespace
@@ -39,6 +41,7 @@ from video_transcript_api.transcriber.funasr_client import (
 # Fakes
 # --------------------------------------------------------------------------- #
 WELCOME = {"type": "connected", "data": {"message": "ok"}}
+CHUNK_RECEIVED = {"type": "chunk_received", "data": {"progress": 100}}
 
 
 class FakeWS:
@@ -153,15 +156,15 @@ def run(client, audio_path):
     return asyncio.run(client.transcribe_with_speaker_recognition(str(audio_path)))
 
 
-def small_file(tmp_path):
+def small_file(tmp_path, size=128):
     p = tmp_path / "audio.mp3"
-    p.write_bytes(b"x" * 1024)  # < 5MB -> single upload
+    p.write_bytes(b"x" * size)
     return p
 
 
 def big_file(tmp_path):
     p = tmp_path / "audio_big.mp3"
-    p.write_bytes(b"y" * (6 * 1024 * 1024))  # > 5MB -> chunked upload (6 chunks)
+    p.write_bytes(b"y" * (6 * 1024 * 1024))  # Six 1 MiB chunks.
     return p
 
 
@@ -184,12 +187,15 @@ def test_cache_hit_returns_immediately(monkeypatch, tmp_path):
     out = run(client, small_file(tmp_path))
 
     assert out == result_payload()
-    assert ws.sent_types == ["upload_request"]  # no upload_data sent
+    assert ws.sent_types == ["upload_request"]  # No chunk or finalize frame on a cache hit.
     upload = ws.sent[0]
     assert upload["data"] == {
         "file_name": "audio.mp3",
-        "file_size": 1024,
-        "file_hash": client.calculate_file_hash(tmp_path / "audio.mp3"),
+        "file_size": 128,
+        "file_hash": hashlib.md5(b"x" * 128).hexdigest(),
+        "chunk_size": 1024 * 1024,
+        "total_chunks": 1,
+        "upload_mode": "chunked",
         "output_format": "json",
         "force_refresh": False,
     }
@@ -198,27 +204,46 @@ def test_cache_hit_returns_immediately(monkeypatch, tmp_path):
 
 
 # --------------------------------------------------------------------------- #
-# T2 - single upload happy path -> poll -> completed
+# T2 - one-chunk upload -> poll -> completed
 # --------------------------------------------------------------------------- #
-def test_single_upload_then_poll_completed(monkeypatch, tmp_path):
+@pytest.mark.parametrize("size", [128, 0], ids=["small", "empty"])
+def test_one_chunk_upload_then_poll_completed(monkeypatch, tmp_path, size):
     clock = FakeClock()
     ws = FakeWS([
         WELCOME,
         {"type": "upload_ready", "data": {"task_id": "t1"}},
+        CHUNK_RECEIVED,
         {"type": "upload_complete", "data": {}},
         batch([{"task_id": "t1", "status": "completed", "result": result_payload("done")}]),
     ])
     client, _ = make_client(monkeypatch, [ws], clock)
 
-    out = run(client, small_file(tmp_path))
+    out = run(client, small_file(tmp_path, size))
 
     assert out == result_payload("done")
-    assert "upload_request" in ws.sent_types
-    assert "upload_data" in ws.sent_types
-    assert "task_status_batch" in ws.sent_types
-    # the batch request carried our task_id
-    batch_req = next(m for m in ws.sent if m["type"] == "task_status_batch")
-    assert batch_req["data"]["task_ids"] == ["t1"]
+    payload = b"x" * size
+    checksum = hashlib.md5(payload).hexdigest()
+    assert ws.sent == [
+        {"type": "upload_request", "data": {
+            "file_name": "audio.mp3",
+            "file_size": size,
+            "file_hash": checksum,
+            "chunk_size": 1024 * 1024,
+            "total_chunks": 1,
+            "upload_mode": "chunked",
+            "output_format": "json",
+            "force_refresh": False,
+        }},
+        {"type": "upload_chunk", "data": {
+            "task_id": "t1",
+            "chunk_index": 0,
+            "chunk_size": size,
+            "chunk_hash": checksum,
+            "chunk_data": base64.b64encode(payload).decode(),
+            "is_last": True,
+        }},
+        {"type": "task_status_batch", "data": {"task_ids": ["t1"]}},
+    ]
 
 
 # --------------------------------------------------------------------------- #
@@ -246,18 +271,18 @@ def test_chunked_upload_then_poll_completed(monkeypatch, tmp_path):
 
 
 # --------------------------------------------------------------------------- #
-# T4 - queue_full -> back off per retry_after -> full resubmit -> success
+# T4 - queue_full before upload -> back off per retry_after -> resubmit -> success
 # --------------------------------------------------------------------------- #
 def test_queue_full_backoff_and_resubmit(monkeypatch, tmp_path):
     clock = FakeClock()
     s1 = FakeWS([
         WELCOME,
-        {"type": "upload_ready", "data": {"task_id": "t1"}},
         {"type": "queue_full", "data": {"retry_after": 30, "queue_size": 50, "max_queue_size": 50}},
     ])
     s2 = FakeWS([
         WELCOME,
         {"type": "upload_ready", "data": {"task_id": "t2"}},
+        CHUNK_RECEIVED,
         {"type": "upload_complete", "data": {}},
         batch([{"task_id": "t2", "status": "completed", "result": result_payload("ok")}]),
     ])
@@ -267,9 +292,9 @@ def test_queue_full_backoff_and_resubmit(monkeypatch, tmp_path):
 
     assert out == result_payload("ok")
     assert 30 in clock.sleeps  # honored retry_after
-    # full resubmit happened on the second connection
-    assert "upload_request" in s2.sent_types
-    assert "upload_data" in s2.sent_types
+    assert s1.sent_types == ["upload_request"]
+    assert s2.sent_types == ["upload_request", "upload_chunk", "task_status_batch"]
+    assert s2.sent[0] == s1.sent[0]
 
 
 # --------------------------------------------------------------------------- #
@@ -280,6 +305,7 @@ def test_estimated_wait_seconds_drives_first_delay(monkeypatch, tmp_path):
     ws = FakeWS([
         WELCOME,
         {"type": "upload_ready", "data": {"task_id": "tq"}},
+        CHUNK_RECEIVED,
         {"type": "task_queued", "data": {"task_id": "tq", "queue_position": 3,
                                          "estimated_wait_seconds": 50}},
         batch([{"task_id": "tq", "status": "completed", "result": result_payload()}]),
@@ -300,6 +326,7 @@ def test_terminal_states_raise(monkeypatch, tmp_path, terminal):
     ws = FakeWS([
         WELCOME,
         {"type": "upload_ready", "data": {"task_id": "tf"}},
+        CHUNK_RECEIVED,
         {"type": "upload_complete", "data": {}},
         batch([{"task_id": "tf", "status": terminal, "error": "boom"}]),
     ])
@@ -317,6 +344,7 @@ def test_poll_miss_resubmits_by_hash(monkeypatch, tmp_path):
     s1 = FakeWS([
         WELCOME,
         {"type": "upload_ready", "data": {"task_id": "t1"}},
+        CHUNK_RECEIVED,
         {"type": "upload_complete", "data": {}},
         batch([{"task_id": "t1", "status": None, "error": "task_expired"}]),
     ])
@@ -340,6 +368,7 @@ def test_drop_mid_poll_resumes_without_reupload(monkeypatch, tmp_path):
     s1 = FakeWS([
         WELCOME,
         {"type": "upload_ready", "data": {"task_id": "t1"}},
+        CHUNK_RECEIVED,
         {"type": "upload_complete", "data": {}},
         ConnectionError("dropped during poll"),
     ])
@@ -363,7 +392,7 @@ def test_drop_mid_poll_resumes_without_reupload(monkeypatch, tmp_path):
     assert send_times == [1000 + client.first_delay_fallback + 1]
     # crucial: second session only polled, never re-uploaded
     assert "upload_request" not in s2.sent_types
-    assert "upload_data" not in s2.sent_types
+    assert "upload_chunk" not in s2.sent_types
     assert s2.sent_types == ["task_status_batch"]
 
 
@@ -377,7 +406,6 @@ def test_total_timeout_raises(monkeypatch, tmp_path):
     def factory():
         return FakeWS([
             WELCOME,
-            {"type": "upload_ready", "data": {"task_id": "t"}},
             {"type": "queue_full", "data": {"retry_after": 30}},
         ])
 
@@ -395,6 +423,7 @@ def test_stray_push_during_poll_tolerated(monkeypatch, tmp_path):
     ws = FakeWS([
         WELCOME,
         {"type": "upload_ready", "data": {"task_id": "t1"}},
+        CHUNK_RECEIVED,
         {"type": "upload_complete", "data": {}},
         {"type": "task_progress", "data": {"progress": 42, "status": "processing"}},
         batch([{"task_id": "t1", "status": "completed", "result": result_payload("late")}]),
@@ -415,6 +444,7 @@ def test_legacy_estimated_wait_minutes_no_keyerror(monkeypatch, tmp_path):
     ws = FakeWS([
         WELCOME,
         {"type": "upload_ready", "data": {"task_id": "t1"}},
+        CHUNK_RECEIVED,
         # only the OLD field present, in seconds-less form -> must not KeyError
         {"type": "task_queued", "data": {"task_id": "t1", "queue_position": 2,
                                          "estimated_wait_minutes": 5}},
@@ -434,6 +464,7 @@ def test_queue_ack_without_any_wait_field(monkeypatch, tmp_path):
     ws = FakeWS([
         WELCOME,
         {"type": "upload_ready", "data": {"task_id": "t1"}},
+        CHUNK_RECEIVED,
         {"type": "task_queued", "data": {"task_id": "t1"}},  # no wait field at all
         batch([{"task_id": "t1", "status": "completed", "result": result_payload()}]),
     ])
@@ -452,6 +483,7 @@ def test_sparse_completed_item_no_keyerror(monkeypatch, tmp_path):
     ws = FakeWS([
         WELCOME,
         {"type": "upload_ready", "data": {"task_id": "t1"}},
+        CHUNK_RECEIVED,
         {"type": "upload_complete", "data": {}},
         # completed item missing progress/srt_content/error keys
         batch([{"task_id": "t1", "status": "completed", "result": result_payload()}]),
@@ -465,16 +497,15 @@ def test_sparse_completed_item_no_keyerror(monkeypatch, tmp_path):
 # --------------------------------------------------------------------------- #
 # T13 - chunked queue_full -> finalize_upload retry, NO chunk re-transmit
 # --------------------------------------------------------------------------- #
-def test_chunked_queue_full_finalize_no_retransmit(monkeypatch, tmp_path):
+@pytest.mark.parametrize(
+    ("file_factory", "total_chunks"), [(small_file, 1), (big_file, 6)], ids=["small", "large"]
+)
+def test_chunked_queue_full_finalize_no_retransmit(monkeypatch, tmp_path, file_factory, total_chunks):
     clock = FakeClock()
-    chunk_acks = [
-        {"type": "chunk_received", "data": {"progress": (i + 1) / 6 * 100}}
-        for i in range(6)
-    ]
     ws = FakeWS([
         WELCOME,
         {"type": "upload_ready", "data": {"task_id": "tc"}},
-        *chunk_acks,
+        *[CHUNK_RECEIVED] * total_chunks,
         {"type": "queue_full", "data": {"task_id": "tc", "retry_after": 20,
                                         "queue_size": 50, "max_queue_size": 50}},
         # finalize_upload retry is admitted this time
@@ -483,12 +514,13 @@ def test_chunked_queue_full_finalize_no_retransmit(monkeypatch, tmp_path):
     ])
     client, _ = make_client(monkeypatch, [ws], clock)
 
-    out = run(client, big_file(tmp_path))
+    out = run(client, file_factory(tmp_path))
 
     assert out == result_payload("fin")
-    assert 20 in clock.sleeps                          # honored retry_after
-    assert ws.sent_types.count("finalize_upload") == 1
-    assert ws.sent_types.count("upload_chunk") == 6     # NOT 12 -> no re-transmit
+    assert 20 in clock.sleeps  # honored retry_after
+    assert ws.sent_types == [
+        "upload_request", *["upload_chunk"] * total_chunks, "finalize_upload", "task_status_batch"
+    ]
     fin = next(m for m in ws.sent if m["type"] == "finalize_upload")
     assert fin["data"] == {"task_id": "tc"}
 
@@ -514,7 +546,8 @@ def test_chunked_queue_full_finalize_twice_then_success(monkeypatch, tmp_path):
     assert ws.sent_types.count("upload_chunk") == 6     # still no re-transmit
 
 
-def test_chunked_finalize_session_lost_falls_back_to_reupload(monkeypatch, tmp_path):
+@pytest.mark.parametrize("error", ["task_expired", "task_not_found", "session_not_found"])
+def test_chunked_finalize_session_lost_falls_back_to_reupload(monkeypatch, tmp_path, error):
     clock = FakeClock()
     chunk_acks = [{"type": "chunk_received", "data": {"progress": 100}} for _ in range(6)]
     s1 = FakeWS([
@@ -522,8 +555,8 @@ def test_chunked_finalize_session_lost_falls_back_to_reupload(monkeypatch, tmp_p
         {"type": "upload_ready", "data": {"task_id": "tc"}},
         *chunk_acks,
         {"type": "queue_full", "data": {"task_id": "tc", "retry_after": 10}},
-        # session evicted on server -> finalize fails
-        {"type": "error", "data": {"error": "task_not_found"}},
+        # The task or upload session is no longer available.
+        {"type": "error", "data": {"error": error}},
     ])
     s2 = FakeWS([
         WELCOME,
@@ -534,7 +567,76 @@ def test_chunked_finalize_session_lost_falls_back_to_reupload(monkeypatch, tmp_p
     out = run(client, big_file(tmp_path))
 
     assert out == result_payload("recovered")
-    assert s2.sent_types[0] == "upload_request"  # full resubmit by file_hash
+    assert clock.sleeps == [10, 1]  # Queue backoff, then the poll-miss resubmit delay.
+    assert s1.sent_types == ["upload_request", *["upload_chunk"] * 6, "finalize_upload"]
+    assert s2.sent == [s1.sent[0]]  # Same upload request (including file_hash), then cache hit.
+
+
+@pytest.mark.parametrize("retry_after", [None, 10], ids=["after-chunk", "after-finalize"])
+@pytest.mark.parametrize("error", ["file_hash_mismatch", "upload_error"])
+def test_small_upload_fatal_error_raises_without_resubmitting(monkeypatch, tmp_path, error, retry_after):
+    clock = FakeClock()
+    responses = [WELCOME, {"type": "upload_ready", "data": {"task_id": "tc"}}, CHUNK_RECEIVED]
+    if retry_after is not None:
+        responses.append({"type": "queue_full", "data": {"retry_after": retry_after}})
+    responses.append({"type": "error", "data": {"error": error}})
+    first = FakeWS(responses)
+    second = FakeWS([WELCOME, {"type": "task_complete", "data": {"result": result_payload()}}])
+    client, opened = make_client(monkeypatch, [first, second], clock)
+
+    with pytest.raises(FunASRFatal, match=error):
+        run(client, small_file(tmp_path))
+
+    assert opened == [first]
+    assert second.sent == []
+    expected_types = ["upload_request", "upload_chunk"]
+    if retry_after is not None:
+        expected_types.append("finalize_upload")
+    assert first.sent_types == expected_types
+    assert clock.sleeps == ([] if retry_after is None else [retry_after])
+
+
+@pytest.mark.parametrize("error", ["upload_error", "chunk_hash_mismatch", "file_hash_mismatch"])
+def test_chunk_ack_fatal_error_raises_without_resubmitting(monkeypatch, tmp_path, error):
+    clock = FakeClock()
+    # The first chunk is rejected outright; nothing after it may be sent.
+    first = FakeWS([
+        WELCOME,
+        {"type": "upload_ready", "data": {"task_id": "tc"}},
+        {"type": "error", "data": {"error": error}},
+    ])
+    # A successful resubmit is available so a wrongful retry cannot hide behind
+    # an exhausted script or the total deadline.
+    second = FakeWS([WELCOME, {"type": "task_complete", "data": {"result": result_payload()}}])
+    client, opened = make_client(monkeypatch, [first, second], clock)
+
+    with pytest.raises(FunASRFatal, match=error):
+        run(client, big_file(tmp_path))
+
+    assert opened == [first]
+    assert second.sent == []
+    assert first.sent_types == ["upload_request", "upload_chunk"]
+    assert clock.sleeps == []
+
+
+def test_chunk_ack_session_lost_falls_back_to_reupload(monkeypatch, tmp_path):
+    clock = FakeClock()
+    first = FakeWS([
+        WELCOME,
+        {"type": "upload_ready", "data": {"task_id": "tc"}},
+        CHUNK_RECEIVED,
+        {"type": "error", "data": {"error": "session_not_found"}},
+    ])
+    second = FakeWS([WELCOME, {"type": "task_complete", "data": {"result": result_payload("recovered")}}])
+    client, opened = make_client(monkeypatch, [first, second], clock)
+
+    out = run(client, small_file(tmp_path))
+
+    assert out == result_payload("recovered")
+    assert opened == [first, second]
+    assert first.sent_types == ["upload_request", "upload_chunk"]
+    assert second.sent == [first.sent[0]]  # Same upload request (including file_hash), then cache hit.
+    assert clock.sleeps == [1]  # The poll-miss resubmit delay only.
 
 
 # --------------------------------------------------------------------------- #
@@ -753,13 +855,13 @@ def test_auth_rejected_terminates_before_any_business_frame(monkeypatch):
 def test_upload_extension_contract_allows_whitelist_verbatim_and_rejects_unsupported(
     monkeypatch, tmp_path
 ):
-    """#452: single & chunked upload allow server whitelist verbatim, fail-fast otherwise."""
-    allowed_single = [
+    """#452: chunked uploads allow the server whitelist verbatim, fail-fast otherwise."""
+    allowed_small = [
         ".wav", ".mp3", ".mp4", ".m4a", ".flac", ".aac", ".ogg", ".opus", ".webm",
         ".WAV", ".Mp3", ".OpUs",
     ]
-    for ext in allowed_single:
-        media = tmp_path / f"single{ext}"
+    for ext in allowed_small:
+        media = tmp_path / f"small{ext}"
         media.write_bytes(b"s" * 512)
         with ControlledPeer(
             [
@@ -774,6 +876,8 @@ def test_upload_extension_contract_allows_whitelist_verbatim_and_rejects_unsuppo
         assert len(peer.received) == 1
         assert peer.received[0]["type"] == "upload_request"
         assert peer.received[0]["data"]["file_name"] == media.name
+        assert peer.received[0]["data"]["upload_mode"] == "chunked"
+        assert peer.received[0]["data"]["total_chunks"] == 1
 
     chunk_bytes = b"c" * (5 * 1024 * 1024 + 1024)
     for ext in (".wav", ".MP3", ".webm"):
@@ -820,7 +924,7 @@ def test_upload_extension_contract_allows_whitelist_verbatim_and_rejects_unsuppo
     assert out == result_payload("chunked-ok")
     assert peer.received[0]["data"]["file_name"] == "full_chunk.M4A"
 
-    # Disallowed extensions and no-suffix files in both single and chunked sizes
+    # Disallowed extensions and no-suffix files at both small and large sizes
     for name, payload in (
         ("segment.m4s", b"x" * 512),
         ("video.mkv", b"x" * 512),

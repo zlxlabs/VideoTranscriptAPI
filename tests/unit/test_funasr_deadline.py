@@ -16,6 +16,7 @@ from video_transcript_api.transcriber import funasr_client as fc
 
 WELCOME = {"type": "connected", "data": {}}
 READY = {"type": "upload_ready", "data": {"task_id": "t"}}
+CHUNK_RECEIVED = {"type": "chunk_received"}
 RESULT = {"segments": [{"speaker": "A", "text": "done"}]}
 CACHE = {"type": "task_complete", "data": {"result": RESULT}}
 PUSH = {"type": "task_complete", "data": {"task_id": "t", "result": RESULT}}
@@ -118,11 +119,11 @@ def queued(delay=1):
 
 def test_late_first_delay_does_not_wait_full_120(monkeypatch, audio):
     clock = Clock()
-    ws = Socket(clock, WELCOME, READY, queued(120), (11, BATCH))
+    ws = Socket(clock, WELCOME, READY, CHUNK_RECEIVED, queued(120), (11, BATCH))
     with pytest.raises(fc.FunASRTimeout) as error:
         run(monkeypatch, audio, clock, [ws])
     assert clock.now == 10
-    assert [frame["type"] for frame in ws.sent] == ["upload_request", "upload_data"]
+    assert [frame["type"] for frame in ws.sent] == ["upload_request", "upload_chunk"]
     assert "FUNASR-DEADLINE-EXCEEDED" in str(error.value)
 
 
@@ -130,7 +131,7 @@ def test_late_first_delay_does_not_wait_full_120(monkeypatch, audio):
 @pytest.mark.parametrize("arrival", [9.875, 10, 10.125], ids=["early", "equal", "late"])
 def test_completion_deadline_boundary(monkeypatch, audio, frame, arrival):
     clock = Clock()
-    frames = [WELCOME] if frame is CACHE else [WELCOME, READY, queued()]
+    frames = [WELCOME] if frame is CACHE else [WELCOME, READY, CHUNK_RECEIVED, queued()]
     ws = Socket(clock, *frames, (arrival, frame))
     if arrival < 10:
         assert run(monkeypatch, audio, clock, [ws]) == RESULT
@@ -141,12 +142,14 @@ def test_completion_deadline_boundary(monkeypatch, audio, frame, arrival):
     assert clock.now == arrival
 
 
+@pytest.mark.parametrize("total_chunks", [1, 6], ids=["small", "large"])
 @pytest.mark.parametrize("retry_after", [None, 3, 8], ids=["first-response", "finalize", "no-budget"])
-def test_chunked_receive_and_finalize_respect_remaining_budget(monkeypatch, audio, retry_after):
-    with audio.open("wb") as file:
-        file.truncate(6 * 1024 * 1024)
+def test_chunked_receive_and_finalize_respect_remaining_budget(monkeypatch, audio, retry_after, total_chunks):
+    if total_chunks > 1:
+        with audio.open("wb") as file:
+            file.truncate(total_chunks * 1024 * 1024)
     clock = Clock()
-    frames = [WELCOME, READY, *[{"type": "chunk_received"}] * 5, 2, {"type": "chunk_received"}]
+    frames = [WELCOME, READY, *[CHUNK_RECEIVED] * (total_chunks - 1), 2, CHUNK_RECEIVED]
     if retry_after is not None:
         frames.append({"type": "queue_full", "data": {"retry_after": retry_after}})
     ws = Socket(clock, *frames, 30, PUSH)
@@ -175,7 +178,7 @@ def test_stalled_socket_aborts_at_deadline(monkeypatch, audio, stage):
 @pytest.mark.parametrize("stage", ["handshake", "welcome", "reconnect", "poll"])
 def test_connection_deadline_does_not_retry_total_timeout(monkeypatch, audio, stage):
     clock = Clock()
-    ws = Socket(clock, WELCOME, READY, queued(), 30)
+    ws = Socket(clock, WELCOME, READY, CHUNK_RECEIVED, queued(), 30)
     sessions = {
         "handshake": [30],
         "welcome": [Socket(clock, 30, WELCOME)],
@@ -384,7 +387,7 @@ def test_terms_redirect_hops_keep_five_second_io_limits(monkeypatch, audio):
             }
         },
     }
-    ws = Socket(clock, ws_welcome, READY, PUSH)
+    ws = Socket(clock, ws_welcome, READY, CHUNK_RECEIVED, PUSH)
     urls = []
     io_limits = []
 

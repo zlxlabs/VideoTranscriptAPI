@@ -77,7 +77,7 @@ _RETRY_AFTER_MIN, _RETRY_AFTER_MAX = 1, 60
 
 # 终态集合（停轮询）
 _TERMINAL_FAIL = {"failed", "timed_out", "cancelled"}
-_POLL_MISS_ERRORS = {"task_expired", "task_not_found"}
+_POLL_MISS_ERRORS = {"task_expired", "task_not_found", "session_not_found"}
 _TERMS_MAX_ITEMS = 50
 _TERMS_MAX_ITEM_LENGTH = 64
 _TERMS_MAX_TOTAL_LENGTH = 1024
@@ -434,11 +434,7 @@ class FunASRSpeakerClient:
         异常: FunASRQueueFull / FunASRPollMiss / FunASRFatal
         """
         self._validate_media_format(file_path)
-        if file_size > 5 * 1024 * 1024:  # >5MB 使用分片
-            return await self._upload_chunked(
-                file_path, file_size, file_hash, output_format, force_refresh, deadline
-            )
-        return await self._upload_single(
+        return await self._upload_chunked(
             file_path, file_size, file_hash, output_format, force_refresh, deadline
         )
 
@@ -472,60 +468,12 @@ class FunASRSpeakerClient:
             return FunASRPollMiss(err)
         return FunASRFatal(f"转录失败: {err}")
 
-    async def _upload_single(
-        self, file_path, file_size, file_hash, output_format, force_refresh, deadline
-    ):
-        """单文件上传"""
-        logger.info("使用单文件上传模式")
-
-        request = {
-            "type": "upload_request",
-            "data": {
-                "file_name": file_path.name,
-                "file_size": file_size,
-                "file_hash": file_hash,
-                "output_format": output_format,
-                "force_refresh": force_refresh,
-            },
-        }
-        self._add_terms(request)
-        await self.send_message(request, deadline)
-        response = await self.receive_message(deadline)
-
-        if response.get("type") == "task_complete":
-            logger.info("使用缓存结果")
-            return {"kind": "result", "result": response["data"]["result"]}
-        if self._is_queue_full(response):
-            raise self._queue_full(response)
-        if response.get("type") != "upload_ready":
-            if response.get("type") == "error":
-                raise self._classify_error(response)
-            raise Exception(f"上传请求失败: {response}")
-
-        task_id = response["data"]["task_id"]
-        logger.info(f"获得任务ID: {task_id}")
-
-        with open(file_path, "rb") as f:
-            file_data = f.read()
-
-        await self.send_message({
-            "type": "upload_data",
-            "data": {
-                "task_id": task_id,
-                "file_data": base64.b64encode(file_data).decode(),
-            },
-        }, deadline)
-        outcome = self._post_upload_outcome(await self.receive_message(deadline), task_id)
-        if outcome["kind"] == "task" and outcome["task_id"] is None:
-            outcome["task_id"] = task_id
-        return outcome
-
     async def _upload_chunked(
         self, file_path, file_size, file_hash, output_format, force_refresh, deadline
     ):
         """分片上传"""
         chunk_size = 1024 * 1024  # 1MB分片
-        total_chunks = (file_size + chunk_size - 1) // chunk_size
+        total_chunks = max(1, (file_size + chunk_size - 1) // chunk_size)
         logger.info(f"使用分片上传模式（{total_chunks}个分片）")
 
         request = {
@@ -574,6 +522,8 @@ class FunASRSpeakerClient:
                 }, deadline)
                 chunk_response = await self.receive_message(deadline, timeout=60)
                 if chunk_response.get("type") != "chunk_received":
+                    if chunk_response.get("type") == "error":
+                        raise self._classify_error(chunk_response)
                     raise Exception(f"分片 {chunk_index} 上传失败: {chunk_response}")
                 progress = chunk_response.get("data", {}).get("progress", 0)
                 logger.info(f"上传进度: {progress:.1f}% ({chunk_index + 1}/{total_chunks})")
@@ -587,7 +537,7 @@ class FunASRSpeakerClient:
 
         分片场景下 server 在 queue_full 时保留 session + 已落地文件（按 task_id 存
         handler 级，跨连接存活），客户端只需重发轻量的 finalize_upload 即可重新走准入，
-        避免重传整个大文件。session 丢失（error）则交由上层凭 file_hash 整体重投。
+        避免重传文件。只有会话或任务丢失才由上层凭 file_hash 整体重投，其他错误直接失败。
 
         异常: FunASRPollMiss（session 丢失→重投）/ FunASRFatal / FunASRTimeout
         """
@@ -606,11 +556,6 @@ class FunASRSpeakerClient:
                 }, deadline)
                 response = await self.receive_message(deadline, phase="finalize_upload")
                 continue
-
-            if response.get("type") == "error":
-                data = response.get("data", {}) or {}
-                logger.info(f"finalize 失败({data.get('error')})，凭 file_hash 重投")
-                raise FunASRPollMiss(data.get("error", "finalize_failed"))
 
             outcome = self._post_upload_outcome(response, task_id)
             if outcome["kind"] == "task" and outcome["task_id"] is None:
