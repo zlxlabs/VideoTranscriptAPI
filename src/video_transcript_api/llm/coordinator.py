@@ -500,6 +500,7 @@ class LLMCoordinator:
                 "chapters_source_kind": chapters_source_kind,
             },
             "structured_data": calibration_result.get("structured_data"),
+            "speaker_mapping_write": calibration_result.get("speaker_mapping_write"),
             "models_used": selected_models,
             "artifact_sources": {
                 "calibration": {

@@ -75,14 +75,7 @@ def test_artifact_uses_files_loc_and_validates_fingerprint(tmp_path):
     ) is None
 
 
-def test_invalidate_speaker_mapping_removes_the_artifact(tmp_path):
-    """T5 (local Codex review round 4): the speaker-name-only refresh path
-    (api/services/llm_ops.py::_refresh_speaker_names_in_existing_structured_
-    artifact) rolls back a just-persisted speaker_mapping.json when
-    refreshing the displayed structured artifact fails, so the next request
-    treats it as a cache miss and genuinely retries instead of silently
-    keeping a mapping that no longer matches what is actually displayed.
-    invalidate_speaker_mapping is the primitive that rollback relies on."""
+def test_discarding_staged_mapping_removal_keeps_published_mapping(tmp_path):
     cache = CacheManager(str(tmp_path / "cache"))
     generation = _seed_media(cache)
     speakers = ["Speaker1", "Speaker2"]
@@ -105,34 +98,38 @@ def test_invalidate_speaker_mapping_removes_the_artifact(tmp_path):
         expected_files_loc=generation, use_speaker_recognition=True,
     ) == result
 
-    cache.invalidate_speaker_mapping(
-        "youtube", "media-1", expected_files_loc=generation, use_speaker_recognition=True,
-    )
-
+    record = cache.get_cache("youtube", "media-1", use_speaker_recognition=True, exact_variant=True)
+    artifact_path = cache.cache_dir / record["files_loc"] / "speaker_mapping.json"
+    before = artifact_path.read_bytes()
+    with pytest.raises(OSError, match="abort speaker refresh"), cache.stage_llm_publication(
+        "youtube", "media-1", True, expected_files_loc=generation,
+    ) as staged:
+        (staged / "speaker_mapping.json").unlink()
+        raise OSError("abort speaker refresh")
+    assert not staged.exists()
+    assert cache.get_cache("youtube", "media-1", use_speaker_recognition=True, exact_variant=True)["files_loc"] == record["files_loc"]
+    assert artifact_path.read_bytes() == before
     assert cache.get_speaker_mapping(
         "youtube", "media-1", input_fingerprint=fingerprint, speakers=speakers,
         expected_files_loc=generation, use_speaker_recognition=True,
-    ) is None
-    record = cache.get_cache("youtube", "media-1", use_speaker_recognition=True)
-    artifact_path = cache.cache_dir / record["files_loc"] / "speaker_mapping.json"
-    assert not artifact_path.exists()
+    ) == result
 
 
-def test_invalidate_speaker_mapping_is_a_no_op_when_nothing_to_clean_up(tmp_path):
-    """Both "media never cached at all" and "media cached but no mapping
-    file yet" must be silent no-ops -- rollback runs from an error-handling
-    path and must never itself raise or require the caller to check
-    existence first."""
+def test_discarded_first_mapping_does_not_create_artifacts(tmp_path):
     cache = CacheManager(str(tmp_path / "cache"))
-
-    cache.invalidate_speaker_mapping(
-        "youtube", "no-such-media", expected_files_loc="removed-generation", use_speaker_recognition=True,
-    )
+    with pytest.raises(FileNotFoundError), cache.stage_llm_publication(
+        "youtube", "no-such-media", True, expected_files_loc="removed-generation",
+    ):
+        pytest.fail("an exact variant must exist before staging")
 
     generation = _seed_media(cache)
-    cache.invalidate_speaker_mapping(
-        "youtube", "media-1", expected_files_loc=generation, use_speaker_recognition=True,
-    )
+    with pytest.raises(OSError, match="abort speaker refresh"), cache.stage_llm_publication(
+        "youtube", "media-1", True, expected_files_loc=generation,
+    ) as staged:
+        assert not (staged / "speaker_mapping.json").exists()
+        raise OSError("abort speaker refresh")
+    assert not staged.exists()
+    assert not list(cache.cache_dir.rglob("speaker_mapping.json"))
 
 
 def test_artifact_follows_files_loc_across_months(tmp_path):
@@ -168,8 +165,8 @@ def test_artifact_follows_files_loc_across_months(tmp_path):
     shutil.move(str(seeded_dir), str(persisted_dir))
     with cache._get_cursor() as cursor:
         cursor.execute(
-            "UPDATE video_cache SET files_loc=? WHERE platform=? AND media_id=?",
-            (persisted_files_loc, "youtube", "media-1"),
+            "UPDATE video_cache SET files_loc=?, lineage=? WHERE platform=? AND media_id=?",
+            (persisted_files_loc, persisted_files_loc, "youtube", "media-1"),
         )
 
     speakers = ["Speaker1", "Speaker2"]
@@ -188,8 +185,12 @@ def test_artifact_follows_files_loc_across_months(tmp_path):
         expected_files_loc=persisted_files_loc, use_speaker_recognition=True,
     )
 
-    # The artifact must land under the persisted (non-current-month) dir...
-    assert (persisted_dir / "speaker_mapping.json").exists()
+    active = cache.get_cache("youtube", "media-1", use_speaker_recognition=True, exact_variant=True)
+    assert active["lineage"] == persisted_files_loc
+    active_dir = cache.cache_dir / active["files_loc"]
+    assert active_dir.parent.parent == persisted_dir.parent
+    assert (active_dir / "speaker_mapping.json").is_file()
+    assert not (persisted_dir / "speaker_mapping.json").exists()
 
     # ...and NOT under whatever directory a current-month recompute would
     # have used instead.

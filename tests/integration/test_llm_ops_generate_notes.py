@@ -301,6 +301,8 @@ def test_notes_task_discards_result_when_chapters_change_before_persist(
     )
     processor, notification_router, contexts = _notes_patches(notes_cache, result)
 
+    updated_chapters = {}
+
     def replace_chapters_before_persist(**_kwargs):
         changed_segments = [
             {
@@ -316,7 +318,7 @@ def test_notes_task_discards_result_when_chapters_change_before_persist(
             platform="youtube",
             media_id="notes-media",
             use_speaker_recognition=False,
-            expected_files_loc=snapshot["files_loc"],
+            expected_files_loc=snapshot["lineage"],
             llm_type="structured",
             content={"dialogs": changed_segments},
         )
@@ -324,7 +326,7 @@ def test_notes_task_discards_result_when_chapters_change_before_persist(
             platform="youtube",
             media_id="notes-media",
             use_speaker_recognition=False,
-            expected_files_loc=snapshot["files_loc"],
+            expected_files_loc=snapshot["lineage"],
             llm_type="chapters",
             content={
                 "format_version": "v1",
@@ -343,6 +345,9 @@ def test_notes_task_discards_result_when_chapters_change_before_persist(
                 ],
             },
         )
+        active = notes_cache.get_cache("youtube", "notes-media", exact_variant=True)
+        updated_chapters.update(files_loc=active["files_loc"], llm_status=active["llm_status"])
+        assert active["files_loc"] != snapshot["files_loc"]
         return result
 
     processor.process.side_effect = replace_chapters_before_persist
@@ -365,7 +370,8 @@ def test_notes_task_discards_result_when_chapters_change_before_persist(
         "notes discarded to avoid misalignment"
     )
     assert "llm_notes" not in updated
-    assert updated["llm_status"]["notes_status"] == NotesStatus.FAILED
+    assert updated["files_loc"] == updated_chapters["files_loc"]
+    assert updated["llm_status"] == updated_chapters["llm_status"]
     assert failed_task["status"] == TaskStatus.FAILED
     assert expected_error in failed_task["error_message"]
     assert expected_error in failed_task["terminal_snapshot"]["error_message"]

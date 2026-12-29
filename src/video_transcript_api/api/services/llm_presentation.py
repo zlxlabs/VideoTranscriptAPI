@@ -320,6 +320,8 @@ def _build_result_dict(coordinator_result: dict) -> dict:
 
     if "structured_data" in coordinator_result:
         result_dict["structured_data"] = coordinator_result["structured_data"]
+    if coordinator_result.get("speaker_mapping_write") is not None:
+        result_dict["speaker_mapping_write"] = coordinator_result["speaker_mapping_write"]
     if "artifact_sources" in coordinator_result:
         result_dict["artifact_sources"] = coordinator_result["artifact_sources"]
     if "share_card" in coordinator_result:

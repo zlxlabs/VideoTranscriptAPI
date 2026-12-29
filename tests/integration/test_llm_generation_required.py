@@ -80,7 +80,7 @@ def install_exact_read_republish_hook(cache, generation_a, monkeypatch):
                 and kwargs.get("media_id") == MEDIA_ID
                 and not kwargs.get("use_speaker_recognition")
                 and result is not None
-                and result.get("files_loc") == generation_a
+                and result.get("lineage") == generation_a
             ):
                 state["generation_b"] = publish(cache, "transcript B")
                 state["fired"] = True
@@ -102,7 +102,6 @@ def test_enqueue_payload_pins_generation_after_exact_read_race(cache, producer, 
     race = install_exact_read_republish_hook(cache, generation_a, monkeypatch)
 
     response = post(route)
-    assert response.status_code == 200 and response.json()["code"] == 202
     assert race["fired"] and race["generation_b"] != generation_a
 
     current = cache.get_cache(
@@ -111,9 +110,15 @@ def test_enqueue_payload_pins_generation_after_exact_read_race(cache, producer, 
     assert current["files_loc"] == race["generation_b"]
     assert current["transcript_data"] == "transcript B"
 
-    payload = llm_queue.get_nowait()
-    assert payload["expected_files_loc"] == generation_a
-    assert payload["transcript"] == "transcript A"
+    if route in ("resummarize", "generate_notes"):
+        assert response.status_code == 500
+        assert "CACHE-GENERATION-MISMATCH" in response.json()["detail"]
+        assert llm_queue.empty()
+    else:
+        assert response.status_code == 200 and response.json()["code"] == 202
+        payload = llm_queue.get_nowait()
+        assert payload["expected_files_loc"] == generation_a
+        assert payload["transcript"] == "transcript A"
 
 
 @pytest.mark.parametrize("route", ROUTES)
@@ -130,7 +135,7 @@ def test_real_payload_and_worker_generation(cache, producer, monkeypatch, route,
     assert payload["task_id"] == response.json()["data"]["task_id"]
     assert payload["expected_files_loc"] == generation == cache.get_cache(
         PLATFORM, MEDIA_ID, use_speaker_recognition=False, exact_variant=True,
-    )["files_loc"]
+    )["lineage"]
     assert payload["transcript"] == "transcript A"
 
     def process(*, content, **_):
@@ -152,7 +157,9 @@ def test_real_payload_and_worker_generation(cache, producer, monkeypatch, route,
         replacement = publish(cache, "transcript B")
         cache.save_llm_result(PLATFORM, MEDIA_ID, False, "summary", "summary B", expected_files_loc=replacement)
         cache.save_llm_status(PLATFORM, MEDIA_ID, False, summary_status="generated", expected_files_loc=replacement)
-        directory = cache.cache_dir / replacement
+        active = cache.get_cache(PLATFORM, MEDIA_ID, exact_variant=True)
+        assert active["lineage"] == replacement
+        directory = Path(active["file_path"])
         before = disk_bytes(directory)
         assert before["llm_summary.txt"] == b"summary B"
         assert "llm_status.json" in before
@@ -165,6 +172,7 @@ def test_real_payload_and_worker_generation(cache, producer, monkeypatch, route,
         assert terminal["status"] == "failed"
         assert "superseded" in terminal["error_message"]
         assert "superseded" in router.notify_task_status.call_args.kwargs["error"]
+        assert cache.get_cache(PLATFORM, MEDIA_ID, exact_variant=True)["file_path"] == str(directory)
         assert disk_bytes(directory) == before
     else:
         assert terminal["status"] == "success"
@@ -173,7 +181,9 @@ def test_real_payload_and_worker_generation(cache, producer, monkeypatch, route,
             "resummarize": ("llm_summary.txt", "summary A"),
             "generate_notes": ("llm_notes.txt", "notes A"),
         }[route]
-        assert (cache.cache_dir / generation / artifact).read_bytes() == content.encode()
+        active = cache.get_cache(PLATFORM, MEDIA_ID, exact_variant=True)
+        assert active["lineage"] == generation and active["files_loc"] != generation
+        assert (Path(active["file_path"]) / artifact).read_bytes() == content.encode()
 
 
 def disk_bytes(directory: Path):
@@ -192,15 +202,21 @@ def test_route_refuses_legacy_sibling_only_read(cache, producer, route):
 @pytest.mark.parametrize("method,fields", [
     ("save_llm_result", {"llm_type": "notes", "content": "old notes"}),
     ("save_llm_status", {"notes_status": "failed"}),
-    ("invalidate_llm_status", {}),
+    ("stage_llm_publication", {}),
 ])
 def test_llm_writes_require_generation_and_reject_stale(cache, method, fields):
     old = publish(cache, "transcript A")
     new = publish(cache, "transcript B")
     cache.save_llm_result(PLATFORM, MEDIA_ID, False, "notes", "notes B", expected_files_loc=new)
-    directory = cache.cache_dir / new
+    directory = Path(cache.get_cache(PLATFORM, MEDIA_ID, exact_variant=True)["file_path"])
     before = disk_bytes(directory)
-    write = getattr(cache, method)
+
+    def write(*args, **kwargs):
+        publication = getattr(cache, method)(*args, **kwargs)
+        if method == "stage_llm_publication":
+            with publication as staged:
+                cache.write_llm_artifact(staged, "notes", "stale notes")
+
     with pytest.raises(TypeError, match="expected_files_loc"):
         write(PLATFORM, MEDIA_ID, False, **fields)
     for missing in (None, ""):
@@ -208,4 +224,5 @@ def test_llm_writes_require_generation_and_reject_stale(cache, method, fields):
             write(PLATFORM, MEDIA_ID, False, expected_files_loc=missing, **fields)
     with pytest.raises(CacheGenerationMismatch, match="CACHE-GENERATION-MISMATCH.*superseded"):
         write(PLATFORM, MEDIA_ID, False, expected_files_loc=old, **fields)
+    assert cache.get_cache(PLATFORM, MEDIA_ID, exact_variant=True)["file_path"] == str(directory)
     assert disk_bytes(directory) == before

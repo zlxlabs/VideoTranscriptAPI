@@ -186,19 +186,18 @@ class SpeakerAwareProcessor:
             )
 
         # 与转录预检共享说话人标签提取，保持映射指纹一致。
+        pending_mapping = []
         if has_speaker:
             speakers = SpeakerInferencer.extract_speaker_labels(base_dialogs)
-            pending_mapping = []
             if cache and (media_bound or publication_guard is not nullcontext):
-                # Defer the write past infer()'s model-error handler, without
-                # changing the shared inferencer or holding a lock over the model call.
+                # Capture the inferencer's write payload without mutating the published cache.
                 inferencer = copy(inferencer)
                 snapshot = dict(expected_files_loc=expected_files_loc,
                                 use_speaker_recognition=use_speaker_recognition) if media_bound else {}
                 inferencer.cache_manager = SimpleNamespace(
                     get_speaker_mapping=partial(cache.get_speaker_mapping, **snapshot),
-                    save_speaker_mapping=lambda *args, **kwargs: pending_mapping.append(
-                        partial(cache.save_speaker_mapping, *args, **kwargs, **snapshot)
+                    save_speaker_mapping=lambda _platform, _media_id, result, **kwargs: pending_mapping.append(
+                        {"speaker_mapping": result, **kwargs}
                     ),
                 )
             with set_context(stage="speaker_inference"):
@@ -213,10 +212,6 @@ class SpeakerAwareProcessor:
                     media_id=media_id,
                     allow_llm=infer_speaker_names,
                 )
-            if pending_mapping:
-                with publication_guard():
-                    for publish in pending_mapping:
-                        publish()
         else:
             # 无说话人模式：说话人推断整步跳过（零 LLM 调用）。
             # identity_fallback source 让下游 llm_ops 的刷新判断按既有语义
@@ -391,6 +386,7 @@ class SpeakerAwareProcessor:
 
         return {
             "calibrated_text": calibrated_text,
+            "speaker_mapping_write": pending_mapping[0] if pending_mapping else None,
             "structured_data": {
                 "dialogs": calibrated_dialogs,
                 "speaker_mapping": speaker_mapping,

@@ -580,8 +580,6 @@ class TestSpeakerLayerRefreshSyncsInferenceMeta:
 
     @staticmethod
     def _run_refresh(new_meta):
-        cache = MagicMock()
-        cache.save_llm_result.return_value = True
         existing = {
             "llm_processed": {
                 "dialogs": [
@@ -594,34 +592,25 @@ class TestSpeakerLayerRefreshSyncsInferenceMeta:
                 },
             }
         }
-        with patch.object(llm_ops, "cache_manager", cache):
-            llm_ops._refresh_speaker_names_in_existing_structured_artifact(
-                task_id="t-meta-sync",
-                platform=PLATFORM,
-                media_id=MEDIA_ID,
-                use_speaker_recognition=True,
-                expected_files_loc="gen",
-                existing_snapshot=existing,
-                new_speaker_mapping={"S1": "new-name", "S2": "speaker-2"},
-                speaker_inference_source="llm",
-                new_speaker_inference_meta=new_meta,
-            )
-        return cache
+        return llm_ops._refresh_speaker_names_in_existing_structured_artifact(
+            existing_snapshot=existing,
+            new_speaker_mapping={"S1": "new-name", "S2": "speaker-2"},
+            speaker_inference_source="llm",
+            new_speaker_inference_meta=new_meta,
+        )
 
     def test_refresh_writes_new_meta_alongside_new_names(self):
         """RED on pre-v9 code: refresh must carry the new meta into the
         artifact together with the refreshed display names."""
         new_meta = {"S1": {"confidence_level": "high", "guess_name": "new-name"}}
-        cache = self._run_refresh(new_meta)
-        content = cache.save_llm_result.call_args.kwargs["content"]
+        content = self._run_refresh(new_meta)
         assert content["speaker_inference_meta"] == new_meta
         assert content["dialogs"][0]["speaker"] == "new-name"
 
     def test_refresh_without_new_meta_keeps_old_value_untouched(self):
         """Missing/empty/non-dict new meta must not clobber the old value."""
         for new_meta in (None, {}, "not-a-dict"):
-            cache = self._run_refresh(new_meta)
-            content = cache.save_llm_result.call_args.kwargs["content"]
+            content = self._run_refresh(new_meta)
             assert content["speaker_inference_meta"] == {
                 "S1": {"confidence_level": "low", "guess_name": "old-name"},
             }

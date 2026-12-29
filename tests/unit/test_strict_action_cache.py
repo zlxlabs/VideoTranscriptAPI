@@ -79,7 +79,9 @@ def _seed(cm):
         expected_files_loc=saved["files_loc"],
         summary_status=SummaryStatus.GENERATED,
     )
-    return task["view_token"], cm.cache_dir / saved["files_loc"]
+    active = cm.get_cache("youtube", "strict559", exact_variant=True)
+    assert active["lineage"] == saved["files_loc"]
+    return task["view_token"], cm.cache_dir / active["files_loc"]
 
 
 def _post(client, path, token):

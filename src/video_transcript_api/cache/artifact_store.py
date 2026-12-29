@@ -5,8 +5,8 @@ import json
 import os
 import shutil
 import sqlite3
-import threading
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Collection, Dict, Optional, Union
 
@@ -234,32 +234,13 @@ class _ArtifactStoreMixin:
                                 f"{platform}/{media_id}, 冲突文件: {sorted(conflicts)}"
                             )
                             return None
-                    if generation_root.exists():
-                        shutil.rmtree(generation_root)
-                elif generation_root.exists():
-                    referenced = {row["files_loc"] for row in cache_rows}
-                    for stale_generation in generation_root.iterdir():
-                        if (
-                            stale_generation.relative_to(self.cache_dir).as_posix()
-                            not in referenced
-                            and stale_generation.is_dir()
-                            and not stale_generation.is_symlink()
-                            and not stale_generation.name.startswith(".corrupt-")
-                            and not (stale_generation / ".corrupt-preserved").is_file()
-                        ):
-                            shutil.rmtree(stale_generation)
 
-                base_path.mkdir(parents=True, exist_ok=True)
                 old_file_path = (
                     self.cache_dir / Path(source_row["files_loc"])
                     if source_row is not None else None
                 )
                 quarantine_corrupt_old_path: Optional[Path] = None
-                file_path = generation_root / uuid.uuid4().hex
-                file_path.parent.mkdir(parents=True, exist_ok=True)
-                if old_file_path is None:
-                    file_path.mkdir()
-                else:
+                if old_file_path is not None:
                     try:
                         old_artifacts = _read_artifact_snapshot(
                             old_file_path, include_optional_card=False
@@ -277,7 +258,6 @@ class _ArtifactStoreMixin:
                             old_file_path,
                         )
                         old_file_path = None
-                        file_path.mkdir()
                     except CacheGenerationCorruptError as corrupt_exc:
                         logger.error(
                             "cache-generation-corrupt-recovering: "
@@ -289,47 +269,20 @@ class _ArtifactStoreMixin:
                         )
                         quarantine_corrupt_old_path = old_file_path
                         old_file_path = None
-                        file_path.mkdir()
                     except OSError:
                         source_generation_error = True
                         raise
-                    else:
-                        try:
-                            shutil.copytree(old_file_path, file_path)
-                        except (OSError, shutil.Error) as copy_exc:
-                            source_generation_error = True
-                            try:
-                                shutil.rmtree(file_path)
-                            except FileNotFoundError:
-                                pass
-                            except OSError as cleanup_exc:
-                                logger.error(
-                                    "Failed to clean up staging dir after copytree error: "
-                                    "staging_dir={} cleanup_error={} original_error={}",
-                                    file_path,
-                                    cleanup_exc,
-                                    copy_exc,
-                                )
-                            raise
 
-                # Each generation is immutable after the database row points to it.
+                file_path = generation_root / uuid.uuid4().hex
+                file_path.mkdir(parents=True)
                 if transcript_type == "funasr":
-                    for filename in ("transcript_capswriter.txt", "transcript_capswriter.json"):
-                        (file_path / filename).unlink(missing_ok=True)
                     transcript_file = file_path / "transcript_funasr.json"
-                    # 原子写（G5）：json.dump 直接写进 temp 文件对象，序列化
-                    # 中途抛错也不会影响 transcript_file 里已有的旧转录。
                     self._atomic_write(
                         transcript_file,
                         lambda f: json.dump(transcript_data, f, ensure_ascii=False, indent=2),
                     )
                 else:
                     transcript_file = file_path / "transcript_capswriter.txt"
-
-                    (file_path / "transcript_funasr.json").unlink(missing_ok=True)
-                    if not extra_json_data:
-                        (file_path / "transcript_capswriter.json").unlink(missing_ok=True)
-
                     self._atomic_write(transcript_file, lambda f: f.write(transcript_data))
 
                     # 如果提供了额外的JSON数据（CapsWriter的FunASR兼容格式），也保存
@@ -345,13 +298,17 @@ class _ArtifactStoreMixin:
                 relative_path = file_path.relative_to(self.cache_dir)
                 files_loc = relative_path.as_posix()  # 使用 POSIX 格式保证跨平台兼容
 
-                # 保存到数据库
+                if old_file_path and old_file_path.parent.name.endswith(".generations"):
+                    os.utime(old_file_path)
+
                 with self._get_cursor() as cursor:
                     cursor.execute('''
                         INSERT OR REPLACE INTO video_cache
-                        (platform, url, title, author, description, media_id, use_speaker_recognition, files_loc, updated_at)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
-                    ''', (platform, url, title, author, description, media_id, use_speaker_recognition, files_loc))
+                        (platform, url, title, author, description, media_id, use_speaker_recognition,
+                         files_loc, lineage, updated_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                    ''', (platform, url, title, author, description, media_id, use_speaker_recognition,
+                          files_loc, files_loc))
 
                 if quarantine_corrupt_old_path and quarantine_corrupt_old_path.parent.name == generation_root.name:
                     with self._get_cursor() as cursor:
@@ -395,15 +352,6 @@ class _ArtifactStoreMixin:
                                     ).write_text("", encoding="utf-8")
                                 except OSError:
                                     pass
-                elif old_file_path and old_file_path.parent.name == generation_root.name:
-                    with self._get_cursor() as cursor:
-                        cursor.execute(
-                            "SELECT 1 FROM video_cache WHERE files_loc = ? LIMIT 1",
-                            (source_row["files_loc"],),
-                        )
-                        still_referenced = cursor.fetchone() is not None
-                    if not still_referenced:
-                        shutil.rmtree(old_file_path)
 
                 logger.info(f"缓存保存成功: {platform}/{media_id}, 说话人识别: {use_speaker_recognition}")
 
@@ -593,91 +541,50 @@ class _ArtifactStoreMixin:
             self, platform, media_id, use_speaker_recognition, expected_files_loc=expected_files_loc,
         )
 
-    def invalidate_llm_status(
+    @contextmanager
+    def stage_llm_publication(
         self, platform: str, media_id: str, use_speaker_recognition: bool, *,
         expected_files_loc: str,
-    ) -> Dict[str, Any]:
-        """Write-ahead 撤销 llm_status.json：删除前先读出旧内容返回给调用方。
-
-        背景（S1，PR3 review hardening）：_save_llm_results 依次重写多个产物
-        文件（校对/总结/结构化），只有全部写入都成功才会走到末尾的
-        save_llm_status 调用——任意一次 save_llm_result 失败都会直接
-        raise，跳过那次调用。此前的问题是：中途失败后，旧的 llm_status.json
-        原样留在磁盘，继续为"新校对文本 + 旧总结/旧结构化"这份此刻并不
-        存在过的混合产物背书；下一次请求把它当完整缓存直接返回，静默
-        不一致且跳过重试。
-
-        修法：调用方在开始替换任何产物文件之前先调用本方法撤销状态文件——
-        任何中途失败都会让产物处于"无状态标记"态，读侧判定（状态缺失=
-        未确认完成，见 transcription.py 的分层缓存命中判定）自然触发重试，
-        不会再返回混合产物。
-
-        返回撤销前的旧内容，供调用方在全部产物写完后、显式回填"层未
-        触碰、按合并语义保留旧值"的字段——不能继续依赖 save_llm_status
-        自己读磁盘做 merge：那次读取此刻只会读到本方法刚删除的空文件。
-
-        必须在 media_lock 持有期间调用（media_lock 是 RLock，可重入）：
-        与 save_llm_status/save_speaker_mapping 同一把锁保护同一份缓存
-        目录，避免撤销和另一个并发写者的重写交错。
-
-        Args:
-            platform: 平台名称
-            media_id: 媒体ID
-            use_speaker_recognition: 本轮实际写入的缓存变体（V1 修复，PR3
-                review hardening）——必须与调用方随后 save_llm_result/
-                save_llm_status 传入的值一致，否则会撤销/定位到
-                不相关的变体（见 _resolve_variant_artifact_dir 文档）。
-
-        Returns:
-            Dict[str, Any]: 撤销前的状态内容；状态文件不存在或找不到对应的
-                缓存目录时返回空 dict。
-
-        Raises:
-            StorageReadError: 状态文件存在但读取失败（OSError，retryable=True）
-                或内容不是合法 JSON 对象（retryable=False）——不删除旧状态文件。
-            OSError: 状态文件确实存在但删除失败（如权限问题）——调用方
-                应据此中止整段重写，避免在一个连撤销都做不干净的目录里
-                继续写入更多产物，制造更难排查的混合态。
-        """
-        expected_files_loc = require_cache_generation(expected_files_loc, platform, media_id, caller="invalidate_llm_status")
+    ):
+        """Clone the current publication and expose the clone only on success."""
         with self.media_lock(platform, media_id):
-            artifact_dir = self._resolve_variant_artifact_dir(
-                platform, media_id, use_speaker_recognition, expected_files_loc=expected_files_loc,
+            published = resolve_variant_artifact_dir(
+                self, platform, media_id, use_speaker_recognition,
+                expected_files_loc=expected_files_loc, caller="stage_llm_publication",
             )
-            if artifact_dir is None:
-                return {}
-            status_file = artifact_dir / "llm_status.json"
+            if published is None:
+                raise FileNotFoundError(f"exact cache variant not found for {platform}/{media_id}")
+            if not published.resolve().is_relative_to(self.cache_dir.resolve()):
+                raise CacheGenerationMismatch(
+                    f"CACHE-GENERATION-MISMATCH: cache_dir outside cache root: {published!r}"
+                )
+            root = published.parent
+            if root.name != f".{media_id}.generations":
+                root = published.with_name(f".{media_id}.generations")
+            root.mkdir(parents=True, exist_ok=True)
+            staged = root / uuid.uuid4().hex
             try:
-                with open(status_file, 'r', encoding='utf-8') as f:
-                    loaded_status = json.load(f)
-                if not isinstance(loaded_status, dict):
-                    raise ValueError(
-                        f"llm_status.json must be a JSON object: {status_file}"
+                shutil.copytree(published, staged)
+                yield staged
+                # Start the grace period at retirement, not at the old publication's creation.
+                os.utime(published)
+                with self._get_cursor() as cursor:
+                    cursor.execute(
+                        "UPDATE video_cache SET files_loc = ?, updated_at = CURRENT_TIMESTAMP "
+                        "WHERE platform = ? AND media_id = ? AND use_speaker_recognition = ?",
+                        (staged.relative_to(self.cache_dir).as_posix(), platform, media_id,
+                         int(bool(use_speaker_recognition))),
                     )
-                old_status: Dict[str, Any] = loaded_status
-            except FileNotFoundError:
-                return {}
-            except (OSError, ValueError) as read_exc:
-                logger.error(
-                    "STORAGE_READ_FAILED invalidate_llm_status {}/{}: {}",
-                    platform,
-                    media_id,
-                    read_exc,
-                )
-                raise StorageReadError(
-                    retryable=isinstance(read_exc, OSError)
-                ) from read_exc
-            try:
-                status_file.unlink()
-            except FileNotFoundError:
-                pass
-            except OSError as exc:
-                logger.error(
-                    f"撤销 llm_status.json 失败，中止本轮重写: "
-                    f"{platform}/{media_id}: {exc}"
-                )
+                    if cursor.rowcount != 1:
+                        raise FileNotFoundError(f"exact cache variant not found for {platform}/{media_id}")
+            except BaseException:
+                try:
+                    shutil.rmtree(staged)
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    logger.exception("Failed to clean up unpublished LLM generation: {}", staged)
                 raise
-            return old_status
 
     def _atomic_write(self, path: Path, write_fn) -> None:
         """原子写入：先写同目录下的临时文件，写完整后再 os.replace 原地
@@ -747,16 +654,11 @@ class _ArtifactStoreMixin:
         """
         expected_files_loc = require_cache_generation(expected_files_loc, platform, media_id, caller="save_llm_result")
         try:
-            with self.media_lock(platform, media_id):
-                file_path = self._resolve_variant_artifact_dir(
-                    platform, media_id, use_speaker_recognition, expected_files_loc=expected_files_loc,
-                )
-                if file_path is None:
-                    logger.warning(f"未找到精确变体缓存记录: {platform}/{media_id}")
-                    return False
-                return self._save_llm_result_at(
-                    file_path, platform, media_id, llm_type, content,
-                )
+            with self.stage_llm_publication(
+                platform, media_id, use_speaker_recognition, expected_files_loc=expected_files_loc,
+            ) as file_path:
+                self.write_llm_artifact(file_path, llm_type, content)
+            return True
         except CacheGenerationMismatch as e:
             logger.error(str(e))
             raise
@@ -764,11 +666,10 @@ class _ArtifactStoreMixin:
             logger.error(f"保存 LLM 结果失败: {e}")
             return False
 
-    def _save_llm_result_at(
-        self, file_path: Path, platform: str, media_id: str,
-        llm_type: str, content: Union[str, Dict],
-    ) -> bool:
-        """Persist one LLM artifact while its caller holds the media lock."""
+    def write_llm_artifact(
+        self, file_path: Path, llm_type: str, content: Union[str, Dict],
+    ) -> None:
+        """Write one artifact into an unpublished generation."""
         if llm_type in {"calibrated", "summary", "notes"}:
             filename = {
                 "calibrated": "llm_calibrated.txt",
@@ -778,8 +679,7 @@ class _ArtifactStoreMixin:
             self._atomic_write(file_path / filename, lambda f: f.write(content))
         elif llm_type == "structured":
             if not isinstance(content, dict):
-                logger.error(f"structured 类型要求 content 为字典，实际类型: {type(content)}")
-                return False
+                raise TypeError("structured artifact requires a dict")
             payload = {"format_version": "v3", **content}
             self._atomic_write(
                 file_path / "llm_processed.json",
@@ -787,8 +687,7 @@ class _ArtifactStoreMixin:
             )
         elif llm_type == "chapters":
             if not isinstance(content, dict):
-                logger.error(f"chapters 类型要求 content 为字典，实际类型: {type(content)}")
-                return False
+                raise TypeError("chapters artifact requires a dict")
             payload = dict(content)
             payload.setdefault("format_version", "v1")
             self._atomic_write(
@@ -796,10 +695,7 @@ class _ArtifactStoreMixin:
                 lambda f: json.dump(payload, f, ensure_ascii=False, indent=2),
             )
         else:
-            logger.error(f"未知的 LLM 类型: {llm_type}")
-            return False
-        logger.info(f"LLM 结果保存成功: {platform}/{media_id}/{llm_type}")
-        return True
+            raise ValueError(f"unknown LLM artifact type: {llm_type}")
 
     def save_llm_status(
         self,
@@ -813,139 +709,51 @@ class _ArtifactStoreMixin:
         notes_status: Optional[str] = None,
         artifact_provenance: Optional[Dict[str, Any]] = None,
         chapters_error: Optional[str] = None,
-        base_status: Optional[Dict[str, Any]] = None,
         clear_fields: Optional[Collection[str]] = None,
         *,
         expected_files_loc: str,
     ) -> Dict[str, Any]:
-        """写入/合并 llm_status.json（"诚实状态模型"统一落盘文件）。
+        """Publish a status-only update for an exact variant."""
+        expected_files_loc = require_cache_generation(
+            expected_files_loc, platform, media_id, caller="save_llm_status",
+        )
+        with self.stage_llm_publication(
+            platform, media_id, use_speaker_recognition, expected_files_loc=expected_files_loc,
+        ) as file_path:
+            return self.write_llm_status(file_path, {
+                "calibration_status": calibration_status,
+                "calibration_stats": calibration_stats,
+                "summary_status": summary_status,
+                "chapters_status": chapters_status,
+                "chapters_error": chapters_error,
+                "notes_status": notes_status,
+                "artifact_provenance": artifact_provenance,
+            }, clear_fields=clear_fields)
 
-        读-改-写时优先以磁盘状态为基底；write-ahead 撤销后文件不存在时使用
-        base_status。只覆盖本次传入的非 None 字段，未传入的字段保留基底中的原值，
-        包括未知顶层键。clear_fields 用于显式删除依赖已失效的字段。
-
-        Args:
-            platform: 平台名称
-            media_id: 媒体ID
-            use_speaker_recognition: 是否使用了说话人识别（用于定位缓存目录）
-            calibration_status: CalibrationStatus 取值（full/partial/none），None 表示不更新
-            calibration_stats: 校对统计详情（分段/分块数据，结构随处理器而异），None 表示不更新
-            summary_status: SummaryStatus 取值（generated/skipped_short/failed/pending），
-                None 表示不更新（保留旧值，见上方合并语义说明）
-            chapters_status: ChaptersStatus 取值（generated/skipped_short/
-                skipped_no_timeline/failed/pending/disabled），None 表示不更新
-            artifact_provenance: 校对/总结来源记录；None 表示不更新，空字典表示清除
-                整个可选记录，非空字典在同一次原子状态写入中替换旧记录
-            chapters_error: 章节层失败原因原文（ChaptersResult.error），None 表示
-                不更新；此外 chapters_status 为正常终态（generated/skipped_short/
-                skipped_no_timeline/disabled）时无论是否传入都会强制清空旧
-                chapters_error（见下方合并逻辑注释）
-            base_status: write-ahead 撤销前读取的完整状态；仅在状态文件不存在时用作基底。
-            clear_fields: 本次状态写入时显式删除的顶层字段。
-            expected_files_loc: 任务取得正文时对应的精确变体代次。
-
-        Returns:
-            dict: 锁内完成写入后的完整合并快照
-        """
-        expected_files_loc = require_cache_generation(expected_files_loc, platform, media_id, caller="save_llm_status")
+    def write_llm_status(
+        self, file_path: Path, updates: Dict[str, Any], *,
+        clear_fields: Optional[Collection[str]] = None,
+    ) -> Dict[str, Any]:
+        """Merge explicit changes into the cloned status, keeping unknown keys."""
+        status_file = file_path / "llm_status.json"
         try:
-            # 全程持锁：同一媒体的读-改-写不能被另一个任务的并发调用打断，
-            # 否则两个任务各自读到旧快照后先后写回，后写者会用自己那份
-            # 缺字段的旧快照覆盖先写者刚合并进去的字段（见 media_lock 文档）。
-            with self.media_lock(platform, media_id):
-                file_path = self._resolve_variant_artifact_dir(
-                    platform, media_id, use_speaker_recognition, expected_files_loc=expected_files_loc,
-                )
-                if file_path is None:
-                    raise FileNotFoundError(
-                        f"exact cache variant not found for {platform}/{media_id}"
-                    )
-                status_file = file_path / "llm_status.json"
+            with status_file.open(encoding="utf-8") as f:
+                existing = json.load(f)
+            if not isinstance(existing, dict):
+                raise ValueError(f"llm_status.json must be a JSON object: {status_file}")
+        except FileNotFoundError:
+            existing = {}
+        except (OSError, ValueError) as exc:
+            logger.error("STORAGE_READ_FAILED write_llm_status {}: {}", status_file, exc)
+            raise StorageReadError(retryable=isinstance(exc, OSError)) from exc
 
-                # write-ahead 撤销后文件不存在：从撤销前的完整快照恢复全部未触碰
-                # 状态，包括 notes_status 与未来新增的任意顶层键。磁盘文件存在时仍以
-                # 磁盘内容为准，保持普通调用的读-改-写语义。
-                existing: Dict[str, Any] = {}
-                try:
-                    with open(status_file, 'r', encoding='utf-8') as f:
-                        loaded_status = json.load(f)
-                    if not isinstance(loaded_status, dict):
-                        raise ValueError(
-                            f"llm_status.json must be a JSON object: {status_file}"
-                        )
-                    existing = loaded_status
-                except FileNotFoundError:
-                    if base_status is not None:
-                        existing = dict(base_status)
-                except (OSError, ValueError) as read_exc:
-                    logger.error(
-                        "STORAGE_READ_FAILED save_llm_status {}/{}: {}",
-                        platform,
-                        media_id,
-                        read_exc,
-                    )
-                    raise StorageReadError(
-                        retryable=isinstance(read_exc, OSError)
-                    ) from read_exc
-
-                if calibration_status is not None:
-                    existing['calibration_status'] = calibration_status
-                if calibration_stats is not None:
-                    existing['calibration_stats'] = calibration_stats
-                if summary_status is not None:
-                    existing['summary_status'] = summary_status
-                if chapters_status is not None:
-                    existing['chapters_status'] = chapters_status
-                if chapters_error is not None:
-                    existing['chapters_error'] = chapters_error
-                # 正常终态蕴含本轮无失败：显式清空历史失败原因。不能只靠
-                # 「非 None 才更新」的合并语义——从 FAILED 补跑正常终态时
-                # 本轮 error 为 None，旧失败原因会残留，制造「已生成/跳过/禁用却
-                # 显示旧错误」的静默错。pending、failed 及未触碰章节保留已有合并语义。
-                # 放在 error 写入之后：即使 caller 在正常终态下误传了 error 也会被清掉，
-                # 不变式「正常终态 ⇒ 无 chapters_error」集中锁在这一处。
-                if chapters_status in (
-                    "generated",
-                    "skipped_short",
-                    "skipped_no_timeline",
-                    "disabled",
-                ):
-                    existing.pop('chapters_error', None)
-                if notes_status is not None:
-                    existing['notes_status'] = notes_status
-                if artifact_provenance is not None:
-                    if artifact_provenance:
-                        existing['artifact_provenance'] = artifact_provenance
-                    else:
-                        existing.pop('artifact_provenance', None)
-                for field in clear_fields or ():
-                    existing.pop(field, None)
-                existing['updated_at'] = datetime.datetime.now(datetime.timezone.utc).strftime(
-                    '%Y-%m-%d %H:%M:%S'
-                )
-
-                # 原子写入：先写同目录下的临时文件再 os.replace 原地替换，
-                # 避免并发读者（get_cache 等）在写入过程中读到半截 JSON。
-                # 临时文件名带 pid+线程 id，避免罕见的"锁已释放但旧临时文件
-                # 还未清理"场景下与其他写者相互冲突。
-                tmp_file = status_file.with_name(
-                    f"{status_file.name}.tmp{os.getpid()}_{threading.get_ident()}"
-                )
-                try:
-                    with open(tmp_file, 'w', encoding='utf-8') as f:
-                        json.dump(existing, f, ensure_ascii=False, indent=2)
-                    os.replace(tmp_file, status_file)
-                except Exception:
-                    # 写入/替换失败时清理残留临时文件，不让半成品文件留在缓存目录里
-                    try:
-                        tmp_file.unlink(missing_ok=True)
-                    except OSError:
-                        pass
-                    raise
-
-                logger.info(f"llm_status.json 已更新: {platform}/{media_id}")
-                return dict(existing)
-
-        except Exception as e:
-            logger.error(f"保存 llm_status.json 失败: {e}")
-            raise
+        existing.update({key: value for key, value in updates.items() if value is not None})
+        if updates.get("chapters_status") in ("generated", "skipped_short", "skipped_no_timeline", "disabled"):
+            existing.pop("chapters_error", None)
+        if updates.get("artifact_provenance") == {}:
+            existing.pop("artifact_provenance", None)
+        for field in clear_fields or ():
+            existing.pop(field, None)
+        existing["updated_at"] = datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%d %H:%M:%S')
+        self._atomic_write(status_file, lambda f: json.dump(existing, f, ensure_ascii=False, indent=2))
+        return existing

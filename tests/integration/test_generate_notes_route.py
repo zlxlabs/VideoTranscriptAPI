@@ -179,18 +179,23 @@ def _call_generate_notes(tasks_route, view_token, **request_fields):
 def test_generate_notes_rejects_chapters_for_replaced_timeline(notes_cache, monkeypatch, timeline_present):
     task = _seed_notes_source(notes_cache, notes_status=NotesStatus.GENERATED)
     variant = {"platform": "youtube", "media_id": "notes-media", "use_speaker_recognition": False}
-    notes_cache.save_cache(
+    old = notes_cache.get_cache_strict(**variant, exact_variant=True)
+    replacement = notes_cache.save_cache(
         **variant, url="https://example.com/notes", transcript_data="Source v2",
-        transcript_type="capswriter", extra_json_data={
-            "segments": [{"text": "Source v2", "start": 0, "end": 1000}],
-        },
+        transcript_type="capswriter", extra_json_data=(
+            {"segments": [{"text": "Source v2", "start": 0, "end": 1000}]}
+            if timeline_present else None
+        ),
     )
+    with notes_cache.stage_llm_publication(**variant, expected_files_loc=replacement["files_loc"]) as staged:
+        notes_cache.write_llm_artifact(staged, "chapters", old["llm_chapters"])
+        notes_cache.write_llm_artifact(staged, "notes", old["llm_notes"])
+        notes_cache.write_llm_status(staged, old["llm_status"])
     snapshot = notes_cache.get_cache_strict(**variant, exact_variant=True)
-    if not timeline_present:
-        (Path(snapshot["file_path"]) / "transcript_capswriter.json").unlink()
-        snapshot = notes_cache.get_cache_strict(**variant, exact_variant=True)
-        assert "segments" not in snapshot
-    assert not task_convergence._is_fresh_layer_generated("notes", snapshot)
+    assert ("segments" in snapshot) is timeline_present
+    with notes_cache._get_cursor() as cursor:
+        cursor.execute("BEGIN IMMEDIATE")
+        assert not task_convergence._is_fresh_layer_generated("notes", cursor, notes_cache, snapshot)
     tasks_route, llm_queue = _configure_notes_route(notes_cache, monkeypatch)
     with pytest.raises(HTTPException) as exc_info:
         _call_generate_notes(tasks_route, task["view_token"])
@@ -382,9 +387,11 @@ def test_generate_notes_coalesces_inflight_notes_task(notes_cache, monkeypatch):
     assert audit_calls[-1].kwargs["task_id"] == first_response.data["task_id"]
 
 
+@pytest.mark.parametrize("replace_transcript", [False, True])
 def test_generate_notes_rechecks_status_after_inflight_task_completes(
     notes_cache,
     monkeypatch,
+    replace_transcript,
 ):
     task = _seed_notes_source(notes_cache)
     registry = _InflightTaskRegistry({"transcription": 1, "llm": 1})
@@ -402,49 +409,52 @@ def test_generate_notes_rechecks_status_after_inflight_task_completes(
         )
         task_count_before = cursor.fetchone()[0]
 
-    original_find = task_convergence.find_inflight_notes_task
+    original_admit = task_convergence.admit_or_converge_task
     completion_injected = False
 
-    def _complete_during_admission(cursor, view_token):
+    def _complete_before_transaction(**kwargs):
         nonlocal completion_injected
-        inflight_task_id = original_find(cursor, view_token)
-        if not completion_injected:
-            assert inflight_task_id == first_response.data["task_id"]
-            files_loc = notes_cache.get_cache(
-                "youtube", "notes-media", exact_variant=True
+        snapshot = kwargs["cache_data"]
+        variant = dict(platform="youtube", media_id="notes-media", use_speaker_recognition=False)
+        lineage = snapshot["lineage"]
+        if replace_transcript:
+            lineage = notes_cache.save_cache(
+                **variant, url="https://example.com/notes", transcript_type="capswriter",
+                transcript_data="replacement transcript",
             )["files_loc"]
-            notes_cache.save_llm_result(
-                platform="youtube",
-                media_id="notes-media",
-                use_speaker_recognition=False,
-                expected_files_loc=files_loc,
-                llm_type="notes",
-                content="notes completed during admission",
+        with notes_cache.stage_llm_publication(**variant, expected_files_loc=lineage) as staged:
+            notes_cache.write_llm_artifact(staged, "notes", "notes completed before admission")
+            notes_cache.write_llm_status(staged, {"notes_status": NotesStatus.GENERATED})
+        current = notes_cache.get_cache(**variant, exact_variant=True)
+        assert current["lineage"] == lineage
+        assert current["files_loc"] != snapshot["files_loc"]
+        assert not (Path(snapshot["file_path"]) / "llm_notes.txt").exists()
+        assert notes_cache.update_task_status(
+            first_response.data["task_id"], TaskStatus.SUCCESS,
+            platform=variant["platform"], media_id=variant["media_id"],
+        )
+        assert notes_cache.get_task_by_id(first_response.data["task_id"])["status"] == TaskStatus.SUCCESS
+        completion_injected = True
+        with monkeypatch.context() as admission_patch:
+            admission_patch.setattr(
+                notes_cache, "media_lock", MagicMock(side_effect=AssertionError("media lock in admission")),
             )
-            notes_cache.save_llm_status(
-                platform="youtube",
-                media_id="notes-media",
-                use_speaker_recognition=False,
-                expected_files_loc=files_loc,
-                notes_status=NotesStatus.GENERATED,
-            )
-            notes_cache.update_task_status(
-                inflight_task_id,
-                TaskStatus.SUCCESS,
-                platform="youtube",
-                media_id="notes-media",
-            )
-            completion_injected = True
-            return None
-        return inflight_task_id
+            return original_admit(**kwargs)
 
-    monkeypatch.setattr(
-        task_convergence,
-        "find_inflight_notes_task",
-        _complete_during_admission,
-    )
+    monkeypatch.setattr(task_convergence, "admit_or_converge_task", _complete_before_transaction)
 
-    response = _call_generate_notes(tasks_route, task["view_token"])
+    if replace_transcript:
+        with pytest.raises(HTTPException) as exc_info:
+            _call_generate_notes(tasks_route, task["view_token"])
+        assert exc_info.value.status_code == 500
+        assert "CACHE-GENERATION-MISMATCH" in exc_info.value.detail
+    else:
+        response = _call_generate_notes(tasks_route, task["view_token"])
+        assert response.code == 200
+        assert response.data == {
+            "view_token": task["view_token"],
+            "status": "already_exists",
+        }
 
     with notes_cache._get_cursor() as cursor:
         cursor.execute(
@@ -454,17 +464,12 @@ def test_generate_notes_rechecks_status_after_inflight_task_completes(
         task_count_after = cursor.fetchone()[0]
 
     assert completion_injected is True
-    assert response.code == 200
-    assert response.data == {
-        "view_token": task["view_token"],
-        "status": "already_exists",
-    }
     assert task_count_after == task_count_before
     assert llm_queue.empty()
-    # Pre-registered slot must have been released after admission convergence.
-    assert registry.try_register("llm", "probe-after-already-exists") is True
-    audit_calls = tasks_route.audit_logger.log_api_call.call_args_list
-    assert audit_calls[-1].kwargs["status_code"] == 200
+    assert registry.try_register("llm", "probe-after-admission") is True
+    if not replace_transcript:
+        audit_calls = tasks_route.audit_logger.log_api_call.call_args_list
+        assert audit_calls[-1].kwargs["status_code"] == 200
 
 
 def test_generate_notes_coalesces_inflight_task_created_during_admission(
@@ -569,7 +574,7 @@ def test_generate_notes_attaches_inflight_task_ahead_of_existing_notes(
 
     generation = notes_cache.get_cache(
         "youtube", "notes-media", exact_variant=True
-    )["files_loc"]
+    )["lineage"]
     notes_cache.save_llm_result(
         platform="youtube",
         media_id="notes-media",
@@ -685,25 +690,14 @@ def test_generate_notes_releases_slot_when_insert_fails(notes_cache, monkeypatch
 
 def test_generate_notes_accepts_historical_pending_calibration(notes_cache, monkeypatch):
     task = _seed_notes_source(notes_cache)
-    generation = notes_cache.get_cache(
-        "youtube", "notes-media", exact_variant=True
-    )["files_loc"]
+    variant = dict(platform="youtube", media_id="notes-media", use_speaker_recognition=False)
+    generation = notes_cache.get_cache(**variant, exact_variant=True)["lineage"]
     pending_task_id = "historical-task"
-    notes_cache.invalidate_llm_status(
-        platform="youtube",
-        media_id="notes-media",
-        use_speaker_recognition=False,
-        expected_files_loc=generation,
-    )
-    notes_cache.save_llm_status(
-        platform="youtube",
-        media_id="notes-media",
-        use_speaker_recognition=False,
-        expected_files_loc=generation,
-        chapters_status=ChaptersStatus.GENERATED,
-        calibration_status=CalibrationStatus.PENDING,
-        base_status={"calibration_pending_task_id": pending_task_id},
-    )
+    with notes_cache.stage_llm_publication(**variant, expected_files_loc=generation) as staged:
+        notes_cache.write_llm_status(staged, {
+            "calibration_status": CalibrationStatus.PENDING,
+            "calibration_pending_task_id": pending_task_id,
+        })
     registry = _InflightTaskRegistry({"transcription": 4, "llm": 4})
     registry.register_internal("llm", f"calibration-backfill:{generation}:{pending_task_id}")
     tasks_route, llm_queue = _configure_notes_route(

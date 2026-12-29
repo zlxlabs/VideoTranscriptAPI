@@ -350,7 +350,10 @@ def test_published_chapter_skip_is_only_valid_for_its_transcript_and_timeline(
             changed_timeline = {"segments": [
                 short_timeline["segments"][0], {"text": "transcript", "start": 1, "end": 30},
             ]}
-            assert publish(original, changed_timeline)["files_loc"] != generation
+            replacement = publish(original, changed_timeline)["files_loc"]
+            assert replacement != generation
+            with manager.stage_llm_publication(**variant, expected_files_loc=replacement) as staged:
+                (staged / "llm_status.json").write_bytes(status_file.read_bytes())
         retimed = manager.get_cache_strict(**variant, exact_variant=True)
         assert retimed["transcript_data"] == original
         if structured:
@@ -361,7 +364,10 @@ def test_published_chapter_skip_is_only_valid_for_its_transcript_and_timeline(
         assert retimed["llm_status"] == persisted
         assert artifact_layer_validity(retimed, layer="chapters") is LayerValidity.REDO
 
-        assert publish("Replacement transcript", initial_timeline)["files_loc"] != generation
+        replacement = publish("Replacement transcript", initial_timeline)["files_loc"]
+        assert replacement != generation
+        with manager.stage_llm_publication(**variant, expected_files_loc=replacement) as staged:
+            (staged / "llm_status.json").write_bytes(status_file.read_bytes())
         replaced = manager.get_cache_strict(**variant, exact_variant=True)
         assert (
             replaced["llm_status"]["chapters_transcript_fingerprint"]
@@ -374,7 +380,9 @@ def test_published_chapter_skip_is_only_valid_for_its_transcript_and_timeline(
             result_dict={"expected_files_loc": replaced["files_loc"], "chapters_status": ChaptersStatus.DISABLED},
             processing_options={"calibrate": False, "summarize": False, "chapters": False},
         )
-        disabled_file = Path(replaced["file_path"]) / "llm_status.json"
+        disabled_snapshot = manager.get_cache_strict(**variant, exact_variant=True)
+        assert disabled_snapshot["files_loc"] != replaced["files_loc"]
+        disabled_file = Path(disabled_snapshot["file_path"]) / "llm_status.json"
         disabled = json.loads(disabled_file.read_bytes())
         assert disabled["chapters_status"] == ChaptersStatus.DISABLED
         assert "chapters_timeline_fingerprint" not in disabled
@@ -481,6 +489,12 @@ def test_chapter_seed_does_not_reuse_dialogs_after_transcript_replacement(tmp_pa
         )
         replaced = manager.save_cache(**variant, url=url, transcript_type="capswriter", transcript_data=replacement)
         assert replaced["files_loc"] != saved["files_loc"]
+        # Historical caches could carry stale dialogs; exercise rejection even
+        # though save_cache no longer copies them.
+        assert manager.save_llm_result(
+            **variant, expected_files_loc=replaced["files_loc"], llm_type="structured",
+            content={"dialogs": dialogs, TRANSCRIPT_SOURCE_FINGERPRINT_KEY: transcript_source_fingerprint(original)},
+        )
         snapshot = manager.get_cache_strict(**variant, exact_variant=True)
         assert snapshot["transcript_data"] == replacement
         assert not snapshot.get("segments")
@@ -961,27 +975,31 @@ def test_published_generation_has_consistent_consumers(case, monkeypatch, tmp_pa
             assert manager.save_llm_result(
                 **variant, expected_files_loc=generation, llm_type=layer, content=payload,
             )
-        manager.save_llm_status(
-            **variant, expected_files_loc=generation, base_status=source_stamps,
-            calibration_status="full", summary_status="generated",
-            notes_status="generated", chapters_status="generated",
-            artifact_provenance={
-                "schema_version": "artifact-provenance-v1",
-                "layers": {layer: {"language": "zh-CN"} for layer in ("summary", "chapters", "notes")},
-            } if language_switch else None,
-        )
         headline = "Version one share card"
-        (Path(manager.cache_dir) / generation / "llm_share_card.json").write_text(
-            json.dumps({"version": 1, "headline": headline, "points": ["Cached point"],
-                        "generated_at": "2026-12-28T00:00:00+00:00"}),
-            encoding="utf-8",
-        )
+        with manager.stage_llm_publication(**variant, expected_files_loc=generation) as staged:
+            manager.write_llm_status(staged, {
+                **source_stamps, "calibration_status": "full", "summary_status": "generated",
+                "notes_status": "generated", "chapters_status": "generated",
+                "artifact_provenance": {
+                    "schema_version": "artifact-provenance-v1",
+                    "layers": {layer: {"language": "zh-CN"} for layer in ("summary", "chapters", "notes")},
+                } if language_switch else None,
+            })
+            (staged / "llm_share_card.json").write_text(
+                json.dumps({"version": 1, "headline": headline, "points": ["Cached point"],
+                            "generated_at": "2026-12-28T00:00:00+00:00"}),
+                encoding="utf-8",
+            )
+        old = staged
         task = manager.create_task(**variant, url=url)
         manager.update_task_status(task["task_id"], "success")
         if case in ("stale", "legacy"):
             original = "Original version two"
             new_generation, _ = publish(original)
             assert new_generation != generation
+            with manager.stage_llm_publication(**variant, expected_files_loc=new_generation) as staged:
+                for artifact in old.glob("llm_*"):
+                    (staged / artifact.name).write_bytes(artifact.read_bytes())
         snapshot = manager.get_cache_strict(**variant, exact_variant=True)
         assert snapshot["transcript_data"] == original
         assert snapshot["llm_calibrated"] == artifacts["calibrated"]
@@ -1010,8 +1028,12 @@ def test_published_generation_has_consistent_consumers(case, monkeypatch, tmp_pa
                 assert queued[0]["timeline_segments_kind"] == "segments"
                 assert queued[0]["timeline_segments"] == snapshot["segments"]
                 assert queued[0]["timeline_segments"][0]["text"] == original
-        for layer in ("summary", "notes"):
-            assert task_convergence._is_fresh_layer_generated(layer, snapshot) is (current and not language_switch)
+        with manager._get_cursor() as cursor:
+            cursor.execute("BEGIN IMMEDIATE")
+            for layer in ("summary", "notes"):
+                assert task_convergence._is_fresh_layer_generated(
+                    layer, cursor, manager, snapshot,
+                ) is (current and not language_switch)
 
         token = task["view_token"]
         view = ViewTokenResolver(manager).get_view_data_by_token(token)

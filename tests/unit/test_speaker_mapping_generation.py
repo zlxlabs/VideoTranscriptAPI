@@ -1,8 +1,10 @@
 from unittest.mock import Mock as _UsageRecorderMock
 import inspect
 import json
+import shutil
+from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 from loguru import logger
@@ -18,7 +20,7 @@ def _snapshot_args(operation, snapshot):
     # Let the red check exercise the old behavior, not fail on a new keyword.
     if "expected_files_loc" not in inspect.signature(operation).parameters:
         return {}
-    return dict(expected_files_loc=snapshot["files_loc"],
+    return dict(expected_files_loc=snapshot["lineage"],
                 use_speaker_recognition=snapshot["use_speaker_recognition"])
 
 
@@ -37,7 +39,9 @@ def _publish(cache, variant):
 
 
 def _path(cache, snapshot):
-    return cache.cache_dir / snapshot["files_loc"] / "speaker_mapping.json"
+    current = cache.get_cache("youtube", "video", use_speaker_recognition=snapshot["use_speaker_recognition"], exact_variant=True)
+    assert current["lineage"] == snapshot["lineage"]
+    return cache.cache_dir / current["files_loc"] / "speaker_mapping.json"
 
 
 def _coordinator(cache):
@@ -63,12 +67,20 @@ def _process(cache, snapshot, name, before_model_return=None):
         return speaker_model(task_type=task_type, **kwargs)
 
     coordinator.llm_client.call = model_call
-    return coordinator.process(
+    result = coordinator.process(
         snapshot["transcript_data"]["segments"], snapshot["title"],
         platform="youtube", media_id="video", skip_calibration=True,
         skip_summary=True, skip_chapters=True, contradiction_scan=False,
         infer_speaker_names=name is not None, **_snapshot_args(coordinator.process, snapshot),
-    )["structured_data"]["speaker_mapping"]
+    )
+    with patch.object(llm_ops, "cache_manager", cache):
+        llm_ops._save_llm_results(
+            task_id="speaker-generation-test", platform="youtube", media_id="video",
+            use_speaker_recognition=snapshot["use_speaker_recognition"], calibrate_only=False,
+            result_dict={**llm_ops._build_result_dict(result), "expected_files_loc": snapshot["lineage"]},
+            processing_options={"calibrate": False, "summarize": False, "chapters": False},
+        )
+    return result["structured_data"]["speaker_mapping"]
 
 
 def test_speaker_mapping_missing_generation_fails_before_model(media):
@@ -119,7 +131,7 @@ def test_speaker_mapping_rejects_late_publication(media):
     [(path, before)] = published
     assert path.read_bytes() == before
     assert any("CACHE-GENERATION-MISMATCH" in msg and "youtube/video" in msg
-               and "caller=save_speaker_mapping" in msg for msg in messages)
+               and "caller=_save_llm_results" in msg for msg in messages)
 
 
 def test_speaker_mapping_keeps_sibling_variants_isolated(media):
@@ -136,7 +148,7 @@ def test_speaker_mapping_keeps_sibling_variants_isolated(media):
     assert sibling_path.read_bytes() == before
 
 
-def test_speaker_mapping_rollback_only_deletes_its_variant_and_generation(media):
+def test_speaker_mapping_staging_only_touches_its_variant_and_generation(media):
     sibling = _publish(media, False)
     assert _process(media, sibling, "Amber") == {"Speaker1": "Amber"}
     original = _publish(media, True)
@@ -144,133 +156,114 @@ def test_speaker_mapping_rollback_only_deletes_its_variant_and_generation(media)
     sibling_path = _path(media, sibling)
     sibling_bytes = sibling_path.read_bytes()
     current = _publish(media, True)
+    assert _process(media, current, "Amber") == {"Speaker1": "Amber"}
     current_path = _path(media, current)
     current_bytes = current_path.read_bytes()
 
-    with pytest.raises(CacheGenerationMismatch):
-        media.invalidate_speaker_mapping("youtube", "video", **_snapshot_args(media.invalidate_speaker_mapping, original))
+    with pytest.raises(CacheGenerationMismatch), media.stage_llm_publication(
+        "youtube", "video", True, expected_files_loc=original["lineage"],
+    ):
+        pytest.fail("stale lineage must not acquire a stage")
     assert current_path.read_bytes() == current_bytes
     assert sibling_path.read_bytes() == sibling_bytes
     with pytest.raises(CacheGenerationMismatch, match="caller=get_speaker_mapping"):
         _process(media, original, None)
-    media.invalidate_speaker_mapping("youtube", "video", **_snapshot_args(media.invalidate_speaker_mapping, current))
-    assert not current_path.exists()
+    with pytest.raises(OSError, match="abort refresh"), media.stage_llm_publication(
+        "youtube", "video", True, expected_files_loc=current["lineage"],
+    ) as staged:
+        (staged / "speaker_mapping.json").unlink()
+        raise OSError("abort refresh")
+    assert not staged.exists()
+    assert _path(media, current) == current_path
+    assert current_path.read_bytes() == current_bytes
     assert sibling_path.read_bytes() == sibling_bytes
 
 
 @pytest.fixture
-def failing_speaker_refresh(monkeypatch):
-    cache = MagicMock()
-    cache.get_cache_strict.return_value = {
-        "llm_calibrated": "old calibrated text",
-        "llm_processed": {
+def failing_speaker_refresh(media, monkeypatch):
+    snapshot = _publish(media, True)
+    variant = dict(platform="youtube", media_id="video", use_speaker_recognition=True)
+    old_mapping = {"S1": "Alice_old"}
+    with media.stage_llm_publication(**variant, expected_files_loc=snapshot["lineage"]) as staged:
+        media.write_llm_artifact(staged, "calibrated", "old calibrated text")
+        media.write_llm_artifact(staged, "structured", {
             "dialogs": [{"speaker_id": "S1", "speaker": "Alice_old", "text": "line one"}],
-            "speaker_mapping": {"S1": "Alice_old"},
-        },
-    }
-    cache.save_llm_result.return_value = False
-    monkeypatch.setattr(llm_ops, "cache_manager", cache)
-    result = {
-        "expected_files_loc": "speaker-refresh-generation",
-        "校对文本": "unused placeholder text from this skip-calibration round",
-        "内容总结": None,
-        "skip_summary": True,
-        "stats": {},
-        "models_used": {},
-        "calibrate_success": True,
-        "summary_success": False,
-        "structured_data": {
-            "dialogs": [{"speaker_id": "S1", "speaker": "Alice_new", "text": "raw"}],
-            "speaker_mapping": {"S1": "Alice_new"},
-        },
-    }
-    return cache, result
+            "speaker_mapping": old_mapping,
+        })
+        media.write_speaker_mapping(staged, {
+            "mapping": old_mapping, "meta": {"S1": {"name": "Alice_old", "confidence": 0.9}},
+        }, input_fingerprint="previous", speakers=["S1"])
+    before = {path.name: path.read_bytes() for path in staged.iterdir()}
+    new_mapping = {"S1": "Alice_new"}
+    failure = OSError("structured refresh write failed")
+    attempted = []
+    write_artifact = media.write_llm_artifact
 
+    def fail_refresh(directory, layer, content):
+        if layer == "structured":
+            attempted.append(directory)
+            assert content["dialogs"][0]["speaker"] == "Alice_new"
+            raise failure
+        return write_artifact(directory, layer, content)
 
-def test_refresh_save_failure_rolls_back_mapping_and_raises(failing_speaker_refresh):
-    """A failed display refresh must raise and roll back the mapping (implicit source)."""
-    cache, result = failing_speaker_refresh
-    with pytest.raises(OSError):
-        llm_ops._save_llm_results(
-            task_id="t-speaker-refresh-fail",
-            platform="youtube",
-            media_id="media-refresh-fail",
-            use_speaker_recognition=True,
-            result_dict=result,
-            calibrate_only=False,
-            processing_options={
-                "calibrate": False, "summarize": False, "infer_speaker_names": True,
-            },
-        )
+    monkeypatch.setattr(media, "write_llm_artifact", fail_refresh)
+    monkeypatch.setattr(llm_ops, "cache_manager", media)
 
-    cache.invalidate_speaker_mapping.assert_called_once_with(
-        "youtube", "media-refresh-fail", expected_files_loc="speaker-refresh-generation",
-        use_speaker_recognition=True,
-    )
-
-
-def test_llm_source_refresh_failure_still_rolls_back_mapping_and_raises(failing_speaker_refresh):
-    """An explicitly inferred mapping must also be rolled back on refresh failure."""
-    cache, result = failing_speaker_refresh
-    result["stats"] = {"speaker_inference_source": "llm"}
-    with pytest.raises(OSError):
-        llm_ops._save_llm_results(
-            task_id="t-llm-refresh-fail-explicit",
-            platform="youtube",
-            media_id="media-llm-refresh-fail-explicit",
-            use_speaker_recognition=True,
-            result_dict=result,
-            calibrate_only=False,
-            processing_options={
-                "calibrate": False, "summarize": False, "infer_speaker_names": True,
-            },
-        )
-
-    cache.invalidate_speaker_mapping.assert_called_once_with(
-        "youtube", "media-llm-refresh-fail-explicit", expected_files_loc="speaker-refresh-generation",
-        use_speaker_recognition=True,
-    )
-
-
-def test_speaker_mapping_refresh_diagnostic_precedes_rollback_error(failing_speaker_refresh):
-    cache, result = failing_speaker_refresh
-    error = PermissionError("mapping cannot be removed")
-    messages = []
-
-    def fail_rollback(*args, **kwargs):
-        assert any("SPEAKER-REFRESH-FAILED task_id=t-double-failure youtube/video" in msg
-                   for msg in messages)
-        raise error
-
-    cache.invalidate_speaker_mapping.side_effect = fail_rollback
-    sink = logger.add(lambda message: messages.append(str(message)))
-    try:
-        with pytest.raises(PermissionError) as failure:
+    def run(source=None, *, reject_cleanup=False):
+        if reject_cleanup:
+            def fail_cleanup(path):
+                assert Path(path) == attempted[-1]
+                raise PermissionError("stage cleanup denied")
+            monkeypatch.setattr(shutil, "rmtree", fail_cleanup)
+        result = {
+            "expected_files_loc": snapshot["lineage"],
+            "校对文本": "unused placeholder text from this skip-calibration round",
+            "summary_status": None,
+            "stats": {"speaker_inference_source": source},
+            "structured_data": {"speaker_mapping": new_mapping},
+        }
+        if source != "cache_hit":
+            result["speaker_mapping_write"] = {
+                "speaker_mapping": {
+                    "mapping": new_mapping, "meta": {"S1": {"name": "Alice_new", "confidence": 0.95}},
+                },
+                "input_fingerprint": "new", "speakers": ["S1"],
+            }
+        with pytest.raises(OSError, match="structured refresh write failed") as exc:
             llm_ops._save_llm_results(
-                task_id="t-double-failure", platform="youtube", media_id="video",
-                use_speaker_recognition=True, result_dict=result, calibrate_only=False,
+                **variant, task_id="t-speaker-refresh-fail", result_dict=result, calibrate_only=False,
                 processing_options={"calibrate": False, "summarize": False, "infer_speaker_names": True},
             )
+        assert exc.value is failure
+        failed_stage, = attempted
+        assert failed_stage.exists() is reject_cleanup
+        active = media.get_cache(**variant, exact_variant=True)
+        assert Path(active["file_path"]) == staged
+        assert {path.name: path.read_bytes() for path in staged.iterdir()} == before
+        if reject_cleanup:
+            assert json.loads((failed_stage / "speaker_mapping.json").read_bytes())["result"]["mapping"] == new_mapping
+
+    return run
+
+
+def test_refresh_save_failure_discards_unpublished_mapping(failing_speaker_refresh):
+    failing_speaker_refresh()
+
+
+def test_llm_source_refresh_failure_discards_unpublished_mapping(failing_speaker_refresh):
+    failing_speaker_refresh("llm")
+
+
+def test_speaker_mapping_refresh_failure_survives_cleanup_error(failing_speaker_refresh):
+    messages = []
+    sink = logger.add(lambda message: messages.append(str(message)))
+    try:
+        failing_speaker_refresh("llm", reject_cleanup=True)
     finally:
         logger.remove(sink)
-    assert failure.value is error
+    assert any("Failed to clean up unpublished LLM generation" in msg and "stage cleanup denied" in msg
+               for msg in messages)
 
 
 def test_cache_hit_source_refresh_failure_preserves_mapping_and_raises(failing_speaker_refresh):
-    """A failed display refresh must raise, but leave the previously cached mapping intact."""
-    cache, result = failing_speaker_refresh
-    result["stats"] = {"speaker_inference_source": "cache_hit"}
-    with pytest.raises(OSError):
-        llm_ops._save_llm_results(
-            task_id="t-cache-hit-refresh-fail",
-            platform="youtube",
-            media_id="media-cache-hit-refresh-fail",
-            use_speaker_recognition=True,
-            result_dict=result,
-            calibrate_only=False,
-            processing_options={
-                "calibrate": False, "summarize": False, "infer_speaker_names": True,
-            },
-        )
-
-    cache.invalidate_speaker_mapping.assert_not_called()
+    failing_speaker_refresh("cache_hit")

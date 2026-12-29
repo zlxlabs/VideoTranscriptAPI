@@ -805,7 +805,10 @@ def test_two_round_recalibrate_uses_new_calibrated_across_view_and_exports(
         )
         assert cm.get_task_by_id(task1["task_id"])["status"] == "success"
 
-        cache_dir = Path(cm.cache_dir) / saved["files_loc"]
+        active = cm.get_cache(platform, media_id, use_speaker_recognition=use_speaker, exact_variant=True)
+        cache_dir = Path(active["file_path"])
+        round1_dir = cache_dir
+        assert active["lineage"] == saved["files_loc"] and active["files_loc"] != saved["files_loc"]
         assert (cache_dir / "llm_processed.json").exists()
         assert (cache_dir / "llm_calibrated.txt").exists()
         assert (cache_dir / "llm_status.json").exists()
@@ -847,6 +850,9 @@ def test_two_round_recalibrate_uses_new_calibrated_across_view_and_exports(
             transcription_data=None,
         )
         assert cm.get_task_by_id(task2["task_id"])["status"] == "success"
+        active = cm.get_cache(platform, media_id, use_speaker_recognition=use_speaker, exact_variant=True)
+        cache_dir = Path(active["file_path"])
+        assert cache_dir != round1_dir and active["lineage"] == saved["files_loc"]
 
         # Producer state check: stale llm_processed.json remains while calibrated & status updated
         stale_processed = json.loads(
@@ -1117,7 +1123,6 @@ def test_writer_stamps_same_calibration_generation_and_rejects_stale_structured(
         cm.update_task_status(
             task["task_id"], "success", platform=platform, media_id=media_id,
         )
-        cache_dir = Path(cm.cache_dir) / published["files_loc"]
         shared_stats = {
             "total_chunks": 1,
             "success_count": 1,
@@ -1160,6 +1165,8 @@ def test_writer_stamps_same_calibration_generation_and_rejects_stale_structured(
                 processing_options={"calibrate": True, "summarize": False, "chapters": False},
             )
 
+        round1 = cm.get_cache(platform, media_id, use_speaker_recognition=True, exact_variant=True)
+        cache_dir = Path(round1["file_path"])
         status_r1 = json.loads((cache_dir / "llm_status.json").read_text(encoding="utf-8"))
         processed_r1 = json.loads((cache_dir / "llm_processed.json").read_text(encoding="utf-8"))
         gen_r1 = status_r1.get(CALIBRATION_GENERATION_KEY)
@@ -1198,6 +1205,9 @@ def test_writer_stamps_same_calibration_generation_and_rejects_stale_structured(
                 processing_options={"calibrate": True, "summarize": False, "chapters": False},
             )
 
+        round2 = cm.get_cache(platform, media_id, use_speaker_recognition=True, exact_variant=True)
+        assert round2["lineage"] == gen_loc and round2["files_loc"] != round1["files_loc"]
+        cache_dir = Path(round2["file_path"])
         status_r2 = json.loads((cache_dir / "llm_status.json").read_text(encoding="utf-8"))
         gen_r2 = status_r2.get(CALIBRATION_GENERATION_KEY)
         assert isinstance(gen_r2, str) and gen_r2 != gen_r1
