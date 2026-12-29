@@ -1,7 +1,7 @@
 import json
 import requests
-import re
 from wecom_notifier import WeComNotifier
+from .url_protection import _protect_urls, _restore_urls
 from ..logging import setup_logger, load_config
 
 # 创建日志记录器
@@ -101,55 +101,10 @@ class WechatNotifier:
             logger.debug(f"企业微信通知器已初始化，使用全局 WeComNotifier 实例")
 
     def _protect_urls(self, content: str) -> tuple:
-        """
-        提取并保护内容中的 URL，避免被风控误处理
-
-        参数:
-            content: 原始内容
-
-        返回:
-            tuple: (处理后的内容, URL映射表)
-        """
-        if not content:
-            return content, {}
-
-        # 匹配 http/https URL，排除中文字符
-        url_pattern = r'https?://[^\s\u4e00-\u9fff]+'
-        urls = re.findall(url_pattern, content)
-
-        if not urls:
-            return content, {}
-
-        # 用占位符替换 URL
-        url_map = {}
-        protected = content
-        for i, url in enumerate(urls):
-            placeholder = f"__URL_PLACEHOLDER_{i}__"
-            url_map[placeholder] = url
-            protected = protected.replace(url, placeholder, 1)
-
-        logger.debug(f"[URL保护] 提取了 {len(urls)} 个URL")
-        return protected, url_map
+        return _protect_urls(content)
 
     def _restore_urls(self, content: str, url_map: dict) -> str:
-        """
-        恢复被保护的 URL
-
-        参数:
-            content: 处理后的内容
-            url_map: URL映射表
-
-        返回:
-            恢复URL后的内容
-        """
-        if not url_map:
-            return content
-
-        restored = content
-        for placeholder, url in url_map.items():
-            restored = restored.replace(placeholder, url)
-
-        return restored
+        return _restore_urls(content, url_map)
 
     def _apply_risk_control_safe(self, content: str, text_type: str = "general") -> str:
         """

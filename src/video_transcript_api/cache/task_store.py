@@ -188,7 +188,7 @@ class _TaskStoreMixin:
             platform, media_id, download_url=download_url
         )
 
-        from ..api.services.task_dedup import TaskDedup
+        from .task_dedup import TaskDedup
 
         task_dedup = TaskDedup(self)
         # None 表示这次提交复用了已有令牌，没有发生签发；非 None 就是本次
@@ -642,37 +642,6 @@ class _TaskStoreMixin:
         with self._get_cursor() as cursor:
             cursor.execute("SELECT 1 FROM task_status WHERE task_id=?", (task_id,))
             return cursor.fetchone() is not None
-
-    def get_view_data_by_token(self, view_token: str) -> Optional[Dict[str, Any]]:
-        # Deprecated: use ViewTokenResolver
-        from ..api.services.view_token_resolver import ViewTokenResolver
-
-        return ViewTokenResolver(self).get_view_data_by_token(view_token)
-
-    def get_cache_by_view_token(self, view_token: str) -> Optional[Dict[str, Any]]:
-        # Deprecated: use ViewTokenResolver
-        from ..api.services.view_token_resolver import ViewTokenResolver
-
-        return ViewTokenResolver(self).get_cache_by_view_token(view_token)
-
-    def get_existing_task_by_url(self, url: str, use_speaker_recognition: bool = False,
-                                 download_url: Optional[str] = None) -> Optional[Dict[str, Any]]:
-        # Deprecated: use TaskDedup
-        from ..api.services.task_dedup import TaskDedup
-
-        return TaskDedup(self).get_existing_task_by_url(
-            url, use_speaker_recognition, download_url=download_url
-        )
-
-    def get_existing_task_by_media(self, platform: str, media_id: str,
-                                   use_speaker_recognition: bool = False,
-                                   download_url: Optional[str] = None) -> Optional[Dict[str, Any]]:
-        # Deprecated: use TaskDedup
-        from ..api.services.task_dedup import TaskDedup
-
-        return TaskDedup(self).get_existing_task_by_media(
-            platform, media_id, use_speaker_recognition, download_url=download_url
-        )
 
     def update_task_llm_config(self, task_id: str, llm_config: Dict[str, Any]) -> bool:
         """

@@ -45,7 +45,7 @@ FastAPI lifespan 为每个应用实例创建并绑定独立的 `RuntimeContext`�
 | 平台 | 下载器类 | 特殊能力 |
 |------|---------|---------|
 | **YouTube** | YoutubeDownloader | 原生字幕、远程 API 服务器、yt-dlp 下载、实例级缓存优化 |
-| **Bilibili** | BilibiliDownloader | TikHub API、BBDown 工具支持 |
+| **Bilibili** | BilibiliDownloader | 纯 Python WBI 签名下载 |
 | **抖音** | MediaResolverDownloader | MediaResolverAPI 解析无水印流 |
 | **小红书** | MediaResolverDownloader | MediaResolverAPI 解析视频 |
 | **微信视频号** | MediaResolverDownloader | resolver 下发解密文件头 + CDN 直链 Range 拼接 |
@@ -232,6 +232,7 @@ data/cache/
     └── {YYYY}/
         └── {YYYYMM}/
             └── {media_id}/
+                ├── .generations/       # 不可变的缓存代，数据库指向当前代
                 ├── transcript_funasr.json
                 ├── transcript_capswriter.txt
                 ├── llm_calibrated.txt
@@ -257,7 +258,7 @@ data/cache/
 
 ### 任务专属目录
 
-每个任务在 `data/temp/task_<task_id>/` 下落所有临时文件（含 yt-dlp / BBDown / youtube-api 的中间产物，统一重定向到此目录，不再泄漏到系统 `/tmp`）。任务目录天然隔离，不同任务即使同名文件也互不影响。
+每个任务在 `data/temp/task_<task_id>/` 下落所有临时文件（含 yt-dlp、Bilibili 下载器及 youtube-api 的中间产物，统一重定向到此目录，不再泄漏到系统 `/tmp`）。任务目录天然隔离，不同任务即使同名文件也互不影响。
 
 ```
 data/temp/

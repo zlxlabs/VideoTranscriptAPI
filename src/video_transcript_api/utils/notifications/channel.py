@@ -158,30 +158,7 @@ def _get_risk_control():
         return None
 
 
-def _protect_urls(content: str) -> tuple:
-    """Extract and protect URLs from risk control processing."""
-    if not content:
-        return content, {}
-    url_pattern = r'https?://[^\s一-鿿]+'
-    urls = re.findall(url_pattern, content)
-    if not urls:
-        return content, {}
-    url_map = {}
-    protected = content
-    for i, url in enumerate(urls):
-        placeholder = f"__URL_PLACEHOLDER_{i}__"
-        url_map[placeholder] = url
-        protected = protected.replace(url, placeholder, 1)
-    return protected, url_map
-
-
-def _restore_urls(content: str, url_map: dict) -> str:
-    """Restore protected URLs."""
-    if not url_map:
-        return content
-    for placeholder, url in url_map.items():
-        content = content.replace(placeholder, url)
-    return content
+from .url_protection import _protect_urls, _restore_urls
 
 
 def _apply_risk_control_safe(content: str, text_type: str = "general") -> str:
