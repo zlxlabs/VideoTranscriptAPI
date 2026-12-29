@@ -61,10 +61,16 @@ def test_llm_tasks_run_concurrently(monkeypatch, tmp_path):
             llm_queue.put_nowait(payload)
             tasks.append((payload, variant))
 
-        with ThreadPoolExecutor(max_workers=2) as executor:
+        executor = ThreadPoolExecutor(max_workers=2)
+        try:
             futures = [executor.submit(llm_ops._handle_llm_task, llm_queue.get_nowait()) for _ in tasks]
             for future in futures:
                 future.result(timeout=10)
+        except BaseException:
+            executor.shutdown(wait=False, cancel_futures=True)
+            raise
+        else:
+            executor.shutdown(wait=True)
 
         assert [event for event, _ in event_log] == ["start", "start", "after_barrier", "after_barrier"]
         assert llm_queue.empty() and llm_queue.unfinished_tasks == 0

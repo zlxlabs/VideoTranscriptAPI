@@ -14,6 +14,7 @@ from src.video_transcript_api.api.services import (
     llm_presentation,
     transcription,
 )
+from src.video_transcript_api.cache import artifact_store
 from src.video_transcript_api.cache.artifact_store import (
     CacheGenerationCorruptError,
     CacheGenerationMissingError,
@@ -153,17 +154,12 @@ def test_staging_fails_fast_on_source_dir_copytree_oserror(tmp_path, monkeypatch
 
 def test_staging_cleanup_failure_does_not_mask_original_error(tmp_path, monkeypatch):
     cm = CacheManager(cache_dir=str(tmp_path))
+    errors = []
+    sink_id = artifact_store.logger.add(errors.append, format="{message}", level="ERROR")
     try:
         published = _seed_capswriter(cm)
         old_dir = cm.cache_dir / published["files_loc"]
         created_staging = []
-        errors = []
-        monkeypatch.setattr(
-            "src.video_transcript_api.cache.artifact_store.logger.exception",
-            lambda msg, *args, **kwargs: errors.append(
-                msg.format(*args) if args else str(msg)
-            ),
-        )
 
         def fail_copytree(src, dst, *args, **kwargs):
             staging = Path(dst)
@@ -191,6 +187,7 @@ def test_staging_cleanup_failure_does_not_mask_original_error(tmp_path, monkeypa
         assert any(
             "Failed to clean up unpublished LLM generation" in e
             and str(created_staging[0]) in e
+            and "cleanup denied" in e
             for e in errors
         )
         rows = _video_cache_rows(cm)
@@ -198,6 +195,7 @@ def test_staging_cleanup_failure_does_not_mask_original_error(tmp_path, monkeypa
         assert rows[0]["files_loc"] == published["files_loc"]
         assert (old_dir / "transcript_capswriter.txt").read_text(encoding="utf-8") == "Original raw"
     finally:
+        artifact_store.logger.remove(sink_id)
         cm.close()
 
 
