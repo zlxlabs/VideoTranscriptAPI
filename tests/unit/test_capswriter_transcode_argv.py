@@ -11,9 +11,7 @@
   断言等于写恒真判据；
 * 耗时倍率与样本大小强相关，写进 CI 必然 flaky。
 
-本文件**不依赖 ffmpeg 是否存在**：`_transcode` 的两处环境依赖（`shutil.which`
-与 `_run_process`）都被替换掉，因此在任何环境（含 PATH 为空）下都能观察到 argv，
-也不会退化成恒 skip。
+本文件不依赖 ffmpeg 是否存在：拦截子进程创建并检查真实转码调用的 argv。
 """
 
 import asyncio
@@ -31,34 +29,30 @@ ENCODINGS = ("flac", "s16le", "f32le", "ogg_opus")
 FAKE_FFMPEG = "/nonexistent/bin/ffmpeg"
 
 
-class _RecordingRunner:
-    """替换 `_run_process`：记录 argv 并返回空输出，不启动任何子进程。"""
-
-    def __init__(self) -> None:
-        self.calls: list[tuple[str, ...]] = []
-
-    async def __call__(self, *args: str) -> tuple[int, bytes, bytes]:
-        self.calls.append(args)
-        return 0, b"", b""
+class _CapturedArgv(Exception):
+    pass
 
 
 def _capture_transcode_argv(monkeypatch, encoding: str) -> tuple[str, ...]:
-    """跑一次 `_transcode`，返回本次交给 ffmpeg 的 argv。"""
+    """Capture the actual decoder subprocess arguments before it starts."""
     monkeypatch.setattr(
-        sdk_client,
-        "shutil",
-        SimpleNamespace(
-            which=lambda name: FAKE_FFMPEG if name == "ffmpeg" else None
-        ),
+        sdk_client, "shutil", SimpleNamespace(which=lambda name: FAKE_FFMPEG)
     )
-    runner = _RecordingRunner()
-    monkeypatch.setattr(sdk_client, "_run_process", runner)
+    calls = []
 
-    # 空 stdout 对 s16le/f32le 分支都算样本对齐，不会走到截断分支。
-    asyncio.run(sdk_client._transcode(Path("/nonexistent/sample.mp4"), encoding))
+    async def capture(loop, protocol_factory, *args, **kwargs):
+        calls.append(args)
+        raise _CapturedArgv
 
-    assert len(runner.calls) == 1, "期望恰好启动一次 ffmpeg"
-    return runner.calls[0]
+    async def run():
+        loop = asyncio.get_running_loop()
+        monkeypatch.setattr(type(loop), "subprocess_exec", capture)
+        with pytest.raises(_CapturedArgv):
+            await sdk_client._stream_audio(Path("/nonexistent/sample.mp4"), encoding, None)
+
+    asyncio.run(run())
+    assert len(calls) == 1, "Expected exactly one decoder launch"
+    return calls[0]
 
 
 @pytest.mark.parametrize("encoding", ENCODINGS)
