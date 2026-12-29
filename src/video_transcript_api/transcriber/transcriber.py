@@ -32,8 +32,8 @@ class Transcriber:
             raise ValueError("output_dir must not be empty")
 
         self.config = config
-        self.output_dir = (
-            str(output_dir if output_dir is not None else self.config["storage"]["workspace_dir"])
+        self.output_dir = str(
+            output_dir if output_dir is not None else self.config["storage"]["workspace_dir"]
         )
         self.max_retries = config.get("capswriter", {}).get("max_retries", 3)
         self.retry_delay = config.get("capswriter", {}).get("retry_delay", 5)

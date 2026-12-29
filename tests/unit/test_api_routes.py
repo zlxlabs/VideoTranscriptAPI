@@ -16,12 +16,12 @@ import re
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-
-pytestmark = pytest.mark.usefixtures("bound_test_runtime")
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from video_transcript_api.i18n import t
 from video_transcript_api.utils.url_parser import ParsedURL
+
+pytestmark = pytest.mark.usefixtures("bound_test_runtime")
 
 # ---------------------------------------------------------------------------
 # Helpers: build a minimal FastAPI app with mocked dependencies
@@ -43,9 +43,8 @@ async def _fake_verify_token():
 def _build_test_app() -> FastAPI:
     """Create a FastAPI app with all route routers included and deps overridden.
 
-    We patch module-level singletons that are evaluated at import time
-    (logger, config, audit_logger, cache_manager, user_manager, etc.)
-    before importing the router modules.
+    The test fixture binds resources in the caller's context. Individual
+    cases replace route collaborators as needed.
     """
     app = FastAPI()
     from video_transcript_api.api.context import install_api_error_handlers

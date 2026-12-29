@@ -187,7 +187,9 @@ def unbind_runtime(token) -> None:
 def get_runtime() -> RuntimeContext:
     runtime = _runtime_var.get()
     if runtime is None:
-        raise RuntimeError("runtime-context-not-bound: RuntimeContext is not active; use the FastAPI lifespan")
+        raise RuntimeError(
+            "runtime-context-not-bound: RuntimeContext is not active; use the FastAPI lifespan"
+        )
     return runtime
 
 
