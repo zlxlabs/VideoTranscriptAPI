@@ -108,6 +108,7 @@ def _invoke_cache_hit(monkeypatch, cache_data, *, registry, processing_options=N
 def test_historical_pending_is_redo_even_with_legacy_inflight_id(monkeypatch, pending_task_id):
     files_loc = "2026/youtube/vid1"
     cache_data = _base_pending_cache(pending_task_id=pending_task_id, files_loc=files_loc)
+    cache_data["lineage"] = "2026/youtube/vid1-transcript-source"
     registry = _InflightTaskRegistry({"transcription": 8, "llm": 8})
     registry.register_internal("llm", f"calibration-backfill:{files_loc}:task-orig")
 
@@ -122,6 +123,7 @@ def test_historical_pending_is_redo_even_with_legacy_inflight_id(monkeypatch, pe
     assert queued[0]["processing_options"]["calibrate"] is True
     assert queued[0]["processing_options"]["summarize"] is False
     assert queued[0]["transcript"] == "RAW uncalibrated transcript"
+    assert queued[0]["expected_files_loc"] == cache_data["lineage"] != files_loc
 
     warnings = [call.args[0] for call in mock_logger.warning.call_args_list]
     assert any(
