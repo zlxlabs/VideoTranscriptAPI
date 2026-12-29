@@ -176,11 +176,11 @@ def test_coordinator_none_media_cache_manager_raises(tmp_path):
         )
 
 
-def test_legacy_get_llm_coordinator_passes_media_cache(monkeypatch):
-    """The unbound runtime accessor injects the media cache manager."""
+def test_bound_llm_coordinator_uses_own_runtime_media_cache(monkeypatch, bound_test_runtime):
+    """Starting a runtime injects its own media cache into the coordinator."""
     import video_transcript_api.api.context as context
 
-    sentinel = object()
+    runtime = bound_test_runtime
     captured = {}
 
     class _FakeCoordinator:
@@ -188,21 +188,14 @@ def test_legacy_get_llm_coordinator_passes_media_cache(monkeypatch):
             captured["cache_dir"] = cache_dir
             captured["media_cache_manager"] = media_cache_manager
 
-    monkeypatch.setattr(context, "_legacy_llm_coordinator", None)
-    monkeypatch.setattr(
-        context,
-        "get_config",
-        lambda: {"storage": {"cache_dir": "/tmp/vta-cache-not-used"}},
-    )
-    monkeypatch.setattr(context, "get_cache_manager", lambda: sentinel)
-    monkeypatch.setattr(
-        "video_transcript_api.llm.LLMCoordinator",
-        _FakeCoordinator,
-    )
+    monkeypatch.setattr("video_transcript_api.llm.LLMCoordinator", _FakeCoordinator)
+    runtime.start()
+    try:
+        first = context.get_llm_coordinator()
+        second = context.get_llm_coordinator()
 
-    first = context.get_llm_coordinator()
-    second = context.get_llm_coordinator()
-
-    assert first is second
-    assert captured["cache_dir"] == "/tmp/vta-cache-not-used"
-    assert captured["media_cache_manager"] is sentinel
+        assert first is second is runtime.llm_coordinator
+        assert captured["cache_dir"] == runtime.config["storage"]["cache_dir"]
+        assert captured["media_cache_manager"] is runtime.cache_manager
+    finally:
+        runtime.close()

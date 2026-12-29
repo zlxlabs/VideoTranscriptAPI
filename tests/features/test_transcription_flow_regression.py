@@ -212,7 +212,7 @@ AUDIO_ADMISSION_CALLS = []
 
 
 @pytest.fixture
-def patch_runtime(monkeypatch):
+def patch_runtime(monkeypatch, bound_test_runtime):
     queue = DummyQueue()
     monkeypatch.setattr(transcription, "llm_task_queue", queue)
     monkeypatch.setattr(transcription, "Transcriber", DummyTranscriber)
@@ -996,10 +996,7 @@ def test_flow_download_funasr_save_cache_failure_persists_failed_and_skips_llm_h
 # misclassify it as an orphan and CAS it to failed while it is still
 # legitimately queued/processing. These tests bind a real RuntimeContext so
 # transcription._register_llm_handoff's get_inflight_registry() call
-# resolves to a real, observable bucket instead of the disposable per-call
-# fallback every *other* test in this file relies on (see
-# test_unbound_runtime_does_not_raise_or_block_handoff below for proof that
-# fallback path stays harmless).
+# resolves to the same registry used by application workers.
 # ---------------------------------------------------------------------------
 
 
@@ -1152,28 +1149,26 @@ class TestLlmHandoffRegistersBeforePut:
         assert bound_runtime.inflight_registry.size("llm") == 1
         assert "task_download_handoff" in bound_runtime.inflight_registry.all_task_ids()
 
-    def test_unbound_runtime_does_not_raise_or_block_handoff(self, monkeypatch, patch_runtime):
-        """No bound runtime (this file's ~20 other tests, and production
-        scripts outside create_app()'s lifespan) -- _register_llm_handoff's
-        get_inflight_registry() call must degrade to a harmless throwaway
-        registry (see get_inflight_registry's docstring), never raising and
-        never preventing the actual llm_task_queue.put() handoff."""
+    def test_unbound_runtime_rejects_transcription_before_handoff(self, monkeypatch, patch_runtime):
+        from contextvars import Context
+
         cache_manager = DummyCacheManager(cache_data=None)
         monkeypatch.setattr(transcription, "cache_manager", cache_manager)
         downloader = YoutubeDownloader(subtitle="subtitle text")
         monkeypatch.setattr(transcription, "create_downloader", lambda url: downloader)
 
-        result = transcription.process_transcription(
-            task_id="task_unbound_handoff",
-            url="https://www.youtube.com/watch?v=abc123ABCDE",
-            use_speaker_recognition=False,
-            wechat_webhook=None,
-            download_url=None,
-            metadata_override=None,
-        )
+        with pytest.raises(RuntimeError, match="runtime-context-not-bound"):
+            Context().run(
+                transcription.process_transcription,
+                task_id="task_unbound_handoff",
+                url="https://www.youtube.com/watch?v=abc123ABCDE",
+                use_speaker_recognition=False,
+                wechat_webhook=None,
+                download_url=None,
+                metadata_override=None,
+            )
 
-        assert result["status"] == "success"
-        assert len(patch_runtime.items) == 1
+        assert patch_runtime.items == []
 
 
 # ---------------------------------------------------------------------------
