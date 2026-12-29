@@ -52,8 +52,7 @@ def test_capswriter_clients_default_to_health_port(tmp_path, monkeypatch, sectio
     isolated_config = type("IsolatedConfig", (cc.Config,), {})
     monkeypatch.setattr(cc, "Config", isolated_config)
     monkeypatch.setattr(transcriber_module, "ClientConfig", isolated_config)
-    monkeypatch.setattr(transcriber_module, "get_workspace_dir", lambda: str(tmp_path))
-    config = {"capswriter": section}
+    config = {"capswriter": section, "storage": {"workspace_dir": str(tmp_path)}}
     monkeypatch.setattr(cc, "load_config", lambda: config)
 
     CapsWriterClient(output_dir=str(tmp_path))
@@ -63,13 +62,13 @@ def test_capswriter_clients_default_to_health_port(tmp_path, monkeypatch, sectio
 
 
 def _make_transcriber(monkeypatch, output_dir: Path):
-    monkeypatch.setattr(
-        transcriber_module, "get_workspace_dir", lambda: str(output_dir)
-    )
     monkeypatch.setattr(cc, "load_config", lambda: {"storage": {}, "capswriter": {}})
     monkeypatch.setattr(cc.Config, "generate_funasr_compat", True)
     return transcriber_module.Transcriber(
-        config={"capswriter": {"server_url": "ws://localhost:6006"}, "storage": {}},
+        config={
+            "capswriter": {"server_url": "ws://localhost:6006"},
+            "storage": {"workspace_dir": str(output_dir)},
+        },
     )
 
 

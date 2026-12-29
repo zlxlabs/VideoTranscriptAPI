@@ -139,13 +139,12 @@ def test_lifespan_starts_with_retired_async_calibration_enabled(tmp_path):
 
 
 def test_context_and_services_import_without_a_cycle():
+    """Import the modules in both orders without installing runtime resources."""
     forward = _run_import(
         "import video_transcript_api.api.context as context\n"
-        "import queue\n"
-        "legacy = context.get_llm_queue()\n"
-        "assert type(legacy) is queue.Queue\n"
-        "assert legacy.maxsize == context.LLM_QUEUE_MAXSIZE\n"
-        "assert context.get_llm_queue() is legacy\n"
+        "import video_transcript_api.api.services as services\n"
+        "assert context.get_llm_queue.__name__ == 'get_llm_queue'\n"
+        "assert services.process_llm_queue.__name__ == 'process_llm_queue'\n"
         "print('import-ok')\n"
     )
     assert forward.returncode == 0, forward.stderr
@@ -162,7 +161,7 @@ def test_context_and_services_import_without_a_cycle():
     assert "import-ok" in reverse.stdout
 
 
-def test_runtime_start_stop_drains_fifo_then_shutdown_sentinel(tmp_path):
+def test_runtime_start_stop_drains_fifo_then_shutdown_sentinel(tmp_path, bind_test_runtime):
     """Only this thread calls get() on llm_queue.
 
     close() enqueues the shutdown sentinel; the same thread drains it
@@ -170,13 +169,16 @@ def test_runtime_start_stop_drains_fifo_then_shutdown_sentinel(tmp_path):
     """
     import queue
 
-    from video_transcript_api.api.context import LLM_QUEUE_MAXSIZE, RuntimeContext
+    from video_transcript_api.api.context import LLM_QUEUE_MAXSIZE, RuntimeContext, get_llm_queue
 
     runtime = RuntimeContext(_minimal_config(tmp_path))
     runtime.start()
     try:
-        assert type(runtime.llm_queue) is queue.Queue
-        assert runtime.llm_queue.maxsize == LLM_QUEUE_MAXSIZE
+        with bind_test_runtime(runtime):
+            llm_queue = get_llm_queue()
+            assert type(llm_queue) is queue.Queue
+            assert llm_queue.maxsize == LLM_QUEUE_MAXSIZE
+            assert get_llm_queue() is llm_queue is runtime.llm_queue
         assert runtime.llm_thread is None
 
         runtime.llm_queue.put_nowait({"task_id": "first"})

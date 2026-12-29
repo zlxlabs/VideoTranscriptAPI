@@ -218,7 +218,11 @@ def test_capswriter_empty_frame_fails_before_cache_and_handoff(tmp_path, monkeyp
     }))
     monkeypatch.setattr(capswriter_client, "transcribe_file_sync", sdk)
     output_dir = tmp_path / "output"
-    monkeypatch.setattr(transcriber_module, "get_workspace_dir", lambda: str(output_dir))
+    config = transcriber_module.load_config()
+    monkeypatch.setattr(
+        transcriber_module, "load_config",
+        lambda: {**config, "storage": {**config["storage"], "workspace_dir": str(output_dir)}},
+    )
     cache, task_id, media_id, result, queue = _process_fixture(
         tmp_path, monkeypatch, route="main", use_speaker_recognition=False,
     )
@@ -235,7 +239,6 @@ def test_capswriter_whitespace_token_is_rejected_after_real_file_read(tmp_path, 
     output_dir = tmp_path / "capswriter-output"
     audio = tmp_path / "fixture.wav"
     audio.write_bytes(b"local fixture")
-    monkeypatch.setattr(transcriber_module, "get_workspace_dir", lambda: str(output_dir))
     monkeypatch.setattr(capswriter_client, "load_config", lambda: {"storage": {}, "capswriter": {}})
     monkeypatch.setattr(capswriter_client.Config, "generate_funasr_compat", False)
     monkeypatch.setattr(
@@ -246,7 +249,10 @@ def test_capswriter_whitespace_token_is_rejected_after_real_file_read(tmp_path, 
         ),
     )
     transcriber = transcriber_module.Transcriber(
-        config={"capswriter": {"server_url": "ws://localhost:6006"}, "storage": {}},
+        config={
+            "capswriter": {"server_url": "ws://localhost:6006"},
+            "storage": {"workspace_dir": str(output_dir)},
+        },
     )
 
     with pytest.raises(EmptyTranscriptError, match="Transcript is empty"):

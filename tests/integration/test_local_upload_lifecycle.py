@@ -1032,11 +1032,9 @@ def test_dispatcher_uses_real_transcriber_then_cleans_owned_media_before_llm(
     )
 
     from video_transcript_api.transcriber import capswriter_client as capswriter_module
-    from video_transcript_api.transcriber import transcriber as transcriber_module
     from video_transcript_api.transcriber.transcriber import Transcriber
 
     workspace_dir = tmp_path / "workspace"
-    monkeypatch.setattr(transcriber_module, "get_workspace_dir", lambda: str(workspace_dir))
     monkeypatch.setattr(capswriter_module.Config, "load_from_project_config", lambda: None)
     monkeypatch.setattr(capswriter_module.Config, "generate_funasr_compat", True)
     monkeypatch.setattr(
@@ -1045,7 +1043,10 @@ def test_dispatcher_uses_real_transcriber_then_cleans_owned_media_before_llm(
         lambda: {"capswriter": {"server_url": "ws://127.0.0.1:6006"}},
     )
     real_transcriber = Transcriber(
-        config={"capswriter": {"server_url": "ws://127.0.0.1:6006", "max_retries": 0}}
+        config={
+            "capswriter": {"server_url": "ws://127.0.0.1:6006", "max_retries": 0},
+            "storage": {"workspace_dir": str(workspace_dir)},
+        }
     )
     transcript_bytes = "真实 CapsWriter 输出文本".encode("utf-8")
     asr_calls = []
