@@ -398,7 +398,7 @@ def create_app(
     app = FastAPI(
         title="VideoTranscriptAPI",
         description="视频转录API服务",
-        version="2.0.0",
+        version="2.1.0",
         lifespan=lifespan,
     )
     install_api_error_handlers(app)

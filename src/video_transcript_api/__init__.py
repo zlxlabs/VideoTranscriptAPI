@@ -3,7 +3,7 @@
 一个基于Python的视频转录API服务，支持从多个平台下载视频并转录为文字。
 """
 
-__version__ = "2.0.0"
+__version__ = "2.1.0"
 __author__ = "视频转录API团队"
 
 __all__ = ['app', 'setup_logger']
