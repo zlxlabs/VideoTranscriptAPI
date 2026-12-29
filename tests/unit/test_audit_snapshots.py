@@ -198,6 +198,7 @@ def test_cleanup_write_lock_serializes_cutoff_refresh(cache, audit, monkeypatch)
             assert competing_writer.execute(
                 "SELECT content_expired FROM task_audit_snapshots WHERE task_id=?", (task_id,),
             ).fetchone() == (0,)
+            competing_writer.rollback()
             write_snapshot(cursor, task, **kwargs)
             calls.append(task_id)
 

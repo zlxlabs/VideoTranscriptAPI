@@ -91,8 +91,8 @@ def test_usage_record_persists_optional_user_id(tmp_path, upgrade):
     audit.close()
 
 
-def test_legacy_audit_import_logs_and_rolls_back_on_sql_error(tmp_path, audit_logger, monkeypatch):
-    from unittest.mock import Mock
+def test_legacy_audit_import_logs_and_rolls_back_on_sql_error(tmp_path, audit_logger):
+    from loguru import logger
 
     legacy_path = tmp_path / "legacy.db"
     legacy = AuditLogger(legacy_path)
@@ -108,11 +108,17 @@ def test_legacy_audit_import_logs_and_rolls_back_on_sql_error(tmp_path, audit_lo
     with audit_logger._get_cursor() as cursor:
         cursor.execute("""CREATE TRIGGER reject_import BEFORE INSERT ON llm_usage
                         BEGIN SELECT RAISE(ABORT, 'import denied'); END""")
-    logged = Mock()
-    monkeypatch.setattr("video_transcript_api.utils.logging.audit_logger.logger", logged)
-    with pytest.raises(sqlite3.IntegrityError, match="import denied"):
-        audit_logger.import_legacy_db(legacy_path)
-    logged.exception.assert_called_once_with("legacy-audit-db-migration-failed source={}", legacy_path)
+    messages = []
+    sink = logger.add(messages.append, level="ERROR")
+    try:
+        with pytest.raises(sqlite3.IntegrityError, match="import denied"):
+            audit_logger.import_legacy_db(legacy_path)
+    finally:
+        logger.remove(sink)
+    failures = [msg.record for msg in messages if "legacy-audit-db-migration-failed" in msg]
+    assert len(failures) == 1
+    assert str(legacy_path) in failures[0]["message"]
+    assert isinstance(failures[0]["exception"].value, sqlite3.IntegrityError)
     with audit_logger._get_cursor() as cursor:
         for table in ("api_audit_logs", "task_audit_snapshots", "llm_usage"):
             assert cursor.execute(f"SELECT COUNT(*) FROM {table}").fetchone() == (0,)
@@ -715,7 +721,7 @@ class TestMigrateV3:
         expected_columns = {
             "id", "task_id", "stage", "model", "prompt_tokens",
             "completion_tokens", "total_tokens", "duration_ms",
-            "usage_missing", "created_at",
+            "usage_missing", "created_at", "user_id",
         }
         assert expected_columns == columns
 

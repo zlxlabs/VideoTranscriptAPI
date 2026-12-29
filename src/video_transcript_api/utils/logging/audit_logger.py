@@ -405,6 +405,12 @@ class AuditLogger:
         if not task_id:
             raise ValueError("task snapshot requires task_id")
         options = task.get("processing_options")
+        if isinstance(options, str) and options:
+            try:
+                json.loads(options)
+            except json.JSONDecodeError:
+                logger.warning("Invalid processing_options JSON for task {}", task_id)
+                options = None
         if options is not None and not isinstance(options, str):
             options = json.dumps(options, ensure_ascii=False, sort_keys=True)
         terminal = task.get("terminal_snapshot")
