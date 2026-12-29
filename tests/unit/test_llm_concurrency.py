@@ -8,6 +8,7 @@ All console output must be in English only (no emoji, no Chinese).
 """
 
 import datetime
+import queue
 import threading
 from contextlib import contextmanager
 from types import SimpleNamespace
@@ -16,6 +17,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from video_transcript_api.api.services import llm_ops as llm_ops_module
+from video_transcript_api.api.services.llm_handoff import LLMJob
 
 
 class _DummyQueue:
@@ -238,7 +240,7 @@ def test_llm_tasks_run_concurrently(monkeypatch, patched_llm_environment):
 
     threads = [
         threading.Thread(target=llm_ops_module._handle_llm_task, args=(task,))
-        for task in tasks
+        for task in (tasks[0], LLMJob.from_mapping(tasks[1]))
     ]
 
     for thread in threads:
@@ -259,3 +261,110 @@ def test_llm_tasks_run_concurrently(monkeypatch, patched_llm_environment):
 
     # Each task saves calibrated and summary results
     assert len(patched_llm_environment["cache"].saved) == 4  # 2 tasks x 2 results each
+
+
+@pytest.mark.parametrize("stop_while_saturated", [True, False])
+def test_llm_pump_keeps_job_in_queue_until_capacity_opens(monkeypatch, stop_while_saturated):
+    work_queue = queue.Queue(maxsize=1)
+    payload = {"task_id": "waiting-job", "provider_extension": True}
+    work_queue.put_nowait(payload)
+    stop_event = threading.Event()
+    semaphore = threading.BoundedSemaphore(1)
+    assert semaphore.acquire(blocking=False)
+
+    # Wait for a real timed-out acquisition, not for an arbitrary sleep.
+    acquire = semaphore.acquire
+    blocked = threading.Event()
+
+    def observed_acquire(*args, **kwargs):
+        acquired = acquire(*args, **kwargs)
+        if not acquired:
+            blocked.set()
+        return acquired
+
+    monkeypatch.setattr(semaphore, "acquire", observed_acquire)
+    tracked = threading.Event()
+    runtime = SimpleNamespace(
+        llm_stop_event=stop_event, llm_submit_semaphore=semaphore,
+        inflight_registry=MagicMock(), track_future=MagicMock(side_effect=lambda *_, **__: tracked.set()),
+    )
+    executor = MagicMock()
+    monkeypatch.setattr(llm_ops_module, "get_runtime", lambda: runtime)
+    monkeypatch.setattr(llm_ops_module, "llm_task_queue", work_queue)
+    monkeypatch.setattr(llm_ops_module, "llm_executor", executor)
+    thread = threading.Thread(target=llm_ops_module.process_llm_queue, daemon=True)
+    thread.start()
+    try:
+        assert blocked.wait(3), "pump never tried to acquire a saturated slot"
+        assert work_queue.qsize() == 1
+        assert work_queue.unfinished_tasks == 1
+        executor.submit.assert_not_called()
+        if not stop_while_saturated:
+            semaphore.release()
+            assert tracked.wait(3), "pump did not submit after capacity became available"
+            assert work_queue.empty()
+            executor.submit.assert_called_once()
+            job = executor.submit.call_args.args[-1]
+            assert isinstance(job, LLMJob)
+            assert job.to_dict() == payload
+            runtime.track_future.assert_called_once_with(
+                executor.submit.return_value, kind="llm", task_id=job.task_id,
+            )
+    finally:
+        stop_event.set()
+        thread.join(timeout=3)
+        assert not thread.is_alive()
+
+    if stop_while_saturated:
+        executor.submit.assert_not_called()
+        runtime.inflight_registry.release.assert_not_called()
+        assert work_queue.qsize() == 1
+        assert work_queue.get_nowait() is payload
+    assert work_queue.unfinished_tasks == 1  # Neither stop nor submit completes a job.
+    assert not acquire(blocking=False)  # The current owner still holds the permit.
+    semaphore.release()
+
+
+@pytest.mark.parametrize("exit_path", ["empty-timeout", "sentinel", "invalid-payload"])
+def test_llm_pump_releases_permit_when_nothing_is_submitted(monkeypatch, exit_path):
+    stop_event = threading.Event()
+
+    class StopAfterTimeout(queue.Queue):
+        def get(self, *args, **kwargs):
+            try:
+                return super().get(*args, **kwargs)
+            except queue.Empty:
+                stop_event.set()
+                raise
+
+    work_queue = StopAfterTimeout()
+    if exit_path == "invalid-payload":
+        work_queue.put_nowait({"transcript": "Missing task ID"})
+    if exit_path != "empty-timeout":
+        work_queue.put_nowait(None)
+    semaphore = threading.BoundedSemaphore(1)
+    runtime = SimpleNamespace(
+        llm_stop_event=stop_event, llm_submit_semaphore=semaphore, inflight_registry=MagicMock(),
+    )
+    executor = MagicMock()
+    logger = MagicMock()
+    monkeypatch.setattr(llm_ops_module, "get_runtime", lambda: runtime)
+    monkeypatch.setattr(llm_ops_module, "llm_task_queue", work_queue)
+    monkeypatch.setattr(llm_ops_module, "llm_executor", executor)
+    monkeypatch.setattr(llm_ops_module, "logger", logger)
+    monkeypatch.setattr(llm_ops_module, "time", SimpleNamespace(sleep=MagicMock()))
+
+    thread = threading.Thread(target=llm_ops_module.process_llm_queue, daemon=True)
+    thread.start()
+    thread.join(timeout=3)
+    stop_event.set()
+    assert not thread.is_alive(), f"pump did not exit: {exit_path}"
+    executor.submit.assert_not_called()
+    assert work_queue.empty()
+    assert work_queue.unfinished_tasks == 0
+    assert semaphore.acquire(blocking=False)
+    if exit_path == "invalid-payload":
+        logger.exception.assert_called_once()
+        assert "llm-job-missing-task-id" in logger.exception.call_args.args[0]
+    else:
+        logger.exception.assert_not_called()

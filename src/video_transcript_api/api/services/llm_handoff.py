@@ -14,11 +14,87 @@
 通过 ``from . import transcription as _facade`` 动态读取。
 """
 
-from typing import Optional
+from collections.abc import Iterator, Mapping
+from dataclasses import dataclass, field, fields
+from types import MappingProxyType
+from typing import Any, Optional, Self
 
 from ...i18n import t
 from ...utils.notifications import slow_alert
+from ...utils.perf_tracker import PerfTracker
 from ...utils.task_status import TaskStatus
+
+
+@dataclass(frozen=True, eq=False)
+class LLMJob(Mapping[str, Any]):
+    """Typed handoff with a shallow, read-only view of the original payload."""
+
+    task_id: str
+    url: str | None = None
+    display_url: str | None = None
+    platform: str | None = None
+    media_id: str | None = None
+    expected_files_loc: str | None = None
+    video_title: str | None = None
+    author: str | None = None
+    description: str | None = None
+    transcript: str | None = None
+    use_speaker_recognition: bool = False
+    transcription_data: dict[str, Any] | list[dict[str, Any]] | None = None
+    cached_speaker_count: int | None = None
+    is_generic: bool = False
+    wechat_webhook: str | None = None
+    notification_channel: str | None = None
+    notification_webhooks: dict[str, Any] | None = None
+    perf_tracker: PerfTracker | None = None
+    processing_options: dict[str, Any] | None = None
+    calibrate_only: bool = False
+    summary_backfill: bool = False
+    summary_only: bool = False
+    notes_only: bool = False
+    timeline_segments: list[dict[str, Any]] | None = None
+    timeline_segments_kind: str | None = None
+    transcript_source_fingerprint: str | None = None
+    speaker_mapping: dict[str, str] | None = None
+    cache_dir: str | None = None
+    extra: Mapping[str, Any] = field(default_factory=dict)
+    # Preserve key order and distinguish omitted keys from explicit None/False.
+    _payload_keys: tuple[str, ...] = field(default=(), repr=False)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.task_id, str) or not self.task_id.strip():
+            raise ValueError("llm-job-missing-task-id")
+        object.__setattr__(self, "extra", MappingProxyType(dict(self.extra)))
+        if not self._payload_keys:
+            object.__setattr__(self, "_payload_keys", tuple(dict.fromkeys((*_LLM_JOB_FIELDS, *self.extra))))
+
+    @classmethod
+    def from_mapping(cls, payload: Mapping[str, Any]) -> Self:
+        if isinstance(payload, cls):
+            return payload
+        known = {key: value for key, value in payload.items() if key in _LLM_JOB_FIELDS}
+        known.setdefault("task_id", "")
+        extra = {key: value for key, value in payload.items() if key not in _LLM_JOB_FIELDS}
+        return cls(**known, extra=extra, _payload_keys=tuple(payload))
+
+    def __getitem__(self, key: str) -> Any:
+        if key in _LLM_JOB_FIELDS and key in self._payload_keys:
+            return getattr(self, key)
+        return self.extra[key]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._payload_keys)
+
+    def __len__(self) -> int:
+        return len(self._payload_keys)
+
+    def to_dict(self) -> dict[str, Any]:
+        return dict(self)
+
+
+_LLM_JOB_FIELDS = tuple(
+    info.name for info in fields(LLMJob) if info.name not in {"extra", "_payload_keys"}
+)
 
 
 def _register_llm_handoff(task_id: str) -> None:
@@ -50,7 +126,7 @@ def _register_llm_handoff(task_id: str) -> None:
 
 def _handoff_to_llm_stage(
     task_id: str,
-    llm_payload: dict,
+    llm_payload: Mapping[str, Any],
     *,
     calibrating_status_kwargs: dict,
     task_notifier,
@@ -95,8 +171,7 @@ def _handoff_to_llm_stage(
 
     Args:
         task_id: 任务 ID。
-        llm_payload: 传给 llm_task_queue.put() 的完整任务字典，由调用方按各自
-            分支的产物组装（结构因分支而异，本函数不关心内容）。
+        llm_payload: 由调用方按分支产物组装的任务载荷。
         calibrating_status_kwargs: 透传给 update_task_status(...,
             TaskStatus.CALIBRATING, **kwargs) 的关键字参数（platform/media_id/
             title/author/download_url），由调用方按各自分支的变量名组装。
@@ -117,7 +192,11 @@ def _handoff_to_llm_stage(
     llm_task_queue = _facade.llm_task_queue
     finalize_terminal_status_and_notify = _facade.finalize_terminal_status_and_notify
 
-    if llm_payload.get("platform") == "local_upload":
+    job = LLMJob.from_mapping(llm_payload)
+    if job.task_id != task_id:
+        raise ValueError("llm-job-task-id-mismatch")
+
+    if job.platform == "local_upload":
         # The LLM queue consumer can start as soon as put() publishes. Retire
         # every upload-owned media/ASR artifact before exposing that payload.
         _facade.get_temp_manager().clean_up_task(task_id)
@@ -180,7 +259,7 @@ def _handoff_to_llm_stage(
 
     _facade._register_llm_handoff(task_id)
     try:
-        llm_task_queue.put(llm_payload)
+        llm_task_queue.put(job)
     except Exception as exc:
         logger.exception(f"将LLM任务加入队列失败（{log_context}）: {exc}")
         # R3 修复（PR3 review hardening）：release 提到通知之前——release()

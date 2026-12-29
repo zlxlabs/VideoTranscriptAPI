@@ -632,10 +632,8 @@ class TestLlmQueuePumpCapacityGate:
     """local codex review 第 14 轮：补第 12 轮验收标准的遗漏项 -- "LLM 已
     提交但尚未完成的工作也计入同一个明确容量限制"。process_llm_queue 此前
     出队即 submit 给无界的 llm_executor，"已提交未完成"的这部分工作不受
-    任何容量约束。修复后，出队到 submit 之间新增一道闸门：acquire
-    RuntimeContext.llm_submit_semaphore（容量 = LLM_QUEUE_MAXSIZE，future
-    完成时 release），acquire 不到时原地等待
-    (llm_submit_semaphore.acquire(timeout=0.2) 短轮询)，不消费队列下一项。
+    任何容量约束。容量闸门独立于在途登记表，避免把排队等待的任务本身
+    也当作已经消耗的提交容量。
 
     这里直接用一个真实的 threading.BoundedSemaphore 作为
     runtime.llm_submit_semaphore（而不是 mock）：闸门逻辑的正确性依赖
@@ -676,10 +674,7 @@ class TestLlmQueuePumpCapacityGate:
         return predicate()
 
     def test_pump_withholds_submit_while_semaphore_is_saturated(self):
-        """capacity=1，但名额已经被预先 acquire 掉（模拟"已经有一个 LLM
-        future 提交但尚未完成"）-- 闸门必须在 submit 之前挡住出队的这一
-        项，既不 submit，也不 task_done()（这一项仍然"在途"，没有真正
-        离开处理流程）。"""
+        """A saturated gate keeps the pending job in the input queue."""
         task_id = "gate-blocked-task"
         stop_event = threading.Event()
         work_queue = _ScriptedQueue([_llm_task(task_id)], stop_event)
@@ -699,9 +694,7 @@ class TestLlmQueuePumpCapacityGate:
         thread = threading.Thread(target=llm_ops.process_llm_queue)
         try:
             thread.start()
-            # The pump must dequeue (task_done_calls stays 0 -- the item is
-            # not yet resolved) and then sit at the gate without submitting,
-            # for as long as the semaphore stays saturated.
+            # The pump must not submit or account for a job while the gate is saturated.
             time.sleep(0.5)
             assert fake_executor.submit.call_count == 0
             assert work_queue.task_done_calls == 0
@@ -760,15 +753,11 @@ class TestLlmQueuePumpCapacityGate:
                 c.stop()
 
     def test_pump_exits_promptly_on_stop_event_while_waiting_at_gate(self):
-        """关闭响应性（TDD 规格第 4 点）：泵在闸门等待中途收到 stop_event
-        必须及时退出（用 llm_submit_semaphore.acquire(timeout=0.2) 短
-        轮询，不是无限阻塞），已出队但放弃提交的任务不 submit、不 release
-        它可能持有的登记（关闭路径的既有取舍：留给下次启动的孤儿恢复
-        兜底），但要调用一次 task_done() 让队列自身的记账归零，且不应该
-        凭空释放它从未真正 acquire 到的信号量名额。"""
+        """Stopping a saturated pump preserves queue and permit ownership."""
         task_id = "gate-stop-task"
         stop_event = threading.Event()
-        work_queue = _ScriptedQueue([_llm_task(task_id)], stop_event)
+        payload = _llm_task(task_id)
+        work_queue = _ScriptedQueue([payload], stop_event)
         semaphore = self._semaphore(1)
         self._saturate(semaphore, 1)
 
@@ -797,13 +786,11 @@ class TestLlmQueuePumpCapacityGate:
             )
 
             assert fake_executor.submit.call_count == 0
-            assert work_queue.task_done_calls == 1
-            # The pump never actually acquired a slot -- it must not have
-            # spuriously released one either (that would corrupt the
-            # BoundedSemaphore's accounting for the next real acquire).
+            assert work_queue.get() is payload
+            assert work_queue.task_done_calls == 0
+            assert runtime.inflight_registry.released == []
             assert not semaphore.acquire(blocking=False), (
-                "pump must not have released a semaphore slot it never "
-                "acquired while abandoning the gate on shutdown"
+                "pump must not release a semaphore slot it never acquired"
             )
         finally:
             if thread.is_alive():
