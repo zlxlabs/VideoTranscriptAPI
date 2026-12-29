@@ -166,6 +166,13 @@ def _api_import_violations(package_dir):
     for path in package_dir.rglob("*.py"):
         package = ".".join(("video_transcript_api", "transcriber", *path.relative_to(package_dir).parts[:-1]))
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        importlib_names = {"importlib"}
+        import_module_names = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                importlib_names.update(alias.asname or alias.name for alias in node.names if alias.name == "importlib")
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module == "importlib":
+                import_module_names.update(alias.asname or alias.name for alias in node.names if alias.name == "import_module")
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 names = [alias.name for alias in node.names]
@@ -173,11 +180,21 @@ def _api_import_violations(package_dir):
                 module = resolve_name("." * node.level + (node.module or ""), package)
                 names = [module, *(f"{module}.{alias.name}" for alias in node.names)]
             elif isinstance(node, ast.Call) and node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str) and (
-                isinstance(node.func, ast.Name) and node.func.id == "__import__"
+                isinstance(node.func, ast.Name) and node.func.id in {"__import__", *import_module_names}
                 or isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name)
-                and node.func.value.id == "importlib" and node.func.attr == "import_module"
+                and node.func.value.id in importlib_names and node.func.attr == "import_module"
             ):
-                names = [node.args[0].value]
+                name = node.args[0].value
+                if name.startswith("."):
+                    package_arg = next((keyword.value for keyword in node.keywords if keyword.arg == "package"), None)
+                    if package_arg is None and len(node.args) > 1:
+                        package_arg = node.args[1]
+                    if not isinstance(package_arg, ast.Constant) or not isinstance(package_arg.value, str) or not package_arg.value:
+                        continue
+                    if len(name) - len(name.lstrip(".")) > len(package_arg.value.split(".")):
+                        continue
+                    name = resolve_name(name, package_arg.value)
+                names = [name]
             else:
                 continue
             for name in names:
@@ -196,6 +213,11 @@ def test_transcriber_does_not_import_api():
 @pytest.mark.parametrize("statement", [
     'importlib.import_module("video_transcript_api.api.config")',
     '__import__("video_transcript_api.api")',
+    'from importlib import import_module; import_module("video_transcript_api.api.config")',
+    'from importlib import import_module as im; im("video_transcript_api.api")',
+    'import importlib as il; il.import_module("video_transcript_api.api.context")',
+    'from importlib import import_module; import_module("..api.context", package="video_transcript_api.transcriber.transcriber")',
+    'from importlib import import_module as im; im("..api.context", "video_transcript_api.transcriber.transcriber")',
     'import video_transcript_api.api',
     'from video_transcript_api import api',
 ])
@@ -204,10 +226,13 @@ def test_api_import_boundary_detects_imports(tmp_path, statement):
     assert len(_api_import_violations(tmp_path)) == 1
 
 
-def test_api_import_boundary_allows_other_imports(tmp_path):
-    (tmp_path / "example.py").write_text(
-        'importlib.import_module("video_transcript_api.utils")', encoding="utf-8"
-    )
+@pytest.mark.parametrize("statement", [
+    'importlib.import_module("video_transcript_api.utils")',
+    'from importlib import import_module; import_module("video_transcript_api.utils")',
+    'import importlib as il; il.import_module(".utils", package="video_transcript_api")',
+])
+def test_api_import_boundary_allows_other_imports(tmp_path, statement):
+    (tmp_path / "example.py").write_text(statement, encoding="utf-8")
     assert _api_import_violations(tmp_path) == []
 
 
