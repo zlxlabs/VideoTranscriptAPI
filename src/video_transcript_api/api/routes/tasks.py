@@ -157,7 +157,7 @@ def _enqueue_reprocess_task(
     label: str,
     on_full: Callable[[], bool],
     on_error: Callable[[Exception], bool],
-    error_code: str = "task_queue_failed",
+    is_notes: bool = False,
 ) -> None:
     """Hand off a committed task or record its terminal failure before returning an error."""
     from ..context import get_llm_queue
@@ -170,9 +170,10 @@ def _enqueue_reprocess_task(
         raise ApiError(503, "llm_queue_full", note=_terminal_write_note(on_full())) from exc
     except Exception as exc:
         logger.error(f"{label}任务加入队列失败: {exc}")
-        raise ApiError(
-            500, error_code, error=str(exc), note=_terminal_write_note(on_error(exc)),
-        ) from exc
+        note = _terminal_write_note(on_error(exc))
+        if is_notes:
+            raise ApiError(500, "notes_queue_failed", error=str(exc), note=note) from exc
+        raise ApiError(500, "task_queue_failed", error=str(exc), note=note) from exc
 
 
 @router.post("/transcribe", response_model=TranscribeResponse)
@@ -575,6 +576,27 @@ async def recalibrate(
             )
             raise ApiError(403, "recalibration_ownership_denied")
 
+    # Keep the blocking write transaction and its handoff/cleanup together:
+    # cancelling the HTTP await must not strand a task committed by the thread.
+    return await asyncio.to_thread(
+        _submit_recalibration, request_body, request, user_info, start_time,
+        cache_data, expected_files_loc,
+    )
+
+
+def _submit_recalibration(
+    request_body: RecalibrateRequest,
+    request: Request,
+    user_info: dict,
+    start_time: datetime.datetime,
+    cache_data: dict,
+    expected_files_loc: str,
+) -> TranscribeResponse:
+    view_token = request_body.view_token
+    user_id = user_info.get("user_id")
+    api_key = user_info.get("api_key")
+    task_info = cache_data.get("task_info", {})
+    transcript_data = cache_data["transcript_data"]
     platform = cache_data.get("platform")
     media_id = cache_data.get("media_id")
     use_speaker_recognition = cache_data.get("use_speaker_recognition", False)
@@ -1123,7 +1145,7 @@ async def generate_notes(
                 t("error.task_failure.notes_queue_failed", error=str(exc)),
                 log_context="详细笔记任务加入队列失败后写入 failed 终态失败",
             ),
-            error_code="notes_queue_failed",
+            is_notes=True,
         )
         registration_owned = False
         logger.info(f"详细笔记任务已加入 LLM 队列: {task_id}")

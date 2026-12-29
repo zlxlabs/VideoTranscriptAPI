@@ -38,11 +38,6 @@ _LAYER_LABELS: dict[ConvergenceLayer, str] = {
     "summary": "总结生成",
     "recalibrate": "重新校对",
 }
-_CREATION_ERROR_CODES: dict[ConvergenceLayer, str] = {
-    "notes": "notes_creation_failed",
-    "summary": "resummary_creation_failed",
-    "recalibrate": "recalibration_creation_failed",
-}
 
 
 def is_notes_task_options(value: Any) -> bool:
@@ -91,7 +86,8 @@ def _find_inflight_task(
         if upload is None:
             return None
         cursor.execute(
-            """SELECT task_id, processing_options, use_speaker_recognition FROM task_status
+            """SELECT task_id, processing_options, use_speaker_recognition,
+                      submitted_by, notify_targets FROM task_status
                WHERE platform = 'local_upload' AND media_id = ?
                  AND status IN (?, ?, ?)
                ORDER BY created_at DESC""",
@@ -104,7 +100,8 @@ def _find_inflight_task(
         )
     else:
         cursor.execute(
-            """SELECT task_id, processing_options, use_speaker_recognition FROM task_status
+            """SELECT task_id, processing_options, use_speaker_recognition,
+                      submitted_by, notify_targets FROM task_status
                WHERE view_token = ? AND status IN (?, ?, ?)
                ORDER BY created_at DESC""",
             (
@@ -135,22 +132,30 @@ def find_inflight_summary_task(cursor: Any, view_token: str) -> str | None:
 
 
 def _find_inflight_layer_task(
-    layer: ConvergenceLayer, cursor: Any, view_token: str, variant: bool,
+    layer: ConvergenceLayer,
+    cursor: Any,
+    view_token: str,
+    variant: bool,
+    user_id: str | None,
+    webhooks: dict[str, Any],
 ) -> str | None:
     if layer == "notes":
         return find_inflight_notes_task(cursor, view_token)
     if layer == "summary":
         return find_inflight_summary_task(cursor, view_token)
+    # Compare the resolved destinations as mappings, not JSON text. SQL NULL
+    # is a legacy row with live defaults, not a stored empty destination map.
     return _find_inflight_task(
         cursor, view_token,
         lambda row: row["task_id"].startswith(RECALIBRATE_TASK_ID_PREFIX)
-        and bool(row["use_speaker_recognition"]) == variant,
+        and bool(row["use_speaker_recognition"]) == variant
+        and row["submitted_by"] == user_id
+        and row["notify_targets"] is not None
+        and json.loads(row["notify_targets"]) == webhooks,
     )
 
 
-def _is_fresh_layer_generated(
-    layer: ConvergenceLayer, cursor: Any, cache_manager: Any, cache_data: dict[str, Any],
-) -> bool:
+def _require_current_lineage(cursor: Any, cache_data: dict[str, Any]) -> Any:
     platform, media_id = cache_data["platform"], cache_data["media_id"]
     variant = int(bool(cache_data["use_speaker_recognition"]))
     row = cursor.execute(
@@ -165,6 +170,13 @@ def _is_fresh_layer_generated(
             f"variant={variant} expected={expected_lineage!r} "
             f"current={row['lineage'] if row is not None else None!r}"
         )
+    return row
+
+
+def _is_fresh_layer_generated(
+    layer: ConvergenceLayer, cursor: Any, cache_manager: Any, cache_data: dict[str, Any],
+) -> bool:
+    row = _require_current_lineage(cursor, cache_data)
     # BEGIN IMMEDIATE pins the publication. Writers acquire media_lock before
     # SQLite, so read the immutable directory without taking that lock here.
     fresh_cache = cache_manager._read_cache_row(row, include_optional_card=False)
@@ -218,6 +230,7 @@ def log_and_build_coalesced_response(
     view_token: str,
     task_id: str,
     message: str,
+    record_task_in_audit: bool,
 ) -> TranscribeResponse:
     """Audit and return an attached in-flight task convergence response."""
     processing_time_ms = int(
@@ -229,7 +242,9 @@ def log_and_build_coalesced_response(
         endpoint=endpoint,
         processing_time_ms=processing_time_ms,
         status_code=202,
-        task_id=task_id,
+        # History counts submission audit rows with a task ID. Attaching to a
+        # recalibration is still an API call, but not a second submission.
+        task_id=task_id if record_task_in_audit else None,
         user_agent=request.headers.get("User-Agent"),
         remote_ip=request.client.host if request.client else None,
     )
@@ -283,9 +298,10 @@ def admit_or_converge_task(
 ) -> tuple[TranscribeResponse | None, bool]:
     """Serialize admission, convergence, capacity, and task INSERT.
 
-    Order inside one ``BEGIN IMMEDIATE`` transaction: upload gate, in-flight
-    attach, fresh non-empty artifact (summary/notes only), then ``admit`` and
-    INSERT. Explicit recalibration always reruns unless one is already in flight.
+    Order inside one ``BEGIN IMMEDIATE`` transaction: upload gate, recalibrate
+    lineage check, in-flight attach, fresh artifact (summary/notes only), then
+    ``admit`` and INSERT. Explicit recalibration reruns unless compatible work
+    is already in flight.
     Convergence returns without taking a registry slot or busy lock. A slot
     (and the busy lock taken with it, see ``inflight_registry.admit_new_task``)
     acquired before a failed INSERT is released here before the error propagates.
@@ -305,8 +321,11 @@ def admit_or_converge_task(
             cursor.execute("BEGIN IMMEDIATE")
             try:
                 child_view_token = admit_upload(cursor, view_token, user_id, cache_data)
+                if layer == "recalibrate":
+                    _require_current_lineage(cursor, cache_data)
                 inflight_task_id = _find_inflight_layer_task(
                     layer, cursor, view_token, bool(cache_data.get("use_speaker_recognition")),
+                    user_id, webhooks,
                 )
             except HTTPException:
                 raise
@@ -366,7 +385,11 @@ def admit_or_converge_task(
             release_registration, registered=registered, layer=layer, logger=logger
         )
         logger.error(f"创建{label}任务失败: {exc}")
-        raise ApiError(500, _CREATION_ERROR_CODES[layer], error=str(exc)) from exc
+        if layer == "notes":
+            raise ApiError(500, "notes_creation_failed", error=str(exc)) from exc
+        if layer == "summary":
+            raise ApiError(500, "resummary_creation_failed", error=str(exc)) from exc
+        raise ApiError(500, "recalibration_creation_failed", error=str(exc)) from exc
 
     if inflight_task_id is not None:
         logger.info(
@@ -383,6 +406,7 @@ def admit_or_converge_task(
             view_token=view_token,
             task_id=inflight_task_id,
             message=_COALESCED_MESSAGES[layer],
+            record_task_in_audit=layer != "recalibrate",
         ), False
     if generated_during_admission:
         logger.info(f"{label}产物已在准入期间生成，幂等收敛返回 already_exists: {view_token}")
