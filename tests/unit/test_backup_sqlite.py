@@ -3,6 +3,7 @@ import importlib.util
 import sqlite3
 import subprocess
 import sys
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 import pytest
@@ -84,6 +85,34 @@ def test_default_paths_and_missing_database(tmp_path):
     assert result.returncode == 0, result.stderr
     assert len(list(output.glob("cache-*.sqlite3"))) == 2
     assert len(list(output.glob("audit-*.sqlite3"))) == 1
+
+
+@pytest.mark.parametrize("explicit_cache", [False, True])
+def test_configured_legacy_audit_backup_uses_explicit_source(tmp_path, explicit_cache):
+    data = tmp_path / "data"
+    cache = (tmp_path / "custom-cache" if explicit_cache else data / "cache") / "cache.db"
+    custom_audit = tmp_path / "legacy" / "custom-audit.sqlite3"
+    for path, value in ((cache, "tasks"), (data / "audit.db", "stale"), (custom_audit, "migration-source")):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(path)) as conn, conn:
+            conn.execute("CREATE TABLE items (value TEXT)")
+            conn.execute("INSERT INTO items VALUES (?)", (value,))
+    output = tmp_path / "out"
+    cache_args = ("--db", cache) if explicit_cache else ("--data-dir", data)
+    result = run(*cache_args, "--legacy-audit-db", custom_audit, "--output-dir", output)
+    assert result.returncode == 0, result.stderr
+    backed_up = set()
+    for path in output.glob("*.sqlite3"):
+        with closing(sqlite3.connect(path)) as conn:
+            backed_up.add(tuple(conn.execute("SELECT value FROM items").fetchall()))
+    assert len(list(output.glob("*.sqlite3"))) == 2
+    assert backed_up == {(("tasks",),), (("migration-source",),)}
+
+    missing = custom_audit.with_name("missing-audit.sqlite3")
+    result = run(*cache_args, "--legacy-audit-db", missing, "--output-dir", output)
+    assert result.returncode != 0
+    assert "Database not found:" in result.stderr and str(missing) in result.stderr
+    assert len(list(output.glob("*.sqlite3"))) == 2
 
 
 def test_verify_rejects_empty_databases(tmp_path):

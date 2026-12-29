@@ -199,16 +199,16 @@ def _insert_task(path, table, values):
         )
 
 
-def _run(cache_path, audit_path, *, since=SINCE, until=UNTIL):
+def _run(cache_path, audit_path=None, *, since=SINCE, until=UNTIL):
     drop_privileges = os.geteuid() == 0 and cache_path.exists() and not cache_path.stat().st_mode & 0o444
+    audit_args = [] if audit_path is None else ["--audit-db", str(audit_path)]
     return subprocess.run(
         [
             "/usr/bin/python3" if drop_privileges else sys.executable,
             str(SCRIPT),
             "--cache-db",
             str(cache_path),
-            "--audit-db",
-            str(audit_path),
+            *audit_args,
             "--since",
             since,
             "--until",
@@ -221,6 +221,33 @@ def _run(cache_path, audit_path, *, since=SINCE, until=UNTIL):
         check=False,
         preexec_fn=(lambda: os.setuid(65534)) if drop_privileges else None,
     )
+
+
+def test_cli_reads_audit_from_cache_db_when_not_given_separately(tmp_path):
+    cache_dir = tmp_path / "cache"
+    cache_path = cache_dir / "cache.db"
+    missing = _run(cache_path)
+    assert missing.returncode != 0
+    assert missing.stdout == ""
+    assert f"database file does not exist: {cache_path}" in missing.stderr
+    assert not cache_path.exists()
+
+    cache = CacheManager(str(cache_dir))
+    cache.close()
+    _insert_task(cache_path, "task_audit_snapshots", {
+        "task_id": "main-only", "status": "success", "created_at": "2026-09-01 00:00:00",
+    })
+    _insert_task(cache_path, "llm_usage", {
+        "task_id": "main-only", "stage": "summary", "model": "model", "total_tokens": 101,
+        "created_at": "2026-09-01 00:00:00",
+    })
+    result = _run(cache_path)
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    assert report["tasks"]["count"] == 1
+    assert report["tasks"]["status_counts"]["success"] == 1
+    assert report["llm_usage"]["calls"] == 1
+    assert report["llm_usage"]["total_tokens"] == 101
 
 
 def test_report_deduplicates_tasks_and_separates_wall_and_llm_durations(tmp_path):

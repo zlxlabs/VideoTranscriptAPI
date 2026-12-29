@@ -2,12 +2,11 @@
 
 ## 本地只读命令
 
-在仓库 checkout 中执行；两个数据库都以 SQLite `mode=ro` 打开，CLI 不迁移 schema，也不创建缺失路径：
+在仓库 checkout 中执行。默认从同一个 `cache.db` 读取任务和审计数据；排查历史拆库备份时，可显式传 `--audit-db /path/to/legacy-audit.db`。SQLite 以 `mode=ro` 打开数据库，CLI 不迁移 schema，也不创建缺失路径：
 
 ```bash
 python scripts/task_observability_report.py \
   --cache-db data/cache/cache.db \
-  --audit-db data/audit.db \
   --since 2026-08-27T03:25:08Z \
   --until 2026-09-26T03:25:08Z
 ```
@@ -19,7 +18,7 @@ python scripts/task_observability_report.py \
 在含本脚本的主 checkout 中运行。n305 的部署目录没有 git checkout，镜像也不复制 `scripts/`；命令通过标准输入把当前 checkout 的只读脚本送进容器 Python 运行，数据库仍由容器以只读模式打开：
 
 ```bash
-ssh n305 'docker exec -i video-transcript-api python - --cache-db /app/data/cache/cache.db --audit-db /app/data/audit.db --since 2026-08-27T03:25:08Z --until 2026-09-26T03:25:08Z' < scripts/task_observability_report.py
+ssh n305 'docker exec -i video-transcript-api python - --cache-db /app/data/cache/cache.db --since 2026-08-27T03:25:08Z --until 2026-09-26T03:25:08Z' < scripts/task_observability_report.py
 ```
 
 如果生产 `storage.cache_dir` 改过默认值，将 `--cache-db` 改为该目录下的 `cache.db`。生产查询窗口应显式写成带 `Z` 的 UTC 时间。不要将运行中的 SQLite 文件复制到临时位置后把复制时间当作任务时间。

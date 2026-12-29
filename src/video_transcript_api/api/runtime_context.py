@@ -193,6 +193,7 @@ class RuntimeContext(_RuntimeShutdownMixin):
         )
         self.audit_logger = AuditLogger(self.cache_manager.db_path)
         self.audit_logger.import_legacy_db(storage.get("audit_db") or DEFAULT_LEGACY_AUDIT_DB)
+        self.audit_logger.backfill_legacy_terminal_snapshots()
         self.usage_recorder = UsageRecorder(self.audit_logger)
         self.temp_manager = get_shared_temp_manager()
         self.workspace_dir = storage["workspace_dir"]

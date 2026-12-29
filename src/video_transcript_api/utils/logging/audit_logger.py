@@ -23,6 +23,7 @@ CURRENT_SCHEMA_VERSION = 6
 _DATA_DIR = Path(__file__).resolve().parents[4] / "data"
 DEFAULT_LEGACY_AUDIT_DB = _DATA_DIR / "audit.db"
 LEGACY_AUDIT_IMPORT = "legacy_audit_db"
+LEGACY_TERMINAL_SNAPSHOT_BACKFILL = "legacy_terminal_snapshots"
 
 
 class AuditLogger:
@@ -165,6 +166,32 @@ class AuditLogger:
                 conn.execute("INSERT INTO migration_meta (name) VALUES (?)", (LEGACY_AUDIT_IMPORT,))
         except (OSError, sqlite3.Error, TypeError):
             logger.exception("legacy-audit-db-migration-failed source={}", source)
+            raise
+
+    def backfill_legacy_terminal_snapshots(self) -> None:
+        """Archive pre-upgrade terminal tasks not covered by the legacy import."""
+        try:
+            with self._get_cursor() as cursor:
+                cursor.execute("BEGIN IMMEDIATE")
+                if cursor.execute(
+                    "SELECT 1 FROM migration_meta WHERE name = ?", (LEGACY_TERMINAL_SNAPSHOT_BACKFILL,)
+                ).fetchone():
+                    return
+                rows = cursor.execute("""
+                    SELECT t.task_id, t.view_token, t.title, t.author, t.platform, t.status,
+                           t.calibration_status, t.summary_status, t.chapters_status, t.submitted_by,
+                           t.processing_options, t.created_at, t.completed_at, t.terminal_snapshot
+                    FROM task_status t
+                    WHERE t.status IN ('success', 'failed') AND NOT EXISTS (
+                        SELECT 1 FROM task_audit_snapshots s WHERE s.task_id = t.task_id
+                    )
+                """).fetchall()
+                columns = [column[0] for column in cursor.description]
+                for row in rows:
+                    self.write_task_snapshot(cursor, dict(zip(columns, row)))
+                cursor.execute("INSERT INTO migration_meta (name) VALUES (?)", (LEGACY_TERMINAL_SNAPSHOT_BACKFILL,))
+        except Exception:
+            logger.exception("legacy-terminal-snapshot-backfill-failed db={}", self.db_path)
             raise
 
     @staticmethod

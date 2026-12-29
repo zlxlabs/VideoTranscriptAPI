@@ -428,17 +428,18 @@ def build_report(cache_connection, audit_connection, since_value, until_value):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cache-db", required=True)
-    parser.add_argument("--audit-db", required=True)
+    parser.add_argument("--audit-db", help="Separate legacy audit database (defaults to --cache-db)")
     parser.add_argument("--since", required=True, help="ISO-8601 timestamp with timezone")
     parser.add_argument("--until", required=True, help="ISO-8601 timestamp with timezone")
     parser.add_argument("--format", choices=("json",), default="json")
     args = parser.parse_args(argv)
     try:
         with closing(_open_readonly(args.cache_db)) as cache_connection:
-            with closing(_open_readonly(args.audit_db)) as audit_connection:
-                report = build_report(
-                    cache_connection, audit_connection, args.since, args.until
-                )
+            if args.audit_db is None:
+                report = build_report(cache_connection, cache_connection, args.since, args.until)
+            else:
+                with closing(_open_readonly(args.audit_db)) as audit_connection:
+                    report = build_report(cache_connection, audit_connection, args.since, args.until)
     except (OSError, sqlite3.Error, ValueError) as exc:
         print(f"task observability report failed: {exc}", file=sys.stderr)
         return 2

@@ -76,6 +76,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--db", action="append", type=Path)
     parser.add_argument("--data-dir", type=Path, default=Path("data"))
+    parser.add_argument(
+        "--legacy-audit-db", type=Path, help="Include the configured legacy audit database before upgrading"
+    )
     parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--keep", type=int)
     parser.add_argument("--verify-only", type=Path)
@@ -93,8 +96,10 @@ def main():
     if sources is None:
         sources = [args.data_dir / "cache" / "cache.db"]
         legacy = args.data_dir / "audit.db"
-        if legacy.is_file():
+        if args.legacy_audit_db is None and legacy.is_file():
             sources.append(legacy)
+    if args.legacy_audit_db is not None:
+        sources.append(args.legacy_audit_db)
     for source in sources:
         if not source.is_file():
             raise FileNotFoundError(f"Database not found: {source}")

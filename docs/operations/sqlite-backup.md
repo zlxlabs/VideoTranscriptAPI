@@ -32,8 +32,9 @@ python scripts/ops/backup_sqlite.py --verify-only /srv/vta-backups/cache-HASH-SE
 ```
 
 The script does **not** read `config.jsonc`. `--data-dir` requires only
-`<data-dir>/cache/cache.db`; it also copies `<data-dir>/audit.db` if present. If
-`config.jsonc` customizes `storage.cache_dir`, use `--db <storage.cache_dir>/cache.db`.
+`<data-dir>/cache/cache.db`; it also copies `<data-dir>/audit.db` if present and
+no `--legacy-audit-db` is supplied. If `config.jsonc` customizes
+`storage.cache_dir`, use `--db <storage.cache_dir>/cache.db`.
 Verification rejects empty files and databases without user tables. Without
 `--keep`, no backups are
 deleted. Both the filename stem (capped at 64 bytes to stay well below filesystem
@@ -52,6 +53,17 @@ this version. Audit logs, task snapshots, and LLM usage now live in `cache.db`.
 was `data/audit.db`. The import reads committed SQLite data, including any WAL,
 and records completion in `cache.db`. Do not point an older writer at the same
 files during migration.
+
+If the old `config.jsonc` set a custom `storage.audit_db`, pass that exact file
+as `--legacy-audit-db` so the backup includes the migration source, not an
+unrelated `data/audit.db`. The option works with `--data-dir` or explicit `--db`;
+a missing explicit source fails the backup. With an explicit `--db`, include the
+legacy path explicitly even if it used the old default.
+
+```sh
+python scripts/ops/backup_sqlite.py --db /path/to/cache_dir/cache.db \
+  --legacy-audit-db /path/to/old-audit.sqlite3 --output-dir /srv/vta-backups
+```
 
 Keep the original `audit.db` as a read-only backup until you have verified the
 import. The service does not update or delete it. A normal restore of a
