@@ -1085,7 +1085,9 @@ async def generate_notes(
     llm_status = cache_data.get("llm_status") or {}
     if (
         llm_status.get("chapters_status") != ChaptersStatus.GENERATED
-        or artifact_layer_validity(cache_data, layer="chapters") is not LayerValidity.SATISFIED
+        or artifact_layer_validity(
+            cache_data, layer="chapters", require_generation_language=False,
+        ) is not LayerValidity.SATISFIED
     ):
         logger.warning(f"详细笔记依赖的章节层尚未生成: {view_token}")
         raise ApiError(409, "notes_chapters_required")

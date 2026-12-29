@@ -254,6 +254,8 @@ def test_generate_notes_allows_language_mismatch(tmp_path, monkeypatch, language
 
     from video_transcript_api.api.services.transcription import GenerateNotesRequest
     from video_transcript_api.cache.cache_manager import CacheManager
+    from video_transcript_api.llm.processors.notes_processor import compute_notes_anchor_fingerprint
+    from video_transcript_api.transcriber.segments import normalize_segments
     from video_transcript_api.utils.llm_status import ChaptersStatus, NotesStatus
 
     language_config("en")
@@ -265,6 +267,7 @@ def test_generate_notes_allows_language_mismatch(tmp_path, monkeypatch, language
             media_id="notes-media",
             submitted_by="notes-owner",
         )
+        timeline = {"segments": [{"text": "source transcript", "start": 0, "end": 1000}]}
         generation = manager.save_cache(
             platform="youtube",
             url="https://example.com/notes",
@@ -272,6 +275,7 @@ def test_generate_notes_allows_language_mismatch(tmp_path, monkeypatch, language
             use_speaker_recognition=False,
             transcript_data="source transcript",
             transcript_type="capswriter",
+            extra_json_data=timeline,
             title="Notes demo",
             author="Owner",
             description="Demo description",
@@ -287,7 +291,7 @@ def test_generate_notes_allows_language_mismatch(tmp_path, monkeypatch, language
                 "source": {
                     "kind": "segments",
                     "segment_count": 1,
-                    "fingerprint": "fingerprint",
+                    "fingerprint": compute_notes_anchor_fingerprint(normalize_segments(timeline)),
                 },
                 "chapters": [
                     {

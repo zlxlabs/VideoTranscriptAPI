@@ -364,20 +364,6 @@ def artifact_layer_source_matches(
         if _fingerprints_conflict(stored_fp, current) or _fingerprints_conflict(structured_fp, current):
             return False
 
-    if layer != "calibration":
-        from ..cache.cache_manager import generation_layer_language
-        from ..i18n import get_language
-
-        provenance = _mapping(status.get("artifact_provenance"))
-        record = None
-        if provenance.get("schema_version") == "artifact-provenance-v1":
-            record = _mapping(provenance.get("layers")).get(layer)
-        if (
-            (isinstance(record, dict) or cache_data.get(_LAYER_ARTIFACT_KEYS[layer]))
-            and generation_layer_language(record) != get_language()
-        ):
-            return False
-
     if layer == "notes":
         # Notes consume the chapter anchors and cannot outlive that source.
         return artifact_layer_source_matches(
@@ -417,8 +403,13 @@ def artifact_layer_validity(
     layer: str,
     language_mismatch: bool = False,
     current_transcript_fingerprint: str | None = None,
+    require_generation_language: bool = True,
 ) -> LayerValidity:
-    """Judge completion against the captured variant's status, artifact and source."""
+    """Judge completion against the captured variant's status, artifact and source.
+
+    Presentation and downstream inputs need a valid source, not a regeneration
+    hit in the service's current output language.
+    """
     if layer not in _TRUSTED_TERMINAL_LAYER_STATUSES:
         raise ValueError(f"artifact_layer_validity: unknown layer {layer!r}")
     if not isinstance(cache_data, dict):
@@ -446,6 +437,16 @@ def artifact_layer_validity(
         has_artifact = isinstance(value, dict) and bool(value.get("chapters"))
     else:
         has_artifact = isinstance(value, str) and bool(value.strip())
-    if status in _TRUSTED_TERMINAL_LAYER_STATUSES[layer] and has_artifact:
-        return LayerValidity.SATISFIED
-    return LayerValidity.REDO
+    if status not in _TRUSTED_TERMINAL_LAYER_STATUSES[layer] or not has_artifact:
+        return LayerValidity.REDO
+    if require_generation_language and layer != "calibration":
+        from ..cache.cache_manager import generation_layer_language
+        from ..i18n import get_language
+
+        provenance = _mapping(status_data.get("artifact_provenance"))
+        record = None
+        if provenance.get("schema_version") == "artifact-provenance-v1":
+            record = _mapping(provenance.get("layers")).get(layer)
+        if generation_layer_language(record) != get_language():
+            return LayerValidity.REDO
+    return LayerValidity.SATISFIED

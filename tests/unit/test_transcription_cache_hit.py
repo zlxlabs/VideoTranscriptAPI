@@ -261,6 +261,9 @@ def test_legacy_generation_language_must_match_service_language(monkeypatch, pro
     monkeypatch.setitem(load_config(), "language", "en")
     for layer in layers:
         assert artifact_layer_validity(cache, layer=layer) is LayerValidity.REDO
+        assert artifact_layer_validity(
+            cache, layer=layer, require_generation_language=False,
+        ) is LayerValidity.SATISFIED
     assert artifact_layer_validity(cache, layer="calibration") is LayerValidity.SATISFIED
 
 
@@ -271,9 +274,7 @@ def test_published_chapter_skip_is_only_valid_for_its_transcript(tmp_path, monke
 
     from video_transcript_api.api.services import llm_ops
     from video_transcript_api.cache.cache_manager import CacheManager
-    from video_transcript_api.utils.llm_status import (
-        CHAPTERS_TRANSCRIPT_FINGERPRINT_KEY, transcript_source_fingerprint,
-    )
+    from video_transcript_api.utils.llm_status import transcript_source_fingerprint
 
     manager = CacheManager(str(tmp_path / "cache"))
     monkeypatch.setattr(llm_ops, "cache_manager", manager)
@@ -297,13 +298,16 @@ def test_published_chapter_skip_is_only_valid_for_its_transcript(tmp_path, monke
         status_file = Path(snapshot["file_path"]) / "llm_status.json"
         persisted = json.loads(status_file.read_bytes())
         assert persisted["chapters_status"] == skip
-        assert persisted[CHAPTERS_TRANSCRIPT_FINGERPRINT_KEY] == transcript_source_fingerprint(original)
+        assert persisted["chapters_transcript_fingerprint"] == transcript_source_fingerprint(original)
         assert "llm_chapters" not in snapshot
         assert artifact_layer_validity(snapshot, layer="chapters") is LayerValidity.SATISFIED
 
         assert publish("Replacement transcript")["files_loc"] != generation
         replaced = manager.get_cache_strict(**variant, exact_variant=True)
-        assert replaced["llm_status"][CHAPTERS_TRANSCRIPT_FINGERPRINT_KEY] == persisted[CHAPTERS_TRANSCRIPT_FINGERPRINT_KEY]
+        assert (
+            replaced["llm_status"]["chapters_transcript_fingerprint"]
+            == persisted["chapters_transcript_fingerprint"]
+        )
         assert artifact_layer_validity(replaced, layer="chapters") is LayerValidity.REDO
     finally:
         manager.close()
