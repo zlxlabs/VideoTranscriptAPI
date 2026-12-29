@@ -15,7 +15,7 @@ from video_transcript_api.cache.cache_manager import CacheManager
     ),
 )
 def test_receipt_share_active_matches_authority_and_error_condition(
-    root_status, expires_at, error_code
+    root_status, expires_at, error_code, bound_test_runtime
 ):
     upload = {
         "upload_id": "upload-test",

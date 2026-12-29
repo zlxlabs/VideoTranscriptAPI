@@ -212,7 +212,7 @@ AUDIO_ADMISSION_CALLS = []
 
 
 @pytest.fixture
-def patch_runtime(monkeypatch):
+def patch_runtime(monkeypatch, bound_test_runtime):
     queue = DummyQueue()
     monkeypatch.setattr(transcription, "llm_task_queue", queue)
     monkeypatch.setattr(transcription, "Transcriber", DummyTranscriber)
@@ -289,6 +289,7 @@ def test_download_info_is_resolved_without_progress_notification(
     monkeypatch.setattr(transcription, "create_downloader", lambda url: downloader)
     monkeypatch.setattr(transcription, "get_notification_router", lambda: router)
 
+    cache_manager.tasks["task_download_info_order"] = {"status": transcription.TaskStatus.PROCESSING}
     result = transcription.process_transcription(
         task_id="task_download_info_order",
         url="https://www.youtube.com/watch?v=abc123ABCDE",
@@ -499,6 +500,7 @@ def test_flow_subtitle_preferred(monkeypatch, patch_runtime):
     monkeypatch.setattr(transcription, "Transcriber", _engine_must_not_be_built)
     monkeypatch.setattr(transcription, "FunASRSpeakerClient", _engine_must_not_be_built)
 
+    cache_manager.tasks["task_subtitle"] = {"status": transcription.TaskStatus.PROCESSING}
     result = transcription.process_transcription(
         task_id="task_subtitle",
         url="https://www.youtube.com/watch?v=abc123ABCDE",
@@ -547,6 +549,7 @@ def test_audio_admission_runs_once_before_asr(monkeypatch, patch_runtime):
         })(),
     )
 
+    cache_manager.tasks["task_admission_order"] = {"status": transcription.TaskStatus.PROCESSING}
     result = transcription.process_transcription(
         task_id="task_admission_order",
         url="https://www.youtube.com/watch?v=abc123ABCDE",
@@ -565,6 +568,7 @@ def test_flow_download_capswriter(monkeypatch, patch_runtime):
     downloader = YoutubeDownloader(subtitle=None, download_url="http://example.com/audio.mp3", filename="audio.mp3")
     monkeypatch.setattr(transcription, "create_downloader", lambda url: downloader)
 
+    cache_manager.tasks["task_download_caps"] = {"status": transcription.TaskStatus.PROCESSING}
     result = transcription.process_transcription(
         task_id="task_download_caps",
         url="https://www.youtube.com/watch?v=abc123ABCDE",
@@ -589,6 +593,7 @@ def test_flow_download_funasr(monkeypatch, patch_runtime):
     downloader = YoutubeDownloader(subtitle=None, download_url="http://example.com/audio.mp3", filename="audio.mp3")
     monkeypatch.setattr(transcription, "create_downloader", lambda url: downloader)
 
+    cache_manager.tasks["task_download_funasr"] = {"status": transcription.TaskStatus.PROCESSING}
     result = transcription.process_transcription(
         task_id="task_download_funasr",
         url="https://www.youtube.com/watch?v=abc123ABCDE",
@@ -650,6 +655,7 @@ def test_flow_metadata_retry_before_save_cache(monkeypatch, patch_runtime):
     downloader = FlakyMetadataXiaoyuzhouDownloader()
     monkeypatch.setattr(transcription, "create_downloader", lambda _: downloader)
 
+    cache_manager.tasks["task_metadata_retry"] = {"status": transcription.TaskStatus.PROCESSING}
     result = transcription.process_transcription(
         task_id="task_metadata_retry",
         url=url,
@@ -706,6 +712,7 @@ def test_flow_metadata_retry_with_separate_download_url(monkeypatch, patch_runti
     import video_transcript_api.downloaders.generic as generic_module
     monkeypatch.setattr(generic_module, "GenericDownloader", lambda: generic_downloader)
 
+    cache_manager.tasks["task_metadata_retry_separate_url"] = {"status": transcription.TaskStatus.PROCESSING}
     result = transcription.process_transcription(
         task_id="task_metadata_retry_separate_url",
         url=url,
@@ -739,6 +746,7 @@ def test_flow_separate_download_url(monkeypatch, patch_runtime):
     import video_transcript_api.downloaders.generic as generic_module
     monkeypatch.setattr(generic_module, "GenericDownloader", lambda: generic_downloader)
 
+    cache_manager.tasks["task_separate_url"] = {"status": transcription.TaskStatus.PROCESSING}
     result = transcription.process_transcription(
         task_id="task_separate_url",
         url="https://www.youtube.com/watch?v=abc123ABCDE",
@@ -766,6 +774,7 @@ def test_flow_download_url_skips_youtube_api(monkeypatch, patch_runtime):
     import video_transcript_api.downloaders.generic as generic_module
     monkeypatch.setattr(generic_module, "GenericDownloader", lambda: generic_downloader)
 
+    cache_manager.tasks["task_download_url_skip_api"] = {"status": transcription.TaskStatus.PROCESSING}
     result = transcription.process_transcription(
         task_id="task_download_url_skip_api",
         url="https://www.youtube.com/watch?v=abc123ABCDE",
@@ -896,6 +905,7 @@ def test_flow_subtitle_save_cache_failure_persists_failed_and_skips_llm_handoff(
     downloader = YoutubeDownloader(subtitle="subtitle text")
     monkeypatch.setattr(transcription, "create_downloader", lambda url: downloader)
 
+    cache_manager.tasks["task_subtitle_save_fail"] = {"status": transcription.TaskStatus.PROCESSING}
     result = transcription.process_transcription(
         task_id="task_subtitle_save_fail",
         url="https://www.youtube.com/watch?v=abc123ABCDE",
@@ -933,6 +943,7 @@ def test_flow_download_capswriter_save_cache_failure_persists_failed_and_skips_l
     )
     monkeypatch.setattr(transcription, "create_downloader", lambda url: downloader)
 
+    cache_manager.tasks["task_download_caps_save_fail"] = {"status": transcription.TaskStatus.PROCESSING}
     result = transcription.process_transcription(
         task_id="task_download_caps_save_fail",
         url="https://www.youtube.com/watch?v=abc123ABCDE",
@@ -966,6 +977,7 @@ def test_flow_download_funasr_save_cache_failure_persists_failed_and_skips_llm_h
     )
     monkeypatch.setattr(transcription, "create_downloader", lambda url: downloader)
 
+    cache_manager.tasks["task_download_funasr_save_fail"] = {"status": transcription.TaskStatus.PROCESSING}
     result = transcription.process_transcription(
         task_id="task_download_funasr_save_fail",
         url="https://www.youtube.com/watch?v=abc123ABCDE",
@@ -996,10 +1008,7 @@ def test_flow_download_funasr_save_cache_failure_persists_failed_and_skips_llm_h
 # misclassify it as an orphan and CAS it to failed while it is still
 # legitimately queued/processing. These tests bind a real RuntimeContext so
 # transcription._register_llm_handoff's get_inflight_registry() call
-# resolves to a real, observable bucket instead of the disposable per-call
-# fallback every *other* test in this file relies on (see
-# test_unbound_runtime_does_not_raise_or_block_handoff below for proof that
-# fallback path stays harmless).
+# resolves to the same registry used by application workers.
 # ---------------------------------------------------------------------------
 
 
@@ -1152,28 +1161,26 @@ class TestLlmHandoffRegistersBeforePut:
         assert bound_runtime.inflight_registry.size("llm") == 1
         assert "task_download_handoff" in bound_runtime.inflight_registry.all_task_ids()
 
-    def test_unbound_runtime_does_not_raise_or_block_handoff(self, monkeypatch, patch_runtime):
-        """No bound runtime (this file's ~20 other tests, and production
-        scripts outside create_app()'s lifespan) -- _register_llm_handoff's
-        get_inflight_registry() call must degrade to a harmless throwaway
-        registry (see get_inflight_registry's docstring), never raising and
-        never preventing the actual llm_task_queue.put() handoff."""
+    def test_unbound_runtime_rejects_transcription_before_handoff(self, monkeypatch, patch_runtime):
+        from contextvars import Context
+
         cache_manager = DummyCacheManager(cache_data=None)
         monkeypatch.setattr(transcription, "cache_manager", cache_manager)
         downloader = YoutubeDownloader(subtitle="subtitle text")
         monkeypatch.setattr(transcription, "create_downloader", lambda url: downloader)
 
-        result = transcription.process_transcription(
-            task_id="task_unbound_handoff",
-            url="https://www.youtube.com/watch?v=abc123ABCDE",
-            use_speaker_recognition=False,
-            wechat_webhook=None,
-            download_url=None,
-            metadata_override=None,
-        )
+        with pytest.raises(RuntimeError, match="runtime-context-not-bound"):
+            Context().run(
+                transcription.process_transcription,
+                task_id="task_unbound_handoff",
+                url="https://www.youtube.com/watch?v=abc123ABCDE",
+                use_speaker_recognition=False,
+                wechat_webhook=None,
+                download_url=None,
+                metadata_override=None,
+            )
 
-        assert result["status"] == "success"
-        assert len(patch_runtime.items) == 1
+        assert patch_runtime.items == []
 
 
 # ---------------------------------------------------------------------------

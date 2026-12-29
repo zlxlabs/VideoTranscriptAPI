@@ -12,6 +12,7 @@ import os
 import socket
 import sqlite3
 import sys
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 import pytest
@@ -347,6 +348,64 @@ def setup_global_notifiers():
     init_all_notifiers()
     yield
     shutdown_all_notifiers()
+
+
+@pytest.fixture
+def bind_test_runtime():
+    """Bind a test-owned runtime or resource double without starting an app."""
+    from video_transcript_api.api import context
+
+    @contextmanager
+    def bind(runtime, *, context_module=context):
+        token = context_module.bind_runtime(runtime)
+        try:
+            yield runtime
+        finally:
+            context_module.unbind_runtime(token)
+
+    return bind
+
+
+@pytest.fixture
+def bound_test_runtime(tmp_path, monkeypatch, bind_test_runtime):
+    """Provide real request/worker resources without starting background owners."""
+    from video_transcript_api.api import runtime_context
+    from video_transcript_api.cache import CacheManager
+    from video_transcript_api.utils.accounts.user_manager import UserManager
+    from video_transcript_api.utils.logging import load_config, setup_logger
+    from video_transcript_api.utils.logging.audit_logger import AuditLogger
+    from video_transcript_api.utils.logging.usage_recorder import UsageRecorder
+    from video_transcript_api.utils.tempfile_manager import TempFileManager
+
+    config = copy.deepcopy(load_config())
+    config["api"]["auth_token"] = "test-runtime-token"
+    config["storage"].update(
+        cache_dir=str(tmp_path / "runtime-cache"),
+        temp_dir=str(tmp_path / "runtime-temp"),
+        workspace_dir=str(tmp_path / "runtime-workspace"),
+        audit_db=str(tmp_path / "runtime-audit.db"),
+    )
+    # Do not replace the test process's log sinks just to construct a runtime.
+    logger = setup_logger("api_server", bootstrap=True)
+    with monkeypatch.context() as patcher:
+        patcher.setattr(runtime_context, "setup_logger", lambda *args, **kwargs: logger)
+        runtime = runtime_context.RuntimeContext(config)
+    with ExitStack() as stack:
+        runtime.temp_manager = TempFileManager(config["storage"]["temp_dir"])
+        audit_logger = AuditLogger(config["storage"]["audit_db"])
+        stack.callback(audit_logger.close)
+        runtime.audit_logger = audit_logger
+        runtime.usage_recorder = UsageRecorder(audit_logger)
+        runtime.user_manager = UserManager(
+            users_config_path=str(tmp_path / "runtime-users.json"), fallback_config=runtime.config
+        )
+        runtime.workspace_dir = config["storage"]["workspace_dir"]
+        cache = CacheManager(config["storage"]["cache_dir"])
+        stack.callback(cache.close)
+        cache.audit_logger = audit_logger
+        runtime.cache_manager = cache
+        with bind_test_runtime(runtime):
+            yield runtime
 
 
 @pytest.fixture(autouse=True)

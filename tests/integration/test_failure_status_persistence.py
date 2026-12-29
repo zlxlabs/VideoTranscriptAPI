@@ -41,7 +41,7 @@ def _stub_head_response():
 
 
 @pytest.fixture
-def env(cm, monkeypatch):
+def env(cm, monkeypatch, bound_test_runtime):
     """Real (tmp) CacheManager as the status source of truth; mute notifications.
 
     The SSRF validator does real DNS resolution and blocks non-allowlisted

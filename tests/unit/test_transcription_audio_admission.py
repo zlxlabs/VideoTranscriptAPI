@@ -484,14 +484,14 @@ class SubprocessSpy:
 
 
 @pytest.fixture
-def wired(tmp_path, monkeypatch):
+def wired(tmp_path, monkeypatch, bound_test_runtime):
     """把 process_transcription 的协作者接到 tmp 目录上的真实业务链。"""
     tm = TempFileManager(str(tmp_path / "temp"), retention_hours=24)
     cache = FakeCacheManager()
     router = RecordingRouter()
     spy = SubprocessSpy()
 
-    monkeypatch.setattr(transcription, "get_temp_manager", lambda: tm)
+    bound_test_runtime.temp_manager = tm
     monkeypatch.setattr(transcription, "cache_manager", cache)
     monkeypatch.setattr(transcription, "get_notification_router", lambda: router)
     monkeypatch.setattr(transcription, "llm_task_queue", FakeQueue())

@@ -478,6 +478,9 @@ class TestRawTextFingerprint:
 
 class TestPipelineNotifiesFailure:
     def test_recalibration_none_marks_task_failed_and_notifies(self, cm):
+        from video_transcript_api.llm.core.config import LLMConfig
+        from video_transcript_api.utils.logging import load_config
+
         generation = _seed_transcript(cm, speaker=True)
         _seed_published(cm, generation, CalibrationStatus.FULL, speaker=True)
         before_text = _bytes(cm, "llm_calibrated.txt", speaker=True)
@@ -494,7 +497,7 @@ class TestPipelineNotifiesFailure:
         # the coordinator's selected models: the stub must report the same config
         # the fixture seeded with.
         coordinator.config.get_models.return_value = (
-            llm_ops.llm_coordinator.config.get_models()
+            LLMConfig.from_dict(load_config()).get_models()
         )
         coordinator.process.return_value = {
             "calibrated_text": "fallback that must not publish",

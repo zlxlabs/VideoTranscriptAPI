@@ -29,18 +29,14 @@ _API_KEY = "sk-test-key-123456"
 
 
 @pytest.fixture()
-def stats_client(tmp_path):
-    """Build a TestClient for /api/audit/stats backed by real temp DBs.
+def stats_client(bound_test_runtime):
+    """Build a TestClient for /api/audit/stats backed by the fixture's audit DB.
 
     This suite tests the llm_usage AGGREGATION logic itself, not the
     per-caller visibility gate (that's covered separately in
     TestLLMUsageCrossTenantIsolation below) -- so the fake caller carries
     is_legacy=True, the "system owner" identity that's always allowed to see
-    the global aggregate regardless of whatever is_multi_user_mode() happens
-    to resolve to from this test environment's actual config."""
-    audit_db_path = str(tmp_path / "audit.db")
-    al = AuditLogger(db_path=audit_db_path)
-    recorder = UsageRecorder(audit_logger=al)
+    the global aggregate."""
 
     async def _fake_verify_token():
         return {
@@ -55,9 +51,7 @@ def stats_client(tmp_path):
     app.include_router(audit.router)
     app.dependency_overrides[verify_token] = _fake_verify_token
 
-    with patch("video_transcript_api.api.routes.audit.audit_logger", al), \
-         patch("video_transcript_api.api.routes.audit.usage_recorder", recorder):
-        yield TestClient(app), al, recorder
+    return TestClient(app), bound_test_runtime.audit_logger, bound_test_runtime.usage_recorder
 
 
 class TestStatsLLMUsageBlock:
@@ -159,6 +153,7 @@ def _stats_client_as(tmp_path, user_info: dict, is_multi_user_mode: bool):
     return app, al, recorder, is_multi_user_mode
 
 
+@pytest.mark.usefixtures("bound_test_runtime")
 class TestLLMUsageCrossTenantIsolation:
     """ci-gate review (final round): llm_usage aggregates every caller's
     token usage globally (the table has no user_id column) -- returning it

@@ -29,7 +29,7 @@ from typing import Any, Callable, Dict, TypeVar
 from fastapi.templating import Jinja2Templates
 
 from ..i18n import get_language, translate_catalog_text
-from ..utils.logging import load_config, setup_logger
+from ..utils.logging import setup_logger
 from ..utils.task_status import TaskStatus
 
 from .config_validation import (
@@ -164,12 +164,7 @@ def get_deep_read_prompt_presets(
 WORKER_STOP_TIMEOUT_SECONDS = 20.0
 
 
-# LLM 队列容量上限（受理位，不是执行位——见 _InflightTaskRegistry 类文档
-# 里"消费者立即 submit 给无界执行器"的背压绕过问题）。此前在
-# RuntimeContext.start() 与 get_llm_queue() 的 legacy 单例分支各自硬编码
-# 字面量 100，提成单一常量避免两处独立维护同一个容量数字将来悄悄漂移；
-# 也是 _InflightTaskRegistry "llm" kind 的容量上限来源（本地 codex review
-# 第 12 轮 P1）。
+# Shared capacity for the LLM queue, inflight registry, and submission gate.
 LLM_QUEUE_MAXSIZE = 100
 
 
@@ -179,6 +174,8 @@ TASK_WALLCLOCK_EXCEEDED = "TASK-WALLCLOCK-EXCEEDED"
 _runtime_var: contextvars.ContextVar[RuntimeContext | None] = contextvars.ContextVar(
     "video_transcript_runtime", default=None
 )
+
+
 def bind_runtime(runtime: RuntimeContext):
     return _runtime_var.set(runtime)
 
@@ -190,7 +187,9 @@ def unbind_runtime(token) -> None:
 def get_runtime() -> RuntimeContext:
     runtime = _runtime_var.get()
     if runtime is None:
-        raise RuntimeError("RuntimeContext is not active; use the FastAPI lifespan")
+        raise RuntimeError(
+            "runtime-context-not-bound: RuntimeContext is not active; use the FastAPI lifespan"
+        )
     return runtime
 
 
@@ -263,172 +262,61 @@ def lazy_resource(accessor: Callable[[], Any]):
 
 
 def get_logger():
+    # create_app() needs a console logger before it enters the lifespan.
     runtime = _runtime_var.get()
-    return runtime.logger if runtime else setup_logger("api_server", bootstrap=True)
+    return runtime.logger if runtime is not None else setup_logger("api_server", bootstrap=True)
 
 
 def get_config():
-    runtime = _runtime_var.get()
-    return runtime.config if runtime else load_config()
+    return get_runtime().config
 
 
 def get_user_manager():
-    runtime = _runtime_var.get()
-    if runtime:
-        return runtime.user_manager
-    from ..utils.accounts import get_user_manager as legacy_get
-
-    return legacy_get(fallback_config=get_config())
+    return get_runtime().user_manager
 
 
 def get_audit_logger():
-    runtime = _runtime_var.get()
-    if runtime:
-        return runtime.audit_logger
-    from ..utils.logging import get_audit_logger as legacy_get
-
-    return legacy_get()
+    return get_runtime().audit_logger
 
 
 def get_usage_recorder():
-    runtime = _runtime_var.get()
-    if runtime:
-        return runtime.usage_recorder
-    from ..utils.logging.usage_recorder import get_usage_recorder as legacy_get
-
-    return legacy_get()
+    return get_runtime().usage_recorder
 
 
 def get_cache_manager():
-    runtime = _runtime_var.get()
-    if runtime:
-        return runtime.cache_manager
-    global _legacy_cache_manager
-    if _legacy_cache_manager is None:
-        from ..cache import CacheManager
-
-        _legacy_cache_manager = CacheManager(get_config()["storage"]["cache_dir"])
-    return _legacy_cache_manager
+    return get_runtime().cache_manager
 
 
 def get_temp_manager():
-    runtime = _runtime_var.get()
-    if runtime:
-        return runtime.temp_manager
-    from ..utils.tempfile_manager import get_shared_temp_manager
-
-    return get_shared_temp_manager()
+    return get_runtime().temp_manager
 
 
 def get_workspace_dir() -> str:
-    runtime = _runtime_var.get()
-    return runtime.workspace_dir if runtime else get_config()["storage"]["workspace_dir"]
+    return get_runtime().workspace_dir
 
 
 def get_llm_coordinator():
-    runtime = _runtime_var.get()
-    if runtime:
-        return runtime.llm_coordinator
-    global _legacy_llm_coordinator
-    if _legacy_llm_coordinator is None:
-        from ..llm import LLMCoordinator
-
-        config = get_config()
-        _legacy_llm_coordinator = LLMCoordinator(
-            config_dict=config,
-            cache_dir=config["storage"]["cache_dir"],
-            media_cache_manager=get_cache_manager(),
-            usage_recorder=get_usage_recorder(),
-        )
-    return _legacy_llm_coordinator
+    return get_runtime().llm_coordinator
 
 
 def get_task_queue() -> asyncio.Queue:
-    runtime = _runtime_var.get()
-    if runtime:
-        return runtime.task_queue
-    global _legacy_task_queue
-    if _legacy_task_queue is None:
-        _legacy_task_queue = asyncio.Queue(get_config()["concurrent"]["queue_size"])
-    return _legacy_task_queue
+    return get_runtime().task_queue
 
 
 def get_executor() -> concurrent.futures.ThreadPoolExecutor:
-    runtime = _runtime_var.get()
-    if runtime:
-        return runtime.executor
-    global _legacy_executor
-    if _legacy_executor is None:
-        _legacy_executor = concurrent.futures.ThreadPoolExecutor(
-            max_workers=get_config()["concurrent"]["max_workers"]
-        )
-    return _legacy_executor
+    return get_runtime().executor
 
 
 def get_llm_queue() -> queue.Queue:
-    runtime = _runtime_var.get()
-    if runtime:
-        return runtime.llm_queue
-    global _legacy_llm_queue
-    if _legacy_llm_queue is None:
-        _legacy_llm_queue = queue.Queue(maxsize=LLM_QUEUE_MAXSIZE)
-    return _legacy_llm_queue
-
-
-# 未绑定 runtime 时 get_inflight_registry() 兜底实例的容量：不代表任何
-# 真实生产语义（生产容量见 RuntimeContext.__init__），只需要大到不会被
-# 正常测试/脚本用例意外撞到上限。
-_FALLBACK_INFLIGHT_CAPACITY = 1000
+    return get_runtime().llm_queue
 
 
 def get_inflight_registry() -> _InflightTaskRegistry:
-    """返回当前 RuntimeContext 的在途任务登记表；未绑定 runtime 时（测试
-    直接调用路由函数、脚本绕开 create_app() 的 lifespan）每次返回一个全新
-    的空登记表，不缓存为模块级单例——与 get_task_queue/get_llm_queue/
-    get_executor 的"未绑定时懒建并缓存单例"约定刻意不同：那三者的身份
-    （同一个 Queue/Executor 实例）需要跨调用保持一致，生产者/消费者才能
-    真正协作；登记表在没有 runtime 的分支下不服务于任何真实的跨调用协作
-    场景（没有 runtime 就没有真正在跑的后台 worker 去消费队列，"受理中+
-    执行中"这个概念本就不成立）。若缓存成单例，会让互不相干的测试用例
-    共享同一份登记状态——一个用例只验证"入队成功"、不模拟消费者跑完
-    （因此永远不会触发 release）就会悄悄占用一个名额，拖累之后没有显式
-    接管这个依赖的测试。每次返回全新空实例从根上避免这类跨用例状态泄漏；
-    真实生产路径永远经由 create_app() 的 lifespan 绑定 runtime，走上面
-    的 if 分支，返回进程内唯一、真正参与背压闭环的那一份。
-
-    容量不取自 get_config()：未绑定 runtime 的分支本就不追求真实的生产
-    容量语义（见上），刻意不读配置文件，避免这个纯粹为测试/脚本兜底的
-    路径意外依赖一个在测试进程里未必存在、或未必是预期内容的配置文件。
-    """
-    runtime = _runtime_var.get()
-    if runtime:
-        return runtime.inflight_registry
-    return _InflightTaskRegistry(
-        {
-            "transcription": _FALLBACK_INFLIGHT_CAPACITY,
-            "llm": _FALLBACK_INFLIGHT_CAPACITY,
-        }
-    )
+    return get_runtime().inflight_registry
 
 
 def get_llm_executor() -> concurrent.futures.ThreadPoolExecutor:
-    runtime = _runtime_var.get()
-    if runtime:
-        return runtime.llm_executor
-    global _legacy_llm_executor
-    if _legacy_llm_executor is None:
-        _legacy_llm_executor = concurrent.futures.ThreadPoolExecutor(
-            max_workers=get_config()["concurrent"]["llm_max_workers"]
-        )
-    return _legacy_llm_executor
-
-
-_legacy_cache_manager = None
-_legacy_llm_coordinator = None
-_legacy_task_queue = None
-_legacy_executor = None
-_legacy_llm_queue = None
-_legacy_llm_executor = None
+    return get_runtime().llm_executor
 
 
 _task_locks: Dict[str, threading.Lock] = {}

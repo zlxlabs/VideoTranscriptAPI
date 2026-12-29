@@ -253,7 +253,7 @@ class TestRegisterInternal:
 
 # ---------------------------------------------------------------------------
 # RuntimeContext wiring: __init__ capacities, start()'s LLM_QUEUE_MAXSIZE,
-# get_inflight_registry() bound-vs-fallback behavior.
+# get_inflight_registry() binding and isolation.
 # ---------------------------------------------------------------------------
 
 
@@ -286,19 +286,19 @@ class TestRuntimeContextInflightRegistryWiring:
         finally:
             unbind_runtime(token)
 
-    def test_get_inflight_registry_fallback_is_fresh_each_call_when_unbound(self):
-        """No bound runtime (e.g. a test calling a route function directly,
-        or a script outside create_app()'s lifespan) -- get_inflight_registry
-        must not return a cached module-level singleton (that would leak
-        registration state across unrelated test cases that never release),
-        so two calls in a row must yield independent instances."""
-        from video_transcript_api.api.context import get_inflight_registry
+    def test_get_inflight_registry_does_not_leak_after_unbinding(self, tmp_path, bind_test_runtime):
+        from video_transcript_api.api.context import RuntimeContext, get_inflight_registry
 
-        first = get_inflight_registry()
-        first.try_register("transcription", "leaked-task")
-        second = get_inflight_registry()
-        assert second is not first
-        assert second.size("transcription") == 0
+        runtime = RuntimeContext(_minimal_config(tmp_path / "first"))
+        with bind_test_runtime(runtime):
+            first = get_inflight_registry()
+            assert first.try_register("transcription", "owned-task")
+        with pytest.raises(RuntimeError, match="runtime-context-not-bound"):
+            get_inflight_registry()
+        with bind_test_runtime(RuntimeContext(_minimal_config(tmp_path / "second"))):
+            second = get_inflight_registry()
+            assert second is not first
+            assert second.size("transcription") == 0
 
 
 # ---------------------------------------------------------------------------

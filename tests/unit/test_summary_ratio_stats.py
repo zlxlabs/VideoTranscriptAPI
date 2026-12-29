@@ -166,7 +166,7 @@ def test_over_hardcap_uses_summary_provenance_language(
   assert result["bands"]["M"]["over_hardcap"] == expected_over_hardcap
 
 
-def test_summary_ratio_endpoint_ok_when_audit_db_config_missing(tmp_path):
+def test_summary_ratio_endpoint_ok_when_audit_db_config_missing(tmp_path, bound_test_runtime):
   """Config may omit storage.audit_db; the route must use get_audit_logger().db_path."""
   cache_root = tmp_path / "cache"
   cache_root.mkdir()

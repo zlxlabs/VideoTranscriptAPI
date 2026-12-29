@@ -507,7 +507,7 @@ class TestProcessTranscriptionStagePublishing:
         cache.close()
 
     def test_stages_publish_from_production_entry_and_reach_the_view(
-        self, pipeline, monkeypatch
+        self, pipeline, monkeypatch, bound_test_runtime
     ):
         cache = pipeline["cache"]
         url = "https://www.youtube.com/watch?v=stagee2e"
