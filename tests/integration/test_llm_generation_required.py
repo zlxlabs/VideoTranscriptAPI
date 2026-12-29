@@ -94,7 +94,7 @@ def install_exact_read_republish_hook(cache, generation_a, monkeypatch):
 
 
 @pytest.mark.parametrize("route", ROUTES)
-def test_enqueue_payload_pins_generation_after_exact_read_race(cache, producer, monkeypatch, route):
+def test_admission_rejects_superseded_exact_snapshot(cache, producer, monkeypatch, route):
     post, llm_queue = producer
     generation_a = publish(cache, "transcript A")
     if route == "generate_notes":
@@ -110,15 +110,9 @@ def test_enqueue_payload_pins_generation_after_exact_read_race(cache, producer, 
     assert current["files_loc"] == race["generation_b"]
     assert current["transcript_data"] == "transcript B"
 
-    if route in ("resummarize", "generate_notes"):
-        assert response.status_code == 500
-        assert "CACHE-GENERATION-MISMATCH" in response.json()["detail"]
-        assert llm_queue.empty()
-    else:
-        assert response.status_code == 200 and response.json()["code"] == 202
-        payload = llm_queue.get_nowait()
-        assert payload["expected_files_loc"] == generation_a
-        assert payload["transcript"] == "transcript A"
+    assert response.status_code == 500
+    assert "CACHE-GENERATION-MISMATCH" in response.json()["detail"]
+    assert llm_queue.empty()
 
 
 @pytest.mark.parametrize("route", ROUTES)

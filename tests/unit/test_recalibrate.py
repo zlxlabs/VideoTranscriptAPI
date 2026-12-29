@@ -12,11 +12,14 @@ Tests cover:
 import asyncio
 import queue
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 from unittest.mock import MagicMock
 
 import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
+from video_transcript_api.api.routes.task_convergence import recalibrate_task_id_prefix
 from video_transcript_api.i18n import t
 from tests.unit.test_llm_ops_helpers import PublicationCase, publication_cache
 
@@ -1689,7 +1692,8 @@ class TestRecalibrateQueueBackpressure:
         cache_manager = CacheManager(str(tmp_path / "cache"))
         try:
             view_token = self._seed_original_task(cache_manager)
-            monkeypatch.setattr(cache_manager, "generate_task_id", lambda: "task-recal-full")
+            new_ids = iter(("task_full", "task_retry"))
+            monkeypatch.setattr(cache_manager, "generate_task_id", lambda: next(new_ids))
 
             full_llm_queue = queue.Queue(maxsize=1)
             full_llm_queue.put_nowait({"placeholder": True})  # force queue.Full on next put_nowait
@@ -1700,7 +1704,8 @@ class TestRecalibrateQueueBackpressure:
 
             assert resp.status_code == 503
 
-            new_task = cache_manager.get_task_by_id("task-recal-full")
+            lineage = cache_manager.get_cache(platform="youtube", media_id="abc123", use_speaker_recognition=False, exact_variant=True)["lineage"]
+            new_task = cache_manager.get_task_by_id(f"{recalibrate_task_id_prefix(lineage)}full")
             assert new_task is not None, "the raw INSERT must still have created the task row"
             assert new_task["status"] == TaskStatus.FAILED
             assert "LLM 队列已满" in (new_task.get("error_message") or "")
@@ -1713,6 +1718,13 @@ class TestRecalibrateQueueBackpressure:
             assert snapshot is not None, "failed terminal write must carry a snapshot"
             assert snapshot["status"] == TaskStatus.FAILED
             assert snapshot["error_message"] == "LLM 队列已满，重新校对提交被拒绝"
+
+            assert full_llm_queue.get_nowait() == {"placeholder": True}
+            retry = client.post("/api/recalibrate", json={"view_token": view_token})
+            assert retry.json()["code"] == 202
+            retry_id = retry.json()["data"]["task_id"]
+            assert retry_id != new_task["task_id"]
+            assert full_llm_queue.get_nowait()["task_id"] == retry_id
         finally:
             cache_manager.close()
 
@@ -1875,7 +1887,7 @@ class TestRecalibrateNonCapacityExceptions:
                 transcript_data=["broken-shape-not-a-dict"],
                 transcript_type="funasr",
             )
-            monkeypatch.setattr(cache_manager, "generate_task_id", lambda: "task-recal-format-1")
+            monkeypatch.setattr(cache_manager, "generate_task_id", lambda: "task_format")
 
             client = self._build_client(
                 cache_manager, monkeypatch, llm_queue=queue.Queue(maxsize=10),
@@ -1885,7 +1897,8 @@ class TestRecalibrateNonCapacityExceptions:
 
             assert resp.status_code == 500
 
-            new_task = cache_manager.get_task_by_id("task-recal-format-1")
+            lineage = cache_manager.get_cache(platform="youtube", media_id="abc123", use_speaker_recognition=False, exact_variant=True)["lineage"]
+            new_task = cache_manager.get_task_by_id(f"{recalibrate_task_id_prefix(lineage)}format")
             assert new_task is not None, "the raw INSERT must still have created the task row"
             assert new_task["status"] == TaskStatus.FAILED
             assert "转录数据格式化失败" in (new_task.get("error_message") or "")
@@ -1957,7 +1970,7 @@ class TestRecalibrateNonCapacityExceptions:
         cache_manager = CacheManager(str(tmp_path / "cache"))
         try:
             view_token = self._seed_original_task(cache_manager)
-            monkeypatch.setattr(cache_manager, "generate_task_id", lambda: "task-recal-enqueue-1")
+            monkeypatch.setattr(cache_manager, "generate_task_id", lambda: "task_enqueue")
 
             broken_queue = MagicMock()
             broken_queue.put_nowait.side_effect = RuntimeError("unexpected enqueue failure")
@@ -1968,7 +1981,8 @@ class TestRecalibrateNonCapacityExceptions:
 
             assert resp.status_code == 500
 
-            new_task = cache_manager.get_task_by_id("task-recal-enqueue-1")
+            lineage = cache_manager.get_cache(platform="youtube", media_id="abc123", use_speaker_recognition=False, exact_variant=True)["lineage"]
+            new_task = cache_manager.get_task_by_id(f"{recalibrate_task_id_prefix(lineage)}enqueue")
             assert new_task is not None, "the raw INSERT must still have created the task row"
             assert new_task["status"] == TaskStatus.FAILED
             assert "任务加入队列失败" in (new_task.get("error_message") or "")
@@ -2048,6 +2062,7 @@ class TestRecalibrateInflightRegistryAdmission:
             url="https://www.youtube.com/watch?v=abc123",
             platform="youtube",
             media_id="abc123",
+            submitted_by=self._FAKE_USER["user_id"],
         )
         cache_manager.save_cache(
             platform="youtube",
@@ -2067,11 +2082,7 @@ class TestRecalibrateInflightRegistryAdmission:
         from video_transcript_api.api.routes import tasks as tasks_route
         import video_transcript_api.api.context as context_module
 
-        # recalibrate() locally imports both get_inflight_registry and
-        # get_llm_queue from context (`from ..context import
-        # get_inflight_registry, get_llm_queue`), so patches must target the
-        # source module, not a module-level tasks_route attribute -- same
-        # reasoning as the existing get_llm_queue patches in this file.
+        # The routes get registry and queue resources from the runtime context.
         monkeypatch.setattr(context_module, "get_llm_queue", lambda: llm_queue)
         monkeypatch.setattr(
             context_module, "get_inflight_registry", lambda: inflight_registry
@@ -2091,6 +2102,186 @@ class TestRecalibrateInflightRegistryAdmission:
 
         app.dependency_overrides[verify_token] = _fake_verify_token
         return TestClient(app)
+
+    def test_concurrent_recalibrate_coalesces_before_capacity(self, tmp_path, monkeypatch):
+        from video_transcript_api.api.context import _InflightTaskRegistry
+        from video_transcript_api.api.routes import tasks as tasks_route
+        from video_transcript_api.cache.cache_manager import CacheManager
+
+        cache_manager = CacheManager(str(tmp_path / "cache"))
+        try:
+            view_token = self._seed_original_task(cache_manager)
+            original = cache_manager.get_task_by_view_token(view_token)
+            assert original["status"] == "queued"
+            variant = dict(platform="youtube", media_id="abc123", use_speaker_recognition=False)
+            source = cache_manager.get_cache(**variant, exact_variant=True)
+            cache_manager.save_llm_result(
+                **variant, llm_type="calibrated", content="old calibration",
+                expected_files_loc=source["lineage"],
+            )
+            current = cache_manager.get_cache(**variant, exact_variant=True)
+            assert current["lineage"] == source["lineage"] != current["files_loc"]
+
+            registry = _InflightTaskRegistry({"transcription": 1, "llm": 1})
+            llm_queue = queue.Queue()
+            client = self._build_client(
+                cache_manager, monkeypatch, llm_queue=llm_queue, inflight_registry=registry,
+            )
+            logger = MagicMock()
+            monkeypatch.setattr(tasks_route, "logger", logger)
+            ownership_barrier = Barrier(2, timeout=5)
+            check_ownership = tasks_route.check_view_token_ownership
+
+            def sync_ownership(*args):
+                owned = check_ownership(*args)
+                ownership_barrier.wait()
+                return owned
+
+            monkeypatch.setattr(tasks_route, "check_view_token_ownership", sync_ownership)
+            admit_or_converge = tasks_route.task_convergence.admit_or_converge_task
+
+            def check_admission_thread(**kwargs):
+                with pytest.raises(RuntimeError, match="no running event loop"):
+                    asyncio.get_running_loop()
+                return admit_or_converge(**kwargs)
+
+            monkeypatch.setattr(
+                tasks_route.task_convergence, "admit_or_converge_task", check_admission_thread,
+            )
+            webhook = "https://8.8.8.8/recalibrate"
+            notification_inputs = (
+                {"wechat_webhook": webhook},
+                {"notification_config": {"channel": "wechat", "webhook": webhook}},
+            )
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                requests = [
+                    executor.submit(client.post, "/api/recalibrate", json={"view_token": view_token, **inputs})
+                    for inputs in notification_inputs
+                ]
+                responses = [request.result(timeout=10) for request in requests]
+
+            assert [response.status_code for response in responses] == [200, 200]
+            bodies = [response.json() for response in responses]
+            assert [body["code"] for body in bodies] == [202, 202]
+            task_id = bodies[0]["data"]["task_id"]
+            assert bodies[1]["data"]["task_id"] == task_id != original["task_id"]
+            assert sum(body["data"].get("coalesced", False) for body in bodies) == 1
+            logger.info.assert_any_call(
+                "recalibrate-convergence-coalesced view_token={} task_id={}", view_token, task_id,
+            )
+            assert registry.size("llm") == 1
+            assert llm_queue.qsize() == 1
+            payload = llm_queue.get_nowait()
+            assert payload["task_id"] == task_id
+            assert payload["expected_files_loc"] == current["lineage"]
+            assert payload["calibrate_only"] is True
+            assert payload["notification_webhooks"] == {"wechat": webhook}
+            with cache_manager._get_cursor() as cursor:
+                rows = cursor.execute("SELECT task_id FROM task_status").fetchall()
+            assert sorted(row["task_id"] for row in rows) == sorted([original["task_id"], task_id])
+            assert cache_manager.get_task_by_id(task_id)["processing_options"] == payload["processing_options"]
+        finally:
+            cache_manager.close()
+
+    def test_stale_snapshot_does_not_attach_to_newer_recalibration(self, tmp_path, monkeypatch):
+        from video_transcript_api.api.context import _InflightTaskRegistry
+        from video_transcript_api.api.routes import tasks as tasks_route
+        from video_transcript_api.cache.cache_manager import CacheManager
+
+        cache_manager = CacheManager(str(tmp_path / "cache"))
+        try:
+            view_token = self._seed_original_task(cache_manager)
+            llm_queue = queue.Queue()
+            registry = _InflightTaskRegistry({"transcription": 1, "llm": 2})
+            client = self._build_client(
+                cache_manager, monkeypatch, llm_queue=llm_queue, inflight_registry=registry,
+            )
+            stale_snapshot = tasks_route._read_reprocess_cache(view_token, ())
+            replacement = cache_manager.save_cache(
+                platform="youtube", url="https://www.youtube.com/watch?v=abc123",
+                media_id="abc123", use_speaker_recognition=False,
+                transcript_data="replacement transcript", transcript_type="capswriter",
+            )
+            fresh = client.post("/api/recalibrate", json={"view_token": view_token})
+            assert fresh.json()["code"] == 202
+            task_id = fresh.json()["data"]["task_id"]
+            assert replacement["files_loc"] != stale_snapshot["lineage"]
+            monkeypatch.setattr(tasks_route, "_read_reprocess_cache", lambda *_: stale_snapshot)
+
+            stale = client.post("/api/recalibrate", json={"view_token": view_token})
+
+            assert stale.status_code == 500
+            assert "CACHE-GENERATION-MISMATCH" in stale.json()["detail"]
+            assert registry.size("llm") == 1
+            with cache_manager._get_cursor() as cursor:
+                assert cursor.execute("SELECT COUNT(*) FROM task_status").fetchone()[0] == 2
+            assert llm_queue.qsize() == 1
+            payload = llm_queue.get_nowait()
+            assert payload["task_id"] == task_id
+            assert payload["expected_files_loc"] == replacement["files_loc"]
+        finally:
+            cache_manager.close()
+
+    def test_new_lineage_does_not_coalesce_onto_older_inflight_recalibration(self, tmp_path, monkeypatch):
+        from video_transcript_api.api.context import _InflightTaskRegistry
+        from video_transcript_api.cache.cache_manager import CacheManager
+
+        cache_manager = CacheManager(str(tmp_path / "cache"))
+        try:
+            view_token = self._seed_original_task(cache_manager)
+            llm_queue = queue.Queue()
+            client = self._build_client(
+                cache_manager, monkeypatch, llm_queue=llm_queue,
+                inflight_registry=_InflightTaskRegistry({"transcription": 1, "llm": 2}),
+            )
+            variant = dict(platform="youtube", media_id="abc123", use_speaker_recognition=False)
+            lineage_v1 = cache_manager.get_cache(**variant, exact_variant=True)["lineage"]
+            v1_data = client.post("/api/recalibrate", json={"view_token": view_token}).json()["data"]
+            assert v1_data["task_id"].startswith(recalibrate_task_id_prefix(lineage_v1))
+            lineage_v2 = cache_manager.save_cache(
+                **variant, url="https://www.youtube.com/watch?v=abc123",
+                transcript_data="replacement transcript", transcript_type="capswriter",
+            )["files_loc"]
+            assert lineage_v2 != lineage_v1
+            v2_body = client.post("/api/recalibrate", json={"view_token": view_token}).json()
+            assert v2_body["code"] == 202
+            assert "coalesced" not in v2_body["data"]
+            assert v2_body["data"]["task_id"] != v1_data["task_id"]
+            assert v2_body["data"]["task_id"].startswith(recalibrate_task_id_prefix(lineage_v2))
+            assert [llm_queue.get_nowait()["expected_files_loc"] for _ in range(2)] == [lineage_v1, lineage_v2]
+        finally:
+            cache_manager.close()
+
+    def test_other_variant_does_not_coalesce(self, tmp_path, monkeypatch):
+        from video_transcript_api.api.context import _InflightTaskRegistry
+        from video_transcript_api.cache.cache_manager import CacheManager
+
+        cache_manager = CacheManager(str(tmp_path / "cache"))
+        try:
+            view_token = self._seed_original_task(cache_manager)
+            original = cache_manager.get_task_by_view_token(view_token)
+            assert cache_manager.update_task_status(original["task_id"], "success")
+            llm_queue = queue.Queue()
+            client = self._build_client(
+                cache_manager, monkeypatch, llm_queue=llm_queue,
+                inflight_registry=_InflightTaskRegistry({"transcription": 1, "llm": 2}),
+            )
+            first = client.post("/api/recalibrate", json={"view_token": view_token})
+            assert first.json()["code"] == 202
+            other_task_id = first.json()["data"]["task_id"]
+            # Represent a legacy alias shared by two variants. The successful
+            # source row still resolves this token to the plain transcript.
+            with cache_manager._get_cursor() as cursor:
+                cursor.execute(
+                    "UPDATE task_status SET use_speaker_recognition = 1 WHERE task_id = ?",
+                    (other_task_id,),
+                )
+            second = client.post("/api/recalibrate", json={"view_token": view_token})
+            assert second.json()["code"] == 202
+            assert second.json()["data"]["task_id"] != other_task_id
+            assert llm_queue.qsize() == 2
+        finally:
+            cache_manager.close()
 
     def test_registry_full_returns_503_without_inserting_task_row(
         self, tmp_path, monkeypatch,
@@ -2117,10 +2308,8 @@ class TestRecalibrateInflightRegistryAdmission:
             resp = client.post("/api/recalibrate", json={"view_token": view_token})
 
             assert resp.status_code == 503
-            assert cache_manager.get_task_by_id("task-recal-registry-full") is None, (
-                "registry-full rejection must happen before the raw INSERT "
-                "-- no row should exist for the would-be task_id"
-            )
+            with cache_manager._get_cursor() as cursor:
+                assert cursor.execute("SELECT COUNT(*) FROM task_status").fetchone()[0] == 1
         finally:
             cache_manager.close()
 
@@ -2142,23 +2331,18 @@ class TestRecalibrateInflightRegistryAdmission:
                 inflight_registry=registry,
             )
 
-            # Surgical failure injection: the raw INSERT's parameter tuple
-            # builds json.dumps(recalibrate_processing_options, ...) as its
-            # very last value, the only json.dumps call in tasks.py's
-            # recalibrate() -- rebinding tasks_route's own `json` name (not
-            # the global json module) fails exactly that statement without
-            # disturbing any earlier lookup/ownership-check step.
-            from video_transcript_api.api.routes import tasks as tasks_route
-
-            class _BoomJson:
-                def dumps(self, *args, **kwargs):
-                    raise RuntimeError("db down")
-
-            monkeypatch.setattr(tasks_route, "json", _BoomJson())
+            with cache_manager._get_cursor() as cursor:
+                cursor.execute("""
+                    CREATE TRIGGER reject_recalibrate_insert BEFORE INSERT ON task_status
+                    BEGIN SELECT RAISE(ABORT, 'db down'); END
+                """)
 
             resp = client.post("/api/recalibrate", json={"view_token": view_token})
 
             assert resp.status_code == 500
+            assert "db down" in resp.json()["detail"]
+            with cache_manager._get_cursor() as cursor:
+                assert cursor.execute("SELECT COUNT(*) FROM task_status").fetchone()[0] == 1
             assert registry.size("llm") == 0, (
                 "registration must be released when the INSERT step itself "
                 "fails, otherwise the slot leaks forever"
@@ -2274,7 +2458,7 @@ class TestRecalibrateOwnership:
 
     def _build_client(self, cache_manager, audit_logger, monkeypatch, *, user_id):
         from video_transcript_api.api.services.transcription import verify_token
-        from video_transcript_api.api.routes import tasks as tasks_route
+        from video_transcript_api.api.routes import audit as audit_route, tasks as tasks_route
         import video_transcript_api.api.context as context_module
 
         fake_llm_queue = queue.Queue(maxsize=10)
@@ -2285,9 +2469,11 @@ class TestRecalibrateOwnership:
         monkeypatch.setattr(tasks_route, "user_manager", fake_user_manager)
         monkeypatch.setattr(tasks_route, "cache_manager", cache_manager)
         monkeypatch.setattr(tasks_route, "audit_logger", audit_logger)
+        monkeypatch.setattr(audit_route, "audit_logger", audit_logger)
 
         app = FastAPI()
         app.include_router(tasks_route.router)
+        app.include_router(audit_route.router)
 
         async def _fake_verify_token():
             return {"user_id": user_id, "api_key": f"sk-{user_id}", "wechat_webhook": None}
@@ -2302,6 +2488,71 @@ class TestRecalibrateOwnership:
         cache_manager = CacheManager(str(tmp_path / "cache"))
         audit_logger = AuditLogger(db_path=str(tmp_path / "audit.db"))
         return cache_manager, audit_logger
+
+    @pytest.mark.parametrize("difference", ["submitter", "destination"])
+    def test_distinct_recalibrate_intents_are_submitted_separately(self, tmp_path, monkeypatch, difference):
+        from video_transcript_api.api import context
+
+        cache_manager, audit_logger = self._make_backends(tmp_path)
+        try:
+            original = self._seed_original_task(cache_manager, submitted_by="first-user")
+            view_token = original["view_token"]
+            second_user = "second-user" if difference == "submitter" else "first-user"
+            if difference == "submitter":
+                # Dedup of ordinary submissions gives both users real ownership of the alias.
+                other = self._seed_original_task(cache_manager, submitted_by=second_user)
+                assert other["view_token"] == view_token
+            first_target = "https://8.8.8.8/first"
+            second_target = "https://8.8.8.8/second" if difference == "destination" else first_target
+            task_ids = []
+            for user, target in [("first-user", first_target), (second_user, second_target)]:
+                client = self._build_client(cache_manager, audit_logger, monkeypatch, user_id=user)
+                resp = client.post(
+                    "/api/recalibrate", json={"view_token": view_token, "wechat_webhook": target},
+                )
+                assert resp.json()["code"] == 202
+                assert "coalesced" not in resp.json()["data"]
+                task_id = resp.json()["data"]["task_id"]
+                task_ids.append(task_id)
+                payload = context.get_llm_queue().get_nowait()
+                assert payload["task_id"] == task_id
+                assert payload["notification_webhooks"] == {"wechat": target}
+                saved_task = cache_manager.get_task_by_id(task_id)
+                assert saved_task["submitted_by"] == user
+                assert saved_task["notify_targets"] == {"wechat": target}
+            assert task_ids[0] != task_ids[1]
+        finally:
+            cache_manager.close()
+
+    def test_coalesced_recalibrate_has_one_history_entry_before_and_after_completion(
+        self, tmp_path, monkeypatch,
+    ):
+        from video_transcript_api.api.services.terminal_status import finalize_terminal_status_and_notify
+        from video_transcript_api.utils.task_status import TaskStatus
+
+        cache_manager, audit_logger = self._make_backends(tmp_path)
+        cache_manager.audit_logger = audit_logger
+        try:
+            original = self._seed_original_task(cache_manager, submitted_by="owner-user")
+            client = self._build_client(cache_manager, audit_logger, monkeypatch, user_id="owner-user")
+            data = {"view_token": original["view_token"]}
+            first = client.post("/api/recalibrate", json=data)
+            assert first.json()["code"] == 202
+            task_id = first.json()["data"]["task_id"]
+            repeated = client.post("/api/recalibrate", json=data)
+            assert repeated.json()["data"] == {**data, "task_id": task_id, "coalesced": True}
+
+            history = client.get("/api/audit/history", params={"status": "all"}).json()["data"]
+            assert history["total"] == 1
+            assert [(item["task_id"], item["status"]) for item in history["items"]] == [(task_id, "unknown")]
+            assert finalize_terminal_status_and_notify(
+                task_id, TaskStatus.SUCCESS, cache_manager=cache_manager, suppress_terminal_notification=True,
+            )
+            history = client.get("/api/audit/history").json()["data"]
+            assert history["total"] == 1
+            assert [(item["task_id"], item["status"]) for item in history["items"]] == [(task_id, "success")]
+        finally:
+            cache_manager.close()
 
     def test_cross_user_recalibrate_is_rejected(self, tmp_path, monkeypatch):
         cache_manager, audit_logger = self._make_backends(tmp_path)

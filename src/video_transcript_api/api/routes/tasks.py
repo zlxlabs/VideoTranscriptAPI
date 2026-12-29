@@ -1,8 +1,8 @@
 import asyncio
 import datetime
-import json
 import os
 import queue
+from typing import Callable
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request
 
@@ -149,6 +149,31 @@ def _fail_task_after_creation(task_id: str, error_message: str, *, log_context: 
     except Exception as cleanup_exc:
         logger.exception(f"{log_context}: {task_id}, 错误: {cleanup_exc}")
         return False
+
+
+def _enqueue_reprocess_task(
+    llm_task: dict,
+    *,
+    label: str,
+    on_full: Callable[[], bool],
+    on_error: Callable[[Exception], bool],
+    is_notes: bool = False,
+) -> None:
+    """Hand off a committed task or record its terminal failure before returning an error."""
+    from ..context import get_llm_queue
+
+    try:
+        # A full synchronous queue must not block the event loop.
+        get_llm_queue().put_nowait(llm_task)
+    except queue.Full as exc:
+        logger.warning("LLM 队列已满，拒绝{}任务: {}", label, llm_task["task_id"])
+        raise ApiError(503, "llm_queue_full", note=_terminal_write_note(on_full())) from exc
+    except Exception as exc:
+        logger.error(f"{label}任务加入队列失败: {exc}")
+        note = _terminal_write_note(on_error(exc))
+        if is_notes:
+            raise ApiError(500, "notes_queue_failed", error=str(exc), note=note) from exc
+        raise ApiError(500, "task_queue_failed", error=str(exc), note=note) from exc
 
 
 @router.post("/transcribe", response_model=TranscribeResponse)
@@ -551,6 +576,27 @@ async def recalibrate(
             )
             raise ApiError(403, "recalibration_ownership_denied")
 
+    # Keep the blocking write transaction and its handoff/cleanup together:
+    # cancelling the HTTP await must not strand a task committed by the thread.
+    return await asyncio.to_thread(
+        _submit_recalibration, request_body, request, user_info, start_time,
+        cache_data, expected_files_loc,
+    )
+
+
+def _submit_recalibration(
+    request_body: RecalibrateRequest,
+    request: Request,
+    user_info: dict,
+    start_time: datetime.datetime,
+    cache_data: dict,
+    expected_files_loc: str,
+) -> TranscribeResponse:
+    view_token = request_body.view_token
+    user_id = user_info.get("user_id")
+    api_key = user_info.get("api_key")
+    task_info = cache_data.get("task_info", {})
+    transcript_data = cache_data["transcript_data"]
     platform = cache_data.get("platform")
     media_id = cache_data.get("media_id")
     use_speaker_recognition = cache_data.get("use_speaker_recognition", False)
@@ -558,79 +604,54 @@ async def recalibrate(
     author = cache_data.get("author", "")
     description = cache_data.get("description", "")
 
-    # recalibrate 没有对应的请求级 processing_options 字段（RecalibrateRequest
-    # 只有 view_token/wechat_webhook）：管线语义固定为"校对必跑"，总结层是否
-    # 真正重新生成则由下方 llm_ops._handle_llm_task 里的 _should_backfill_summary
-    # 视缓存现状决定（summary_backfill），并非由这里的开关控制。normalize_processing_options(None)
-    # 就是 llm_ops.py 对同一个（不携带 processing_options 键的）llm_task 会独立算出的
-    # 同一份归一化默认值——取同一个函数结果落库，保证这里持久化的行与任务完成后
-    # 写入 terminal_snapshot 的 processing_options 语义一致，不会各说各话。
+    # Keep persisted and queued feature gates identical. The worker decides
+    # summary backfill from the cache when calibrate_only is set.
     recalibrate_processing_options = normalize_processing_options(None)
+    from ..context import get_inflight_registry
 
-    # 创建新任务（复用原 view_token）。准入即登记（本地 codex review 第
-    # 12 轮 P1）：task_id 提前到 INSERT 之前生成，try_register 占满时直接
-    # 503——INSERT 根本不会发生，"满载拒绝"不落库。容量语义见
-    # RuntimeContext._InflightTaskRegistry（llm 桶，容量取
-    # LLM_QUEUE_MAXSIZE，与下方 llm_queue.put_nowait 共用同一个容量数字
-    # 来源）。
-    from ..context import get_inflight_registry, get_llm_queue
-
-    task_id = cache_manager.generate_task_id()
+    task_id = (
+        task_convergence.recalibrate_task_id_prefix(expected_files_loc)
+        + cache_manager.generate_task_id().removeprefix("task_")
+    )
     inflight_registry = get_inflight_registry()
-    # 准入即持锁（#428）：名额与忙锁同一次判定、同一段生命周期。
-    denial = admit_new_task(inflight_registry, "llm", task_id)
-    if denial == "task_capacity_reached":
-        logger.warning("在途 LLM 任务已达受理上限，拒绝重新校对任务: {}", view_token)
-        raise ApiError(503, "task_capacity_reached")
-    if denial == "service_busy":
-        logger.warning("busy lock denied, reject recalibrate task: {}", view_token)
-        raise ApiError(503, "service_busy")
-
-    # 名额与忙锁从这里开始"归属"这次 HTTP 请求，直到下面 llm_queue.
-    # put_nowait 成功把任务交给消费者（之后名额由 track_future 的完成回调
-    # 注销、忙锁由终态写入释放）——中途任何异常都必须在最下面的 finally
-    # 里一起回滚，否则名额与 fd 永久占用。
-    registration_owned = True
+    registration_owned = False
     try:
         try:
             recal_webhooks = resolve_notify_targets(user_info, request_body)
-            with cache_manager._get_cursor() as cursor:
-                if is_local_upload:
-                    cursor.execute("BEGIN IMMEDIATE")
-                child_view_token = _admit_upload_reprocess(
-                    cursor, view_token, user_id, cache_data
-                )
-                cursor.execute('''
-                    INSERT INTO task_status
-                    (task_id, view_token, url, platform, media_id,
-                     use_speaker_recognition, status, title, author,
-                     processing_options, submitted_by, notify_targets)
-                    VALUES (?, ?, ?, ?, ?, ?, 'processing', ?, ?, ?, ?, ?)
-                ''', (
-                    task_id, child_view_token, task_info.get("url", ""),
-                    platform, media_id, use_speaker_recognition,
-                    video_title, author,
-                    json.dumps(recalibrate_processing_options, sort_keys=True),
-                    user_id, json.dumps(recal_webhooks, sort_keys=True),
-                ))
-            logger.info(f"重新校对任务创建成功: {task_id}, view_token: {view_token}")
         except HTTPException:
             raise
-        except Exception as e:
-            logger.error(f"创建重新校对任务失败: {e}")
-            raise ApiError(500, "recalibration_creation_failed", error=str(e))
+        except Exception as exc:
+            logger.error(f"创建重新校对任务失败: {exc}")
+            raise ApiError(500, "recalibration_creation_failed", error=str(exc)) from exc
+        converged_response, registration_owned = task_convergence.admit_or_converge_task(
+            layer="recalibrate",
+            cache_manager=cache_manager,
+            admit_upload=_admit_upload_reprocess,
+            view_token=view_token,
+            user_id=user_id,
+            api_key=api_key,
+            cache_data=cache_data,
+            task_id=task_id,
+            task_info=task_info,
+            processing_options=recalibrate_processing_options,
+            webhooks=recal_webhooks,
+            audit_logger=audit_logger,
+            endpoint="/api/recalibrate",
+            request=request,
+            start_time=start_time,
+            logger=logger,
+            admit=lambda: admit_new_task(inflight_registry, "llm", task_id),
+            release_registration=lambda: release_task_admission(inflight_registry, "llm", task_id),
+        )
+        if converged_response is not None:
+            logger.info(
+                "recalibrate-convergence-coalesced view_token={} task_id={}",
+                view_token, converged_response.data["task_id"],
+            )
+            return converged_response
+        logger.info(f"重新校对任务创建成功: {task_id}, view_token: {view_token}")
 
-        # 状态以 DB 为唯一真相源；上方 INSERT 已写入 status='processing'
-
-        # 准备转录内容（与 _handle_llm_task 的输入格式一致）
-        #
-        # try/except 收口（本地 Codex review 第 14 轮）：此前这段没有任何异常
-        # 处理——transcript_data 是合法 JSON 但形状损坏时（如 dialog 缺字段），
-        # format_transcript_with_speakers 内部的 .get() 链会直接抛异常，未被
-        # 捕获则一路冒泡出整个路由函数，成为 FastAPI 默认的 500，而上面
-        # INSERT 已经落库为 processing 的任务行永远没有机会被 CAS 成
-        # failed——与 QueueFull/普通队列异常同一类"落库成功、交接失败前"缺口，
-        # 必须同款收口。
+        # Formatting failures after commit must leave a terminal task row.
         try:
             transcript_text = ""
             transcription_data_for_llm = None
@@ -658,9 +679,6 @@ async def recalibrate(
                 note=_terminal_write_note(terminal_write_ok),
             )
 
-        # 放入 LLM 队列
-        llm_queue = get_llm_queue()
-
         llm_task = {
             "task_id": task_id,
             "url": task_info.get("url", ""),
@@ -684,55 +702,22 @@ async def recalibrate(
             "processing_options": recalibrate_processing_options,
         }
 
-        try:
-            # put_nowait（而非阻塞的 put）：llm_queue 是同步 queue.Queue，在 async
-            # 路由里裸调用会阻塞（在没有可用空位前完全占住）整个事件循环——其它
-            # 请求、健康检查、优雅关闭全部随之停摆（M2b，本地 codex review 第
-            # 10 轮）。put_nowait 立即返回，满了就抛 queue.Full，转成下面的 503，
-            # 比在事件循环里 await run_in_executor 带超时更干净。正常情况下这个
-            # 分支现在应当极少触达——上面的 try_register 已经把准入容量提前到
-            # "受理位"，队列自身的 maxsize 只是保留的第二道防线（本地 codex
-            # review 第 12 轮 P1）。
-            llm_queue.put_nowait(llm_task)
-            registration_owned = False
-            logger.info(f"重新校对任务已加入 LLM 队列: {task_id}")
-        except queue.Full:
-            logger.warning("LLM 队列已满，拒绝重新校对任务: {}", task_id)
-            # 上面的 INSERT 已经把这个新任务行落库为 processing——队列拒绝后不
-            # CAS 成 failed 的话，客户端会永久轮询一个永远不会被消费的任务
-            # (M2c)。写法与 transcribe 路径的等价分支一致：update_task_status
-            # 是 compare-and-set，返回 False 只说明任务已先一步进入终态。清理
-            # 写入自身出错不能掩盖"队列已满"这个真正原因——
-            # _fail_task_after_creation 内部已吞掉自身异常，这里继续走到下面
-            # 的 503；K1（CI review 第 3 轮 major）：清理写入若失败，追加本地化提示。
-            terminal_write_ok = _fail_task_after_creation(
+        _enqueue_reprocess_task(
+            llm_task,
+            label="重新校对",
+            on_full=lambda: _fail_task_after_creation(
                 task_id,
                 t("error.task_failure.recalibration_queue_rejected"),
                 log_context="LLM 队列已满后写入 failed 终态失败",
-            )
-            raise ApiError(
-                503,
-                "llm_queue_full",
-                note=_terminal_write_note(terminal_write_ok),
-            )
-        except Exception as e:
-            logger.error(f"重新校对任务加入队列失败: {e}")
-            # 非 queue.Full 的普通入队异常（本地 Codex review 第 14 轮）：任务行
-            # 已经落库为 processing，与上面 queue.Full 分支同样必须收口成
-            # failed，否则客户端会永久轮询一个永远不会被消费的任务。终态写入
-            # 自身出错不能掩盖这里真正的原因，仍然继续走到下面的 500；K1（CI
-            # review 第 3 轮 major）：清理写入若失败，追加本地化提示。
-            terminal_write_ok = _fail_task_after_creation(
+            ),
+            on_error=lambda exc: _fail_task_after_creation(
                 task_id,
-                t("error.task_failure.recalibration_queue_failed", error=str(e)),
+                t("error.task_failure.recalibration_queue_failed", error=str(exc)),
                 log_context="任务加入队列失败后写入 failed 终态失败",
-            )
-            raise ApiError(
-                500,
-                "task_queue_failed",
-                error=str(e),
-                note=_terminal_write_note(terminal_write_ok),
-            )
+            ),
+        )
+        registration_owned = False
+        logger.info(f"重新校对任务已加入 LLM 队列: {task_id}")
 
         processing_time_ms = int(
             (datetime.datetime.now() - start_time).total_seconds() * 1000
@@ -856,7 +841,7 @@ async def resummarize(
 
     # 容量只在事务确认既无在途任务、产物也未就绪之后占用。收敛返回不占槽；
     # 槽位从真正 INSERT 成功起归属本次请求，直到 llm_queue.put_nowait 交接。
-    from ..context import get_inflight_registry, get_llm_queue
+    from ..context import get_inflight_registry
 
     task_id = cache_manager.generate_task_id()
     inflight_registry = get_inflight_registry()
@@ -935,9 +920,6 @@ async def resummarize(
                 note=_terminal_write_note(terminal_write_ok),
             )
 
-        # 放入 LLM 队列
-        llm_queue = get_llm_queue()
-
         llm_task = {
             "task_id": task_id,
             "url": task_info.get("url", ""),
@@ -963,39 +945,22 @@ async def resummarize(
             "processing_options": resummarize_processing_options,
         }
 
-        try:
-            # put_nowait 而非阻塞 put：与 recalibrate 同款收口——同步
-            # queue.Queue 在 async 路由里裸 put 会阻塞整个事件循环；满了
-            # 抛 queue.Full 转成下面的 503，同时把已落库为 processing 的
-            # 任务行 CAS 成 failed。
-            llm_queue.put_nowait(llm_task)
-            registration_owned = False
-            logger.info(f"重新生成总结任务已加入 LLM 队列: {task_id}")
-        except queue.Full:
-            logger.warning("LLM 队列已满，拒绝重新生成总结任务: {}", task_id)
-            terminal_write_ok = _fail_task_after_creation(
+        _enqueue_reprocess_task(
+            llm_task,
+            label="重新生成总结",
+            on_full=lambda: _fail_task_after_creation(
                 task_id,
                 t("error.task_failure.resummary_queue_rejected"),
                 log_context="LLM 队列已满后写入 failed 终态失败",
-            )
-            raise ApiError(
-                503,
-                "llm_queue_full",
-                note=_terminal_write_note(terminal_write_ok),
-            )
-        except Exception as e:
-            logger.error(f"重新生成总结任务加入队列失败: {e}")
-            terminal_write_ok = _fail_task_after_creation(
+            ),
+            on_error=lambda exc: _fail_task_after_creation(
                 task_id,
-                t("error.task_failure.resummary_queue_failed", error=str(e)),
+                t("error.task_failure.resummary_queue_failed", error=str(exc)),
                 log_context="任务加入队列失败后写入 failed 终态失败",
-            )
-            raise ApiError(
-                500,
-                "task_queue_failed",
-                error=str(e),
-                note=_terminal_write_note(terminal_write_ok),
-            )
+            ),
+        )
+        registration_owned = False
+        logger.info(f"重新生成总结任务已加入 LLM 队列: {task_id}")
 
         processing_time_ms = int(
             (datetime.datetime.now() - start_time).total_seconds() * 1000
@@ -1092,7 +1057,7 @@ async def generate_notes(
         logger.warning(f"详细笔记依赖的章节层尚未生成: {view_token}")
         raise ApiError(409, "notes_chapters_required")
 
-    from ..context import get_inflight_registry, get_llm_queue
+    from ..context import get_inflight_registry
 
     inflight_registry = get_inflight_registry()
 
@@ -1167,36 +1132,23 @@ async def generate_notes(
             "processing_options": notes_processing_options,
         }
 
-        llm_queue = get_llm_queue()
-        try:
-            llm_queue.put_nowait(llm_task)
-            registration_owned = False
-            logger.info(f"详细笔记任务已加入 LLM 队列: {task_id}")
-        except queue.Full:
-            logger.warning("LLM 队列已满，拒绝详细笔记任务: {}", task_id)
-            terminal_write_ok = _fail_task_after_creation(
+        _enqueue_reprocess_task(
+            llm_task,
+            label="详细笔记",
+            on_full=lambda: _fail_task_after_creation(
                 task_id,
                 t("error.task_failure.notes_queue_rejected"),
                 log_context="LLM 队列已满后写入详细笔记 failed 终态失败",
-            )
-            raise ApiError(
-                503,
-                "llm_queue_full",
-                note=_terminal_write_note(terminal_write_ok),
-            )
-        except Exception as exc:
-            logger.error(f"详细笔记任务加入队列失败: {exc}")
-            terminal_write_ok = _fail_task_after_creation(
+            ),
+            on_error=lambda exc: _fail_task_after_creation(
                 task_id,
                 t("error.task_failure.notes_queue_failed", error=str(exc)),
                 log_context="详细笔记任务加入队列失败后写入 failed 终态失败",
-            )
-            raise ApiError(
-                500,
-                "notes_queue_failed",
-                error=str(exc),
-                note=_terminal_write_note(terminal_write_ok),
-            )
+            ),
+            is_notes=True,
+        )
+        registration_owned = False
+        logger.info(f"详细笔记任务已加入 LLM 队列: {task_id}")
 
         processing_time_ms = int(
             (datetime.datetime.now() - start_time).total_seconds() * 1000
