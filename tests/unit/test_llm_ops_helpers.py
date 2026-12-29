@@ -101,6 +101,13 @@ def test_llm_job_direct_construction_omits_default_fields():
     assert "calibrate_only" not in direct
     assert "url" not in direct
 
+    explicit_defaults = LLMJob(task_id="t1", calibrate_only=False, display_url=None)
+    assert "calibrate_only" in explicit_defaults
+    assert explicit_defaults.get("calibrate_only", True) is False
+    assert "display_url" in explicit_defaults
+    assert explicit_defaults.get("display_url", "fallback") is None
+    assert explicit_defaults == {"task_id": "t1", "calibrate_only": False, "display_url": None}
+
     explicit = LLMJob.from_mapping({"task_id": "t1", "calibrate_only": False})
     assert dict(explicit) == {"task_id": "t1", "calibrate_only": False}
     assert "calibrate_only" in explicit and explicit["calibrate_only"] is False
@@ -111,6 +118,9 @@ def test_llm_job_direct_construction_omits_default_fields():
     explicit_empty = LLMJob(task_id="t1", _payload_keys=())
     assert dict(explicit_empty) == {}
     assert explicit_empty.task_id == "t1"
+
+    with pytest.raises(ValueError, match="^llm-job-extra-overlaps-field$"):
+        LLMJob(task_id="t1", extra={"url": "https://example.com"})
 
 
 @pytest.mark.parametrize(

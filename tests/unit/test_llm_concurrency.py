@@ -211,3 +211,103 @@ def test_llm_pump_releases_permit_when_nothing_is_submitted(monkeypatch, exit_pa
         assert "llm-job-missing-task-id" in logger.exception.call_args.args[0]
     else:
         logger.exception.assert_not_called()
+
+
+def test_llm_pump_aborts_submit_when_stop_event_fires_during_queue_poll(monkeypatch):
+    stop_event = threading.Event()
+
+    class StopOnGet(queue.Queue):
+        def get(self, *args, **kwargs):
+            item = super().get(*args, **kwargs)
+            stop_event.set()
+            return item
+
+    work_queue = StopOnGet()
+    work_queue.put_nowait({"task_id": "stop-during-poll"})
+    semaphore = threading.BoundedSemaphore(1)
+    runtime = SimpleNamespace(
+        llm_stop_event=stop_event,
+        llm_submit_semaphore=semaphore,
+        inflight_registry=MagicMock(),
+    )
+    executor = MagicMock()
+    logger = MagicMock()
+    monkeypatch.setattr(llm_ops, "get_runtime", lambda: runtime)
+    monkeypatch.setattr(llm_ops, "llm_task_queue", work_queue)
+    monkeypatch.setattr(llm_ops, "llm_executor", executor)
+    monkeypatch.setattr(llm_ops, "logger", logger)
+
+    llm_ops.process_llm_queue()
+
+    executor.submit.assert_not_called()
+    runtime.inflight_registry.release.assert_not_called()
+    assert work_queue.empty()
+    assert work_queue.unfinished_tasks == 0
+    assert semaphore.acquire(blocking=False)
+    logger.info.assert_any_call("LLM队列处理器在出队后收到停止信号，放弃提交并退出")
+
+
+@pytest.mark.parametrize("cancel_succeeds", [True, False])
+def test_llm_pump_handles_track_future_failure_by_cancellation_state(monkeypatch, cancel_succeeds):
+    stop_event = threading.Event()
+
+    class SingleItemThenStopQueue(queue.Queue):
+        def get(self, *args, **kwargs):
+            try:
+                return super().get(*args, **kwargs)
+            except queue.Empty:
+                stop_event.set()
+                raise
+
+    work_queue = SingleItemThenStopQueue()
+    work_queue.put_nowait({"task_id": "track-fail-job", "url": "https://example.com/v"})
+    semaphore = threading.BoundedSemaphore(1)
+    inflight_registry = MagicMock()
+    runtime = SimpleNamespace(
+        llm_stop_event=stop_event,
+        llm_submit_semaphore=semaphore,
+        inflight_registry=inflight_registry,
+        track_future=MagicMock(side_effect=RuntimeError("track boom")),
+        register_terminal_write_pending=MagicMock(),
+    )
+    def _record_callback(cb):
+        callbacks.append(cb)
+        stop_event.set()
+
+    callbacks = []
+    future = MagicMock()
+    future.cancel.return_value = cancel_succeeds
+    future.add_done_callback.side_effect = _record_callback
+    executor = MagicMock()
+    executor.submit.return_value = future
+    finalize = MagicMock(return_value=True)
+    monkeypatch.setattr(llm_ops, "get_runtime", lambda: runtime)
+    monkeypatch.setattr(llm_ops, "llm_task_queue", work_queue)
+    monkeypatch.setattr(llm_ops, "llm_executor", executor)
+    monkeypatch.setattr(llm_ops, "finalize_terminal_status_and_notify", finalize)
+    monkeypatch.setattr(llm_ops, "get_notification_router", lambda: MagicMock())
+    monkeypatch.setattr(llm_ops, "cache_manager", MagicMock())
+    monkeypatch.setattr(llm_ops, "time", SimpleNamespace(sleep=MagicMock()))
+
+    llm_ops.process_llm_queue()
+
+    executor.submit.assert_called_once()
+    runtime.track_future.assert_called_once_with(future, kind="llm", task_id="track-fail-job")
+    future.cancel.assert_called_once_with()
+
+    if cancel_succeeds:
+        finalize.assert_called_once()
+        assert finalize.call_args.args[:2] == ("track-fail-job", TaskStatus.FAILED)
+        inflight_registry.release.assert_called_once_with("llm", "track-fail-job")
+        assert work_queue.unfinished_tasks == 0
+        assert semaphore.acquire(blocking=False)
+        future.add_done_callback.assert_not_called()
+    else:
+        finalize.assert_not_called()
+        inflight_registry.release.assert_not_called()
+        assert work_queue.unfinished_tasks == 1
+        assert not semaphore.acquire(blocking=False)
+        assert len(callbacks) == 1
+        callbacks[0](future)
+        inflight_registry.release.assert_called_once_with("llm", "track-fail-job")
+        assert semaphore.acquire(blocking=False)

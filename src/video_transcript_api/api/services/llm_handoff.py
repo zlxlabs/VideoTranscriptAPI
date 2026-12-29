@@ -25,7 +25,10 @@ from ...utils.perf_tracker import PerfTracker
 from ...utils.task_status import TaskStatus
 
 
-@dataclass(frozen=True, eq=False)
+_UNSET: Any = object()
+
+
+@dataclass(frozen=True, eq=False, init=False)
 class LLMJob(Mapping[str, Any]):
     """Typed handoff with a shallow, read-only view of the original payload."""
 
@@ -61,22 +64,60 @@ class LLMJob(Mapping[str, Any]):
     # Preserve key order and distinguish omitted keys from explicit None/False.
     _payload_keys: tuple[str, ...] | None = field(default=None, repr=False)
 
-    def __post_init__(self) -> None:
-        if not isinstance(self.task_id, str) or not self.task_id.strip():
+    def __init__(
+        self,
+        task_id: str,
+        url: str | None = _UNSET,
+        display_url: str | None = _UNSET,
+        platform: str | None = _UNSET,
+        media_id: str | None = _UNSET,
+        expected_files_loc: str | None = _UNSET,
+        video_title: str | None = _UNSET,
+        author: str | None = _UNSET,
+        description: str | None = _UNSET,
+        transcript: str | None = _UNSET,
+        use_speaker_recognition: bool = _UNSET,
+        transcription_data: dict[str, Any] | list[dict[str, Any]] | None = _UNSET,
+        cached_speaker_count: int | None = _UNSET,
+        is_generic: bool = _UNSET,
+        wechat_webhook: str | None = _UNSET,
+        notification_channel: str | None = _UNSET,
+        notification_webhooks: dict[str, Any] | None = _UNSET,
+        perf_tracker: PerfTracker | None = _UNSET,
+        processing_options: dict[str, Any] | None = _UNSET,
+        calibrate_only: bool = _UNSET,
+        summary_backfill: bool = _UNSET,
+        summary_only: bool = _UNSET,
+        notes_only: bool = _UNSET,
+        timeline_segments: list[dict[str, Any]] | None = _UNSET,
+        timeline_segments_kind: str | None = _UNSET,
+        transcript_source_fingerprint: str | None = _UNSET,
+        speaker_mapping: dict[str, str] | None = _UNSET,
+        cache_dir: str | None = _UNSET,
+        extra: Mapping[str, Any] | None = None,
+        _payload_keys: tuple[str, ...] | None = None,
+    ) -> None:
+        if not isinstance(task_id, str) or not task_id.strip():
             raise ValueError("llm-job-missing-task-id")
-        object.__setattr__(self, "extra", MappingProxyType(dict(self.extra)))
-        if self._payload_keys is None:
-            derived_keys = (
-                "task_id",
-                *(
-                    name
-                    for name in _LLM_JOB_FIELDS
-                    if name != "task_id"
-                    and getattr(self, name) != _LLM_JOB_FIELD_DEFAULTS[name]
-                ),
-                *self.extra,
-            )
-            object.__setattr__(self, "_payload_keys", tuple(dict.fromkeys(derived_keys)))
+        values = locals()
+        provided_keys: list[str] = []
+        for name in _LLM_JOB_FIELDS:
+            value = values[name]
+            if value is _UNSET:
+                object.__setattr__(self, name, _LLM_JOB_FIELD_DEFAULTS[name])
+            else:
+                object.__setattr__(self, name, value)
+                provided_keys.append(name)
+        extra_dict = dict(extra) if extra is not None else {}
+        if any(key in _LLM_JOB_FIELDS for key in extra_dict):
+            raise ValueError("llm-job-extra-overlaps-field")
+        extra_mapping = MappingProxyType(extra_dict)
+        object.__setattr__(self, "extra", extra_mapping)
+        if _payload_keys is None:
+            resolved_keys = tuple(dict.fromkeys((*provided_keys, *extra_mapping)))
+        else:
+            resolved_keys = tuple(_payload_keys)
+        object.__setattr__(self, "_payload_keys", resolved_keys)
 
     @classmethod
     def from_mapping(cls, payload: Mapping[str, Any]) -> Self:

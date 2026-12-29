@@ -83,6 +83,65 @@ llm_task_queue = lazy_resource(get_llm_queue)
 llm_executor = lazy_resource(get_llm_executor)
 
 
+def _handle_llm_submit_failure(
+    *,
+    runtime,
+    inflight_registry,
+    submit_slots,
+    job: LLMJob,
+    task_id: str,
+    exc: Exception,
+) -> None:
+    logger.exception(f"提交LLM任务失败: {exc}")
+    # 提交失败意味着 _handle_llm_task 永远不会运行——此前转录阶段
+    # 写入的 calibrating 中间态不会再被任何路径推进为终态；不在此处
+    # 补写 failed，任务会永久停留在 calibrating（客户端持续轮询）。
+    # 终态写入本身也可能失败（如 DB 异常），必须单独兜住：不能让它
+    # 抛出后跳过下面的 task_done()、或把整个队列处理器循环带崩——与该
+    # 循环既有的外层"LLM队列处理器异常"语义一致，记录后继续消费下一项。
+    #
+    # 在途任务登记表释放（本地 codex review 第 12 轮 P1）：future 未创建
+    # 或未启动时，track_future 的完成回调（release 的主挂点）不会触发，
+    # 必须在这里显式释放，否则这个 task_id 占用的 "llm" 桶名额永久无法
+    # 回收。release 本身幂等，未登记过也只是静默 no-op。
+    inflight_registry.release("llm", task_id)
+    submit_slots.release()
+    try:
+        fail_status_written = finalize_terminal_status_and_notify(
+            task_id,
+            TaskStatus.FAILED,
+            error_message=t(
+                "error.task_failure.llm_executor_submit_failed",
+                error=str(exc),
+            ),
+            url=job.display_url or job.url,
+            title=job.video_title,
+            channel_name=job.notification_channel,
+            webhooks=job.notification_webhooks,
+            cache_manager=cache_manager,
+            router=get_notification_router(),
+        )
+        if fail_status_written:
+            logger.info(
+                f"任务状态已更新为 failed: {task_id} (提交LLM任务失败)"
+            )
+        else:
+            current_task = cache_manager.get_task_by_id(task_id)
+            current_status = current_task.get("status") if current_task else "unknown"
+            logger.warning(
+                f"任务状态 CAS 写入 failed 失败(任务已处于终态 {current_status}，"
+                f"未被本次异常覆盖): {task_id} (提交LLM任务失败)"
+            )
+        terminal_write_failed = False
+    except Exception:
+        logger.exception(f"写入LLM任务提交失败终态时再次异常: {task_id}")
+        terminal_write_failed = True
+    llm_task_queue.task_done()
+    if terminal_write_failed:
+        # Retry the terminal write in maintenance, not in the pump.
+        runtime.register_terminal_write_pending(task_id)
+
+
 def process_llm_queue():
     """Pump LLM jobs without moving backlog out of the bounded input queue.
 
@@ -108,7 +167,9 @@ def process_llm_queue():
             except queue.Empty:
                 submit_slots.release()
                 continue
-            if payload is None:
+            if payload is None or runtime.llm_stop_event.is_set():
+                if payload is not None:
+                    logger.info("LLM队列处理器在出队后收到停止信号，放弃提交并退出")
                 submit_slots.release()
                 llm_task_queue.task_done()
                 return
@@ -128,60 +189,44 @@ def process_llm_queue():
                     _handle_llm_task, job,
                 )
             except Exception as exc:
-                logger.exception(f"提交LLM任务失败: {exc}")
-                # 提交失败意味着 _handle_llm_task 永远不会运行——此前转录阶段
-                # 写入的 calibrating 中间态不会再被任何路径推进为终态；不在
-                # 此处补写 failed，任务会永久停留在 calibrating（客户端持续
-                # 轮询）。终态写入本身也可能失败（如 DB 异常），必须单独兜
-                # 住：不能让它抛出后跳过下面的 task_done()、或把整个队列
-                # 处理器循环带崩——与该循环既有的外层"LLM队列处理器异常"
-                # 语义一致，记录后继续消费下一项。
-                #
-                # 在途任务登记表释放（本地 codex review 第 12 轮 P1）：submit()
-                # 本身抛异常意味着 future 从未真正创建，track_future 的完成
-                # 回调（release 的主挂点）永远不会触发——必须在这里显式释放，
-                # 否则这个 task_id 占用的 "llm" 桶名额永久无法回收。release
-                # 本身幂等，即使这个 task_id 从未在 inflight_registry 里登记过
-                # （如任务源自 transcription 的内部 handoff，见
-                # _InflightTaskRegistry 类文档）也只是静默 no-op。
-                inflight_registry.release("llm", task_id)
-                submit_slots.release()
-                try:
-                    fail_status_written = finalize_terminal_status_and_notify(
-                        task_id,
-                        TaskStatus.FAILED,
-                        error_message=t(
-                            "error.task_failure.llm_executor_submit_failed",
-                            error=str(exc),
-                        ),
-                        url=job.display_url or job.url,
-                        title=job.video_title,
-                        channel_name=job.notification_channel,
-                        webhooks=job.notification_webhooks,
-                        cache_manager=cache_manager,
-                        router=get_notification_router(),
-                    )
-                    if fail_status_written:
-                        logger.info(
-                            f"任务状态已更新为 failed: {task_id} (提交LLM任务失败)"
-                        )
-                    else:
-                        current_task = cache_manager.get_task_by_id(task_id)
-                        current_status = current_task.get("status") if current_task else "unknown"
-                        logger.warning(
-                            f"任务状态 CAS 写入 failed 失败(任务已处于终态 {current_status}，"
-                            f"未被本次异常覆盖): {task_id} (提交LLM任务失败)"
-                        )
-                    terminal_write_failed = False
-                except Exception:
-                    logger.exception(f"写入LLM任务提交失败终态时再次异常: {task_id}")
-                    terminal_write_failed = True
-                llm_task_queue.task_done()
-                if terminal_write_failed:
-                    # Retry the terminal write in maintenance, not in the pump.
-                    runtime.register_terminal_write_pending(task_id)
-            else:
+                _handle_llm_submit_failure(
+                    runtime=runtime,
+                    inflight_registry=inflight_registry,
+                    submit_slots=submit_slots,
+                    job=job,
+                    task_id=task_id,
+                    exc=exc,
+                )
+                continue
+
+            try:
                 runtime.track_future(future, kind="llm", task_id=task_id)
+            except Exception as track_exc:
+                logger.exception(
+                    f"登记LLM任务 future 失败: {task_id}, 错误: {track_exc}"
+                )
+                if future.cancel():
+                    _handle_llm_submit_failure(
+                        runtime=runtime,
+                        inflight_registry=inflight_registry,
+                        submit_slots=submit_slots,
+                        job=job,
+                        task_id=task_id,
+                        exc=track_exc,
+                    )
+                else:
+                    def _release_on_done(_done_future, _task_id=task_id):
+                        inflight_registry.release("llm", _task_id)
+                        submit_slots.release()
+
+                    try:
+                        future.add_done_callback(_release_on_done)
+                    except Exception:
+                        logger.exception(
+                            f"为LLM任务 future 注册释放回调失败: {task_id}"
+                        )
+                        inflight_registry.release("llm", task_id)
+                        submit_slots.release()
         except Exception as exc:
             logger.exception(f"LLM队列处理器异常: {exc}")
             time.sleep(1)
