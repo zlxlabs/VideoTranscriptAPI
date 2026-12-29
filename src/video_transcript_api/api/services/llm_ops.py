@@ -43,7 +43,7 @@ from .terminal_status import (
 )
 from ...utils.llm_status import (
     ARTIFACT_VALIDITY_NOT_SATISFIED, TRANSCRIPT_SOURCE_FINGERPRINT_KEY,
-    ChaptersStatus, LayerValidity, NotesStatus, artifact_layer_validity,
+    CalibrationStatus, ChaptersStatus, LayerValidity, NotesStatus, artifact_layer_validity,
     calibration_content_fingerprint, resolve_task_transcript_fingerprint,
 )
 from ...i18n import t
@@ -477,14 +477,24 @@ def _handle_llm_task(llm_task: dict):
                 timeline_segments_seed = None
                 chapters_seed_kind = "none"
                 if not skip_chapters_for_coordinator:
-                    timeline_segments_seed, chapters_seed_kind = (
-                        _resolve_chapters_timeline_segments(
-                            llm_task=llm_task,
-                            platform=platform,
-                            media_id=media_id,
-                            use_speaker_recognition=use_speaker_recognition,
-                        )
+                    cached_calibration_status = (
+                        ((lang_cache or {}).get("llm_status") or {}).get("calibration_status")
                     )
+                    if calibrate_requested and cached_calibration_status == CalibrationStatus.PENDING:
+                        # The new dialogs take precedence in the coordinator. If they
+                        # have no usable timeline, use raw segments, not the old draft.
+                        timeline_segments_seed = lang_cache.get("segments") or None
+                        if timeline_segments_seed:
+                            chapters_seed_kind = "segments"
+                    else:
+                        timeline_segments_seed, chapters_seed_kind = (
+                            _resolve_chapters_timeline_segments(
+                                llm_task=llm_task,
+                                platform=platform,
+                                media_id=media_id,
+                                use_speaker_recognition=use_speaker_recognition,
+                            )
+                        )
                     logger.info(
                         f"chapters timeline seed for {task_id}: kind={chapters_seed_kind}"
                     )

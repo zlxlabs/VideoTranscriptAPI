@@ -13,6 +13,7 @@
 from ...utils.llm_status import (
     ARTIFACT_VALIDITY_NOT_SATISFIED,
     TRANSCRIPT_SOURCE_FINGERPRINT_KEY,
+    CalibrationStatus,
     ChaptersStatus,
     LayerValidity,
     artifact_layer_validity,
@@ -112,6 +113,9 @@ def _try_handle_cache_hit(
     calibrated_layer_satisfied = calibration_validity is LayerValidity.SATISFIED
     calibrate_requested = processing_options.get("calibrate", True)
     need_calibrated = calibrate_requested and not calibrated_layer_satisfied
+    replacing_pending = (
+        need_calibrated and cached_calibration_status == CalibrationStatus.PENDING
+    )
     if need_calibrated:
         _facade.logger.warning(
             f"{ARTIFACT_VALIDITY_NOT_SATISFIED} task_id={task_id} "
@@ -155,7 +159,15 @@ def _try_handle_cache_hit(
     else:
         # FAILED / DISABLED / 缺省 / 文件与状态不一致 → 不满足
         chapters_layer_satisfied = False
-    need_chapters = chapters_requested and not chapters_layer_satisfied
+    # Replacing a pending draft also replaces its published chapter anchors.
+    # A request that skips new chapters must not leave existing anchors stale.
+    need_chapters = (
+        chapters_requested and (not chapters_layer_satisfied or replacing_pending)
+    ) or (
+        replacing_pending
+        and cached_chapters_status == ChaptersStatus.GENERATED
+        and has_llm_chapters
+    )
     infer_speaker_names_requested = processing_options.get(
         "infer_speaker_names", True
     )
@@ -474,7 +486,7 @@ def _try_handle_cache_hit(
     # does not depend on re-running calibration for timeline.
     timeline_segments_seed = None
     timeline_segments_kind = None
-    if need_chapters:
+    if need_chapters and not replacing_pending:
         processed = cache_data.get("llm_processed") or {}
         if isinstance(processed, dict) and isinstance(
             processed.get("dialogs"), list

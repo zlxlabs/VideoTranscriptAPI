@@ -128,6 +128,37 @@ def test_historical_pending_is_redo_even_with_legacy_inflight_id(monkeypatch, pe
     ), f"expected {ARTIFACT_VALIDITY_NOT_SATISFIED} warning, got: {warnings}"
 
 
+@pytest.mark.parametrize(
+    ("calibrate", "chapters", "recompute"),
+    [(True, True, True), (True, False, True), (False, True, False)],
+)
+def test_pending_recalibration_requeues_published_chapters(
+    monkeypatch, calibrate, chapters, recompute,
+):
+    cache_data = _base_pending_cache()
+    cache_data["llm_status"]["chapters_status"] = ChaptersStatus.GENERATED
+    cache_data["llm_chapters"] = {"chapters": [{"start_seg": 0, "title": "Old chapter"}]}
+    cache_data["llm_processed"] = {"dialogs": [{"text": "Old draft dialog"}]}
+
+    _, queued, _, finalized = _invoke_cache_hit(
+        monkeypatch, cache_data,
+        registry=_InflightTaskRegistry({"transcription": 8, "llm": 8}),
+        processing_options={
+            "calibrate": calibrate, "chapters": chapters,
+            "summarize": False, "infer_speaker_names": False,
+        },
+    )
+
+    if recompute:
+        [task] = queued
+        assert task["processing_options"]["chapters"] is True
+        assert "timeline_segments" not in task
+        assert finalized == []
+    else:
+        assert queued == []
+        assert len(finalized) == 1
+
+
 def test_summary_layer_validity_matrix():
     assert (
         artifact_layer_validity(

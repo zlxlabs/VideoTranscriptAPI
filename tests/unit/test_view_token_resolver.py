@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 
+from src.video_transcript_api.api.routes.views import _prepare_success_view
 from src.video_transcript_api.api.services.view_token_resolver import (
     ViewTokenResolver,
 )
@@ -153,6 +154,32 @@ class TestViewTokenResolver:
 
         assert view_data["summary_state"] == expected_state
         assert view_data["summary"] is None
+
+    @pytest.mark.parametrize("status_sidecar", [True, False])
+    def test_pending_calibration_is_displayed_as_uncalibrated(self, cm, resolver, status_sidecar):
+        task = _make_success_task(cm)
+        variant = {
+            "platform": "youtube", "media_id": "vid1", "use_speaker_recognition": False,
+            "expected_files_loc": task["files_loc"],
+        }
+        if status_sidecar:
+            cm.save_llm_status(**variant, calibration_status="pending")
+        else:
+            cm.save_llm_result(
+                **variant, llm_type="structured",
+                content={
+                    "dialogs": [{"text": "Formatted draft"}],
+                    "calibration_stats": {"calibration_status": "pending"},
+                },
+            )
+
+        view_data = resolver.get_view_data_by_token(task["view_token"])
+        stats = _prepare_success_view(view_data)
+
+        assert stats["calibration_status"] == "none"
+        persisted = cm.get_cache_strict("youtube", "vid1", use_speaker_recognition=False)
+        status = persisted["llm_status"] if status_sidecar else persisted["llm_processed"]["calibration_stats"]
+        assert status["calibration_status"] == "pending"
 
     def test_generated_summary_returns_real_text(self, cm, resolver):
         task = _make_success_task(cm, "vid-generated")
