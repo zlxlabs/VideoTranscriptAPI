@@ -17,7 +17,10 @@ llm_persistence / llm_presentation，并在下方显式 re-export——既有调
 
 import queue
 import time
+from collections.abc import Mapping
 from functools import partial
+from typing import Any
+
 from ..context import (
     get_cache_manager,
     get_config,
@@ -38,6 +41,7 @@ from ...llm.processors.notes_processor import NotesProcessor
 from ...utils.notifications import get_notification_router, slow_alert
 from ...utils.perf_tracker import PerfTracker
 from ...utils.task_status import TaskStatus
+from .llm_handoff import LLMJob
 from .terminal_status import (
     deliver_terminal_notification, finalize_terminal_status_and_notify, load_task_targets,
 )
@@ -79,206 +83,159 @@ llm_task_queue = lazy_resource(get_llm_queue)
 llm_executor = lazy_resource(get_llm_executor)
 
 
+def _handle_llm_submit_failure(
+    *,
+    runtime,
+    inflight_registry,
+    submit_slots,
+    job: LLMJob,
+    task_id: str,
+    exc: Exception,
+) -> None:
+    logger.exception(f"提交LLM任务失败: {exc}")
+    # 提交失败意味着 _handle_llm_task 永远不会运行——此前转录阶段
+    # 写入的 calibrating 中间态不会再被任何路径推进为终态；不在此处
+    # 补写 failed，任务会永久停留在 calibrating（客户端持续轮询）。
+    # 终态写入本身也可能失败（如 DB 异常），必须单独兜住：不能让它
+    # 抛出后跳过下面的 task_done()、或把整个队列处理器循环带崩——与该
+    # 循环既有的外层"LLM队列处理器异常"语义一致，记录后继续消费下一项。
+    #
+    # 在途任务登记表释放（本地 codex review 第 12 轮 P1）：future 未创建
+    # 或未启动时，track_future 的完成回调（release 的主挂点）不会触发，
+    # 必须在这里显式释放，否则这个 task_id 占用的 "llm" 桶名额永久无法
+    # 回收。release 本身幂等，未登记过也只是静默 no-op。
+    inflight_registry.release("llm", task_id)
+    submit_slots.release()
+    try:
+        fail_status_written = finalize_terminal_status_and_notify(
+            task_id,
+            TaskStatus.FAILED,
+            error_message=t(
+                "error.task_failure.llm_executor_submit_failed",
+                error=str(exc),
+            ),
+            url=job.display_url or job.url,
+            title=job.video_title,
+            channel_name=job.notification_channel,
+            webhooks=job.notification_webhooks,
+            cache_manager=cache_manager,
+            router=get_notification_router(),
+        )
+        if fail_status_written:
+            logger.info(
+                f"任务状态已更新为 failed: {task_id} (提交LLM任务失败)"
+            )
+        else:
+            current_task = cache_manager.get_task_by_id(task_id)
+            current_status = current_task.get("status") if current_task else "unknown"
+            logger.warning(
+                f"任务状态 CAS 写入 failed 失败(任务已处于终态 {current_status}，"
+                f"未被本次异常覆盖): {task_id} (提交LLM任务失败)"
+            )
+        terminal_write_failed = False
+    except Exception:
+        logger.exception(f"写入LLM任务提交失败终态时再次异常: {task_id}")
+        terminal_write_failed = True
+    llm_task_queue.task_done()
+    if terminal_write_failed:
+        # Retry the terminal write in maintenance, not in the pump.
+        runtime.register_terminal_write_pending(task_id)
+
+
 def process_llm_queue():
-    """处理LLM队列的后台任务（消费泵，单线程顺序循环）。
+    """Pump LLM jobs without moving backlog out of the bounded input queue.
 
-    消费泵容量闸门（本地 codex review 第 14 轮，补第 12 轮验收标准的
-    遗漏项——"LLM 已提交但尚未完成的工作也计入同一个明确容量限制"）：
-
-    背景：此前出队（llm_task_queue.get()）之后立即 submit 给 llm_executor
-    （无界线程池，内部是无界的 SimpleQueue）——"已提交未完成"的这部分
-    LLM 工作完全绕开了两个准入点（/api/recalibrate 的 try_register、
-    transcription worker 交接的 register_internal）已经做的容量检查：
-    那两个准入点只管"能不能进入 inflight_registry 的 'llm' 桶"，管不到
-    "进桶之后消费者敢不敢立刻把它转交给执行器"。llm_task_queue 自身的
-    maxsize 看起来像是背压闸门，但只要这个循环不停地"出队就提交"，队列
-    几乎永远填不满、也就永远不会真正阻塞上游的 put()——持续过载下，
-    "已提交未完成"的 LLM 工作总量因此不受任何容量约束（executor 内部
-    积压无界）。register_internal 文档"数学上界"一节推导的上界只在
-    "瞬时"成立，不构成"持续"意义上的上界（详见该节第 14 轮的订正）。
-
-    修复：出队后、submit 前新增一道闸门——acquire
-    RuntimeContext.llm_submit_semaphore（容量 LLM_QUEUE_MAXSIZE，与
-    inflight_registry 的 "llm" 桶同一个数字），future 完成时（track_
-    future 的完成回调，kind="llm" 分支）release 归还，只统计"已经
-    submit、尚未完成"这一类工作。
-
-    没有直接拿 inflight_registry.size("llm") 与它的配置容量比较来做
-    这件事——那张登记表同时统计"还在排队、消费者还没出队处理过"和
-    "已经 submit、还没完成"两类条目，语义上比这里需要的更宽，且第 14
-    轮实测证明拿它当闸门会死锁：持续到达的 register_internal 交接可以
-    在消费者提交出第一个 future 之前就把登记总量推过容量，此时没有
-    任何 future 存在，谁都无法完成、无法释放名额，闸门永久打不开。
-    llm_submit_semaphore 从"空载"状态起步，只在真正调用 submit() 前后
-    acquire/release，不看登记表当前积压了多少，因此第一次 acquire
-    永远能立刻成功，不存在这个死锁窗口（详见 RuntimeContext.__init__
-    里 llm_submit_semaphore 的注释与 register_internal 文档"数学上界"
-    一节的订正）。
-
-    acquire 不到名额时原地等待（不消费队列下一项），直到有其他 future
-    完成、释放出名额——这段等待期间 llm_task_queue 会被新到达的 put()
-    持续填满，触达 maxsize 后真正阻塞，背压才能如实沿既有链路传导回
-    "transcription" 桶（进而传导到 /api/transcribe 的 try_register
-    准入拒绝）。
-
-    等待用 llm_submit_semaphore.acquire(timeout=0.2)（而非无超时的
-    acquire()）：既不忙等，又能在等待中途响应关闭信号——循环内每次
-    acquire 超时都重新检查一次 stop_event，与本函数出队阶段
-    llm_task_queue.get(timeout=0.2) 的短超时轮询是同一种模式。收到
-    stop_event 时，已出队但尚未提交的这一项直接放弃（不 submit、不
-    release 它在 inflight_registry 里可能持有的登记——这份登记留给
-    下次启动的孤儿恢复兜底，与 RuntimeContext._shutdown_llm_owner 关闭
-    路径的既有取舍一致），只补一次 llm_task_queue.task_done() 让队列
-    自身的记账（unfinished_tasks，_stop_workers 的 llm_drained 检查
-    依赖它归零）如实反映"这一项已经离开队列"，然后直接返回，不留下
-    一个永远等在闸门里的线程。
+    The submit permit is independent of the inflight registry, which also
+    counts jobs still waiting in the input queue. A successful submission
+    transfers the permit to the future's completion callback.
     """
     logger.info("启动LLM队列处理器")
     runtime = get_runtime()
     inflight_registry = runtime.inflight_registry
+    submit_slots = runtime.llm_submit_semaphore
 
     while not runtime.llm_stop_event.is_set():
         try:
-            try:
-                llm_task = llm_task_queue.get(timeout=0.2)
-            except queue.Empty:
+            if not submit_slots.acquire(timeout=0.2):
                 continue
-            if llm_task is None:
+            if runtime.llm_stop_event.is_set():
+                submit_slots.release()
+                return
+
+            try:
+                payload = llm_task_queue.get(timeout=0.2)
+            except queue.Empty:
+                submit_slots.release()
+                continue
+            if payload is None or runtime.llm_stop_event.is_set():
+                if payload is not None:
+                    logger.info("LLM队列处理器在出队后收到停止信号，放弃提交并退出")
+                submit_slots.release()
                 llm_task_queue.task_done()
                 return
 
-            inflight_task_id = llm_task.get("task_id")
+            try:
+                job = LLMJob.from_mapping(payload)
+            except Exception:
+                submit_slots.release()
+                llm_task_queue.task_done()
+                raise
 
-            # 消费泵容量闸门（本地 codex review 第 14 轮，见本函数
-            # docstring）：出队之后、submit 之前限制"已提交未完成"的量。
-            acquired = runtime.llm_submit_semaphore.acquire(timeout=0.2)
-            while not acquired:
-                if runtime.llm_stop_event.is_set():
-                    logger.info(
-                        "LLM队列处理器在容量闸门等待中收到停止信号，"
-                        "放弃提交已出队任务（登记保留，交给下次启动的"
-                        f"孤儿恢复兜底）: {llm_task.get('task_id')}"
-                    )
-                    llm_task_queue.task_done()
-                    return
-                acquired = runtime.llm_submit_semaphore.acquire(timeout=0.2)
+            task_id = job.task_id
+            try:
+                logger.info(f"LLM任务出队: {task_id}，提交到线程池")
+                future = llm_executor.submit(
+                    run_inflight_with_runtime, runtime, "llm", task_id,
+                    _handle_llm_task, job,
+                )
+            except Exception as exc:
+                _handle_llm_submit_failure(
+                    runtime=runtime,
+                    inflight_registry=inflight_registry,
+                    submit_slots=submit_slots,
+                    job=job,
+                    task_id=task_id,
+                    exc=exc,
+                )
+                continue
 
             try:
-                logger.info(f"LLM任务出队: {llm_task.get('task_id')}，提交到线程池")
-                future = llm_executor.submit(
-                    run_inflight_with_runtime, runtime, "llm", inflight_task_id,
-                    _handle_llm_task, llm_task,
+                runtime.track_future(future, kind="llm", task_id=task_id)
+            except Exception as track_exc:
+                logger.exception(
+                    f"登记LLM任务 future 失败: {task_id}, 错误: {track_exc}"
                 )
-                runtime.track_future(future, kind="llm", task_id=inflight_task_id)
-            except Exception as exc:
-                logger.exception(f"提交LLM任务失败: {exc}")
-                # 提交失败意味着 _handle_llm_task 永远不会运行——此前转录阶段
-                # 写入的 calibrating 中间态不会再被任何路径推进为终态；不在
-                # 此处补写 failed，任务会永久停留在 calibrating（客户端持续
-                # 轮询）。终态写入本身也可能失败（如 DB 异常），必须单独兜
-                # 住：不能让它抛出后跳过下面的 task_done()、或把整个队列
-                # 处理器循环带崩——与该循环既有的外层"LLM队列处理器异常"
-                # 语义一致，记录后继续消费下一项。
-                #
-                # 在途任务登记表释放（本地 codex review 第 12 轮 P1）：submit()
-                # 本身抛异常意味着 future 从未真正创建，track_future 的完成
-                # 回调（release 的主挂点）永远不会触发——必须在这里显式释放，
-                # 否则这个 task_id 占用的 "llm" 桶名额永久无法回收。release
-                # 本身幂等，即使这个 task_id 从未在 inflight_registry 里登记过
-                # （如任务源自 transcription 的内部 handoff，见
-                # _InflightTaskRegistry 类文档）也只是静默 no-op。
-                submit_fail_task_id = llm_task.get("task_id")
-                inflight_registry.release("llm", inflight_task_id)
-                # 容量闸门信号量同理必须显式 release（本地 codex review
-                # 第 14 轮）：上面 acquire 成功之后 submit() 才抛异常，
-                # future 从未真正创建，track_future 的完成回调（release
-                # 的主挂点）永远不会触发，不手动释放这个名额会永久无法
-                # 回收。
-                runtime.llm_submit_semaphore.release()
-                try:
-                    fail_status_written = finalize_terminal_status_and_notify(
-                        submit_fail_task_id,
-                        TaskStatus.FAILED,
-                        error_message=t(
-                            "error.task_failure.llm_executor_submit_failed",
-                            error=str(exc),
-                        ),
-                        url=llm_task.get("display_url") or llm_task.get("url"),
-                        title=llm_task.get("video_title"),
-                        channel_name=llm_task.get("notification_channel"),
-                        webhooks=llm_task.get("notification_webhooks"),
-                        cache_manager=cache_manager,
-                        router=get_notification_router(),
+                if future.cancel():
+                    _handle_llm_submit_failure(
+                        runtime=runtime,
+                        inflight_registry=inflight_registry,
+                        submit_slots=submit_slots,
+                        job=job,
+                        task_id=task_id,
+                        exc=track_exc,
                     )
-                    if fail_status_written:
-                        logger.info(
-                            f"任务状态已更新为 failed: {submit_fail_task_id} (提交LLM任务失败)"
+                else:
+                    def _release_on_done(_done_future, _task_id=task_id):
+                        inflight_registry.release("llm", _task_id)
+                        submit_slots.release()
+
+                    try:
+                        future.add_done_callback(_release_on_done)
+                    except Exception:
+                        logger.exception(
+                            f"为LLM任务 future 注册释放回调失败: {task_id}"
                         )
-                    else:
-                        current_task = cache_manager.get_task_by_id(submit_fail_task_id)
-                        current_status = current_task.get("status") if current_task else "unknown"
-                        logger.warning(
-                            f"任务状态 CAS 写入 failed 失败(任务已处于终态 {current_status}，"
-                            f"未被本次异常覆盖): {submit_fail_task_id} (提交LLM任务失败)"
-                        )
-                    terminal_write_failed = False
-                except Exception:
-                    # G1 修复（CI review 第 2 轮 major）：泵循环站点例外——
-                    # 与 _handle_llm_task/_handoff_to_llm_stage/
-                    # _fail_task_and_notify 那三类"清理后重新抛出"的站点不
-                    # 同，这里是 process_llm_queue 本身（单线程顺序消费泵）
-                    # 的循环体，没有 future/worker 线程可以承接一次
-                    # re-raise——抛出会被下面 202 行的外层
-                    # `except Exception as exc:` 接住、sleep(1) 后继续 while
-                    # 循环，行为上等价于"这一轮出的意外都不打断消费"，但会
-                    # 让 197-200 行原本要做的 task_done() 被跳过（task_done()
-                    # 在 raise 之后才执行不到），导致 llm_task_queue 的
-                    # unfinished_tasks 计数永久多算一个——_stop_workers 等待
-                    # 队列排空的检查会挂住，比"终态写库失败不可观察"本身更
-                    # 严重。因此这里保留 log-only：ERROR 级日志（logger.
-                    # exception 默认即 ERROR）即当时（CI review 第 2 轮）
-                    # 验收原文"可由调用方观察"的观察面——worker 内层站点
-                    # （_handle_llm_task 等）已经承担了"异常需要传播到
-                    # future"这一半要求，泵循环这一层只需要保证"泵不能死、
-                    # task_done() 必须执行"。
-                    #
-                    # K1 桶 b 补有界补偿（CI review 第 3 轮 major）：log-only
-                    # 只解决了"泵不能死"，没有解决"这个任务永久卡在非终态、
-                    # 无人再碰"——运行期对账（reconcile_runtime_orphaned_
-                    # tasks）虽然最终会兜底，但那是按 created_at 宽限期猜出
-                    # 来的，不是针对这次已知失败的显式动作。现在只记
-                    # terminal_write_failed 标记，真正的登记动作放到下面
-                    # task_done() 之后（见那里的注释）。
-                    logger.exception(
-                        f"写入LLM任务提交失败终态时再次异常: {submit_fail_task_id}"
-                    )
-                    terminal_write_failed = True
-                llm_task_queue.task_done()
-                if terminal_write_failed:
-                    # 登记必须放在 task_done() 之后：task_done() 影响的是
-                    # llm_task_queue 自身的记账（unfinished_tasks，
-                    # _stop_workers 排空检查依赖它归零），与这里的终态
-                    # 补偿登记是两件独立的事，不应该互相牵连——即使
-                    # task_done() 本身出意外，也不该连带丢失这次登记（现实
-                    # 中 task_done() 内部只是计数器操作，几乎不会失败，这里
-                    # 只是保持两件事在时序上互不依赖）。RuntimeContext.
-                    # terminal_write_pending 的详细说明见其字段注释与
-                    # context._retry_terminal_write_pending 的文档：
-                    # _periodic_maintenance 每轮维护会 drain 这个集合并对
-                    # 每个 id 重试写 FAILED。
-                    runtime.register_terminal_write_pending(submit_fail_task_id)
+                        inflight_registry.release("llm", task_id)
+                        submit_slots.release()
         except Exception as exc:
             logger.exception(f"LLM队列处理器异常: {exc}")
             time.sleep(1)
 
 
-def _handle_llm_task(llm_task: dict):
-    """Worker entry for processing a single LLM task.
-
-    Args:
-        llm_task: LLM 任务字典，包含 task_id, url, video_title, transcript 等
-    """
-    task_id = llm_task.get("task_id")
+def _handle_llm_task(llm_task: Mapping[str, Any]):
+    """Worker entry for processing a single LLM job or legacy mapping."""
+    job = LLMJob.from_mapping(llm_task)
+    task_id = job.task_id
     # 绑定 task_id 到当前 worker 线程的审计上下文（token 用量按任务/阶段落库用），
     # 线程池会复用线程处理后续任务，每次任务入口都重新绑定即可，无需成对 reset
     bind_task_id(task_id)
@@ -287,27 +244,27 @@ def _handle_llm_task(llm_task: dict):
     # 该键同时是偏慢提醒（261007-notify-slim 卡 2）的"流水线任务"判据：
     # 只有转录 worker 交接的 payload 带 perf_tracker，routes/tasks.py 的
     # recalibrate / resummarize 直接构造的 llm_task 没有它。
-    tracker_from_transcription = llm_task.pop("perf_tracker", None)
+    tracker_from_transcription = job.perf_tracker
     tracker: PerfTracker = tracker_from_transcription or PerfTracker(task_id=task_id)
 
     try:
         with task_lock(task_id):
-            url = llm_task["url"]
-            display_url = llm_task.get("display_url", url)
-            platform = llm_task.get("platform")
-            media_id = llm_task.get("media_id")
-            video_title = llm_task["video_title"]
-            transcript = llm_task["transcript"]
-            use_speaker_recognition = bool(llm_task.get("use_speaker_recognition", False))
-            notification_channel = llm_task.get("notification_channel")
+            url = job["url"]
+            display_url = job.get("display_url", url)
+            platform = job.platform
+            media_id = job.media_id
+            video_title = job["video_title"]
+            transcript = job["transcript"]
+            use_speaker_recognition = bool(job.use_speaker_recognition)
+            notification_channel = job.notification_channel
             logger.info(f"开始处理LLM任务: {task_id}, 标题: {video_title}")
 
             notes_attempted = False
             notes_outcome = {}
             try:
                 notification_webhooks = load_task_targets(cache_manager, task_id)
-                raw_processing_options = llm_task.get("processing_options") or {}
-                expected_files_loc = llm_task.get("expected_files_loc")
+                raw_processing_options = job.processing_options or {}
+                expected_files_loc = job.expected_files_loc
                 if platform and media_id:
                     expected_files_loc = require_cache_generation(
                         expected_files_loc, platform, media_id, caller="_handle_llm_task",
@@ -315,7 +272,7 @@ def _handle_llm_task(llm_task: dict):
                 if raw_processing_options.get("notes") is True:
                     notes_attempted = True
                     _handle_notes_generation(
-                        llm_task=llm_task,
+                        llm_task=job,
                         tracker=tracker,
                         processing_options=raw_processing_options,
                         expected_files_loc=expected_files_loc,
@@ -343,20 +300,19 @@ def _handle_llm_task(llm_task: dict):
                     use_speaker_recognition=use_speaker_recognition,
                 ):
                     video_title = _generate_title_if_needed(
-                        llm_task, video_title, transcript
+                        job, video_title, transcript
                     )
-                llm_task["video_title"] = video_title
 
                 # 使用新 LLM 协调器处理任务（用 PerfTracker 记录 LLM 处理耗时）
                 logger.info(f"开始使用 LLM 协调器处理任务: {task_id}")
 
                 # 准备内容参数
-                content = _prepare_llm_content(llm_task, transcript, use_speaker_recognition)
+                content = _prepare_llm_content(job, transcript, use_speaker_recognition)
                 round_content_fingerprint = calibration_content_fingerprint(transcript)
                 transcript_source_fp = (
-                    llm_task.get(TRANSCRIPT_SOURCE_FINGERPRINT_KEY)
+                    job.transcript_source_fingerprint
                     or (
-                        resolve_task_transcript_fingerprint(llm_task)
+                        resolve_task_transcript_fingerprint(job)
                         if calibrate_requested
                         else None
                     )
@@ -371,7 +327,7 @@ def _handle_llm_task(llm_task: dict):
                 )
 
                 # 是否为仅校对模式（重新校对场景）
-                calibrate_only = llm_task.get("calibrate_only", False)
+                calibrate_only = job.calibrate_only
 
                 # 偏慢提醒（卡 2）接入大模型阶段：计时从本 worker 开始处理
                 # 起算，LLM 队列排队时间不计入。notes 生成分支已在上方
@@ -489,7 +445,7 @@ def _handle_llm_task(llm_task: dict):
                     else:
                         timeline_segments_seed, chapters_seed_kind = (
                             _resolve_chapters_timeline_segments(
-                                llm_task=llm_task,
+                                llm_task=job,
                                 platform=platform,
                                 media_id=media_id,
                                 use_speaker_recognition=use_speaker_recognition,
@@ -504,8 +460,8 @@ def _handle_llm_task(llm_task: dict):
                     coordinator_result = llm_coordinator.process(
                         content=content,
                         title=video_title,
-                        author=llm_task.get("author", ""),
-                        description=llm_task.get("description", ""),
+                        author=job.get("author", ""),
+                        description=job.get("description", ""),
                         platform=platform or "",
                         media_id=media_id or "",
                         skip_summary=skip_summary_for_coordinator,
@@ -520,7 +476,7 @@ def _handle_llm_task(llm_task: dict):
                         # 协调器覆盖这个误判，让总结仍然使用多说话人 Prompt
                         # （codex-review R5 #3）。None 表示没有更优信息，协调器按
                         # 自身推断走，不影响其余调用方。
-                        speaker_count_hint=llm_task.get("cached_speaker_count"),
+                        speaker_count_hint=job.cached_speaker_count,
                         skip_chapters=skip_chapters_for_coordinator,
                         timeline_segments=timeline_segments_seed,
                         timeline_segments_kind=chapters_seed_kind,
@@ -638,7 +594,7 @@ def _handle_llm_task(llm_task: dict):
                     TaskStatus.SUCCESS,
                     url=display_url,
                     title=video_title,
-                    author=llm_task.get("author", ""),
+                    author=job.get("author", ""),
                     platform=platform,
                     media_id=media_id,
                     calibration_status=final_stats.get("calibration_status"),
@@ -677,7 +633,7 @@ def _handle_llm_task(llm_task: dict):
                         TaskStatus.SUCCESS,
                         url=display_url,
                         title=video_title,
-                        author=llm_task.get("author", ""),
+                        author=job.get("author", ""),
                         cache_manager=cache_manager,
                         router=notification_router,
                         channel_name=notification_channel,
@@ -709,7 +665,7 @@ def _handle_llm_task(llm_task: dict):
                 # 影响已经写定的 failed 结果。
                 fail_message = t(
                     "error.task_failure.recalibration_failed"
-                    if llm_task.get("calibrate_only")
+                    if job.calibrate_only
                     else "error.task_failure.llm_processing_failed",
                     error=str(exc),
                 )

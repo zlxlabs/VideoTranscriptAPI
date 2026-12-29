@@ -11,15 +11,17 @@ All console output must be in English only (no emoji, no Chinese).
 """
 
 import copy
+import queue
+from dataclasses import FrozenInstanceError
 from pathlib import Path
 from unittest.mock import MagicMock, Mock
 
 import pytest
 
-from video_transcript_api.api.services import llm_ops
-from video_transcript_api.cache.cache_manager import CacheManager
-
+from video_transcript_api.api.services import llm_ops, transcription
+from video_transcript_api.api.services.llm_handoff import _handoff_to_llm_stage
 from video_transcript_api.api.services.llm_ops import (
+    _handle_llm_task,
     _prepare_llm_content,
     _build_result_dict,
     _build_calibration_warning,
@@ -27,12 +29,149 @@ from video_transcript_api.api.services.llm_ops import (
     _restore_cached_summary_for_notification,
     _replace_speaker_labels_in_text,
 )
+from video_transcript_api.cache.cache_manager import CacheManager
 from video_transcript_api.utils.llm_status import (
     CalibrationStatus,
     LayerValidity,
     SummaryStatus,
     artifact_layer_validity,
 )
+from video_transcript_api.utils.perf_tracker import PerfTracker
+from video_transcript_api.utils.task_status import TaskStatus
+
+
+@pytest.mark.parametrize("payload", [{}, {"task_id": None}, {"task_id": "  "}, {"task_id": 123}])
+def test_llm_job_and_worker_reject_missing_or_invalid_task_id(payload):
+    from video_transcript_api.api.services.llm_handoff import LLMJob
+
+    with pytest.raises(ValueError, match="^llm-job-missing-task-id$"):
+        LLMJob.from_mapping(payload)
+    with pytest.raises(ValueError, match="^llm-job-missing-task-id$"):
+        _handle_llm_task(payload)
+
+
+def test_llm_job_mapping_round_trip_preserves_presence_and_extensions():
+    from video_transcript_api.api.services.llm_handoff import LLMJob
+
+    tracker = PerfTracker(task_id="typed-job")
+    payload = {
+        "task_id": "typed-job",
+        "transcript": "Sample transcript",
+        "display_url": None,
+        "use_speaker_recognition": False,
+        "cached_speaker_count": 2,
+        "processing_options": {"chapters": True},
+        "perf_tracker": tracker,
+        "timeline_segments": [{"start": 0.0, "end": 1.0, "text": "Sample transcript"}],
+        "timeline_segments_kind": "segments",
+        "provider_extension": {"version": 2},
+    }
+    job = LLMJob.from_mapping(payload)
+
+    assert job.task_id == job["task_id"] == "typed-job"
+    assert job.use_speaker_recognition is job.get("use_speaker_recognition") is False
+    assert type(job.cached_speaker_count) is int and job.cached_speaker_count == 2
+    assert job.perf_tracker is job["perf_tracker"] is tracker
+    assert job.timeline_segments is job["timeline_segments"] is payload["timeline_segments"]
+    assert job.extra == {"provider_extension": payload["provider_extension"]}
+    assert "display_url" in job and job.get("display_url", "default") is None
+    assert "author" not in job and job.get("author", "default") == "default"
+    assert job.keys() == payload.keys()
+    assert tuple(job) == tuple(payload)
+    assert dict(job.items()) == job.to_dict() == payload
+    assert LLMJob.from_mapping(job) is job
+
+    with pytest.raises(FrozenInstanceError):
+        job.task_id = "other-job"
+    with pytest.raises(TypeError):
+        job["task_id"] = "other-job"
+    with pytest.raises(TypeError):
+        job.extra["provider_extension"] = None
+    copy_of_payload = job.to_dict()
+    copy_of_payload["task_id"] = "other-job"
+    assert job.task_id == "typed-job"
+
+
+def test_llm_job_direct_construction_omits_default_fields():
+    from video_transcript_api.api.services.llm_handoff import LLMJob
+
+    direct = LLMJob(task_id="t1")
+    assert dict(direct) == {"task_id": "t1"}
+    assert direct.to_dict() == {"task_id": "t1"}
+    assert "calibrate_only" not in direct
+    assert "url" not in direct
+
+    explicit_defaults = LLMJob(task_id="t1", calibrate_only=False, display_url=None)
+    assert "calibrate_only" in explicit_defaults
+    assert explicit_defaults.get("calibrate_only", True) is False
+    assert "display_url" in explicit_defaults
+    assert explicit_defaults.get("display_url", "fallback") is None
+    assert explicit_defaults == {"task_id": "t1", "calibrate_only": False, "display_url": None}
+
+    explicit = LLMJob.from_mapping({"task_id": "t1", "calibrate_only": False})
+    assert dict(explicit) == {"task_id": "t1", "calibrate_only": False}
+    assert "calibrate_only" in explicit and explicit["calibrate_only"] is False
+
+    with_non_default = LLMJob(task_id="t1", transcript="hi", extra={"ext": 1})
+    assert dict(with_non_default) == {"task_id": "t1", "transcript": "hi", "ext": 1}
+
+    explicit_empty = LLMJob(task_id="t1", _payload_keys=())
+    assert dict(explicit_empty) == {}
+    assert explicit_empty.task_id == "t1"
+
+    with pytest.raises(ValueError, match="^llm-job-extra-overlaps-field$"):
+        LLMJob(task_id="t1", extra={"url": "https://example.com"})
+
+
+@pytest.mark.parametrize(
+    ("payload", "error"),
+    [
+        ({"task_id": "handoff", "transcript": "Text", "provider_extension": True}, None),
+        ({"transcript": "Text"}, "llm-job-missing-task-id"),
+        ({"task_id": "other"}, "llm-job-task-id-mismatch"),
+    ],
+)
+def test_transcription_handoff_publishes_llm_job_only_for_valid_task_id(monkeypatch, payload, error):
+    from video_transcript_api.i18n import t
+
+    output = queue.Queue()
+    cache_manager = MagicMock()
+    register = MagicMock()
+    finalize = MagicMock()
+    monkeypatch.setattr(transcription, "llm_task_queue", output)
+    monkeypatch.setattr(transcription, "cache_manager", cache_manager)
+    monkeypatch.setattr(transcription, "_register_llm_handoff", register)
+    monkeypatch.setattr(transcription, "finalize_terminal_status_and_notify", finalize)
+    kwargs = {
+        "calibrating_status_kwargs": {}, "task_notifier": None,
+        "log_context": "test", "observability": {},
+    }
+
+    if error:
+        with pytest.raises(ValueError, match=f"^{error}$"):
+            _handoff_to_llm_stage("handoff", payload, **kwargs)
+        finalize.assert_called_once_with(
+            "handoff",
+            TaskStatus.FAILED,
+            error_message=t("error.task_failure.calibrating_status_write_failed", error=error),
+            terminal_snapshot={"observability": {}},
+            cache_manager=cache_manager,
+            notify_via=None,
+        )
+        cache_manager.update_task_status.assert_not_called()
+        register.assert_not_called()
+        assert output.empty()
+    else:
+        assert _handoff_to_llm_stage("handoff", payload, **kwargs) is None
+        finalize.assert_not_called()
+        cache_manager.update_task_status.assert_called_once_with("handoff", TaskStatus.CALIBRATING)
+        register.assert_called_once_with("handoff")
+        job = output.get_nowait()
+        from video_transcript_api.api.services.llm_handoff import LLMJob
+
+        assert isinstance(job, LLMJob)
+        assert job.to_dict() == payload
+        assert output.empty()
 
 
 class PublicationCase:
