@@ -567,7 +567,10 @@ class ViewTokenResolver:
         if artifact_layer_source_matches(cache_data, layer="calibration"):
             calibrated = self._first_usable_text(cache_data.get("llm_calibrated"))
             structured_text, structured_payload, entries = self._structured_transcript(cache_data)
-            if structured_text is not None and structured_payload is not None:
+            if (
+                structured_text is not None and structured_payload is not None
+                and artifact_layer_source_matches(cache_data, layer="calibration", structured=True)
+            ):
                 if calibrated is None or self._structured_matches_calibrated(
                     cache_data, structured_payload, entries, calibrated
                 ):

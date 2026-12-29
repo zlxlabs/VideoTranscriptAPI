@@ -587,6 +587,106 @@ def test_per_layer_fingerprint_isolation_and_speaker_parity(monkeypatch, tmp_pat
         cm.close()
 
 
+@pytest.mark.parametrize("case", ["current", "stale", "legacy"])
+def test_published_generation_has_consistent_consumers(case, monkeypatch, tmp_path):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from video_transcript_api.api.routes import task_convergence, views
+    from video_transcript_api.api.services.view_token_resolver import ViewTokenResolver
+    from video_transcript_api.cache.cache_manager import CacheManager
+    from video_transcript_api.llm.processors.notes_processor import compute_notes_anchor_fingerprint
+    from video_transcript_api.transcriber.segments import normalize_segments
+    from video_transcript_api.utils.llm_status import (
+        CALIBRATION_TRANSCRIPT_FINGERPRINT_KEY, SUMMARY_TRANSCRIPT_FINGERPRINT_KEY,
+        transcript_source_fingerprint,
+    )
+
+    manager = CacheManager(str(tmp_path / "cache"))
+    variant = {"platform": "youtube", "media_id": "validity-matrix", "use_speaker_recognition": False}
+    url = "https://www.youtube.com/watch?v=validity-matrix"
+    current = case != "stale"
+
+    def publish(text):
+        timeline = {"segments": [{"text": text, "start": 0, "end": 1000}]}
+        saved = manager.save_cache(
+            **variant, url=url, transcript_type="capswriter",
+            transcript_data=text, extra_json_data=timeline,
+        )
+        return saved["files_loc"], normalize_segments(timeline)
+
+    try:
+        original = "Original version one"
+        generation, segments = publish(original)
+        artifacts = {
+            "calibrated": "Calibrated version one",
+            "summary": "Summary version one",
+            "notes": "Detailed notes version one",
+        }
+        chapter_source = {"kind": "segments"}
+        source_stamps = {}
+        if case != "legacy":
+            chapter_source["fingerprint"] = compute_notes_anchor_fingerprint(segments)
+            assert chapter_source["fingerprint"]
+            source_stamps = dict.fromkeys(
+                (CALIBRATION_TRANSCRIPT_FINGERPRINT_KEY, SUMMARY_TRANSCRIPT_FINGERPRINT_KEY),
+                transcript_source_fingerprint(original),
+            )
+        for layer, payload in {
+            **artifacts, "chapters": {"chapters": [{"title": "Chapter one"}], "source": chapter_source},
+        }.items():
+            assert manager.save_llm_result(
+                **variant, expected_files_loc=generation, llm_type=layer, content=payload,
+            )
+        manager.save_llm_status(
+            **variant, expected_files_loc=generation, base_status=source_stamps,
+            calibration_status="full", summary_status="generated",
+            notes_status="generated", chapters_status="generated",
+        )
+        task = manager.create_task(**variant, url=url)
+        manager.update_task_status(task["task_id"], "success")
+        if case != "current":
+            original = "Original version two"
+            new_generation, _ = publish(original)
+            assert new_generation != generation
+        snapshot = manager.get_cache_strict(**variant, exact_variant=True)
+        assert snapshot["transcript_data"] == original
+        assert snapshot["llm_calibrated"] == artifacts["calibrated"]
+        result, queued, _, finalized = _invoke_cache_hit(
+            monkeypatch, snapshot,
+            registry=_InflightTaskRegistry({"transcription": 4, "llm": 4}),
+            processing_options={"calibrate": True, "summarize": True, "chapters": True},
+        )
+        if current:
+            assert result["data"]["cached"] is True and not queued and finalized
+        else:
+            options = queued[0]["processing_options"]
+            assert all(options[key] is True for key in ("calibrate", "summarize", "chapters"))
+            assert queued[0]["transcript"] == original
+        for layer in ("summary", "notes"):
+            assert task_convergence._is_fresh_layer_generated(layer, snapshot) is current
+
+        token = task["view_token"]
+        view = ViewTokenResolver(manager).get_view_data_by_token(token)
+        assert view["transcript"] == (artifacts["calibrated"] if current else original)
+        assert view["summary"] == (artifacts["summary"] if current else None)
+        assert view["notes"] == (artifacts["notes"] if current else None)
+        views._prepare_success_view(view)
+        assert bool(view["chapters_data"]) is current
+
+        monkeypatch.setattr(views, "cache_manager", manager)
+        app = FastAPI()
+        app.include_router(views.router)
+        with TestClient(app) as client:
+            for layer, text in artifacts.items():
+                for path in (f"/view/{token}?raw={layer}", f"/view/{token}?page={layer}", f"/export/{token}/{layer}"):
+                    response = client.get(path)
+                    assert response.status_code == (200 if current else 404), path
+                    assert (text in response.text) is current, path
+    finally:
+        manager.close()
+
+
 def test_cache_full_hit_carries_share_card_overview_into_snapshot(monkeypatch, tmp_path):
     """A full cache hit must put the on-disk share card (with overview)
     into the completion snapshot so its notification matches a fresh run."""

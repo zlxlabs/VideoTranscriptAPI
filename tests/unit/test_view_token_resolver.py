@@ -227,10 +227,8 @@ class TestViewTokenResolver:
         assert view_data["notes_state"] == "generated"
         assert view_data["notes"] == "## Chapter\n- Detailed note."
 
-    def test_view_keeps_zh_summary_and_notes_when_language_switches_to_en(
-        self, cm, resolver
-    ):
-        """Switching language must not hide already-generated artifacts on the view page."""
+    def test_view_distinguishes_ui_language_from_artifact_language(self, cm, resolver, monkeypatch):
+        from video_transcript_api.i18n import ui_language_scope
         from video_transcript_api.utils.logging.logger import load_config
 
         task = _make_success_task(cm, "vid-zh-view")
@@ -266,18 +264,16 @@ class TestViewTokenResolver:
             },
         )
         config = load_config()
-        had_key = "language" in config
-        original = config.get("language")
-        config["language"] = "en"
-        try:
-            view_data = resolver.get_view_data_by_token(task["view_token"])
-            assert view_data["summary"] == "cached-zh-summary"
-            assert view_data["notes"] == "cached-zh-notes"
-        finally:
-            if had_key:
-                config["language"] = original
-            else:
-                config.pop("language", None)
+        monkeypatch.setitem(config, "language", "zh-CN")
+        with ui_language_scope("en"):
+            matched = resolver.get_view_data_by_token(task["view_token"])
+        assert matched["summary"] == "cached-zh-summary"
+        assert matched["notes"] == "cached-zh-notes"
+
+        monkeypatch.setitem(config, "language", "en")
+        mismatch = resolver.get_view_data_by_token(task["view_token"])
+        assert mismatch["summary_state"] is None and mismatch["summary"] is None
+        assert mismatch["notes_state"] is None and mismatch["notes"] is None
 
     def test_failed_notes_has_no_placeholder_text(self, cm, resolver):
         task = _make_success_task(cm, "vid-notes-failed")

@@ -32,7 +32,10 @@ from ..services.transcription import (
 )
 from ..services.view_token_resolver import load_action_cache
 from ...errors import StorageReadError
-from ...utils.llm_status import ChaptersStatus
+from ...utils.llm_status import (
+    TRANSCRIPT_SOURCE_FINGERPRINT_KEY, ChaptersStatus, LayerValidity,
+    artifact_layer_source_matches, artifact_layer_validity, snapshot_transcript_fingerprint,
+)
 from ...cache.variant_isolation import (
     generation_from_exact_snapshot,
     resolve_media_storage_identity,
@@ -900,12 +903,13 @@ async def resummarize(
             if cached_speaker_mapping:
                 cached_speaker_count = len(cached_speaker_mapping)
 
-        # 总结输入优先取已有校对文本（质量更高）；取不到时回退原始转录
-        # （覆盖"原任务未启用校对"的场景），funasr 格式化处理与 recalibrate
-        # 同款，且同样必须在"落库成功、交接成功前"的窗口内 try/except 收口
-        # 成 failed 终态，否则客户端会永久轮询一个不会被消费的任务。
+        # Summarize from current calibrated text when available, but identify
+        # the source generation by the original, not the derivative LLM input.
         try:
-            transcript_text = cache_data.get("llm_calibrated")
+            source_fingerprint = snapshot_transcript_fingerprint(cache_data)
+            transcript_text = cache_data.get("llm_calibrated") if artifact_layer_source_matches(
+                cache_data, layer="calibration", current_transcript_fingerprint=source_fingerprint,
+            ) else None
             if not transcript_text:
                 if cache_data.get("transcript_type") == "funasr":
                     from ...transcriber import FunASRSpeakerClient
@@ -948,6 +952,7 @@ async def resummarize(
             # 强制纯文本路由（transcription_data=None），避免二次说话人推断
             # 浪费 LLM 调用；真实说话人数由上面的 cached_speaker_count 回传。
             "transcription_data": None,
+            TRANSCRIPT_SOURCE_FINGERPRINT_KEY: source_fingerprint,
             "expected_files_loc": expected_files_loc,
             "cached_speaker_count": cached_speaker_count,
             "is_generic": False,
@@ -1078,7 +1083,10 @@ async def generate_notes(
             raise ApiError(403, "notes_ownership_denied")
 
     llm_status = cache_data.get("llm_status") or {}
-    if llm_status.get("chapters_status") != ChaptersStatus.GENERATED:
+    if (
+        llm_status.get("chapters_status") != ChaptersStatus.GENERATED
+        or artifact_layer_validity(cache_data, layer="chapters") is not LayerValidity.SATISFIED
+    ):
         logger.warning(f"详细笔记依赖的章节层尚未生成: {view_token}")
         raise ApiError(409, "notes_chapters_required")
 
@@ -1093,7 +1101,11 @@ async def generate_notes(
     author = cache_data.get("author", "")
     description = cache_data.get("description", "")
     cache_file_path = cache_data.get("file_path")
-    transcript_text = cache_data.get("llm_calibrated") or transcript_data
+    transcript_text = (
+        cache_data.get("llm_calibrated")
+        if artifact_layer_source_matches(cache_data, layer="calibration")
+        else None
+    ) or transcript_data
 
     notes_processing_options = {
         "calibrate": False,

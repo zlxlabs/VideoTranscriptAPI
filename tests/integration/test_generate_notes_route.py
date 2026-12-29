@@ -168,6 +168,34 @@ def _call_generate_notes(tasks_route, view_token, **request_fields):
     )
 
 
+def test_generate_notes_rejects_chapters_for_replaced_timeline(notes_cache, monkeypatch):
+    from video_transcript_api.llm.processors.notes_processor import compute_notes_anchor_fingerprint
+    from video_transcript_api.transcriber.segments import normalize_segments
+
+    task = _seed_notes_source(notes_cache, notes_status=NotesStatus.GENERATED)
+    variant = {"platform": "youtube", "media_id": "notes-media", "use_speaker_recognition": False}
+    snapshot = notes_cache.get_cache_strict(**variant, exact_variant=True)
+    old_segments = normalize_segments({"segments": [{"text": "Source v1", "start": 0, "end": 1000}]})
+    source = snapshot["llm_chapters"]["source"]
+    source["fingerprint"] = compute_notes_anchor_fingerprint(old_segments)
+    assert source["fingerprint"]
+    assert notes_cache.save_llm_result(
+        **variant, expected_files_loc=snapshot["files_loc"],
+        llm_type="chapters", content=snapshot["llm_chapters"],
+    )
+    notes_cache.save_cache(
+        **variant, url="https://example.com/notes", transcript_data="Source v2",
+        transcript_type="capswriter", extra_json_data={
+            "segments": [{"text": "Source v2", "start": 0, "end": 1000}],
+        },
+    )
+    tasks_route, llm_queue = _configure_notes_route(notes_cache, monkeypatch)
+    with pytest.raises(HTTPException) as exc_info:
+        _call_generate_notes(tasks_route, task["view_token"])
+    assert exc_info.value.status_code == 409
+    assert llm_queue.empty()
+
+
 def test_generate_notes_entry_holds_and_releases_the_deploy_busy_lock(
     notes_cache, monkeypatch, tmp_path,
 ):

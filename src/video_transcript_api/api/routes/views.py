@@ -1074,9 +1074,12 @@ def _prepare_success_view(view_data: Dict[str, Any]) -> Dict[str, Any]:
 
     snapshot = view_data.get("artifact_snapshot") or {}
     cache_dir = view_data.get("cache_dir")
+    status_data = snapshot.get("llm_status") or {}
+    chapters_status = status_data.get("chapters_status")
     chapters_payload = (
         snapshot.get("llm_chapters")
-        if artifact_layer_validity(snapshot, layer="chapters") is LayerValidity.SATISFIED
+        if chapters_status == ChaptersStatus.GENERATED
+        and artifact_layer_validity(snapshot, layer="chapters") is LayerValidity.SATISFIED
         else None
     )
 
@@ -1119,7 +1122,6 @@ def _prepare_success_view(view_data: Dict[str, Any]) -> Dict[str, Any]:
         )
         plain_structured_enabled = False
 
-    chapters_status: Optional[str] = None
     if snapshot:
         if snapshot.get("transcript_type") == "funasr":
             try:
@@ -1141,12 +1143,12 @@ def _prepare_success_view(view_data: Dict[str, Any]) -> Dict[str, Any]:
         # Prefer the authoritative status sidecar; legacy structured caches
         # predate it and carry calibration stats in llm_processed instead.
         if "llm_status" in snapshot:
-            status_data = snapshot["llm_status"]
             stats["calibration_status"] = status_data.get("calibration_status")
-            for key in ("calibration_stats", "chapters_status", "notes_status"):
+            for key in ("calibration_stats", "notes_status"):
                 if status_data.get(key) is not None:
                     stats[key] = status_data[key]
-            chapters_status = status_data.get("chapters_status")
+            if chapters_status != ChaptersStatus.GENERATED or chapters_payload is not None:
+                stats["chapters_status"] = chapters_status
         else:
             cal_stats = snapshot.get("llm_processed", {}).get("calibration_stats")
             if cal_stats:
