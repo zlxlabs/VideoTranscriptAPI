@@ -231,16 +231,17 @@ data/cache/
 └── {platform}/
     └── {YYYY}/
         └── {YYYYMM}/
-            └── {media_id}/
-                ├── .generations/       # 不可变的缓存代，数据库指向当前代
-                ├── transcript_funasr.json
-                ├── transcript_capswriter.txt
-                ├── llm_calibrated.txt
-                ├── llm_summary.txt
-                ├── llm_processed.json
-                ├── llm_status.json     # 诚实状态模型：calibration_status/summary_status
-                ├── key_info.json
-                └── speaker_mapping.json
+            ├── .{media_id}.generations/
+            │   └── {generation_id}/  # video_cache.files_loc 指向当前代
+            │       ├── transcript_funasr.json
+            │       ├── transcript_capswriter.txt
+            │       ├── llm_calibrated.txt
+            │       ├── llm_summary.txt
+            │       ├── llm_processed.json
+            │       ├── llm_status.json
+            │       ├── key_info.json
+            │       └── speaker_mapping.json
+            └── {media_id}/           # 旧版缓存目录（如存在）
 ```
 
 ### 智能缓存策略

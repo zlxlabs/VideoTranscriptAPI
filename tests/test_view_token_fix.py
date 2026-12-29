@@ -14,6 +14,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 
 from video_transcript_api.cache import CacheManager
+from video_transcript_api.api.services.view_token_resolver import ViewTokenResolver
 
 
 def test_view_token_query():
@@ -79,7 +80,7 @@ def _run_view_token_query_cases():
         print("\nTesting get_view_data_by_token...")
         print("-" * 60)
 
-        view_data = cache_manager.get_view_data_by_token(view_token)
+        view_data = ViewTokenResolver(cache_manager).get_view_data_by_token(view_token)
         assert view_data is not None, "view_token 查不到查看页数据"
         print(f"Status: {view_data.get('status')}")
 

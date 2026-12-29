@@ -25,6 +25,7 @@ def _run_core_features_cases():
     print("\n步骤1: 测试数据库初始化和任务创建...")
 
     from video_transcript_api.cache import CacheManager
+    from video_transcript_api.api.services.view_token_resolver import ViewTokenResolver
     cache_manager = CacheManager("./test_cache")
 
     # 创建测试任务
@@ -119,7 +120,7 @@ def test():
     print("\n步骤6: 测试查看页面数据获取...")
 
     # 模拟处理中状态
-    view_data = cache_manager.get_view_data_by_token(view_token)
+    view_data = ViewTokenResolver(cache_manager).get_view_data_by_token(view_token)
 
     assert view_data, f"页面数据异常: {view_data}"
     assert view_data["status"] == "processing", f"页面数据异常: status={view_data['status']}"
