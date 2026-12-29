@@ -151,8 +151,17 @@ def test_transcriber_accepts_explicit_output_dir_and_preserves_workspace_default
     assert not (workspace / "second-default.txt").exists()
 
 
-def test_transcriber_does_not_import_api():
-    package_dir = Path(__file__).resolve().parents[2] / "src/video_transcript_api/transcriber"
+@pytest.mark.parametrize("storage", [None, {}, {"workspace_dir": None},
+                                   {"workspace_dir": 123}, {"workspace_dir": " "}])
+def test_invalid_default_workspace_fails_before_directory_creation(storage, monkeypatch):
+    ensure_dir = MagicMock()
+    monkeypatch.setattr("video_transcript_api.transcriber.transcriber.ensure_dir", ensure_dir)
+    with pytest.raises(ValueError, match="workspace_dir"):
+        Transcriber(config={"storage": storage})
+    ensure_dir.assert_not_called()
+
+
+def _api_import_violations(package_dir):
     violations = []
     for path in package_dir.rglob("*.py"):
         package = ".".join(("video_transcript_api", "transcriber", *path.relative_to(package_dir).parts[:-1]))
@@ -163,13 +172,43 @@ def test_transcriber_does_not_import_api():
             elif isinstance(node, ast.ImportFrom):
                 module = resolve_name("." * node.level + (node.module or ""), package)
                 names = [module, *(f"{module}.{alias.name}" for alias in node.names)]
+            elif isinstance(node, ast.Call) and node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str) and (
+                isinstance(node.func, ast.Name) and node.func.id == "__import__"
+                or isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "importlib" and node.func.attr == "import_module"
+            ):
+                names = [node.args[0].value]
             else:
                 continue
             for name in names:
                 parts = name.removeprefix("src.").split(".")
                 if parts[:2] == ["video_transcript_api", "api"]:
                     violations.append(f"{path}:{node.lineno}: {name}")
+    return violations
+
+
+def test_transcriber_does_not_import_api():
+    package_dir = Path(__file__).resolve().parents[2] / "src/video_transcript_api/transcriber"
+    violations = _api_import_violations(package_dir)
     assert not violations, violations
+
+
+@pytest.mark.parametrize("statement", [
+    'importlib.import_module("video_transcript_api.api.config")',
+    '__import__("video_transcript_api.api")',
+    'import video_transcript_api.api',
+    'from video_transcript_api import api',
+])
+def test_api_import_boundary_detects_imports(tmp_path, statement):
+    (tmp_path / "example.py").write_text(statement, encoding="utf-8")
+    assert len(_api_import_violations(tmp_path)) == 1
+
+
+def test_api_import_boundary_allows_other_imports(tmp_path):
+    (tmp_path / "example.py").write_text(
+        'importlib.import_module("video_transcript_api.utils")', encoding="utf-8"
+    )
+    assert _api_import_violations(tmp_path) == []
 
 
 class TestTranscriber(unittest.TestCase):
