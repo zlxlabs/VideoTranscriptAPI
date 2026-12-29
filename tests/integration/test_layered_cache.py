@@ -29,6 +29,7 @@ import pytest
 import video_transcript_api.api.services.transcription as transcription
 from video_transcript_api.api.services import llm_ops
 from video_transcript_api.cache.cache_manager import CacheManager
+from video_transcript_api.cache.variant_isolation import CacheGenerationMismatch
 from video_transcript_api.utils.task_status import TaskStatus
 from video_transcript_api.utils.llm_status import (
     CalibrationStatus,
@@ -192,6 +193,8 @@ def test_residual_summary_with_unsatisfied_status_is_requeued(real_cache, patch_
     if status is not None:
         real_cache.save_llm_status(summary_status=status, **generation)
     task = real_cache.create_task(url=url, **variant)
+    snapshot = real_cache.get_cache(**variant, exact_variant=True)
+    assert snapshot["files_loc"] != snapshot["lineage"] == published["files_loc"]
 
     with patch.object(transcription.logger, "warning", wraps=transcription.logger.warning) as log_warning:
         result = transcription.process_transcription(
@@ -210,6 +213,22 @@ def test_residual_summary_with_unsatisfied_status_is_requeued(real_cache, patch_
         f"artifact-validity-not-satisfied task_id={task['task_id']} "
         f"layer=summary validity={expected_validity}"
     )
+
+    # Advance the publication after enqueue, then consume the actual payload.
+    real_cache.save_llm_status(calibration_status=CalibrationStatus.FULL, **generation)
+    with real_cache.stage_llm_publication(**variant, expected_files_loc=queued["expected_files_loc"]) as staged:
+        real_cache.write_llm_artifact(staged, "summary", "fresh summary")
+        real_cache.write_llm_status(staged, {"summary_status": SummaryStatus.GENERATED})
+    latest = real_cache.get_cache(**variant, exact_variant=True)
+    assert latest["llm_status"]["calibration_status"] == CalibrationStatus.FULL
+    assert latest["llm_summary"] == "fresh summary"
+
+    real_cache.save_cache(url=url, transcript_data="replacement", transcript_type="capswriter", **variant)
+    with pytest.raises(CacheGenerationMismatch, match="CACHE-GENERATION-MISMATCH"):
+        real_cache.save_llm_status(
+            **variant, expected_files_loc=queued["expected_files_loc"], summary_status=SummaryStatus.GENERATED,
+        )
+    assert "llm_summary" not in real_cache.get_cache(**variant, exact_variant=True)
 
 
 def test_plain_transcription_reads_exact_variant(real_cache, patch_runtime):

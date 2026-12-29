@@ -103,7 +103,9 @@ def _save_llm_results(
         )
         old_status = snapshot.get("llm_status") or {}
         calibrated_saved = calibrate_requested or "llm_calibrated" not in snapshot
-        if touch_summary and not summarize_requested:
+        if not touch_summary:
+            summary_status = None
+        elif not summarize_requested:
             summary_status = None if "llm_summary" in snapshot else SummaryStatus.DISABLED
         if not chapters_requested and (
             chapters_status is None

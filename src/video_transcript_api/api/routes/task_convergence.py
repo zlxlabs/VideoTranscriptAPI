@@ -10,11 +10,11 @@ from __future__ import annotations
 
 import datetime
 import json
-from pathlib import Path
 from typing import Any, Callable, Literal
 
 from fastapi import HTTPException, Request
 
+from ...cache.variant_isolation import CacheGenerationMismatch, generation_from_exact_snapshot
 from ...utils.llm_status import LayerValidity, artifact_layer_validity
 from ...utils.task_status import TaskStatus
 from ..context import ApiError
@@ -121,50 +121,33 @@ def find_inflight_summary_task(cursor: Any, view_token: str) -> str | None:
     return _find_inflight_task(cursor, view_token, is_summary_task_options)
 
 
-def read_fresh_llm_status(cache_dir: str | None) -> dict[str, Any] | None:
-    """Read the authoritative llm_status.json object from the cache directory.
-
-    Missing file returns None. Invalid JSON or a non-object payload raises
-    (fail-loud).
-    """
-    if not cache_dir:
-        raise ValueError("LLM cache directory is unavailable")
-    status_file = Path(cache_dir) / "llm_status.json"
-    if not status_file.exists():
-        return None
-    status_payload = json.loads(status_file.read_text(encoding="utf-8"))
-    if not isinstance(status_payload, dict):
-        raise ValueError("llm_status.json must contain a JSON object")
-    return status_payload
-
-
-def read_fresh_artifact_text(cache_dir: str | None, filename: str) -> str:
-    """Read a text artifact from the cache directory; missing file returns empty string."""
-    if not cache_dir:
-        raise ValueError("LLM cache directory is unavailable")
-    artifact_file = Path(cache_dir) / filename
-    if not artifact_file.exists():
-        return ""
-    return artifact_file.read_bytes().decode("utf-8")
-
-
 def _find_inflight_layer_task(layer: ConvergenceLayer, cursor: Any, view_token: str) -> str | None:
     if layer == "notes":
         return find_inflight_notes_task(cursor, view_token)
     return find_inflight_summary_task(cursor, view_token)
 
 
-def _is_fresh_layer_generated(layer: ConvergenceLayer, cache_data: dict[str, Any]) -> bool:
-    # The original belongs to the pinned directory generation. Reread the
-    # mutable result and status without taking a media lock inside SQLite.
-    cache_file_path = cache_data.get("file_path")
-    fresh_status = read_fresh_llm_status(cache_file_path) or {}
-    artifact = f"llm_{layer}"
-    fresh_cache = {
-        **cache_data,
-        "llm_status": fresh_status,
-        artifact: read_fresh_artifact_text(cache_file_path, f"{artifact}.txt"),
-    }
+def _is_fresh_layer_generated(
+    layer: ConvergenceLayer, cursor: Any, cache_manager: Any, cache_data: dict[str, Any],
+) -> bool:
+    platform, media_id = cache_data["platform"], cache_data["media_id"]
+    variant = int(bool(cache_data["use_speaker_recognition"]))
+    row = cursor.execute(
+        "SELECT files_loc, lineage, use_speaker_recognition FROM video_cache "
+        "WHERE platform = ? AND media_id = ? AND use_speaker_recognition = ?",
+        (platform, media_id, variant),
+    ).fetchone()
+    expected_lineage = generation_from_exact_snapshot(cache_data)
+    if row is None or not expected_lineage or row["lineage"] != expected_lineage:
+        raise CacheGenerationMismatch(
+            f"CACHE-GENERATION-MISMATCH: cache lineage superseded for {platform}/{media_id} "
+            f"variant={variant} expected={expected_lineage!r} "
+            f"current={row['lineage'] if row is not None else None!r}"
+        )
+    # BEGIN IMMEDIATE pins the publication. Writers acquire media_lock before
+    # SQLite, so read the immutable directory without taking that lock here.
+    fresh_cache = cache_manager._read_cache_row(row, include_optional_card=False)
+    fresh_status = fresh_cache.get("llm_status") or {}
     # Explicit regeneration does not converge on an intentional skip.
     return (
         fresh_status.get(f"{layer}_status") == "generated"
@@ -310,7 +293,9 @@ def admit_or_converge_task(
                     raise ApiError(503, "notes_status_unavailable") from exc
                 raise ApiError(503, "service_unavailable") from exc
             if inflight_task_id is None:
-                generated_during_admission = _is_fresh_layer_generated(layer, cache_data)
+                generated_during_admission = _is_fresh_layer_generated(
+                    layer, cursor, cache_manager, cache_data,
+                )
                 if not generated_during_admission:
                     denial = admit()
                     if denial == "service_busy":

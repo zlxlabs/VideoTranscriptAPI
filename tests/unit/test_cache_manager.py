@@ -3,6 +3,7 @@ import json
 import sqlite3
 import threading
 import time
+from pathlib import Path
 
 import pytest
 
@@ -82,11 +83,11 @@ class TestSaveCache:
         assert result["media_id"] == "vid1"
 
     def test_creates_directory_structure(self, cm, cache_dir):
-        _save_sample_capswriter(cm)
-        # Directory should exist under cache_dir/youtube/YYYY/YYYYMM/vid1
-        dirs = list(cache_dir.rglob("vid1"))
-        assert len(dirs) == 1
-        assert dirs[0].is_dir()
+        published = _save_sample_capswriter(cm)
+        directory = cache_dir / published["files_loc"]
+        assert directory.is_dir()
+        assert directory.parent.name == ".vid1.generations"
+        assert directory.relative_to(cache_dir).parts[0] == "youtube"
 
     def test_capswriter_creates_txt_file(self, cm, cache_dir):
         _save_sample_capswriter(cm)
@@ -1771,32 +1772,29 @@ class TestSaveLLMStatus:
             calibration_status="partial", expected_files_loc=published["files_loc"],
             # summary_status intentionally omitted (None) -> must be preserved
         )
-        files = list(cache_dir.rglob("llm_status.json"))
-        data = json.loads(files[0].read_text(encoding="utf-8"))
+        active = cm.get_cache("youtube", "vid1", exact_variant=True)
+        data = json.loads((Path(active["file_path"]) / "llm_status.json").read_bytes())
         assert data["calibration_status"] == "partial"
         assert data["summary_status"] == "generated"
 
-    def test_base_status_restores_unknown_fields_and_clears_explicit_fields(
-        self, cm, cache_dir
+    def test_publication_preserves_unknown_fields_and_clears_explicit_fields(
+        self, cm,
     ):
         published = _save_sample_capswriter(cm)
-        cm.save_llm_status(
-            platform="youtube", media_id="vid1", use_speaker_recognition=False,
-            calibration_status="full", notes_status="generated", expected_files_loc=published["files_loc"],
-        )
-        status_file = list(cache_dir.rglob("llm_status.json"))[0]
-        persisted = json.loads(status_file.read_text(encoding="utf-8"))
-        persisted["future_layer_status"] = "generated"
-        status_file.write_text(json.dumps(persisted), encoding="utf-8")
-
-        base_status = cm.invalidate_llm_status(
-            "youtube", "vid1", use_speaker_recognition=False, expected_files_loc=published["files_loc"],
-        )
+        variant = dict(platform="youtube", media_id="vid1", use_speaker_recognition=False)
+        with cm.stage_llm_publication(**variant, expected_files_loc=published["files_loc"]) as staged:
+            cm.write_llm_status(staged, {
+                "calibration_status": "full", "notes_status": "generated",
+                "future_layer_status": "generated",
+            })
+        status_file = staged / "llm_status.json"
+        before = status_file.read_bytes()
         result = cm.save_llm_status(
-            platform="youtube", media_id="vid1", use_speaker_recognition=False,
-            summary_status="generated", base_status=base_status, expected_files_loc=published["files_loc"],
+            **variant, summary_status="generated", expected_files_loc=published["files_loc"],
             clear_fields=("notes_status",),
         )
+        assert status_file.read_bytes() == before
+        assert cm.get_cache(**variant, exact_variant=True)["llm_status"] == result
 
         assert result["calibration_status"] == "full"
         assert result["summary_status"] == "generated"
@@ -1885,9 +1883,8 @@ class TestSaveLLMStatus:
             t.join()
 
         assert errors == [], f"Thread errors: {errors}"
-        files = list(cache_dir.rglob("llm_status.json"))
-        assert len(files) == 1
-        data = json.loads(files[0].read_text(encoding="utf-8"))
+        active = cm.get_cache("youtube", "vid1", exact_variant=True)
+        data = json.loads((Path(active["file_path"]) / "llm_status.json").read_bytes())
         assert data["calibration_status"] == "full", (
             "calibration_status lost to a concurrent write -- read-modify-write "
             "was not serialized per (platform, media_id)"
@@ -1991,8 +1988,9 @@ class TestSaveLLMStatus:
             platform="youtube", media_id="vid1", use_speaker_recognition=False,
             calibration_status="full", summary_status="generated", expected_files_loc=published["files_loc"],
         )
-        status_files = list(cache_dir.rglob("llm_status.json"))
-        status_files[0].write_text("{not valid json!!", encoding="utf-8")
+        active = cm.get_cache("youtube", "vid1", exact_variant=True)["files_loc"]
+        assert active != published["files_loc"]
+        (cache_dir / active / "llm_status.json").write_text("{not valid json!!", encoding="utf-8")
 
         with pytest.raises(StorageReadError) as exc_info:
             cm.get_cache(platform="youtube", media_id="vid1")
@@ -2004,7 +2002,7 @@ class TestSaveLLMStatus:
             )
             row = cursor.fetchone()
         assert row is not None
-        assert row["files_loc"] == published["files_loc"]
+        assert row["files_loc"] == active
 
 
 class TestSaveLLMStatusChaptersError:
@@ -2021,19 +2019,18 @@ class TestSaveLLMStatusChaptersError:
             use_speaker_recognition=False, expected_files_loc=published["files_loc"], **kwargs,
         )
 
-    def _status_data(self, cache_dir):
-        files = list(cache_dir.rglob("llm_status.json"))
-        assert len(files) == 1
-        return json.loads(files[0].read_text(encoding="utf-8"))
+    def _status_data(self, cm):
+        active = cm.get_cache("youtube", "vid1", exact_variant=True)
+        return json.loads((Path(active["file_path"]) / "llm_status.json").read_bytes())
 
-    def test_failed_status_persists_chapters_error(self, cm, cache_dir):
+    def test_failed_status_persists_chapters_error(self, cm):
         published = _save_sample_capswriter(cm)
         self._write(
             cm, published,
             chapters_status="failed",
             chapters_error="Semantic validation failed after retry: ...",
         )
-        data = self._status_data(cache_dir)
+        data = self._status_data(cm)
         assert data["chapters_status"] == "failed"
         assert data["chapters_error"] == (
             "Semantic validation failed after retry: ..."
@@ -2049,7 +2046,7 @@ class TestSaveLLMStatusChaptersError:
             chapters_error="Semantic validation failed after retry: ...",
         )
         self._write(cm, published, chapters_status="generated")  # re-run, no error passed
-        data = self._status_data(cache_dir)
+        data = self._status_data(cm)
         assert data["chapters_status"] == "generated"
         assert "chapters_error" not in data
 
@@ -2067,7 +2064,7 @@ class TestSaveLLMStatusChaptersError:
             chapters_status="generated",
             chapters_error="stale mistake",
         )
-        data = self._status_data(cache_dir)
+        data = self._status_data(cm)
         assert data["chapters_status"] == "generated"
         assert "chapters_error" not in data
 
@@ -2081,21 +2078,15 @@ class TestSaveLLMStatusChaptersError:
             chapters_error="Semantic validation failed after retry: ...",
         )
         self._write(cm, published, summary_status="generated")
-        data = self._status_data(cache_dir)
+        data = self._status_data(cm)
         assert data["chapters_status"] == "failed"
         assert data["chapters_error"] == (
             "Semantic validation failed after retry: ..."
         )
 
 
-class TestInvalidateLLMStatus:
-    """Tests for invalidate_llm_status: the write-ahead revocation primitive
-    _save_llm_results (llm_ops.py, S1 PR3 review hardening) calls before
-    rewriting any product file, so a mid-rewrite failure can never leave a
-    stale llm_status.json vouching for a torn combination of old/new
-    products."""
-
-    def test_returns_old_content_and_deletes_file(self, cm, cache_dir):
+class TestStatusPublication:
+    def test_new_status_leaves_old_bytes_intact(self, cm, cache_dir):
         published = _save_sample_capswriter(cm)
         cm.save_llm_status(
             platform="youtube", media_id="vid1", use_speaker_recognition=False,
@@ -2106,39 +2097,37 @@ class TestInvalidateLLMStatus:
         status_files = list(cache_dir.rglob("llm_status.json"))
         assert len(status_files) == 1
 
-        old = cm.invalidate_llm_status(
-            platform="youtube", media_id="vid1", use_speaker_recognition=False, expected_files_loc=published["files_loc"],
+        old_bytes = status_files[0].read_bytes()
+        current = cm.save_llm_status(
+            platform="youtube", media_id="vid1", use_speaker_recognition=False,
+            expected_files_loc=published["files_loc"], notes_status="generated",
         )
+        assert current["calibration_status"] == "full"
+        assert current["summary_status"] == "generated"
+        assert current["calibration_stats"]["total_segments"] == 2
+        assert current["notes_status"] == "generated"
+        assert status_files[0].read_bytes() == old_bytes
 
-        assert old["calibration_status"] == "full"
-        assert old["summary_status"] == "generated"
-        assert old["calibration_stats"]["total_segments"] == 2
-        assert not status_files[0].exists()
-
-    def test_no_existing_status_file_returns_empty_dict(self, cm, cache_dir):
-        """Cache exists but no llm_status.json has ever been written (first
-        LLM pass for this media) -- nothing to revoke, no error."""
+    def test_first_status_publication_leaves_original_without_status(self, cm, cache_dir):
         published = _save_sample_capswriter(cm)
-        old = cm.invalidate_llm_status(
-            platform="youtube", media_id="vid1", use_speaker_recognition=False, expected_files_loc=published["files_loc"],
+        cm.save_llm_status(
+            platform="youtube", media_id="vid1", use_speaker_recognition=False,
+            expected_files_loc=published["files_loc"], summary_status="generated",
         )
-        assert old == {}
+        assert not (cache_dir / published["files_loc"] / "llm_status.json").exists()
+        assert cm.get_cache("youtube", "vid1", exact_variant=True)["llm_status"]["summary_status"] == "generated"
 
-    def test_no_cache_record_returns_empty_dict(self, cm):
-        """No video_cache row at all for this platform/media_id -- treated as
-        "nothing to invalidate", not an error (mirrors invalidate_speaker_mapping's
-        precedent for the same situation)."""
-        old = cm.invalidate_llm_status(
-            platform="youtube", media_id="does-not-exist", use_speaker_recognition=False, expected_files_loc="missing-generation",
-        )
-        assert old == {}
+    def test_no_cache_record_creates_no_status(self, cm, cache_dir):
+        with pytest.raises(FileNotFoundError):
+            cm.save_llm_status(
+                platform="youtube", media_id="does-not-exist", use_speaker_recognition=False,
+                expected_files_loc="missing-generation", summary_status="generated",
+            )
+        assert not list(cache_dir.rglob("llm_status.json"))
 
-    def test_deletion_failure_raises_and_leaves_file_untouched(
+    def test_status_write_failure_raises_and_leaves_old_file_untouched(
         self, cm, cache_dir, monkeypatch
     ):
-        """A real deletion failure (e.g. permission error) must propagate so
-        the caller aborts the rewrite instead of proceeding with a status
-        file that could not actually be revoked."""
         published = _save_sample_capswriter(cm)
         cm.save_llm_status(
             platform="youtube", media_id="vid1", use_speaker_recognition=False,
@@ -2147,59 +2136,25 @@ class TestInvalidateLLMStatus:
         status_files = list(cache_dir.rglob("llm_status.json"))
         assert len(status_files) == 1
 
-        def _raising_unlink(self, *args, **kwargs):
+        before = status_files[0].read_bytes()
+        active = cm.get_cache("youtube", "vid1", exact_variant=True)["files_loc"]
+
+        def _fail_write(path, write_fn):
+            assert path.name == "llm_status.json" and path != status_files[0]
             raise OSError("permission denied (simulated)")
 
-        monkeypatch.setattr(cache_manager_module.Path, "unlink", _raising_unlink)
-
-        with pytest.raises(OSError):
-            cm.invalidate_llm_status(
-                platform="youtube", media_id="vid1", use_speaker_recognition=False, expected_files_loc=published["files_loc"],
+        monkeypatch.setattr(cm, "_atomic_write", _fail_write)
+        with pytest.raises(OSError, match="permission denied"):
+            cm.save_llm_status(
+                platform="youtube", media_id="vid1", use_speaker_recognition=False,
+                expected_files_loc=published["files_loc"], summary_status="generated",
             )
+        assert cm.get_cache("youtube", "vid1", exact_variant=True)["files_loc"] == active
+        assert status_files[0].read_bytes() == before
 
-        # The mocked unlink never actually removed the file.
-        assert status_files[0].exists()
 
-
-class TestInvalidateLLMStatusVariantTargeting:
-    """V1 (PR3 review hardening): invalidate_llm_status must target the
-    variant directory using the SAME filter formula as
-    get_cache()/save_llm_result()/save_llm_status() (which all resolve via
-    get_cache(platform, media_id, use_speaker_recognition=...)):
-    use_speaker_recognition=True strictly requires a matching
-    use_speaker_recognition=1 row; False has no extra filter (by design --
-    see get_cache's own "不要求说话人识别时，可以使用任何缓存" precedent,
-    a plain request may reuse a richer speaker-recognition cache row when
-    one exists for the same platform/media_id).
-
-    Root cause / where the divergence is actually observable: the old
-    _speaker_artifact_dir() had no use_speaker_recognition parameter at
-    all, so its query was unconditionally "ORDER BY use_speaker_recognition
-    DESC LIMIT 1" -- identical to get_cache()'s own False-branch query, but
-    critically NOT identical to its True-branch query (which adds `AND
-    use_speaker_recognition = 1`). When only a plain-variant row exists
-    (no speaker-recognition row has ever been created for this
-    platform/media_id) and the caller asks to invalidate the
-    speaker-recognition variant specifically, get_cache(True) correctly
-    reports "no such cache" (None) while the old _speaker_artifact_dir
-    silently fell back to the only row that existed -- the UNRELATED plain
-    variant -- and both read its old status (misreporting it as the
-    speaker variant's) and deleted its file, corrupting a variant that was
-    never meant to be touched this round.
-    """
-
-    def test_true_intent_does_not_fall_back_to_unrelated_plain_variant(
-        self, cm, cache_dir
-    ):
-        """RED on the unfixed code: only a plain-variant row/status file
-        exists; invalidating the speaker-recognition variant (which does
-        not exist yet) must report "nothing to invalidate" and leave the
-        unrelated plain variant's status file untouched. The old
-        _speaker_artifact_dir(), lacking any use_speaker_recognition
-        filter, would instead resolve to the plain variant's directory
-        (the only row that exists) and both return its content as if it
-        belonged to the speaker variant AND delete it -- collateral damage
-        to a variant this round never touches."""
+class TestStatusPublicationVariantTargeting:
+    def test_true_intent_does_not_fall_back_to_unrelated_plain_variant(self, cm, cache_dir):
         published = _save_sample_capswriter(cm, media_id="vid1", platform="youtube")
         cm.save_llm_status(
             platform="youtube", media_id="vid1", use_speaker_recognition=False,
@@ -2210,63 +2165,31 @@ class TestInvalidateLLMStatusVariantTargeting:
         status_files = list(cache_dir.rglob("llm_status.json"))
         assert len(status_files) == 1
 
-        old = cm.invalidate_llm_status(
-            platform="youtube", media_id="vid1", use_speaker_recognition=True, expected_files_loc="missing-speaker-generation",
-        )
-
-        assert old == {}, (
-            "no speaker-recognition variant exists yet -- nothing to invalidate, "
-            "must not silently borrow the unrelated plain variant's status"
-        )
-        assert status_files[0].exists(), (
-            "the unrelated plain variant's status file must survive untouched"
-        )
+        old_bytes = status_files[0].read_bytes()
+        with pytest.raises(FileNotFoundError):
+            cm.save_llm_status(
+                platform="youtube", media_id="vid1", use_speaker_recognition=True,
+                expected_files_loc=published["files_loc"], summary_status="disabled",
+            )
+        assert status_files[0].read_bytes() == old_bytes
         plain_cache = cm.get_cache("youtube", "vid1", use_speaker_recognition=False)
+        assert plain_cache["file_path"] == str(status_files[0].parent)
         assert plain_cache["llm_status"]["calibration_stats"]["variant"] == "plain"
 
-    def test_speaker_variant_invalidated_correctly_when_it_is_the_only_row(
-        self, cm, cache_dir
-    ):
-        """Sanity/regression lock (mirrors the plain-variant case below):
-        when the speaker-recognition variant is the only row for this
-        platform/media_id, asking to invalidate it must hit its own status
-        file -- both before and after the V1 fix, since DESC-first already
-        agreed with the strict filter whenever only one row exists."""
-        published = _save_sample_funasr(cm, media_id="vid1", platform="youtube")
+    @pytest.mark.parametrize("speaker", [True, False])
+    def test_status_publishes_into_its_only_variant(self, cm, speaker):
+        save_sample = _save_sample_funasr if speaker else _save_sample_capswriter
+        published = save_sample(cm, media_id="vid1", platform="youtube")
+        variant = dict(platform="youtube", media_id="vid1", use_speaker_recognition=speaker)
+        label = "speaker" if speaker else "plain"
         cm.save_llm_status(
-            platform="youtube", media_id="vid1", use_speaker_recognition=True,
-            calibration_status="full", expected_files_loc=published["files_loc"],
-            calibration_stats={"total_segments": 1, "variant": "speaker"},
-            summary_status="generated",
+            **variant, calibration_status="full", expected_files_loc=published["files_loc"],
+            calibration_stats={"total_segments": 1, "variant": label}, summary_status="generated",
         )
-
-        old = cm.invalidate_llm_status(
-            platform="youtube", media_id="vid1", use_speaker_recognition=True, expected_files_loc=published["files_loc"],
-        )
-
-        assert old["calibration_stats"]["variant"] == "speaker"
-        assert not list(cache_dir.rglob("llm_status.json"))
-
-    def test_plain_variant_invalidated_correctly_when_it_is_the_only_row(
-        self, cm, cache_dir
-    ):
-        """Same sanity check for the plain variant: False's lenient (no
-        extra filter) resolution must still correctly find and revoke its
-        own status file when it is the only row present."""
-        published = _save_sample_capswriter(cm, media_id="vid1", platform="youtube")
-        cm.save_llm_status(
-            platform="youtube", media_id="vid1", use_speaker_recognition=False,
-            calibration_status="full", expected_files_loc=published["files_loc"],
-            calibration_stats={"total_segments": 1, "variant": "plain"},
-            summary_status="generated",
-        )
-
-        old = cm.invalidate_llm_status(
-            platform="youtube", media_id="vid1", use_speaker_recognition=False, expected_files_loc=published["files_loc"],
-        )
-
-        assert old["calibration_stats"]["variant"] == "plain"
-        assert not list(cache_dir.rglob("llm_status.json"))
+        active = cm.get_cache(**variant, exact_variant=True)
+        assert active["files_loc"] != published["files_loc"]
+        assert active["llm_status"]["calibration_stats"]["variant"] == label
+        assert cm.get_cache("youtube", "vid1", use_speaker_recognition=not speaker, exact_variant=True) is None
 
 
 # ---------------------------------------------------------------------------

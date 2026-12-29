@@ -455,6 +455,8 @@ class TestFingerprintAndOrder:
         )["files_loc"]
         assert second != first
         _seed_published(cm, second, CalibrationStatus.FULL, content_fingerprint=FINGERPRINT_B)
+        current = cm.get_cache(PLATFORM, MEDIA_ID, use_speaker_recognition=False, exact_variant=True)
+        assert current["files_loc"] != current["lineage"] == second
         current_text = _bytes(cm, "llm_calibrated.txt")
         current_status = _status_bytes(cm)
 
@@ -463,7 +465,7 @@ class TestFingerprintAndOrder:
 
         assert cm.get_cache(
             PLATFORM, MEDIA_ID, use_speaker_recognition=False, exact_variant=True,
-        )["files_loc"] == second
+        )['files_loc'] == current["files_loc"]
         assert _bytes(cm, "llm_calibrated.txt") == current_text
         assert _status_bytes(cm) == current_status
 

@@ -291,22 +291,24 @@ class TestResummarizeRoute:
             variant = {"platform": "youtube", "media_id": "abc123", "use_speaker_recognition": False}
             v1 = manager.get_cache_strict(**variant, exact_variant=True)
             v1_fingerprint = transcript_source_fingerprint(v1["transcript_data"])
-            assert manager.save_llm_result(
-                **variant, expected_files_loc=v1["files_loc"], llm_type="summary", content="Summary v1",
-            )
-            manager.save_llm_status(
-                **variant, expected_files_loc=v1["files_loc"],
-                calibration_status="full", summary_status="generated",
-                base_status=dict.fromkeys(
-                    (CALIBRATION_TRANSCRIPT_FINGERPRINT_KEY, SUMMARY_TRANSCRIPT_FINGERPRINT_KEY),
-                    v1_fingerprint,
-                ),
-            )
+            with manager.stage_llm_publication(**variant, expected_files_loc=v1["lineage"]) as staged:
+                manager.write_llm_artifact(staged, "summary", "Summary v1")
+                manager.write_llm_status(staged, {
+                    "calibration_status": "full", "summary_status": "generated",
+                    CALIBRATION_TRANSCRIPT_FINGERPRINT_KEY: v1_fingerprint,
+                    SUMMARY_TRANSCRIPT_FINGERPRINT_KEY: v1_fingerprint,
+                })
             raw_v2 = "New transcript body"
             v2 = manager.save_cache(
                 **variant, url="https://www.youtube.com/watch?v=abc123",
                 transcript_data=raw_v2, transcript_type="capswriter",
             )
+            with manager.stage_llm_publication(**variant, expected_files_loc=v2["files_loc"]) as staged:
+                manager.write_llm_artifact(staged, "calibrated", v1["llm_calibrated"])
+                manager.write_llm_status(staged, {
+                    "calibration_status": "full",
+                    CALIBRATION_TRANSCRIPT_FINGERPRINT_KEY: v1_fingerprint,
+                })
             client, llm_queue = self._build_client(manager, monkeypatch)
             response = client.post("/api/resummarize", json={"view_token": token})
             assert response.status_code == 200 and response.json()["code"] == 202
@@ -348,7 +350,7 @@ class TestResummarizeRoute:
         cache_manager = CacheManager(str(tmp_path / "cache"))
         try:
             view_token = self._seed_original_task(cache_manager, with_calibrated=True)
-            generation = cache_manager.get_cache("youtube", "abc123", exact_variant=True)["files_loc"]
+            generation = cache_manager.get_cache("youtube", "abc123", exact_variant=True)["lineage"]
             cache_manager.save_llm_result(
                 platform="youtube", media_id="abc123",
                 use_speaker_recognition=False,
@@ -459,7 +461,7 @@ class TestResummarizeRoute:
             first_task_id = first.json()["data"]["task_id"]
             generation = cache_manager.get_cache(
                 "youtube", "abc123", exact_variant=True
-            )["files_loc"]
+            )["lineage"]
             cache_manager.save_llm_result(
                 platform="youtube",
                 media_id="abc123",
@@ -503,7 +505,6 @@ class TestResummarizeRoute:
         cache_manager = CacheManager(str(tmp_path / "cache"))
         try:
             view_token = self._seed_original_task(cache_manager, with_calibrated=True)
-            generation = cache_manager.get_cache("youtube", "abc123", exact_variant=True)["files_loc"]
             registry = _InflightTaskRegistry({"transcription": 1, "llm": 1})
             audit_logger = MagicMock()
             client, llm_queue = self._build_client(
@@ -521,31 +522,23 @@ class TestResummarizeRoute:
                 task_count_before = cursor.fetchone()[0]
 
             call_index = 0
+            original_admit = task_convergence.admit_or_converge_task
 
-            def _complete_before_tx(cursor, token):
+            def _complete_before_tx(**kwargs):
                 nonlocal call_index
                 call_index += 1
-                if call_index == 1:
-                    cache_manager.save_llm_result(
-                        platform="youtube",
-                        media_id="abc123",
-                        use_speaker_recognition=False,
-                        expected_files_loc=generation,
-                        llm_type="summary",
-                        content="freshly generated summary",
-                    )
-                    cache_manager.save_llm_status(
-                        platform="youtube",
-                        media_id="abc123",
-                        use_speaker_recognition=False,
-                        expected_files_loc=generation,
-                        summary_status=SummaryStatus.GENERATED,
-                    )
-                return None
+                snapshot = kwargs["cache_data"]
+                variant = dict(platform="youtube", media_id="abc123", use_speaker_recognition=False)
+                with cache_manager.stage_llm_publication(**variant, expected_files_loc=snapshot["lineage"]) as staged:
+                    cache_manager.write_llm_artifact(staged, "summary", "freshly generated summary")
+                    cache_manager.write_llm_status(staged, {"summary_status": SummaryStatus.GENERATED})
+                current = cache_manager.get_cache(**variant, exact_variant=True)
+                assert current["files_loc"] != snapshot["files_loc"]
+                assert current["lineage"] == snapshot["lineage"]
+                assert not snapshot.get("llm_summary")
+                return original_admit(**kwargs)
 
-            monkeypatch.setattr(
-                task_convergence, "find_inflight_summary_task", _complete_before_tx
-            )
+            monkeypatch.setattr(task_convergence, "admit_or_converge_task", _complete_before_tx)
 
             resp = client.post("/api/resummarize", json={"view_token": view_token})
 
@@ -631,7 +624,7 @@ class TestResummarizeRoute:
         cache_manager = CacheManager(str(tmp_path / "cache"))
         try:
             view_token = self._seed_original_task(cache_manager, with_calibrated=True)
-            generation = cache_manager.get_cache("youtube", "abc123", exact_variant=True)["files_loc"]
+            generation = cache_manager.get_cache("youtube", "abc123", exact_variant=True)["lineage"]
             cache_manager.save_llm_result(
                 platform="youtube", media_id="abc123",
                 use_speaker_recognition=False,
@@ -788,7 +781,7 @@ class TestResummarizeRoute:
             view_token = self._seed_original_task(cache_manager, with_calibrated=True)
             generation = cache_manager.get_cache(
                 "youtube", "abc123", exact_variant=True
-            )["files_loc"]
+            )["lineage"]
             cache_manager.save_llm_result(
                 platform="youtube", media_id="abc123",
                 use_speaker_recognition=False,
