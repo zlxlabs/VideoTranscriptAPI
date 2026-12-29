@@ -678,8 +678,13 @@ def test_final_result_returns_and_writes_products_on_python311(tmp_path):
 
     # The fake server consumed the SDK's real serialized frame and answered the
     # real UUID, then deliberately kept the connection open.
-    assert len(payload["frames"]) == 1, payload["frames"]
-    frame = payload["frames"][0]
+    # Streaming may emit multiple non-final frames before the final frame.
+    assert payload["frames"], payload["frames"]
+    assert all(frame["encoding"] == "flac" for frame in payload["frames"])
+    assert all(frame["task_id"] == payload["task_id"] for frame in payload["frames"])
+    assert all(frame["is_final"] is False and frame["samples_total"] is None
+               for frame in payload["frames"][:-1])
+    frame = payload["frames"][-1]
     assert frame["is_final"] is True and frame["encoding"] == "flac"
     assert frame["samples_total"] == _EXPECTED_SAMPLES_TOTAL
     assert frame["task_id"] == payload["task_id"]
