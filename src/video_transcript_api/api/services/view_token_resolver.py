@@ -20,8 +20,11 @@ from ...transcriber.segments import normalize_segments
 from ...utils.llm_status import (
     CALIBRATION_GENERATION_KEY,
     CalibrationStatus,
+    LayerValidity,
     NotesStatus,
     SummaryStatus,
+    artifact_layer_source_matches,
+    artifact_layer_validity,
 )
 from ...utils.logging import setup_logger
 from ...utils.url_parser import normalize_share_url
@@ -333,48 +336,31 @@ class ViewTokenResolver:
     def _resolve_summary_state(
         self, task_info: Dict[str, Any], cache_data: Dict[str, Any]
     ) -> tuple:
-        """Resolve the honest summary display state and its display text.
-
-        The task-status column is authoritative, followed by llm_status.json.
-        Legacy tasks without either source are conservatively inferred from the
-        presence of a real summary file.
-        """
-        summary_status = task_info.get("summary_status")
+        """Present the current cache state; old task rows are only a legacy hint."""
+        llm_status = cache_data.get("llm_status") or {}
+        raw_summary = self._first_usable_text(cache_data.get("llm_summary"))
+        summary_status = llm_status.get("summary_status") or task_info.get("summary_status")
+        if not summary_status and raw_summary is not None:
+            summary_status = SummaryStatus.GENERATED
         if not summary_status:
-            llm_status = cache_data.get("llm_status") or {}
-            summary_status = llm_status.get("summary_status")
-
-        raw_summary = cache_data.get("llm_summary")
-        if raw_summary is not None and not isinstance(raw_summary, str):
-            raw_summary = str(raw_summary)
-        has_summary_text = bool(raw_summary)
-
-        if summary_status:
-            if summary_status == SummaryStatus.GENERATED:
-                return SummaryStatus.GENERATED, (
-                    raw_summary if has_summary_text else None
-                )
+            return SummaryStatus.SKIPPED_SHORT, None
+        if summary_status != SummaryStatus.GENERATED:
             return summary_status, None
-
-        if has_summary_text:
-            return SummaryStatus.GENERATED, raw_summary
-        return SummaryStatus.SKIPPED_SHORT, None
+        # Legacy status inference is presentation-only, never a regeneration hit.
+        snapshot = {**cache_data, "llm_status": {**llm_status, "summary_status": summary_status}}
+        if artifact_layer_validity(snapshot, layer="summary") is LayerValidity.SATISFIED:
+            return summary_status, raw_summary
+        return None, None
 
     def _resolve_notes_state(
         self, cache_data: Dict[str, Any]
     ) -> tuple[Optional[str], Optional[str]]:
-        """Resolve detailed-notes status and expose text only when generated."""
         llm_status = cache_data.get("llm_status") or {}
         notes_status = llm_status.get("notes_status")
-        raw_notes = cache_data.get("llm_notes")
-        if raw_notes is not None and not isinstance(raw_notes, str):
-            raw_notes = str(raw_notes)
-        has_notes_text = bool(raw_notes and raw_notes.strip())
-
-        if notes_status == NotesStatus.GENERATED:
-            return NotesStatus.GENERATED, raw_notes if has_notes_text else None
-        if notes_status:
+        if notes_status != NotesStatus.GENERATED:
             return notes_status, None
+        if artifact_layer_validity(cache_data, layer="notes") is LayerValidity.SATISFIED:
+            return notes_status, cache_data["llm_notes"]
         return None, None
 
     @staticmethod
@@ -578,22 +564,20 @@ class ViewTokenResolver:
         otherwise calibrated text wins so stale llm_processed.json cannot
         silently overwrite a newer calibration round.
         """
-        calibrated = self._first_usable_text(cache_data.get("llm_calibrated"))
-        structured_text, structured_payload, entries = self._structured_transcript(
-            cache_data
-        )
-        if structured_text is not None and structured_payload is not None:
-            if calibrated is None or self._structured_matches_calibrated(
-                cache_data, structured_payload, entries, calibrated
-            ):
-                return "structured", structured_text, structured_payload
-            logger.warning(
-                "Skipping stale or unproven llm_processed.json; "
-                "using llm_calibrated.txt"
-            )
-
-        if calibrated is not None:
-            return "calibrated", calibrated, None
+        if artifact_layer_source_matches(cache_data, layer="calibration"):
+            calibrated = self._first_usable_text(cache_data.get("llm_calibrated"))
+            structured_text, structured_payload, entries = self._structured_transcript(cache_data)
+            if structured_text is not None and structured_payload is not None:
+                if calibrated is None or self._structured_matches_calibrated(
+                    cache_data, structured_payload, entries, calibrated
+                ):
+                    return "structured", structured_text, structured_payload
+                logger.warning(
+                    "Skipping stale or unproven llm_processed.json; "
+                    "using llm_calibrated.txt"
+                )
+            if calibrated is not None:
+                return "calibrated", calibrated, None
 
         original = self._first_usable_text(cache_data.get("transcript_data"))
         if original is not None:

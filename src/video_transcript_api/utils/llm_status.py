@@ -226,6 +226,8 @@ SUMMARY_TRANSCRIPT_FINGERPRINT_KEY = "summary_transcript_fingerprint"
 LAYER_TRANSCRIPT_FINGERPRINT_KEYS = {
     "calibration": CALIBRATION_TRANSCRIPT_FINGERPRINT_KEY,
     "summary": SUMMARY_TRANSCRIPT_FINGERPRINT_KEY,
+    "chapters": "chapters_transcript_fingerprint",
+    "notes": "notes_transcript_fingerprint",
 }
 
 
@@ -295,16 +297,21 @@ def resolve_task_transcript_fingerprint(llm_task: Mapping[str, Any]) -> str | No
     )
 
 
-class LayerValidity(StrEnum):
-    """Single-judge verdict for whether a cached calibration/summary layer is valid.
+def snapshot_transcript_fingerprint(cache_data, *, formatted_transcript=None) -> str | None:
+    """Identify the original input of the captured cache variant, not its derivatives."""
+    original = cache_data.get("transcript_data")
+    if cache_data.get("transcript_type") == "funasr" and not cache_data.get("use_speaker_recognition"):
+        if formatted_transcript is None and isinstance(original, Mapping):
+            from ..transcriber.funasr_client import FunASRSpeakerClient
 
-    * ``SATISFIED``: trusted terminal status + non-empty cached text + matching
-      language.
-    * ``DISABLED``: user explicitly turned the layer off; callers decide
-      whether to keep it closed (recalibrate) or run it (explicit request).
-    * ``REDO``: historical PENDING, FAILED, NONE, missing/unrecognized
-      status, missing/empty artifact, or language mismatch.
-    """
+            # This formatter does not use any instance state or ASR service.
+            formatted_transcript = FunASRSpeakerClient.format_transcript_with_speakers(None, original)
+        return transcript_source_fingerprint(formatted_transcript)
+    return transcript_source_fingerprint(original)
+
+
+class LayerValidity(StrEnum):
+    """Whether a cached layer meets its completion and source requirements."""
 
     SATISFIED = "satisfied"
     DISABLED = "disabled"
@@ -314,24 +321,72 @@ class LayerValidity(StrEnum):
 _TRUSTED_TERMINAL_LAYER_STATUSES = {
     "calibration": frozenset({CalibrationStatus.FULL, CalibrationStatus.PARTIAL}),
     "summary": frozenset({SummaryStatus.GENERATED, SummaryStatus.SKIPPED_SHORT}),
-}
-
-_DISABLED_LAYER_STATUSES = {
-    "calibration": frozenset({CalibrationStatus.DISABLED}),
-    "summary": frozenset({SummaryStatus.DISABLED}),
+    "chapters": frozenset({ChaptersStatus.GENERATED}),
+    "notes": frozenset({NotesStatus.GENERATED}),
 }
 
 _LAYER_ARTIFACT_KEYS = {
     "calibration": "llm_calibrated",
     "summary": "llm_summary",
+    "chapters": "llm_chapters",
+    "notes": "llm_notes",
 }
 
 
-def _has_non_empty_artifact(cache_data, layer: str) -> bool:
-    if not isinstance(cache_data, dict):
+def _fingerprints_conflict(stored, current) -> bool:
+    return isinstance(stored, str) and bool(stored and current and stored != current)
+
+
+def artifact_layer_source_matches(
+    cache_data, *, layer: str, current_transcript_fingerprint: str | None = None,
+) -> bool:
+    """Reject explicit conflicts; absent or incomparable legacy stamps are not conflicts."""
+    status = cache_data.get("llm_status") or {}
+    stored_fp = status.get(LAYER_TRANSCRIPT_FINGERPRINT_KEYS[layer])
+    if stored_fp is None:
+        if layer == "calibration":
+            stored_fp = (cache_data.get("llm_processed") or {}).get(TRANSCRIPT_SOURCE_FINGERPRINT_KEY)
+        if stored_fp is None:
+            stored_fp = status.get(TRANSCRIPT_SOURCE_FINGERPRINT_KEY)
+    if stored_fp and _fingerprints_conflict(
+        stored_fp, current_transcript_fingerprint or snapshot_transcript_fingerprint(cache_data)
+    ):
         return False
-    value = cache_data.get(_LAYER_ARTIFACT_KEYS[layer])
-    return isinstance(value, str) and value.strip() != ""
+
+    if layer != "calibration":
+        from ..i18n import get_language
+
+        provenance = status.get("artifact_provenance") or {}
+        if provenance.get("schema_version") == "artifact-provenance-v1":
+            record = (provenance.get("layers") or {}).get(layer) or {}
+            language = record.get("language")
+            if isinstance(language, str) and language and language != get_language():
+                return False
+
+    if layer == "notes":
+        # Notes consume the chapter anchors and cannot outlive that source.
+        return artifact_layer_source_matches(
+            cache_data, layer="chapters", current_transcript_fingerprint=current_transcript_fingerprint,
+        )
+    if layer == "chapters":
+        chapter_source = (cache_data.get("llm_chapters") or {}).get("source") or {}
+        kind = chapter_source.get("kind")
+        segments = None
+        if kind in ("dialogs", "cached_dialogs", "structured", "plain_structured"):
+            if not artifact_layer_source_matches(
+                cache_data, layer="calibration", current_transcript_fingerprint=current_transcript_fingerprint,
+            ):
+                return False
+            segments = (cache_data.get("llm_processed") or {}).get("dialogs")
+        elif kind in ("segments", "timeline"):
+            segments = cache_data.get("segments")
+        if segments and chapter_source.get("fingerprint"):
+            from ..llm.processors.notes_processor import compute_notes_anchor_fingerprint
+
+            return not _fingerprints_conflict(
+                chapter_source["fingerprint"], compute_notes_anchor_fingerprint(segments),
+            )
+    return True
 
 
 def artifact_layer_validity(
@@ -341,44 +396,23 @@ def artifact_layer_validity(
     language_mismatch: bool = False,
     current_transcript_fingerprint: str | None = None,
 ) -> LayerValidity:
-    """Single judge deciding whether cached calibration/summary layers need redo.
-
-    Reads only the current media/variant's honest status (never infers
-    completion from file presence alone) plus the optional transcript source
-    fingerprint (#504).
-    """
+    """Judge completion against the captured variant's status, artifact and source."""
     if layer not in _TRUSTED_TERMINAL_LAYER_STATUSES:
         raise ValueError(f"artifact_layer_validity: unknown layer {layer!r}")
-
-    status_obj = cache_data.get("llm_status") if isinstance(cache_data, dict) else None
-    status = status_obj.get(f"{layer}_status") if isinstance(status_obj, dict) else None
-
-    if status in _DISABLED_LAYER_STATUSES[layer]:
+    if not isinstance(cache_data, dict):
+        return LayerValidity.REDO
+    status_obj = cache_data.get("llm_status") or {}
+    status = status_obj.get(f"{layer}_status")
+    if status == "disabled":
         return LayerValidity.DISABLED
-
-    layer_fp_key = LAYER_TRANSCRIPT_FINGERPRINT_KEYS.get(layer)
-    stored_fp = (
-        status_obj.get(layer_fp_key)
-        if isinstance(status_obj, dict) and layer_fp_key is not None
-        else None
-    )
-    if stored_fp is None and isinstance(status_obj, dict):
-        stored_fp = status_obj.get(TRANSCRIPT_SOURCE_FINGERPRINT_KEY)
-    if (
-        isinstance(stored_fp, str)
-        and stored_fp != ""
-        and isinstance(current_transcript_fingerprint, str)
-        and current_transcript_fingerprint != ""
-        and stored_fp != current_transcript_fingerprint
+    if language_mismatch or not artifact_layer_source_matches(
+        cache_data, layer=layer, current_transcript_fingerprint=current_transcript_fingerprint,
     ):
         return LayerValidity.REDO
-
-    if language_mismatch:
-        return LayerValidity.REDO
-
-    if status in _TRUSTED_TERMINAL_LAYER_STATUSES[layer] and _has_non_empty_artifact(
-        cache_data, layer
-    ):
+    if layer == "chapters" and status in (ChaptersStatus.SKIPPED_SHORT, ChaptersStatus.SKIPPED_NO_TIMELINE):
         return LayerValidity.SATISFIED
-
+    value = cache_data.get(_LAYER_ARTIFACT_KEYS[layer])
+    has_artifact = isinstance(value, dict) if layer == "chapters" else isinstance(value, str) and bool(value.strip())
+    if status in _TRUSTED_TERMINAL_LAYER_STATUSES[layer] and has_artifact:
+        return LayerValidity.SATISFIED
     return LayerValidity.REDO

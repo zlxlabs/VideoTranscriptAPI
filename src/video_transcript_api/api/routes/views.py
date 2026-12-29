@@ -52,7 +52,9 @@ from ...utils.timeutil import format_datetime_for_display
 from ...utils.llm_status import (
     CalibrationStatus,
     ChaptersStatus,
+    LayerValidity,
     NotesStatus,
+    artifact_layer_validity,
     derive_calibration_status_from_stats,
 )
 
@@ -231,6 +233,9 @@ def _read_export_content(view_data: Dict[str, Any], export_type: str) -> Optiona
             return None
         selected = view_data.get("transcript")
         return selected if isinstance(selected, str) and selected.strip() else None
+    if export_type in ("summary", "notes") and export_type in view_data:
+        # Do not reopen an artifact the resolver withheld from the page.
+        return view_data[export_type]
     key = "transcript_raw_text" if export_type == "transcript" else f"llm_{export_type}"
     snapshot = view_data.get("artifact_snapshot")
     if snapshot is not None:
@@ -1069,7 +1074,11 @@ def _prepare_success_view(view_data: Dict[str, Any]) -> Dict[str, Any]:
 
     snapshot = view_data.get("artifact_snapshot") or {}
     cache_dir = view_data.get("cache_dir")
-    chapters_payload = snapshot.get("llm_chapters")
+    chapters_payload = (
+        snapshot.get("llm_chapters")
+        if artifact_layer_validity(snapshot, layer="chapters") is LayerValidity.SATISFIED
+        else None
+    )
 
     if view_data.get("summary"):
         view_data["summary_html"] = render_markdown_to_html(view_data["summary"])
@@ -1254,7 +1263,7 @@ def _prepare_success_view(view_data: Dict[str, Any]) -> Dict[str, Any]:
                     logger.error(f"Failed to prepare chapters data: {exc}")
                     view_data["chapters_data"] = None
                     chapters_for_view = None
-            else:
+            elif snapshot.get("llm_chapters") is None:
                 logger.debug(
                     "chapters_status=generated but llm_chapters.json missing; skip block"
                 )
