@@ -23,6 +23,7 @@ from ...utils.llm_status import (
     CALIBRATION_GENERATION_KEY,
     CALIBRATION_TRANSCRIPT_FINGERPRINT_KEY,
     CHAPTERS_SKIP_STATUSES,
+    CHAPTERS_TIMELINE_FINGERPRINT_KEY,
     CHAPTERS_TRANSCRIPT_FINGERPRINT_KEY,
     SUMMARY_TRANSCRIPT_FINGERPRINT_KEY,
     TRANSCRIPT_SOURCE_FINGERPRINT_KEY,
@@ -31,6 +32,7 @@ from ...utils.llm_status import (
     SummaryStatus,
     calibration_content_matches_published,
     mint_calibration_generation,
+    snapshot_timeline_fingerprint,
     snapshot_transcript_fingerprint,
 )
 
@@ -771,6 +773,11 @@ def _save_llm_results(
         if calibrated_saved:
             status_base[CALIBRATION_GENERATION_KEY] = calibration_generation
         chapter_skipped = effective_chapters_status in CHAPTERS_SKIP_STATUSES
+        if chapter_skipped:
+            status_base[CHAPTERS_TIMELINE_FINGERPRINT_KEY] = snapshot_timeline_fingerprint(publication_snapshot or {})
+        elif effective_chapters_status is not None and CHAPTERS_TIMELINE_FINGERPRINT_KEY in status_base:
+            status_base.pop(CHAPTERS_TIMELINE_FINGERPRINT_KEY)
+            clear_fields.append(CHAPTERS_TIMELINE_FINGERPRINT_KEY)
         for updated, layer_fp_key, fingerprint in (
             (calibrated_saved, CALIBRATION_TRANSCRIPT_FINGERPRINT_KEY, transcript_source_fp),
             (summary_saved, SUMMARY_TRANSCRIPT_FINGERPRINT_KEY, transcript_source_fp),

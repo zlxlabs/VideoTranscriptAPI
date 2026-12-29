@@ -224,6 +224,7 @@ TRANSCRIPT_SOURCE_FINGERPRINT_KEY = "transcript_source_fingerprint"
 CALIBRATION_TRANSCRIPT_FINGERPRINT_KEY = "calibration_transcript_fingerprint"
 SUMMARY_TRANSCRIPT_FINGERPRINT_KEY = "summary_transcript_fingerprint"
 CHAPTERS_TRANSCRIPT_FINGERPRINT_KEY = "chapters_transcript_fingerprint"
+CHAPTERS_TIMELINE_FINGERPRINT_KEY = "chapters_timeline_fingerprint"
 LAYER_TRANSCRIPT_FINGERPRINT_KEYS = {
     "calibration": CALIBRATION_TRANSCRIPT_FINGERPRINT_KEY,
     "summary": SUMMARY_TRANSCRIPT_FINGERPRINT_KEY,
@@ -313,6 +314,18 @@ def snapshot_transcript_fingerprint(cache_data, *, formatted_transcript=None) ->
         transcription_data=original,
         transcript=formatted_transcript,
     )
+
+
+def snapshot_timeline_fingerprint(cache_data) -> str:
+    """Stamp the ordered time boundaries used to decide whether chapters can run."""
+    from ..transcriber.segments import normalize_segments
+
+    raw = cache_data.get("segments") or cache_data.get("transcription_data") or cache_data.get("transcript_data")
+    segments = normalize_segments(raw) or []
+    times = [(segment["start_time"], segment["end_time"]) for segment in segments]
+    if not any(start is not None for start, _ in times):
+        return "none"
+    return hashlib.sha256(json.dumps(times).encode("utf-8")).hexdigest()
 
 
 class LayerValidity(StrEnum):
@@ -407,8 +420,8 @@ def artifact_layer_validity(
 ) -> LayerValidity:
     """Judge completion against the captured variant's status, artifact and source.
 
-    Downstream generation can use verified chapters in a different language;
-    this does not make those chapters a same-language generation cache hit.
+    Readers and downstream generation can use verified artifacts in another
+    language without making them a same-language generation cache hit.
     """
     if layer not in _TRUSTED_TERMINAL_LAYER_STATUSES:
         raise ValueError(f"artifact_layer_validity: unknown layer {layer!r}")
@@ -423,9 +436,14 @@ def artifact_layer_validity(
     if layer == "chapters" and status in CHAPTERS_SKIP_STATUSES:
         # A skip has no chapter artifact of its own. A retained chapter file
         # from an older run is not evidence for or against this skip.
+        stored_timeline = status_data.get(CHAPTERS_TIMELINE_FINGERPRINT_KEY)
+        if stored_timeline is None and status == ChaptersStatus.SKIPPED_NO_TIMELINE:
+            stored_timeline = "none"  # Recheck legacy no-timestamp skips when a timeline appears.
+        if stored_timeline is not None and stored_timeline != snapshot_timeline_fingerprint(cache_data):
+            return LayerValidity.REDO
         stored = status_data.get(CHAPTERS_TRANSCRIPT_FINGERPRINT_KEY)
         if stored is None:
-            return LayerValidity.SATISFIED  # Legacy, unstamped skip.
+            return LayerValidity.SATISFIED  # Legacy, unstamped transcript.
         current = current_transcript_fingerprint or snapshot_transcript_fingerprint(cache_data)
         return LayerValidity.SATISFIED if stored == current else LayerValidity.REDO
     if not artifact_layer_source_matches(

@@ -268,7 +268,7 @@ def test_legacy_generation_language_must_match_service_language(monkeypatch, pro
 
 
 @pytest.mark.parametrize("skip", [ChaptersStatus.SKIPPED_SHORT, ChaptersStatus.SKIPPED_NO_TIMELINE])
-def test_published_chapter_skip_is_only_valid_for_its_transcript(tmp_path, monkeypatch, skip):
+def test_published_chapter_skip_is_only_valid_for_its_transcript_and_timeline(tmp_path, monkeypatch, skip):
     import json
     from pathlib import Path
 
@@ -280,15 +280,20 @@ def test_published_chapter_skip_is_only_valid_for_its_transcript(tmp_path, monke
     monkeypatch.setattr(llm_ops, "cache_manager", manager)
     variant = {"platform": "youtube", "media_id": "chapter-skip", "use_speaker_recognition": False}
 
-    def publish(text):
+    def publish(text, timeline):
         return manager.save_cache(
             **variant, url="https://www.youtube.com/watch?v=chapter-skip",
-            transcript_type="capswriter", transcript_data=text,
+            transcript_type="capswriter", transcript_data=text, extra_json_data=timeline,
         )
 
     try:
         original = "Short transcript"
-        generation = publish(original)["files_loc"]
+        short_timeline = {"segments": [
+            {"text": "Short", "start": 0, "end": 1},
+            {"text": "transcript", "start": 1, "end": 2},
+        ]}
+        initial_timeline = short_timeline if skip == ChaptersStatus.SKIPPED_SHORT else None
+        generation = publish(original, initial_timeline)["files_loc"]
         llm_ops._save_llm_results(
             **variant, task_id="chapter-skip", calibrate_only=False,
             result_dict={"expected_files_loc": generation, "chapters_status": skip},
@@ -302,15 +307,54 @@ def test_published_chapter_skip_is_only_valid_for_its_transcript(tmp_path, monke
         assert "llm_chapters" not in snapshot
         assert artifact_layer_validity(snapshot, layer="chapters") is LayerValidity.SATISFIED
 
-        assert publish("Replacement transcript")["files_loc"] != generation
+        changed_timeline = {"segments": [
+            short_timeline["segments"][0], {"text": "transcript", "start": 1, "end": 30},
+        ]}
+        assert publish(original, changed_timeline)["files_loc"] != generation
+        retimed = manager.get_cache_strict(**variant, exact_variant=True)
+        assert retimed["transcript_data"] == original
+        assert retimed["segments"][-1]["end_time"] == 30
+        assert retimed["llm_status"] == persisted
+        assert artifact_layer_validity(retimed, layer="chapters") is LayerValidity.REDO
+        stamp = persisted["chapters_timeline_fingerprint"]
+        if initial_timeline is None:
+            assert stamp == "none"
+        else:
+            assert len(stamp) == 64 and int(stamp, 16) >= 0
+
+        assert publish("Replacement transcript", initial_timeline)["files_loc"] != generation
         replaced = manager.get_cache_strict(**variant, exact_variant=True)
         assert (
             replaced["llm_status"]["chapters_transcript_fingerprint"]
             == persisted["chapters_transcript_fingerprint"]
         )
         assert artifact_layer_validity(replaced, layer="chapters") is LayerValidity.REDO
+
+        llm_ops._save_llm_results(
+            **variant, task_id="chapter-skip-disabled", calibrate_only=False,
+            result_dict={"expected_files_loc": replaced["files_loc"], "chapters_status": ChaptersStatus.DISABLED},
+            processing_options={"calibrate": False, "summarize": False, "chapters": False},
+        )
+        disabled_file = Path(replaced["file_path"]) / "llm_status.json"
+        disabled = json.loads(disabled_file.read_bytes())
+        assert disabled["chapters_status"] == ChaptersStatus.DISABLED
+        assert "chapters_timeline_fingerprint" not in disabled
     finally:
         manager.close()
+
+
+@pytest.mark.parametrize("source", ["segments", "transcription_data", "transcript_data"])
+def test_unstamped_no_timeline_skip_is_invalidated_by_timestamps(source):
+    snapshot = {"llm_status": {"chapters_status": ChaptersStatus.SKIPPED_NO_TIMELINE}}
+    untimed = [{"text": "First"}, {"text": "Second"}]
+    timed = [
+        {"text": "First", "start_time": 0, "end_time": 1},
+        {"text": "Second", "start_time": 1, "end_time": 2},
+    ]
+    snapshot[source] = untimed if source == "segments" else {"segments": untimed}
+    assert artifact_layer_validity(snapshot, layer="chapters") is LayerValidity.SATISFIED
+    snapshot[source] = timed if source == "segments" else {"segments": timed}
+    assert artifact_layer_validity(snapshot, layer="chapters") is LayerValidity.REDO
 
 
 def test_transcript_fingerprint_mismatch_marks_calibration_and_summary_redo(
@@ -664,7 +708,7 @@ def test_per_layer_fingerprint_isolation_and_speaker_parity(monkeypatch, tmp_pat
         cm.close()
 
 
-@pytest.mark.parametrize("case", ["current", "stale", "legacy"])
+@pytest.mark.parametrize("case", ["current", "stale", "legacy", "language-switch"])
 def test_published_generation_has_consistent_consumers(case, monkeypatch, tmp_path):
     import json
     from pathlib import Path
@@ -681,11 +725,14 @@ def test_published_generation_has_consistent_consumers(case, monkeypatch, tmp_pa
         CALIBRATION_TRANSCRIPT_FINGERPRINT_KEY, SUMMARY_TRANSCRIPT_FINGERPRINT_KEY,
         transcript_source_fingerprint,
     )
+    from video_transcript_api.utils.logging.logger import load_config
 
     manager = CacheManager(str(tmp_path / "cache"))
     variant = {"platform": "youtube", "media_id": "validity-matrix", "use_speaker_recognition": False}
     url = "https://www.youtube.com/watch?v=validity-matrix"
     current = case != "stale"
+    language_switch = case == "language-switch"
+    monkeypatch.setitem(load_config(), "language", "zh-CN")
 
     def publish(text):
         timeline = {"segments": [{"text": text, "start": 0, "end": 1000}]}
@@ -724,6 +771,10 @@ def test_published_generation_has_consistent_consumers(case, monkeypatch, tmp_pa
             **variant, expected_files_loc=generation, base_status=source_stamps,
             calibration_status="full", summary_status="generated",
             notes_status="generated", chapters_status="generated",
+            artifact_provenance={
+                "schema_version": "artifact-provenance-v1",
+                "layers": {layer: {"language": "zh-CN"} for layer in ("summary", "chapters", "notes")},
+            } if language_switch else None,
         )
         headline = "Version one share card"
         (Path(manager.cache_dir) / generation / "llm_share_card.json").write_text(
@@ -733,36 +784,47 @@ def test_published_generation_has_consistent_consumers(case, monkeypatch, tmp_pa
         )
         task = manager.create_task(**variant, url=url)
         manager.update_task_status(task["task_id"], "success")
-        if case != "current":
+        if case in ("stale", "legacy"):
             original = "Original version two"
             new_generation, _ = publish(original)
             assert new_generation != generation
         snapshot = manager.get_cache_strict(**variant, exact_variant=True)
         assert snapshot["transcript_data"] == original
         assert snapshot["llm_calibrated"] == artifacts["calibrated"]
+        if language_switch:
+            for layer in ("summary", "chapters", "notes"):
+                assert artifact_layer_validity(snapshot, layer=layer) is LayerValidity.SATISFIED
+            monkeypatch.setitem(load_config(), "language", "en")
+            for layer in ("summary", "chapters", "notes"):
+                assert artifact_layer_validity(snapshot, layer=layer) is LayerValidity.REDO
         result, queued, _, finalized = _invoke_cache_hit(
             monkeypatch, snapshot,
             registry=_InflightTaskRegistry({"transcription": 4, "llm": 4}),
             processing_options={"calibrate": True, "summarize": True, "chapters": True},
         )
-        if current:
+        if current and not language_switch:
             assert result["data"]["cached"] is True and not queued and finalized
         else:
             options = queued[0]["processing_options"]
-            assert all(options[key] is True for key in ("calibrate", "summarize", "chapters"))
-            assert queued[0]["transcript"] == original
-            assert queued[0]["timeline_segments_kind"] == "segments"
-            assert queued[0]["timeline_segments"][0]["text"] == original
+            assert options["calibrate"] is not current
+            assert options["summarize"] is True and options["chapters"] is True
+            if language_switch:
+                assert queued[0]["transcript"] == artifacts["calibrated"]
+                assert queued[0]["timeline_segments_kind"] == "cached_dialogs"
+            else:
+                assert queued[0]["transcript"] == original
+                assert queued[0]["timeline_segments_kind"] == "segments"
+                assert queued[0]["timeline_segments"][0]["text"] == original
         for layer in ("summary", "notes"):
-            assert task_convergence._is_fresh_layer_generated(layer, snapshot) is current
+            assert task_convergence._is_fresh_layer_generated(layer, snapshot) is (current and not language_switch)
 
         token = task["view_token"]
         view = ViewTokenResolver(manager).get_view_data_by_token(token)
         assert view["transcript"] == (artifacts["calibrated"] if current else original)
-        assert view["summary"] == (artifacts["summary"] if current else None)
-        assert view["notes"] == (artifacts["notes"] if current else None)
         views._prepare_success_view(view)
         assert bool(view["chapters_data"]) is current
+        assert view["summary"] == (artifacts["summary"] if current else None)
+        assert view["notes"] == (artifacts["notes"] if current else None)
 
         monkeypatch.setattr(views, "cache_manager", manager)
         app = FastAPI()
@@ -771,6 +833,7 @@ def test_published_generation_has_consistent_consumers(case, monkeypatch, tmp_pa
             page = client.get(f"/view/{token}")
             assert page.status_code == 200
             assert (headline in page.text) is current
+            assert ("Chapter one" in page.text) is current
             assert view["transcript"] in page.text
             for layer, text in artifacts.items():
                 for path in (f"/view/{token}?raw={layer}", f"/view/{token}?page={layer}", f"/export/{token}/{layer}"):

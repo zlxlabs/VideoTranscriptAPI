@@ -927,6 +927,44 @@ def test_missing_export_artifact_returns_404_and_preserves_selected_body(tmp_pat
             assert selected in body_resp.text
 
 
+def test_short_summary_still_exports_after_service_language_switch(tmp_path, monkeypatch):
+    from video_transcript_api.utils.logging.logger import load_config
+
+    manager = CacheManager(str(tmp_path / "cache"))
+    monkeypatch.setattr(views_mod, "cache_manager", manager)
+    config = load_config()
+    monkeypatch.setitem(config, "language", "zh-CN")
+    variant = {"platform": "youtube", "media_id": "short-summary", "use_speaker_recognition": False}
+    url = "https://www.youtube.com/watch?v=short-summary"
+    body = "Stored short summary fallback."
+    try:
+        saved = manager.save_cache(**variant, url=url, transcript_type="capswriter", transcript_data=body)
+        assert manager.save_llm_result(
+            **variant, expected_files_loc=saved["files_loc"], llm_type="summary", content=body,
+        )
+        manager.save_llm_status(
+            **variant, expected_files_loc=saved["files_loc"], summary_status="skipped_short",
+            artifact_provenance={
+                "schema_version": "artifact-provenance-v1",
+                "layers": {"summary": {"language": "zh-CN"}},
+            },
+        )
+        task = manager.create_task(**variant, url=url)
+        manager.update_task_status(task["task_id"], "success")
+        token = task["view_token"]
+        app = FastAPI()
+        app.include_router(views_mod.router)
+        with TestClient(app) as client:
+            assert body in client.get(f"/export/{token}/summary").text
+            monkeypatch.setitem(config, "language", "en")
+            for path in (f"/view/{token}?raw=summary", f"/view/{token}?page=summary", f"/export/{token}/summary"):
+                response = client.get(path)
+                assert response.status_code == 200, path
+                assert body in response.text, path
+    finally:
+        manager.close()
+
+
 def test_interrupted_view_route_prepares_success_view(tmp_path):
     """interrupted must not early-return on failed/file_cleaned; stats are computed."""
     (tmp_path / "transcript_capswriter.txt").write_text(

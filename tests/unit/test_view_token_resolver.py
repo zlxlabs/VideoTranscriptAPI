@@ -272,9 +272,13 @@ class TestViewTokenResolver:
         assert matched["notes"] == "cached-zh-notes"
 
         monkeypatch.setitem(config, "language", "en")
-        mismatch = resolver.get_view_data_by_token(task["view_token"])
-        assert mismatch["summary_state"] is None and mismatch["summary"] is None
-        assert mismatch["notes_state"] is None and mismatch["notes"] is None
+        after_switch = resolver.get_view_data_by_token(task["view_token"])
+        assert {key: after_switch[key] for key in ("summary_state", "summary", "notes_state", "notes")} == {
+            "summary_state": "generated",
+            "summary": "cached-zh-summary",
+            "notes_state": "generated",
+            "notes": "cached-zh-notes",
+        }
 
     def test_failed_notes_has_no_placeholder_text(self, cm, resolver):
         task = _make_success_task(cm, "vid-notes-failed")
