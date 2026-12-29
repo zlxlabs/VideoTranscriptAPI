@@ -240,9 +240,7 @@ def _read_export_content(view_data: Dict[str, Any], export_type: str) -> Optiona
         snapshot = view_data.get("artifact_snapshot")
         if (
             export_type == "summary" and view_data.get("summary_state") == SummaryStatus.SKIPPED_SHORT
-            and artifact_layer_validity(
-                snapshot, layer="summary", require_generation_language=False,
-            ) is LayerValidity.SATISFIED
+            and artifact_layer_validity(snapshot, layer="summary") is LayerValidity.SATISFIED
         ):
             # Short-input summaries historically export the current fallback body.
             return snapshot["llm_summary"]
@@ -1090,9 +1088,7 @@ def _prepare_success_view(view_data: Dict[str, Any]) -> Dict[str, Any]:
     chapters_payload = (
         snapshot.get("llm_chapters")
         if chapters_status == ChaptersStatus.GENERATED
-        and artifact_layer_validity(
-            snapshot, layer="chapters", require_generation_language=False,
-        ) is LayerValidity.SATISFIED
+        and artifact_layer_validity(snapshot, layer="chapters") is LayerValidity.SATISFIED
         else None
     )
 

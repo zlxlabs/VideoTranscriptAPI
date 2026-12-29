@@ -348,9 +348,7 @@ class ViewTokenResolver:
             return summary_status, None
         # Legacy status inference is presentation-only, never a regeneration hit.
         snapshot = {**cache_data, "llm_status": {**llm_status, "summary_status": summary_status}}
-        if artifact_layer_validity(
-            snapshot, layer="summary", require_generation_language=False,
-        ) is LayerValidity.SATISFIED:
+        if artifact_layer_validity(snapshot, layer="summary") is LayerValidity.SATISFIED:
             return summary_status, raw_summary
         return None, None
 
@@ -361,9 +359,7 @@ class ViewTokenResolver:
         notes_status = llm_status.get("notes_status")
         if notes_status != NotesStatus.GENERATED:
             return notes_status, None
-        if artifact_layer_validity(
-            cache_data, layer="notes", require_generation_language=False,
-        ) is LayerValidity.SATISFIED:
+        if artifact_layer_validity(cache_data, layer="notes") is LayerValidity.SATISFIED:
             return notes_status, cache_data["llm_notes"]
         return None, None
 

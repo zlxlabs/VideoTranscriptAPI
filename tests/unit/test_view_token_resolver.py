@@ -227,7 +227,8 @@ class TestViewTokenResolver:
         assert view_data["notes_state"] == "generated"
         assert view_data["notes"] == "## Chapter\n- Detailed note."
 
-    def test_view_distinguishes_ui_language_from_artifact_language(self, cm, resolver, monkeypatch):
+    @pytest.mark.parametrize("stamped", [True, False])
+    def test_view_distinguishes_ui_language_from_artifact_language(self, cm, resolver, monkeypatch, stamped):
         from video_transcript_api.i18n import ui_language_scope
         from video_transcript_api.utils.logging.logger import load_config
 
@@ -260,7 +261,7 @@ class TestViewTokenResolver:
                 "layers": {
                     "summary": {"language": "zh-CN"},
                     "notes": {"language": "zh-CN"},
-                },
+                } if stamped else {},
             },
         )
         config = load_config()

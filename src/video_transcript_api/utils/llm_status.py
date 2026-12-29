@@ -407,8 +407,8 @@ def artifact_layer_validity(
 ) -> LayerValidity:
     """Judge completion against the captured variant's status, artifact and source.
 
-    Presentation and downstream inputs need a valid source, not a regeneration
-    hit in the service's current output language.
+    Downstream generation can use verified chapters in a different language;
+    this does not make those chapters a same-language generation cache hit.
     """
     if layer not in _TRUSTED_TERMINAL_LAYER_STATUSES:
         raise ValueError(f"artifact_layer_validity: unknown layer {layer!r}")
