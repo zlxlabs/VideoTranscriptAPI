@@ -7,6 +7,29 @@
 
 ## [Unreleased]
 
+## [2.1.0] - 2026-12-29
+
+### Added
+
+- **只读转录全文检索接口与 CLI**：新增渐进披露式只读转录内容检索 API 与 CLI 子命令，支持在历史转录产物中按关键词检索并定位上下文。
+- **经校验的 SQLite 在线备份与长周期存储说明**：新增 `scripts/ops/backup_sqlite.py` 经校验在线备份脚本（支持单库主备份及升级前 `--legacy-audit-db` 备份），对齐默认保留周期并补充长期存储与备份运维文档。
+- **阅读页转录来源标注**：在处理信息区展示转录文本来源（provenance），清晰区分平台字幕与 ASR 转写来源。
+
+### Changed
+
+- **审计数据库并入主 SQLite 单库**：将 `audit.db` 的三张审计表（`api_audit_logs`、`task_audit_snapshots`、`llm_usage`）合并入主数据库 `cache.db`，启动时自动一次性幂等迁入历史审计数据与存量终态快照（原始 `audit.db` 原样保留为只读备份）；`llm_usage` 新增 `user_id` 列；任务终态归档与过期清理改为单库单事务原子完成；同步更新 `scripts/task_observability_report.py`、`scripts/scan_truncated_summaries.py` 与备份脚本默认读取主库。
+- **LLM 产物原子发布与真源统一**：LLM 校对、总结与章节产物改由不可变暂存目录 + `video_cache.lineage` 原子发布，消除部分落盘与跨代覆写风险；统一 6 个模块的产物有效性判定为 `artifact_layer_validity`。
+- **任务调度与复处理收敛**：引入强类型 `LLMJob` 交接载荷与“先占提交槽再出队”背压语义；`/api/recalibrate` 接入统一收敛事务（同提交人、同通知目标、同代际去重合并且历史不重复计数）。
+- **无说话人字幕连贯校对与依赖升级**：无说话人带时间轴字幕改为粗分段连贯校对加单调时间戳对齐；升级 `llm-compat` 至 v0.13.0（区分用量缺失与 0 token）、`wecom-notifier` 至 >=0.3.3、`capswriter-asr` SDK 并增加进程级并发闸门；统一媒体下载浏览器 UA 并支持读取中断重试。
+
+### Removed
+
+- **退场未启用快轨与已废弃空壳接口**：移除未启用的 `fast_track.py` 后台静默补校对路径、`PrioritizedLLMQueue` 与 `409 notes_pending_backfill`；移除早已废弃且仅返回占位文案的 `GET /api/webhook-stats` 与 `GET /api/webhook-status`（正常 Webhook 任务通知功能不受影响）；移除跨双库归档补录与回滚补偿逻辑（`repair_task_snapshots` / `restore_live_task_snapshot`）。
+
+### Fixed
+
+- **排版、时间戳与读取可靠性**：修复无章节内容时的目录停靠留白、纯结构化段落重复切分与 URL 句号边界；收紧 `time_estimated` 仅标注粗粒度区间（>10s）且不再清空章节/目录时间；区分存储故障与不存在的只读 `view_token`；处理 CapsWriter 空末帧；写路由与元数据接口迁移到加锁严格缓存读取；LLM 用量统计数据库异常快速失败。
+
 ## [2.0.0] - 2026-12-25
 
 ### Breaking Changes
