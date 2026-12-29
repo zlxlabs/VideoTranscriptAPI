@@ -434,11 +434,7 @@ class FunASRSpeakerClient:
         异常: FunASRQueueFull / FunASRPollMiss / FunASRFatal
         """
         self._validate_media_format(file_path)
-        if file_size > 5 * 1024 * 1024:  # >5MB 使用分片
-            return await self._upload_chunked(
-                file_path, file_size, file_hash, output_format, force_refresh, deadline
-            )
-        return await self._upload_single(
+        return await self._upload_chunked(
             file_path, file_size, file_hash, output_format, force_refresh, deadline
         )
 
@@ -472,60 +468,12 @@ class FunASRSpeakerClient:
             return FunASRPollMiss(err)
         return FunASRFatal(f"转录失败: {err}")
 
-    async def _upload_single(
-        self, file_path, file_size, file_hash, output_format, force_refresh, deadline
-    ):
-        """单文件上传"""
-        logger.info("使用单文件上传模式")
-
-        request = {
-            "type": "upload_request",
-            "data": {
-                "file_name": file_path.name,
-                "file_size": file_size,
-                "file_hash": file_hash,
-                "output_format": output_format,
-                "force_refresh": force_refresh,
-            },
-        }
-        self._add_terms(request)
-        await self.send_message(request, deadline)
-        response = await self.receive_message(deadline)
-
-        if response.get("type") == "task_complete":
-            logger.info("使用缓存结果")
-            return {"kind": "result", "result": response["data"]["result"]}
-        if self._is_queue_full(response):
-            raise self._queue_full(response)
-        if response.get("type") != "upload_ready":
-            if response.get("type") == "error":
-                raise self._classify_error(response)
-            raise Exception(f"上传请求失败: {response}")
-
-        task_id = response["data"]["task_id"]
-        logger.info(f"获得任务ID: {task_id}")
-
-        with open(file_path, "rb") as f:
-            file_data = f.read()
-
-        await self.send_message({
-            "type": "upload_data",
-            "data": {
-                "task_id": task_id,
-                "file_data": base64.b64encode(file_data).decode(),
-            },
-        }, deadline)
-        outcome = self._post_upload_outcome(await self.receive_message(deadline), task_id)
-        if outcome["kind"] == "task" and outcome["task_id"] is None:
-            outcome["task_id"] = task_id
-        return outcome
-
     async def _upload_chunked(
         self, file_path, file_size, file_hash, output_format, force_refresh, deadline
     ):
         """分片上传"""
         chunk_size = 1024 * 1024  # 1MB分片
-        total_chunks = (file_size + chunk_size - 1) // chunk_size
+        total_chunks = max(1, (file_size + chunk_size - 1) // chunk_size)
         logger.info(f"使用分片上传模式（{total_chunks}个分片）")
 
         request = {
