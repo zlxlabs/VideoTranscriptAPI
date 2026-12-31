@@ -9,7 +9,6 @@ from requests import Response
 
 from video_transcript_api.api.services import transcription
 from video_transcript_api.api.services.view_token_resolver import ViewTokenResolver
-from video_transcript_api.cache.cache_manager import CacheManager
 from video_transcript_api.downloaders.models import VideoMetadata
 from video_transcript_api.downloaders.youtube import YoutubeDownloader
 from video_transcript_api.downloaders.youtube_subtitle_policy import (
@@ -197,12 +196,9 @@ def api_payload():
 
 
 @pytest.fixture
-def worker_cache(tmp_path, monkeypatch):
-    manager = CacheManager(cache_dir=str(tmp_path / "cache"))
-    monkeypatch.setattr(transcription, "cache_manager", manager)
-    monkeypatch.setattr(transcription, "_handoff_to_llm_stage", Mock())
-    yield manager
-    manager.close()
+def worker_cache(bound_test_runtime, monkeypatch):
+    monkeypatch.setattr(transcription, "_handoff_to_llm_stage", Mock(return_value=None))
+    return bound_test_runtime.cache_manager
 
 
 def test_standard_worker_passes_existing_metadata_and_publishes_local_provenance(
