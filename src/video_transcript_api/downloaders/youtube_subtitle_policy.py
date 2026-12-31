@@ -30,6 +30,8 @@ def language_family(language: str | None) -> str | None:
 
 def infer_script_language(title: str, description: str = "") -> str | None:
     # Descriptions can be localized independently and are not original-language evidence.
+    if not isinstance(title, str) or not title:
+        return None
     if re.fullmatch(r"youtube_[\w-]+", title) or any(marker in title for marker in _TRANSLATION_TITLE_MARKERS):
         return None
     words = re.findall(r"[A-Za-z]+", title.lower())
@@ -69,11 +71,14 @@ def choose_subtitle(
     if policy == "off":
         return None
     audio_family = language_family(audio_language)
-    target = audio_family or infer_script_language(title, description)
-    if target is None:
-        return None
-    # An independent audio language stays strict. Han-only titles may be Cantonese.
-    allowed = {"zh", "yue"} if target == "han" else {target}
+    if audio_family is not None:
+        allowed = {audio_family}
+    else:
+        script_lang = infer_script_language(title, description)
+        if script_lang is None:
+            return None
+        # Han alone cannot separate Mandarin from Cantonese.
+        allowed = {"zh", "yue"} if script_lang == "han" else {script_lang}
     candidates = []
     for track in tracks:
         language = re.sub(r"-orig$", "", re.sub(r"^a\.", "", track.language, flags=re.I), flags=re.I)
@@ -87,11 +92,11 @@ def choose_subtitle(
     track, language, _family = min(candidates, key=lambda entry: entry[0].is_auto)
     if policy == "manual_only" and track.is_auto:
         return None
-    reason = "audio_language_match" if audio_family else "script_language_match"
+    reason = "audio_language_match" if audio_family is not None else "script_language_match"
     return track, {
         "source": "youtube_subtitle",
         "subtitle_lan": language,
         "subtitle_is_ai": track.is_auto,
         "subtitle_decision_reason": reason,
-        "audio_language": audio_language,
+        "audio_language": audio_language if audio_family is not None else None,
     }

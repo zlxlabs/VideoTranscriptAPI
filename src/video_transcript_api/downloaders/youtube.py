@@ -49,11 +49,17 @@ def _tikhub_original_audio(items, audio_language):
     audio_family = language_family(audio_language)
     candidates = []
     for item in items:
-        if not (url := item.get("url")):
+        if not isinstance(item, dict):
+            continue
+        url = item.get("url")
+        if not isinstance(url, str) or not url:
             continue
         query = parse_qs(urlsplit(url).query)
-        contents = query.get("acont", [])
-        track = item.get("audioTrack") or item.get("audio_track") or {}
+        contents = [v.lower() for v in query.get("acont", [])]
+        raw_track = item.get("audioTrack")
+        if not isinstance(raw_track, dict):
+            raw_track = item.get("audio_track")
+        track = raw_track if isinstance(raw_track, dict) else {}
         track_id = str(track.get("id") or "")
         labels = [str(record.get(key) or "").lower() for record in (item, track)
                   for key in ("displayName", "display_name", "format_note", "kind", "type", "audioTrackType")]
@@ -83,11 +89,11 @@ def _tikhub_original_audio(items, audio_language):
     if ranked == 0:
         return None, audio_language
     best = [(url, language) for rank, url, language in candidates if rank == ranked]
-    families = {language_family(language) for _, language in best}
+    families = {f for _, lang in best if (f := language_family(lang)) is not None}
     if len(families) > 1:
         return None, audio_language
-    url, language = best[0]
-    return url, (language or audio_language) if ranked >= 2 else audio_language
+    language = next((lang for _, lang in best if language_family(lang)), audio_language)
+    return best[0][0], language if ranked >= 2 else audio_language
 
 
 # 创建调试目录

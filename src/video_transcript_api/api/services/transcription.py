@@ -102,9 +102,9 @@ executor = lazy_resource(get_executor)
 
 # ASR provenance. Runners write asr_capswriter; the result page also recognizes
 # asr_funasr. The bare names are the same family and are not platform subtitles.
-_ASR_TRANSCRIPT_SOURCES = frozenset({
+_ASR_TRANSCRIPT_SOURCES = (
     "asr_capswriter", "asr_funasr", "capswriter", "funasr", "asr",
-})
+)
 
 
 async def process_task_queue():
@@ -525,15 +525,18 @@ def process_transcription(
                 )
 
         if platform == "youtube" and cache_data:
-            transcript_meta = cache_data.get("transcript_meta") or {}
+            raw_meta = cache_data.get("transcript_meta")
+            transcript_meta = raw_meta if isinstance(raw_meta, dict) else {}
+            source = transcript_meta.get("source")
+            reason = transcript_meta.get("subtitle_decision_reason")
             asr_cache = (
                 cache_data.get("transcript_type") == "funasr"
                 or transcript_meta.get("has_capswriter_signature")
-                or transcript_meta.get("source") in _ASR_TRANSCRIPT_SOURCES
+                or (isinstance(source, str) and source in _ASR_TRANSCRIPT_SOURCES)
             )
             if not asr_cache:
                 subtitle_policy = get_config().get("youtube", {}).get("subtitle_policy", "original_only")
-                if not transcript_meta.get("subtitle_decision_reason"):
+                if not (isinstance(reason, str) and reason.strip()):
                     logger.info(
                         "YOUTUBE-LEGACY-SUBTITLE-CACHE-MISS task_id={} media_id={} use_speaker_recognition={}",
                         task_id, video_id, use_speaker_recognition,

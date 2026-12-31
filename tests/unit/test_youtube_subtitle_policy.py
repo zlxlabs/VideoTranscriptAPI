@@ -89,11 +89,40 @@ def test_chinese_variants_share_a_family(language):
         ([SubtitleTrack("en", is_auto=True)], "How are you", "", "en", "manual_only", None),
         ([SubtitleTrack("en")], "How are you", "", "en", "manual_only", "en"),
         ([SubtitleTrack("en")], "How are you", "", "en", "off", None),
+        ([SubtitleTrack("han")], "", "", "han", "original_only", "han"),
+        ([SubtitleTrack("zh")], "", "", "han", "original_only", None),
+        ([SubtitleTrack("yue")], "", "", "han", "original_only", None),
+        ([SubtitleTrack("zh"), SubtitleTrack("yue"), SubtitleTrack("han")], "", "", "han", "original_only", "han"),
+        ([SubtitleTrack("en")], None, "", None, "original_only", None),
+        (
+            [SubtitleTrack("zh-Hans")],
+            "错过黑五不要慌！Gemini Pro 3 个月低价订阅｜实测 Antigravity 全模型可用",
+            "",
+            None,
+            "original_only",
+            None,
+        ),
+        (
+            [SubtitleTrack("zh-Hans"), SubtitleTrack("en", is_auto=True)],
+            "错过黑五不要慌！Gemini Pro 3 个月低价订阅｜实测 Antigravity 全模型可用",
+            "",
+            "zh",
+            "original_only",
+            "zh-Hans",
+        ),
     ],
 )
 def test_policy_matrix(tracks, title, description, audio, policy, expected):
     selection = choose_subtitle(tracks, title=title, description=description, audio_language=audio, policy=policy)
     assert (selection[1]["subtitle_lan"] if selection else None) == expected
+
+
+def test_invalid_audio_language_is_not_persisted_in_provenance():
+    selection = choose_subtitle([SubtitleTrack("zh-Hans")], title="纯中文原声标题", audio_language="und")
+    assert selection is not None
+    assert selection[1]["subtitle_lan"] == "zh-Hans"
+    assert selection[1]["subtitle_decision_reason"] == "script_language_match"
+    assert selection[1]["audio_language"] is None
 
 
 @pytest.mark.parametrize("provider", ["local", "tikhub"])
@@ -235,6 +264,25 @@ def test_tikhub_metadata_survives_when_no_original_audio_is_available(make_downl
     }})
     assert downloader.get_metadata(URL).title == "How the talk began"
     assert downloader.get_download_info(URL).download_url is None
+    downloader.make_api_request.assert_called_once()
+
+
+def test_tikhub_original_audio_tolerates_unlabeled_peer_and_malformed_items(make_downloader):
+    downloader = make_downloader()
+    first = "https://audio.example/0.m4a?acont=ORIGINAL"
+    second = "https://audio.example/1.m4a?acont=original"
+    downloader.make_api_request = Mock(return_value={"code": 200, "data": {
+        "title": "How the story began",
+        "audios": {"items": [
+            "not-a-dict",
+            {"url": 123},
+            {"url": first, "audioTrack": "not-a-dict"},
+            {"url": second, "language": "zh-Hant"},
+        ]},
+    }})
+    info = downloader.get_video_info(URL)
+    assert info["download_url"] == first
+    assert info["audio_language"] == "zh-Hant"
     downloader.make_api_request.assert_called_once()
 
 
@@ -478,6 +526,9 @@ def test_server_audio_request_modes(policy, offers_transcript, transcript_change
     "platform,policy,sidecar,speaker,expected",
     [
         ("youtube", None, {"source": "youtube_subtitle"}, False, "legacy_miss"),
+        ("youtube", None, {"source": []}, False, "legacy_miss"),
+        ("youtube", None, {"source": {}}, False, "legacy_miss"),
+        ("youtube", None, {"subtitle_decision_reason": []}, False, "legacy_miss"),
         ("youtube", None, None, False, "legacy_miss"),
         ("youtube", None, {"segments": [{"text": "Stored transcript"}]}, False, "legacy_miss"),
         ("youtube", None, {"source": "youtube_subtitle", "subtitle_decision_reason": "script_language_match"}, False, "hit"),
