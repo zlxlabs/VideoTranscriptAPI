@@ -331,16 +331,21 @@ def test_server_subtitle_uses_video_language_if_track_language_evidence_is_absen
                                "subtitle_decision_reason": "audio_language_match", "audio_language": "en-US"}
 
 
-@pytest.mark.parametrize("policy", ["manual_only", "off", "original_only"])
-def test_server_audio_request_modes(policy, make_downloader, api_payload):
+@pytest.mark.parametrize("policy,offers_transcript", [
+    ("manual_only", True), ("off", False), ("original_only", False), ("original_only", True),
+])
+def test_server_audio_request_modes(policy, offers_transcript, make_downloader, api_payload):
     downloader = make_downloader(policy, server=True)
     client = downloader._youtube_api_client
     api_payload["files"]["transcript"]["is_auto"] = True
+    if policy == "original_only" and offers_transcript:
+        api_payload["video_info"].update(title="Recetas faciles para todos", audio_language=None)
+        api_payload["files"]["transcript"].update(audio_language=None, decision_reason="script_language_match")
     audio_file = {"url": "/api/v1/files/original.m4a", "format": "m4a", "size": 42}
     audio_payload = {**api_payload, "files": {"audio": audio_file, "transcript": None},
-                     "result": {"has_transcript": False, "audio_fallback": policy == "original_only"}}
+                     "result": {"has_transcript": False, "audio_fallback": not offers_transcript and policy != "off"}}
     client.session.post = Mock(side_effect=(
-        [response(api_payload), response(audio_payload)] if policy == "manual_only" else [response(audio_payload)]
+        [response(api_payload), response(audio_payload)] if offers_transcript else [response(audio_payload)]
     ))
     client.download_content = Mock(side_effect=AssertionError("Rejected subtitle was downloaded"))
     client.download_to_local = Mock(return_value="audio.m4a")
@@ -351,7 +356,7 @@ def test_server_audio_request_modes(policy, make_downloader, api_payload):
     assert result["transcript_metadata"] is None
     client.download_content.assert_not_called()
     client.download_to_local.assert_called_once_with(audio_file["url"], max_bytes=downloader.max_download_bytes)
-    modes = [(False, True), (True, False)] if policy == "manual_only" else [(policy == "off", policy != "off")]
+    modes = [(False, True), (True, False)] if offers_transcript else [(policy == "off", policy != "off")]
     assert client.session.post.call_args_list == [
         call(f"{BASE_URL}/api/v1/tasks", timeout=30, json={"video_url": URL, "include_audio": audio,
                                                           "include_transcript": subtitle, "priority": "urgent"})

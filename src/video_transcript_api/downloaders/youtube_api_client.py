@@ -23,6 +23,7 @@ from ..utils.outbound_request_policy import (
     max_download_bytes_from_config,
 )
 from .subtitle_types import SubtitleResult, sanitize_time_pair
+from .youtube_subtitle_policy import SubtitleTrack, choose_subtitle
 from .youtube_api_errors import (
     YouTubeApiError,
     YouTubeApiTimeoutError,
@@ -179,11 +180,20 @@ class YouTubeApiClient:
         return self.read_task_subtitle(result)
 
     def read_task_subtitle(self, result: TaskResult) -> Optional[SubtitleResult]:
-        """Consume the server's admission result without re-inferring its language."""
+        """Check the server's selected caption before downloading its SRT."""
         track = result.transcript
-        if not result.has_transcript or result.audio_fallback or not track:
+        if not result.has_transcript or result.audio_fallback or not track or self.subtitle_policy == "off":
             return None
-        if self.subtitle_policy == "off" or (self.subtitle_policy == "manual_only" and track.is_auto is True):
+        video_info = result.video_info
+        audio_language = track.audio_language or (video_info.audio_language if video_info else None)
+        # Older servers omit the evidence needed to recheck their selected track.
+        if track.is_auto is not None and choose_subtitle(
+            [SubtitleTrack(track.language or "", is_auto=track.is_auto)],
+            audio_language=audio_language,
+            title=(video_info.title or "") if video_info else "",
+            description=(video_info.description or "") if video_info else "",
+            policy=self.subtitle_policy,
+        ) is None:
             return None
 
         subtitle = self.parse_srt_to_subtitle_result(self.download_content(track.url))
@@ -192,7 +202,7 @@ class YouTubeApiClient:
             "subtitle_lan": track.language,
             "subtitle_is_ai": track.is_auto,
             "subtitle_decision_reason": track.decision_reason,
-            "audio_language": track.audio_language or (result.video_info.audio_language if result.video_info else None),
+            "audio_language": audio_language,
         }
         return subtitle
 
