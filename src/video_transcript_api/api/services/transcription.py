@@ -518,6 +518,15 @@ def process_transcription(
                     f"[缓存检测] 跳过缓存检查 (platform={platform}, is_generic={is_generic_downloader})"
                 )
 
+        if platform == "youtube" and cache_data:
+            transcript_meta = cache_data.get("transcript_meta") or {}
+            if transcript_meta.get("source") == "youtube_subtitle" and not transcript_meta.get("subtitle_decision_reason"):
+                logger.info(
+                    "YOUTUBE-LEGACY-SUBTITLE-CACHE-MISS task_id={} media_id={} use_speaker_recognition={}",
+                    task_id, video_id, use_speaker_recognition,
+                )
+                cache_data = None
+
         if cache_data:
             return _try_handle_cache_hit(
                 task_id=task_id,
@@ -718,6 +727,7 @@ def process_transcription(
                 metadata_downloader=metadata_downloader,
                 download_downloader=download_downloader,
                 download_info_obj=download_info_obj,
+                metadata_obj=metadata_obj,
                 local_media_path=local_media_path,
                 temp_manager=temp_manager,
                 _finalize_presentation_fields=_finalize_presentation_fields,

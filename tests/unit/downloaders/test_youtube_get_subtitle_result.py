@@ -26,9 +26,10 @@ class FakeSnippet:
 
 
 class FakeTranscriptListing:
-    def __init__(self, language_code, is_generated=False):
+    def __init__(self, language_code, snippets):
         self.language_code = language_code
-        self.is_generated = is_generated
+        self.is_generated = False
+        self.fetch = Mock(return_value=snippets)
 
 
 def _make_downloader() -> YoutubeDownloader:
@@ -212,11 +213,10 @@ def test_get_subtitle_end_to_end_unchanged_while_get_subtitle_result_carries_seg
     downloader.config["youtube_api_server"] = {"enabled": False}
     downloader._youtube_api_client = None
     downloader.ytt_api = Mock()
-    downloader.ytt_api.list = Mock(return_value=[FakeTranscriptListing("en")])
-    downloader.ytt_api.fetch = Mock(return_value=[
+    downloader.ytt_api.list = Mock(return_value=[FakeTranscriptListing("en", [
         FakeSnippet("Hello", 0.0, 1.0),
         FakeSnippet("world", 1.0, 1.0),
-    ])
+    ])])
 
     text = downloader.get_subtitle("https://www.youtube.com/watch?v=testvideoid")
     assert text == "Hello world"

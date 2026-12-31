@@ -142,10 +142,10 @@ class TestYoutubeDownloaderCache:
             "video_id": video_id,
             "video_title": "Test Video",
             "author": "Test Author",
-            "subtitle_info": {
+            "subtitle_items": [{
                 "url": "https://example.com/subtitle.xml",
                 "code": "en"
-            }
+            }]
         }
         downloader._cached_video_info[video_id] = cached_video_info
 
@@ -178,10 +178,10 @@ class TestYoutubeDownloaderCache:
         # Mock get_video_info
         video_info_result = {
             "video_id": video_id,
-            "subtitle_info": {
+            "subtitle_items": [{
                 "url": "https://example.com/subtitle.xml",
                 "code": "en"
-            }
+            }]
         }
 
         mock_response = Mock()

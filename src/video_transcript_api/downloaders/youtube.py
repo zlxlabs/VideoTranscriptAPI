@@ -11,11 +11,13 @@ import shutil
 import yt_dlp
 import tempfile
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 from youtube_transcript_api import YouTubeTranscriptApi
-from youtube_transcript_api._errors import TranscriptsDisabled, VideoUnavailable, IpBlocked, NoTranscriptFound
+from youtube_transcript_api._errors import TranscriptsDisabled, VideoUnavailable, IpBlocked
 from .base import BaseDownloader
 from .models import VideoMetadata, DownloadInfo
 from .subtitle_types import SubtitleResult, sanitize_time_pair
+from .youtube_subtitle_policy import SubtitleTrack, choose_subtitle, is_translated_track, language_family
 from ..utils.logging import setup_logger
 from ..utils import create_debug_dir
 from ..utils.outbound_request_policy import (
@@ -41,6 +43,46 @@ def _single_path_segment(remainder: str):
     if remainder.endswith("/"):
         remainder = remainder[:-1]
     return remainder or None
+
+def _tikhub_original_audio(items, audio_language):
+    """Return the original stream URL and independently supported language."""
+    candidates = []
+    for item in items:
+        if not (url := item.get("url")):
+            continue
+        query = parse_qs(urlsplit(url).query)
+        contents = query.get("acont", [])
+        track = item.get("audioTrack") or item.get("audio_track") or {}
+        track_id = str(track.get("id") or "")
+        labels = [str(record.get(key) or "").lower() for record in (item, track)
+                  for key in ("displayName", "display_name", "format_note", "kind", "type", "audioTrackType")]
+        if (any("dubbed" in value for value in (*contents, *labels, track_id.lower()))
+                or any(record.get(key) is True for record in (item, track)
+                       for key in ("isAutoDubbed", "is_auto_dubbed", "isDubbed", "is_dubbed"))):
+            continue
+        original = (
+            any("original" in value for value in (*labels, track_id.lower()))
+            or track_id.endswith(".4")
+            or any(record.get(key) is True for record in (item, track)
+                   for key in ("isOriginal", "is_original", "isOriginalAudio"))
+        )
+        language = (track.get("language") or track.get("languageCode")
+                    or item.get("language") or item.get("code") or track_id.split(".")[0])
+        if not language_family(language):
+            language = None
+        matches_audio = bool(audio_language and language_family(language) == language_family(audio_language))
+        rank = 3 if "original" in contents else 2 if original else 1 if matches_audio else 0
+        candidates.append((rank, url, language))
+    if not candidates:
+        return None, audio_language
+    ranked = max(candidate[0] for candidate in candidates)
+    best = [(url, language) for rank, url, language in candidates if rank == ranked]
+    families = {language_family(language) for _, language in best}
+    if len(families) > 1 or (not ranked and len(best) > 1 and families == {None}):
+        return None, audio_language
+    url, language = best[0]
+    return url, (language or audio_language) if ranked >= 2 else audio_language
+
 
 # 创建调试目录
 DEBUG_DIR = create_debug_dir()
@@ -73,6 +115,10 @@ class YoutubeDownloader(BaseDownloader):
             self._ytdlp_builder = YtdlpConfigBuilder(self.config)
         return self._ytdlp_builder
 
+    @property
+    def subtitle_policy(self) -> str:
+        return self.config.get("youtube", {}).get("subtitle_policy", "original_only")
+
     def _init_youtube_api_client(self):
         """
         初始化 YouTube API Server 客户端（如果配置启用）
@@ -81,7 +127,9 @@ class YoutubeDownloader(BaseDownloader):
         if api_config.get("enabled"):
             try:
                 from .youtube_api_client import YouTubeApiClient
-                self._youtube_api_client = YouTubeApiClient(api_config)
+                self._youtube_api_client = YouTubeApiClient(
+                    {**api_config, "subtitle_policy": self.subtitle_policy}
+                )
                 logger.info("[youtube] API Server client initialized")
             except Exception as e:
                 logger.error(f"[youtube] Failed to initialize API Server client: {e}")
@@ -98,8 +146,8 @@ class YoutubeDownloader(BaseDownloader):
 
         该方法通过一次 API 请求获取视频信息、字幕或音频，避免多次请求。
         根据 use_speaker_recognition 参数决定请求策略：
-        - True: 必须下载音频（用于说话人识别转录）
-        - False: 优先获取字幕，无字幕则自动 fallback 到音频
+        - True 或字幕策略为 off: 必须下载音频
+        - False: 优先获取获准的字幕；否则获取音频
 
         Args:
             url: 视频 URL
@@ -114,6 +162,7 @@ class YoutubeDownloader(BaseDownloader):
                 - platform: "youtube"
                 - transcript: str | None (字幕文本，已解析为纯文本)
                 - transcript_segments: list | None (SRT 时间戳分段；无则 None)
+                - transcript_metadata: dict | None (字幕来源证据)
                 - audio_path: str | None (本地音频文件路径)
                 - need_transcription: bool (是否需要调用转录服务)
 
@@ -124,19 +173,14 @@ class YoutubeDownloader(BaseDownloader):
         if not self.use_api_server:
             raise RuntimeError("YouTube API Server not enabled")
 
-        from .youtube_api_client import YouTubeApiClient
-
         video_id = self._extract_video_id(url)
         logger.info(
             f"[youtube] fetch_for_transcription: video_id={video_id}, "
             f"use_speaker_recognition={use_speaker_recognition}"
         )
 
-        # 根据 use_speaker_recognition 决定请求参数
-        # - 需要说话人识别: 必须下载音频
-        # - 不需要说话人识别: 优先字幕，无则 fallback 到音频
-        include_audio = use_speaker_recognition
-        include_transcript = not use_speaker_recognition
+        include_audio = use_speaker_recognition or self.subtitle_policy == "off"
+        include_transcript = not include_audio
 
         # 调用 API（一次请求获取所有信息）
         result = self._youtube_api_client.create_and_wait(
@@ -151,53 +195,21 @@ class YoutubeDownloader(BaseDownloader):
         author = video_info.author if video_info else ""
         description = video_info.description if video_info else ""
 
-        transcript = None
-        # SRT 解析出的时间戳分段（有则落盘，无则诚实降级为 None）
-        transcript_segments = None
+        transcript = self._youtube_api_client.read_task_subtitle(result) if include_transcript else None
         audio_path = None
-        need_transcription = False
-
-        if use_speaker_recognition:
-            # 必须下载音频用于说话人识别
-            if result.audio and result.audio.url:
-                audio_path = self._youtube_api_client.download_to_local(
-                    result.audio.url, max_bytes=self.max_download_bytes
+        if transcript is None:
+            if (include_transcript and result.has_transcript and not result.audio_fallback
+                    and result.transcript and (not result.audio or not result.audio.url)):
+                # The server offered a subtitle excluded by the local policy. Request its audio explicitly.
+                result = self._youtube_api_client.create_and_wait(
+                    video_id, include_audio=True, include_transcript=False
                 )
-                need_transcription = True
-                logger.info(f"[youtube] Audio downloaded for speaker recognition: {audio_path}")
-            else:
+            if not result.audio or not result.audio.url:
                 from .youtube_api_errors import YouTubeApiError, ErrorCode
-                raise YouTubeApiError(
-                    ErrorCode.UNEXPECTED,
-                    "Audio requested but not returned by API"
-                )
-        else:
-            # 优先使用字幕
-            if result.has_transcript and not result.audio_fallback and result.transcript:
-                # 有字幕，下载并解析（保留 segments 供 timeline 落盘）
-                srt_content = self._youtube_api_client.download_content(result.transcript.url)
-                subtitle_result = YouTubeApiClient.parse_srt_to_subtitle_result(srt_content)
-                transcript = subtitle_result.text
-                transcript_segments = subtitle_result.segments
-                need_transcription = False
-                logger.info(
-                    f"[youtube] Transcript downloaded and parsed, "
-                    f"length={len(transcript)} chars, "
-                    f"segments={len(transcript_segments) if transcript_segments else 0}"
-                )
-            elif result.audio and result.audio.url:
-                # 无字幕，下载 fallback 的音频
-                audio_path = self._youtube_api_client.download_to_local(
-                    result.audio.url, max_bytes=self.max_download_bytes
-                )
-                need_transcription = True
-                logger.info(f"[youtube] No transcript, audio fallback: {audio_path}")
-            else:
-                from .youtube_api_errors import YouTubeApiError, ErrorCode
-                raise YouTubeApiError(
-                    ErrorCode.UNEXPECTED,
-                    "Neither transcript nor audio returned by API"
-                )
+                raise YouTubeApiError(ErrorCode.UNEXPECTED, "No usable transcript or audio returned by API")
+            audio_path = self._youtube_api_client.download_to_local(
+                result.audio.url, max_bytes=self.max_download_bytes
+            )
 
         return {
             "video_id": video_id,
@@ -205,10 +217,11 @@ class YoutubeDownloader(BaseDownloader):
             "author": author,
             "description": description,
             "platform": "youtube",
-            "transcript": transcript,
-            "transcript_segments": transcript_segments,
+            "transcript": transcript.text if transcript is not None else None,
+            "transcript_segments": transcript.segments if transcript is not None else None,
+            "transcript_metadata": transcript.metadata if transcript is not None else None,
             "audio_path": audio_path,
-            "need_transcription": need_transcription,
+            "need_transcription": transcript is None,
         }
 
     def can_handle(self, url):
@@ -364,51 +377,21 @@ class YoutubeDownloader(BaseDownloader):
             author = data.get("channel", {}).get("name", "未知作者")
             
             # 视频描述
-            description = data.get("description", "")
+            description = data.get("description") or ""
             
             logger.info(f"获取到视频信息: 标题='{video_title}', 作者='{author}', 描述长度={len(description)}")
             
-            # 尝试获取音频下载地址
-            download_url = None
-            file_ext = "mp4"  # 默认扩展名
-            
-            audio_items = data.get("audios", {}).get("items", [])
-            
-            if audio_items and len(audio_items) > 0:
-                download_url = audio_items[0].get("url")
-                file_ext = "m4a"  # YouTube音频通常为m4a格式
-                logger.info(f"找到音频下载URL: {download_url[:50]}...")
-            
+            audio_language = (data.get("original_audio_language") or data.get("originalAudioLanguage")
+                              or data.get("audio_language") or data.get("audioLanguage"))
+            if not language_family(audio_language):
+                audio_language = None
+            download_url, audio_language = _tikhub_original_audio(
+                (data.get("audios") or {}).get("items") or [], audio_language
+            )
             if not download_url:
-                logger.error("无法获取YouTube视频音频下载地址")
-                
-                # 保存错误数据到文件
-                error_file = os.path.join(DEBUG_DIR, f"{timestamp_prefix}_error_no_audio_youtube_{video_id}.json")
-                with open(error_file, 'w', encoding='utf-8') as f:
-                    json.dump(data, f, ensure_ascii=False, indent=2)
-                
-                raise ValueError(f"无法获取Youtube视频音频下载地址: {url}")
-            
-            # 清理文件名中的非法字符
-            safe_title = re.sub(r'[\\/*?:"<>|]', "_", video_title)
-            filename = f"youtube_{video_id}_{int(time.time())}.{file_ext}"
-            
-            # 获取字幕信息
-            subtitles = data.get("subtitles", {})
-            subtitle_info = None
-            
-            # 检查字幕数据
-            if subtitles and subtitles.get("items"):
-                subtitle_items = subtitles.get("items", [])
-                
-                # 优先选择中文字幕，其次是英文字幕
-                zh_subtitle = next((item for item in subtitle_items if item.get("code") == "zh"), None)
-                en_subtitle = next((item for item in subtitle_items if item.get("code") == "en"), None)
-                
-                subtitle_info = zh_subtitle or en_subtitle
-                
-                if subtitle_info:
-                    logger.info(f"找到字幕: 语言={subtitle_info.get('code', '未知')}")
+                logger.warning("[youtube] No usable TikHub original audio: video_id={}", video_id)
+
+            filename = f"youtube_{video_id}_{int(time.time())}.m4a" if download_url else None
             
             result = {
                 "video_id": video_id,
@@ -418,14 +401,15 @@ class YoutubeDownloader(BaseDownloader):
                 "download_url": download_url,
                 "filename": filename,
                 "platform": "youtube",
-                "subtitle_info": subtitle_info,
-                "download_method": "tikhub"
+                "subtitle_items": (data.get("subtitles") or {}).get("items") or [],
+                "audio_language": audio_language,
+                "download_method": "tikhub",
             }
 
             # 🆕 缓存到实例变量（仅在当前任务内有效，任务结束自动释放）
             self._cached_video_info[video_id] = result
             logger.info(f"[缓存保存] 视频信息已缓存到实例: {video_id}")
-            logger.info(f"成功获取YouTube视频信息: ID={video_id}, 文件类型={file_ext}")
+            logger.info(f"成功获取YouTube视频信息: ID={video_id}")
             return result
                 
         except Exception as e:
@@ -449,103 +433,34 @@ class YoutubeDownloader(BaseDownloader):
         result = self.get_subtitle_result(url)
         return result.text if result else None
 
-    def get_subtitle_result(self, url):
-        """
-        获取字幕，保留时间戳分段信息（权威入口）。
-
-        优先级策略：
-        - 如果启用 youtube_api_server：
-          1. youtube_api_server（绕过本地 IP 封禁）
-          2. TikHub API（直接跳转，跳过本地方案）
-        - 如果未启用 youtube_api_server：
-          1. 本地 youtube-transcript-api
-          2. TikHub API（备用）
-
-        get_subtitle() 薄委托本方法并只返回 text，避免维护两套平行分支。
-
-        参数:
-            url: 视频URL
-
-        返回:
-            SubtitleResult | None: 字幕文本 + 时间戳分段，如果没有字幕则返回 None
-        """
-        try:
-            video_id = self._extract_video_id(url)
-            if not video_id:
-                logger.warning("[字幕获取] 无法提取视频ID")
-                return None
-
-            # ============================================================
-            # 分支 A：启用了 youtube_api_server
-            # ============================================================
-            if self.use_api_server:
-                logger.info(
-                    f"[字幕获取] 使用 youtube_api_server 优先策略: video_id={video_id}"
-                )
-
-                try:
-                    subtitle_result = self._youtube_api_client.fetch_transcript_result(video_id)
-                    # 有效性判定：text 非空 或 segments 非空 即视为"有字幕"。
-                    # 旧的逐字节兼容文本提取（parse_srt_to_text）会把纯数字
-                    # 正文行误判为 SRT 序号行而跳过，导致 text 为空；而新的
-                    # segments 提取用 lookahead 正确识别并保留了这些内容。
-                    # 只看 text 会把这种"文本丢了但时间轴还在"的结果连同
-                    # segments 一起当成"没有字幕"整体丢弃
-                    if subtitle_result and (subtitle_result.text.strip() or subtitle_result.segments):
-                        logger.info(
-                            f"[字幕获取] youtube_api_server 成功: "
-                            f"length={len(subtitle_result.text)} chars"
-                        )
-                        return subtitle_result
-                    else:
-                        # 返回 None 或空文本 = 视频没有字幕，不需要重试
-                        logger.info(
-                            f"[字幕获取] 视频没有可用字幕（已由 API Server 确认）: {video_id}"
-                        )
-                        return None
-                except Exception as api_error:
-                    # 只有失败（异常）时才回退到 TikHub
-                    logger.warning(
-                        f"[字幕获取] youtube_api_server 失败: {api_error}, "
-                        f"回退到 TikHub API（跳过本地方案）"
-                    )
-                    return self._get_subtitle_result_with_tikhub_api(url)
-
-            # ============================================================
-            # 分支 B：未启用 youtube_api_server，使用本地方案
-            # ============================================================
-            else:
-                logger.info(
-                    f"[字幕获取] 使用本地方案: video_id={video_id}"
-                )
-
-                transcript_result = self._fetch_youtube_transcript_result(video_id)
-
-                if transcript_result == "IP_BLOCKED":
-                    logger.warning(
-                        f"[字幕获取] 本地方案 IP 被封，回退到 TikHub API: {video_id}"
-                    )
-                    return self._get_subtitle_result_with_tikhub_api(url)
-                elif transcript_result == "TRANSCRIPTS_DISABLED":
-                    logger.info(f"[字幕获取] 视频字幕已被禁用: {video_id}")
-                    return None
-                elif isinstance(transcript_result, SubtitleResult) and (
-                    transcript_result.text.strip() or transcript_result.segments
-                ):
-                    logger.info(
-                        f"[字幕获取] 本地方案成功: length={len(transcript_result.text)} chars"
-                    )
-                    return transcript_result
-
-                # 如果 youtube-transcript-api 失败，尝试使用 TikHub API
-                logger.info(
-                    f"[字幕获取] 本地方案失败，回退到 TikHub API: {video_id}"
-                )
-                return self._get_subtitle_result_with_tikhub_api(url)
-
-        except Exception as e:
-            logger.exception(f"[字幕获取] 异常: {str(e)}")
+    def get_subtitle_result(self, url, *, title=None, description=None):
+        """Fetch an admitted transcript with timestamps and source provenance."""
+        if self.subtitle_policy == "off":
             return None
+        video_id = self._extract_video_id(url)
+        if not video_id:
+            return None
+
+        if self.use_api_server:
+            try:
+                result = self._youtube_api_client.fetch_transcript_result(video_id)
+            except Exception as api_error:
+                logger.warning(f"YouTube API Server subtitle fetch failed; using TikHub: {api_error}")
+            else:
+                return result if result and (result.text.strip() or result.segments) else None
+        else:
+            info = self._cached_video_info.get(video_id, {})
+            result = self._fetch_youtube_transcript_result(
+                video_id,
+                title=title or info.get("video_title", ""),
+                description=description or info.get("description", ""),
+                audio_language=info.get("audio_language"),
+            )
+            if result == "TRANSCRIPTS_DISABLED":
+                return None
+            if isinstance(result, SubtitleResult) and (result.text.strip() or result.segments):
+                return result
+        return self._get_subtitle_result_with_tikhub_api(url, title=title, description=description)
 
     def _fetch_metadata(self, url: str, video_id: str) -> VideoMetadata:
         if self.use_api_server:
@@ -585,16 +500,12 @@ class YoutubeDownloader(BaseDownloader):
                 )
 
         info = self.get_video_info(url)
-        extra = {}
-        if "subtitle_info" in info:
-            extra["subtitle_info"] = info.get("subtitle_info")
         return VideoMetadata(
             video_id=info.get("video_id", video_id),
             platform=info.get("platform", "youtube"),
             title=info.get("video_title", ""),
             author=info.get("author", ""),
             description=info.get("description", ""),
-            extra=extra,
         )
 
     def _fetch_download_info(self, url: str, video_id: str) -> DownloadInfo:
@@ -627,90 +538,35 @@ class YoutubeDownloader(BaseDownloader):
             return result.text
         return result
 
-    def _fetch_youtube_transcript_result(self, video_id):
-        """
-        使用 youtube-transcript-api 获取字幕，保留时间戳分段信息
-
-        _fetch_youtube_transcript() 的完整版：那个方法只返回纯文本，这里
-        成功时额外返回 SubtitleResult 中的 segments，供 get_subtitle_result()
-        使用。控制信号（字符串哨兵 "IP_BLOCKED" / "TRANSCRIPTS_DISABLED"，
-        以及 None）与历史行为完全一致。
-
-        返回:
-            SubtitleResult | str | None:
-                - SubtitleResult: 成功获取字幕（text 逐字节兼容旧版，segments
-                  可能为 None）
-                - "IP_BLOCKED" / "TRANSCRIPTS_DISABLED": 控制信号哨兵
-                - None: 未获取到字幕
-        """
+    def _fetch_youtube_transcript_result(self, video_id, *, title="", description="", audio_language=None):
+        """Select from the local catalog and fetch that exact track without relisting."""
         try:
-            # 列出可用字幕
-            transcript_list = self.ytt_api.list(video_id)
-            available_languages = []
-
-            for transcript in transcript_list:
-                available_languages.append(transcript.language_code)
-                logger.debug(f"视频 {video_id} 可用字幕: {transcript.language_code} (自动生成: {transcript.is_generated})")
-
-            if not available_languages:
-                logger.info(f"视频 {video_id} 没有可用字幕")
+            transcripts = list(self.ytt_api.list(video_id))
+            # The library exposes the timed-text URL only on the listed object's private field.
+            tracks = [SubtitleTrack(t.language_code, getattr(t, "_url", ""), t.is_generated)
+                      for t in transcripts]
+            selected = choose_subtitle(
+                tracks, audio_language=audio_language, title=title,
+                description=description, policy=self.subtitle_policy,
+            )
+            if selected is None:
                 return None
-
+            track, metadata = selected
+            transcript = transcripts[tracks.index(track)]
+            result = self._build_subtitle_result_from_snippets(transcript.fetch())
+            if result.text.strip() or result.segments:
+                result.metadata = metadata
+                return result
         except TranscriptsDisabled:
             logger.info(f"视频 {video_id} 字幕已被禁用")
             return "TRANSCRIPTS_DISABLED"
         except VideoUnavailable:
             logger.warning(f"视频 {video_id} 不可用")
-            return None
         except IpBlocked:
             logger.error(f"IP 被 YouTube 阻止，无法获取视频 {video_id} 的字幕")
             return "IP_BLOCKED"
         except Exception as e:
-            logger.warning(f"无法获取视频 {video_id} 的字幕列表: {e}")
-            return None
-
-        # 尝试按优先级获取字幕
-        priority_languages = ['zh-CN', 'zh-TW', 'zh', 'en']
-
-        for lang in priority_languages:
-            if lang in available_languages:
-                try:
-                    logger.debug(f"尝试获取 {video_id} 的 {lang} 字幕")
-                    fetched_transcript = self.ytt_api.fetch(video_id, languages=[lang])
-
-                    subtitle_result = self._build_subtitle_result_from_snippets(fetched_transcript)
-                    if subtitle_result.text.strip():
-                        logger.info(f"成功获取视频 {video_id} 的 {lang} 字幕，长度: {len(subtitle_result.text)} 字符")
-                        return subtitle_result
-
-                except IpBlocked:
-                    logger.error(f"IP 被 YouTube 阻止")
-                    return "IP_BLOCKED"
-                except NoTranscriptFound:
-                    logger.debug(f"视频 {video_id} 没有 {lang} 字幕")
-                    continue
-                except Exception as e:
-                    logger.warning(f"获取视频 {video_id} 的 {lang} 字幕失败: {e}")
-                    continue
-
-        # 如果优先语言都失败，尝试获取第一个可用字幕
-        if available_languages:
-            try:
-                first_lang = available_languages[0]
-                logger.debug(f"尝试获取 {video_id} 的 {first_lang} 字幕 (备选)")
-                fetched_transcript = self.ytt_api.fetch(video_id, languages=[first_lang])
-
-                subtitle_result = self._build_subtitle_result_from_snippets(fetched_transcript)
-                if subtitle_result.text.strip():
-                    logger.info(f"成功获取视频 {video_id} 的 {first_lang} 字幕 (备选)，长度: {len(subtitle_result.text)} 字符")
-                    return subtitle_result
-
-            except IpBlocked:
-                logger.error(f"IP 被 YouTube 阻止")
-                return "IP_BLOCKED"
-            except Exception as e:
-                logger.error(f"获取视频 {video_id} 的备选字幕失败: {e}")
-
+            logger.warning(f"无法获取视频 {video_id} 的字幕: {e}")
         return None
 
     def _build_subtitle_result_from_snippets(self, fetched_transcript) -> SubtitleResult:
@@ -815,41 +671,31 @@ class YoutubeDownloader(BaseDownloader):
 
         return SubtitleResult(text=text, segments=segments)
 
-    def _get_subtitle_result_with_tikhub_api(self, url):
-        """
-        使用原有的 TikHub API 获取字幕作为备用方案，保留时间戳分段信息
-
-        返回携带 text 与 segments 的 SubtitleResult，供 get_subtitle_result() 使用。
-
-        🆕 优化：复用实例缓存的 video_info，避免重复 TikHub API 请求
-        （在同一任务内，get_video_info 通常已被调用）
-
-        返回:
-            SubtitleResult | None
-        """
+    def _get_subtitle_result_with_tikhub_api(self, url, *, title=None, description=None):
+        """Admit from the full TikHub subtitle catalog before any XML download."""
         try:
             video_id = self._extract_video_id(url)
-
-            # 🆕 优先复用实例缓存（避免重复 API 请求）
-            if video_id in self._cached_video_info:
-                logger.debug(f"[实例缓存命中] 复用 video_info，避免重复 API 请求: {video_id}")
-                video_info = self._cached_video_info[video_id]
-            else:
-                # 如果缓存不存在，首次调用 get_video_info（会自动缓存）
-                logger.info(f"[实例缓存未命中] 调用 get_video_info: {video_id}")
-                video_info = self.get_video_info(url)
-
-            subtitle_info = video_info.get("subtitle_info")
-
-            if not subtitle_info or not subtitle_info.get("url"):
-                logger.info(f"TikHub API 未找到字幕信息")
+            video_info = self._cached_video_info.get(video_id) or self.get_video_info(url)
+            tracks = []
+            for item in video_info.get("subtitle_items", []):
+                if not (subtitle_url := item.get("url")):
+                    continue
+                query = parse_qs(urlsplit(subtitle_url).query)
+                language = item.get("code") or query.get("lang", [""])[0]
+                is_auto = (item.get("is_auto") is True or item.get("isAutoGenerated") is True
+                           or item.get("is_generated") is True or item.get("kind") == "asr"
+                           or "asr" in query.get("kind", []) or language.startswith("a.")
+                           or str(item.get("vssId", "")).startswith("a."))
+                tracks.append(SubtitleTrack(language, subtitle_url, is_auto, is_translated_track(item, subtitle_url)))
+            selected = choose_subtitle(
+                tracks, audio_language=video_info.get("audio_language"),
+                title=title or video_info.get("video_title", ""),
+                description=description or video_info.get("description", ""), policy=self.subtitle_policy,
+            )
+            if selected is None:
                 return None
-
-            # 下载字幕XML
-            subtitle_url = subtitle_info["url"]
-
-            logger.info(f"从 TikHub API 下载字幕: {subtitle_url[:50]}...")
-            response = requests.get(subtitle_url, timeout=30)
+            track, metadata = selected
+            response = requests.get(track.url, timeout=30)
             response.raise_for_status()
 
             xml_content = response.text
@@ -864,8 +710,11 @@ class YoutubeDownloader(BaseDownloader):
                 f.write(xml_content)
             logger.debug(f"字幕内容已保存到: {subtitle_file}")
 
-            # 解析XML字幕（含时间戳分段）
-            return self._parse_youtube_subtitle_xml(xml_content)
+            result = self._parse_youtube_subtitle_xml(xml_content)
+            if result and (result.text.strip() or result.segments):
+                result.metadata = metadata
+                return result
+            return None
         except Exception as e:
             logger.exception(f"TikHub API 获取字幕异常: {str(e)}")
             return None

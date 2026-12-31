@@ -107,7 +107,7 @@ def _run_youtube_api_fast_path(
                         title=video_title,
                         author_name=author,
                     )
-                yt_api_extra_json = {"source": "youtube_subtitle"}
+                yt_api_extra_json = {"source": "youtube_subtitle", **(api_result.get("transcript_metadata") or {})}
                 if yt_api_segments:
                     yt_api_extra_json["segments"] = yt_api_segments
                 _facade.logger.info(

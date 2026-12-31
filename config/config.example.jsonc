@@ -206,6 +206,11 @@
     },
 
     // ---- YouTube API Server（解决本地 IP 风控的远程下载服务） / YouTube API Server (remote download service that works around local-IP risk control) ----
+    // YouTube original-audio subtitle admission.
+    "youtube": {
+        "subtitle_policy": "original_only"  // original_only / manual_only / off
+    },
+
     "youtube_api_server": {
         "enabled": false,                // 是否启用 / Whether it is enabled
         "base_url": "http://your-youtube-api-server:8000",  // 服务地址 / Service URL

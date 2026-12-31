@@ -44,6 +44,7 @@ class VideoInfo:
     upload_date: Optional[str] = None
     view_count: Optional[int] = None
     thumbnail: Optional[str] = None
+    audio_language: Optional[str] = None
 
 
 @dataclass
@@ -53,6 +54,9 @@ class FileInfo:
     size: Optional[int] = None
     format: Optional[str] = None
     language: Optional[str] = None
+    is_auto: Optional[bool] = None
+    audio_language: Optional[str] = None
+    decision_reason: Optional[str] = None
 
 
 @dataclass
@@ -109,6 +113,7 @@ class YouTubeApiClient:
         self.timeout = config.get("timeout", 30)
         self.poll_interval = config.get("poll_interval", 30)
         self.max_wait_time = config.get("max_wait_time", 3600)
+        self.subtitle_policy = config.get("subtitle_policy", "original_only")
 
         # 创建带认证头的 session
         self.session = requests.Session()
@@ -160,6 +165,8 @@ class YouTubeApiClient:
             YouTubeApiTimeoutError: 任务超时
             YouTubeApiNetworkError: 网络错误
         """
+        if self.subtitle_policy == "off":
+            return None
         logger.info(f"[youtube-api] Fetching transcript only: {video_id}")
 
         # 调用统一接口，但只请求字幕
@@ -169,23 +176,25 @@ class YouTubeApiClient:
             include_transcript=True
         )
 
-        # 检查是否有字幕
-        if not result.has_transcript or not result.transcript:
-            logger.warning(
-                f"[youtube-api] No transcript available for video: {video_id}, "
-                f"audio_fallback={result.audio_fallback}"
-            )
+        return self.read_task_subtitle(result)
+
+    def read_task_subtitle(self, result: TaskResult) -> Optional[SubtitleResult]:
+        """Consume the server's admission result without re-inferring its language."""
+        track = result.transcript
+        if not result.has_transcript or result.audio_fallback or not track:
+            return None
+        if self.subtitle_policy == "off" or (self.subtitle_policy == "manual_only" and track.is_auto is True):
             return None
 
-        # 下载字幕内容并解析（含时间戳分段）
-        srt_content = self.download_content(result.transcript.url)
-        subtitle_result = self.parse_srt_to_subtitle_result(srt_content)
-
-        logger.info(
-            f"[youtube-api] Transcript fetched successfully: {video_id}, "
-            f"length={len(subtitle_result.text)} chars, language={result.transcript.language}"
-        )
-        return subtitle_result
+        subtitle = self.parse_srt_to_subtitle_result(self.download_content(track.url))
+        subtitle.metadata = {
+            "source": "youtube_subtitle",
+            "subtitle_lan": track.language,
+            "subtitle_is_ai": track.is_auto,
+            "subtitle_decision_reason": track.decision_reason,
+            "audio_language": track.audio_language or (result.video_info.audio_language if result.video_info else None),
+        }
+        return subtitle
 
     def fetch_video_info(self, video_id: str) -> VideoInfoResult:
         """
@@ -236,6 +245,7 @@ class YouTubeApiClient:
             upload_date=video_info.get("upload_date"),
             view_count=video_info.get("view_count"),
             thumbnail=video_info.get("thumbnail"),
+            audio_language=video_info.get("audio_language"),
         )
 
         return VideoInfoResult(
@@ -457,6 +467,7 @@ class YouTubeApiClient:
                 upload_date=vi.get("upload_date"),
                 view_count=vi.get("view_count"),
                 thumbnail=vi.get("thumbnail"),
+                audio_language=vi.get("audio_language"),
             )
 
         # 解析文件信息
@@ -475,6 +486,9 @@ class YouTubeApiClient:
                     size=transcript_data.get("size"),
                     format=transcript_data.get("format"),
                     language=transcript_data.get("language"),
+                    is_auto=transcript_data.get("is_auto"),
+                    audio_language=transcript_data.get("audio_language"),
+                    decision_reason=transcript_data.get("decision_reason"),
                 )
 
         # 解析错误信息
