@@ -113,6 +113,7 @@ def _seed_cache(cm, full):
         platform="youtube", url="https://www.youtube.com/watch?v=budget12345",
         media_id="budget12345", use_speaker_recognition=False,
         transcript_data="cached transcript fixture", transcript_type="capswriter",
+        extra_json_data={"task_id": "caps-fixture", "file_name": "audio.m4a"},
         title="Budget title", author="Budget author", description="",
     )
     if full:

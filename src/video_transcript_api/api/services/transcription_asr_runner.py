@@ -12,6 +12,7 @@
 动态读取。
 """
 
+import inspect
 import os
 import time
 import uuid
@@ -57,6 +58,7 @@ def _run_standard_download_and_asr(
     temp_manager,
     _finalize_presentation_fields,
     _fail_task_and_notify,
+    metadata_obj=None,
 ) -> dict:
     """平台字幕直通或下载 + 音轨准入 + ASR 落盘，并交接 LLM 阶段。
 
@@ -109,7 +111,16 @@ def _run_standard_download_and_asr(
         )
         if get_subtitle_result is not None:
             _facade.logger.info(f"不需要说话人识别，尝试获取平台字幕: {url}")
-            subtitle_result = get_subtitle_result(parse_url)
+            kwargs = {}
+            if platform == "youtube" and metadata_obj is not None:
+                # Custom downloaders can still implement the original one-argument API.
+                parameters = inspect.signature(get_subtitle_result).parameters
+                for key in ("title", "description"):
+                    if key in parameters and parameters[key].kind in (
+                        inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY
+                    ):
+                        kwargs[key] = getattr(metadata_obj, key)
+            subtitle_result = get_subtitle_result(parse_url, **kwargs)
             subtitle_text = getattr(subtitle_result, "text", None)
             subtitle_segments = getattr(subtitle_result, "segments", None)
             if subtitle_result and (
@@ -125,7 +136,7 @@ def _run_standard_download_and_asr(
                 if subtitle_segments:
                     subtitle_extra_json = {"segments": subtitle_segments}
                 source_metadata = getattr(subtitle_result, "metadata", None) or {}
-                for key in ("source", "subtitle_lan", "subtitle_is_ai"):
+                for key in ("source", "subtitle_lan", "subtitle_is_ai", "subtitle_decision_reason", "audio_language"):
                     if key in source_metadata:
                         if subtitle_extra_json is None:
                             subtitle_extra_json = {}

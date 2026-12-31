@@ -366,7 +366,10 @@ class TestRunnerProvenanceWrite:
         assert resolve_transcript_provenance(bili_cache, "bilibili", False) == "bilibili_ai_subtitle"
 
         yt_dl = SimpleNamespace(get_subtitle_result=lambda u: SubtitleResult(text="yt sub text"))
-        assert self._run_standard("youtube", "ytstd1", task_dir, metadata_downloader=yt_dl)["status"] == "success"
+        assert self._run_standard(
+            "youtube", "ytstd1", task_dir, metadata_downloader=yt_dl,
+            metadata_obj=SimpleNamespace(title="Existing title", description="Existing description"),
+        )["status"] == "success"
         yt_cache = cm.get_cache_strict("youtube", "ytstd1", use_speaker_recognition=False)
         assert yt_cache["transcript_meta"]["source"] == "youtube_subtitle"
         assert resolve_transcript_provenance(yt_cache, "youtube", False) == "youtube_subtitle"

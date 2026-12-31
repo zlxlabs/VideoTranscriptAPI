@@ -22,6 +22,7 @@ entirely. These tests lock down:
 All console output must be in English only (no emoji, no Chinese).
 """
 
+from functools import partial
 from unittest.mock import Mock
 
 from youtube_transcript_api._errors import IpBlocked, TranscriptsDisabled
@@ -47,10 +48,13 @@ class FakeSnippetMissingDuration:
         self.start = start
 
 
-class FakeTranscriptListing:
-    def __init__(self, language_code, is_generated=False):
-        self.language_code = language_code
-        self.is_generated = is_generated
+def _stub_catalog(downloader, language, snippets):
+    track = Mock(language_code=language, is_generated=False, _url="", **{"fetch.return_value": snippets})
+    downloader.ytt_api = Mock(**{"list.return_value": [track]})
+    downloader._fetch_youtube_transcript_result = partial(
+        downloader._fetch_youtube_transcript_result, audio_language=language,
+    )
+    return track
 
 
 def _make_downloader() -> YoutubeDownloader:
@@ -59,9 +63,7 @@ def _make_downloader() -> YoutubeDownloader:
 
 def test_transcript_result_has_segments_with_start_end_time():
     downloader = _make_downloader()
-    downloader.ytt_api = Mock()
-    downloader.ytt_api.list = Mock(return_value=[FakeTranscriptListing("zh-CN")])
-    downloader.ytt_api.fetch = Mock(return_value=[
+    track = _stub_catalog(downloader, "zh-CN", [
         FakeSnippet("Hello", 0.0, 1.5),
         FakeSnippet("world", 1.5, 2.0),
     ])
@@ -74,16 +76,16 @@ def test_transcript_result_has_segments_with_start_end_time():
         {"start_time": 0.0, "end_time": 1.5, "text": "Hello"},
         {"start_time": 1.5, "end_time": 3.5, "text": "world"},
     ]
-    downloader.ytt_api.fetch.assert_called_once_with("video123", languages=["zh-CN"])
+    track.fetch.assert_called_once_with()
+    downloader.ytt_api.list.assert_called_once_with("video123")
+    downloader.ytt_api.fetch.assert_not_called()
 
 
 def test_backward_compatible_entry_still_returns_plain_text():
     """_fetch_youtube_transcript() (existing internal entry, mocked elsewhere
     in the suite as a plain string) keeps returning str on success."""
     downloader = _make_downloader()
-    downloader.ytt_api = Mock()
-    downloader.ytt_api.list = Mock(return_value=[FakeTranscriptListing("en")])
-    downloader.ytt_api.fetch = Mock(return_value=[
+    _stub_catalog(downloader, "en", [
         FakeSnippet("  padded  ", 0.0, 1.0),
         FakeSnippet("text", 1.0, 1.0),
     ])
@@ -99,9 +101,7 @@ def test_missing_duration_attribute_keeps_snippet_with_none_end_time():
     never lost) -- only its end_time is nulled out, since end_time depends
     on both start and duration."""
     downloader = _make_downloader()
-    downloader.ytt_api = Mock()
-    downloader.ytt_api.list = Mock(return_value=[FakeTranscriptListing("en")])
-    downloader.ytt_api.fetch = Mock(return_value=[
+    _stub_catalog(downloader, "en", [
         FakeSnippetMissingDuration("Hello world", 0.0),
     ])
 
@@ -118,9 +118,7 @@ def test_mixed_valid_and_broken_snippets_keep_all_text_in_segments():
     normal one. All three must appear in segments -- the broken one with
     end_time = None -- and text stays byte-identical to the legacy join."""
     downloader = _make_downloader()
-    downloader.ytt_api = Mock()
-    downloader.ytt_api.list = Mock(return_value=[FakeTranscriptListing("en")])
-    downloader.ytt_api.fetch = Mock(return_value=[
+    _stub_catalog(downloader, "en", [
         FakeSnippet("Hello", 0.0, 1.5),
         FakeSnippetMissingDuration("Broken timing", 1.5),
         FakeSnippet("world", 3.5, 1.0),
@@ -170,13 +168,12 @@ def test_empty_transcript_falls_back_to_none():
     """When the only available language yields no text at all, the method
     keeps returning None (matching the historical empty-subtitle behavior)."""
     downloader = _make_downloader()
-    downloader.ytt_api = Mock()
-    downloader.ytt_api.list = Mock(return_value=[FakeTranscriptListing("fr")])
-    downloader.ytt_api.fetch = Mock(return_value=[])
+    track = _stub_catalog(downloader, "fr", [])
 
     result = downloader._fetch_youtube_transcript_result("video123")
 
     assert result is None
+    track.fetch.assert_called_once_with()
 
 
 def test_astronomically_large_start_overflows_to_none_start_time():
@@ -186,15 +183,12 @@ def test_astronomically_large_start_overflows_to_none_start_time():
     ValueError/TypeError. Before the fix this propagated out of the per-item
     try/except, was caught by the outer broad `except Exception` in
     _fetch_youtube_transcript_result, and silently lost the ENTIRE subtitle
-    path (not just the one bad timestamp) -- every priority + fallback
-    language attempt failed, returning None. After the fix, this degrades to
+    path (not just the one bad timestamp). After the fix, this degrades to
     start_time=None for just the offending snippet -- consistent with any
     other unparseable time -- and the rest of the batch (including its own
     text) is untouched."""
     downloader = _make_downloader()
-    downloader.ytt_api = Mock()
-    downloader.ytt_api.list = Mock(return_value=[FakeTranscriptListing("en")])
-    downloader.ytt_api.fetch = Mock(return_value=[
+    _stub_catalog(downloader, "en", [
         FakeSnippet("Hello", 10 ** 400, 1.5),
         FakeSnippet("world", 1.5, 2.0),
     ])
@@ -215,9 +209,7 @@ def test_astronomically_large_duration_overflows_to_none_end_time():
     blow up the whole language attempt either. Only this snippet's end_time
     is nulled out; start_time and text stay intact."""
     downloader = _make_downloader()
-    downloader.ytt_api = Mock()
-    downloader.ytt_api.list = Mock(return_value=[FakeTranscriptListing("en")])
-    downloader.ytt_api.fetch = Mock(return_value=[
+    _stub_catalog(downloader, "en", [
         FakeSnippet("Hello", 0.0, 10 ** 400),
     ])
 
@@ -243,9 +235,7 @@ def test_start_plus_duration_sum_overflow_yields_none_end_time():
     own), end_time is nulled out, and the text and the rest of the batch are
     untouched."""
     downloader = _make_downloader()
-    downloader.ytt_api = Mock()
-    downloader.ytt_api.list = Mock(return_value=[FakeTranscriptListing("en")])
-    downloader.ytt_api.fetch = Mock(return_value=[
+    _stub_catalog(downloader, "en", [
         FakeSnippet("Overflowing", 1e308, 1e308),
         FakeSnippet("world", 1.5, 2.0),
     ])
@@ -266,9 +256,7 @@ def test_negative_start_becomes_none_text_and_other_snippets_unaffected():
     text must still be preserved in segments, and the rest of the batch must
     be untouched."""
     downloader = _make_downloader()
-    downloader.ytt_api = Mock()
-    downloader.ytt_api.list = Mock(return_value=[FakeTranscriptListing("en")])
-    downloader.ytt_api.fetch = Mock(return_value=[
+    _stub_catalog(downloader, "en", [
         FakeSnippet("Negative start", -5.0, 2.0),
         FakeSnippet("world", 1.5, 2.0),
     ])
@@ -286,9 +274,7 @@ def test_negative_duration_yields_none_end_time():
     """A negative duration large enough to push end_time itself negative
     must null end_time (start_time, which is valid on its own, is kept)."""
     downloader = _make_downloader()
-    downloader.ytt_api = Mock()
-    downloader.ytt_api.list = Mock(return_value=[FakeTranscriptListing("en")])
-    downloader.ytt_api.fetch = Mock(return_value=[
+    _stub_catalog(downloader, "en", [
         FakeSnippet("Negative duration", 5.0, -10.0),
     ])
 
@@ -314,9 +300,7 @@ def test_negative_start_with_positive_duration_does_not_leak_end_time():
     (None, None). A normal snippet in the same batch confirms the fix
     doesn't touch valid entries."""
     downloader = _make_downloader()
-    downloader.ytt_api = Mock()
-    downloader.ytt_api.list = Mock(return_value=[FakeTranscriptListing("en")])
-    downloader.ytt_api.fetch = Mock(return_value=[
+    _stub_catalog(downloader, "en", [
         FakeSnippet("Negative start leak", -5.0, 10.0),
         FakeSnippet("world", 1.5, 2.0),
     ])
@@ -344,9 +328,7 @@ def test_bool_start_is_rejected_as_invalid_time():
     valid start_time -- must also stay None even though duration itself is
     legitimate."""
     downloader = _make_downloader()
-    downloader.ytt_api = Mock()
-    downloader.ytt_api.list = Mock(return_value=[FakeTranscriptListing("en")])
-    downloader.ytt_api.fetch = Mock(return_value=[
+    _stub_catalog(downloader, "en", [
         FakeSnippet("Bool start", True, 1.5),
         FakeSnippet("world", 1.5, 2.0),
     ])
@@ -367,9 +349,7 @@ def test_bool_duration_is_rejected_as_invalid_time():
     bogus 1-second (or 0-second) end_time via float(True)/float(False).
     start_time and text are unaffected; only end_time is nulled out."""
     downloader = _make_downloader()
-    downloader.ytt_api = Mock()
-    downloader.ytt_api.list = Mock(return_value=[FakeTranscriptListing("en")])
-    downloader.ytt_api.fetch = Mock(return_value=[
+    _stub_catalog(downloader, "en", [
         FakeSnippet("Bool duration", 5.0, True),
     ])
 
@@ -387,9 +367,7 @@ def test_reversed_interval_end_before_start_yields_none_end_time():
     (end >= 0) but ends up before start (end < start, an inverted interval)
     must null end_time -- start_time is kept, text is unaffected."""
     downloader = _make_downloader()
-    downloader.ytt_api = Mock()
-    downloader.ytt_api.list = Mock(return_value=[FakeTranscriptListing("en")])
-    downloader.ytt_api.fetch = Mock(return_value=[
+    _stub_catalog(downloader, "en", [
         FakeSnippet("Reversed interval", 5.0, -2.0),
     ])
 

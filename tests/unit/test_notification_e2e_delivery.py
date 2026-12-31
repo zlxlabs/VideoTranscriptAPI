@@ -455,6 +455,7 @@ def test_process_transcription_notify_via_reaches_both_real_channels(
         platform="youtube", url=original_url, media_id="budget12345",
         use_speaker_recognition=False, transcript_data="cached transcript",
         transcript_type="capswriter", title=TITLE, author="E2E author", description="",
+        extra_json_data={"task_id": "caps-fixture", "file_name": "audio.m4a"},
     )
     for layer, text in (("calibrated", "calibrated fixture"), ("summary", PERSISTED_SUMMARY)):
         cm.save_llm_result(

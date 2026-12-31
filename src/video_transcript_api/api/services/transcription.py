@@ -100,6 +100,12 @@ task_queue = lazy_resource(get_task_queue)
 llm_task_queue = lazy_resource(get_llm_queue)
 executor = lazy_resource(get_executor)
 
+# ASR provenance. Runners write asr_capswriter; the result page also recognizes
+# asr_funasr. The bare names are the same family and are not platform subtitles.
+_ASR_TRANSCRIPT_SOURCES = (
+    "asr_capswriter", "asr_funasr", "capswriter", "funasr", "asr",
+)
+
 
 async def process_task_queue():
     """处理任务队列的后台任务"""
@@ -518,6 +524,29 @@ def process_transcription(
                     f"[缓存检测] 跳过缓存检查 (platform={platform}, is_generic={is_generic_downloader})"
                 )
 
+        if platform == "youtube" and cache_data:
+            raw_meta = cache_data.get("transcript_meta")
+            transcript_meta = raw_meta if isinstance(raw_meta, dict) else {}
+            source = transcript_meta.get("source")
+            reason = transcript_meta.get("subtitle_decision_reason")
+            asr_cache = (
+                cache_data.get("transcript_type") == "funasr"
+                or transcript_meta.get("has_capswriter_signature")
+                or (isinstance(source, str) and source in _ASR_TRANSCRIPT_SOURCES)
+            )
+            if not asr_cache:
+                subtitle_policy = get_config().get("youtube", {}).get("subtitle_policy", "original_only")
+                if not (isinstance(reason, str) and reason.strip()):
+                    logger.info(
+                        "YOUTUBE-LEGACY-SUBTITLE-CACHE-MISS task_id={} media_id={} use_speaker_recognition={}",
+                        task_id, video_id, use_speaker_recognition,
+                    )
+                    cache_data = None
+                elif subtitle_policy == "off" or (
+                    subtitle_policy == "manual_only" and transcript_meta.get("subtitle_is_ai") is not False
+                ):
+                    cache_data = None
+
         if cache_data:
             return _try_handle_cache_hit(
                 task_id=task_id,
@@ -718,6 +747,7 @@ def process_transcription(
                 metadata_downloader=metadata_downloader,
                 download_downloader=download_downloader,
                 download_info_obj=download_info_obj,
+                metadata_obj=metadata_obj,
                 local_media_path=local_media_path,
                 temp_manager=temp_manager,
                 _finalize_presentation_fields=_finalize_presentation_fields,

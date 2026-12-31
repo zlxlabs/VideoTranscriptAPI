@@ -861,6 +861,7 @@ def test_cached_layer_handoff_preserves_explicit_contradiction_scan(monkeypatch)
                 "author": "cached author",
                 "description": "cached description",
                 "transcript_type": "capswriter",
+                "transcript_meta": {"has_capswriter_signature": True},
                 "transcript_data": "raw transcript",
                 "use_speaker_recognition": False,
                 "llm_calibrated": "calibrated transcript",

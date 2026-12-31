@@ -95,7 +95,7 @@ def _load_artifact_values(
         if key in ("transcript_funasr", "transcript_capswriter") and isinstance(data, dict):
             meta = {
                 field: data[field]
-                for field in ("source", "subtitle_is_ai", "subtitle_lan")
+                for field in ("source", "subtitle_is_ai", "subtitle_lan", "subtitle_decision_reason", "audio_language")
                 if field in data
             }
             meta["has_capswriter_signature"] = (
