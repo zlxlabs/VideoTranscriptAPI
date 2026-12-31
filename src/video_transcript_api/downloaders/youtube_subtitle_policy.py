@@ -6,6 +6,11 @@ from typing import Iterable
 from urllib.parse import parse_qs, urlsplit
 
 
+# Transport words name a translation, not the spoken language. Any one of them
+# makes a title useless as original-language evidence.
+_TRANSLATION_TITLE_MARKERS = ("中文字幕", "中字", "双语", "熟肉", "翻译", "机翻", "字幕版")
+
+
 @dataclass(frozen=True)
 class SubtitleTrack:
     language: str
@@ -25,18 +30,18 @@ def language_family(language: str | None) -> str | None:
 
 def infer_script_language(title: str, description: str = "") -> str | None:
     # Descriptions can be localized independently and are not original-language evidence.
-    if re.fullmatch(r"youtube_[\w-]+", title):
+    if re.fullmatch(r"youtube_[\w-]+", title) or any(marker in title for marker in _TRANSLATION_TITLE_MARKERS):
         return None
     words = re.findall(r"[A-Za-z]+", title.lower())
     kana = re.findall(r"[\u3041-\u30fa\uff66-\uff9f]", title)
     hangul = re.findall(r"[\u1100-\u11ff\u3130-\u318f\uac00-\ud7a3]", title)
     han = re.findall(r"[\u3400-\u4dbf\u4e00-\u9fff]", title)
-    cjk_count = len(kana) + len(hangul) + len(han)
-    if cjk_count:
-        # A short initialism can appear in a CJK title; a Latin word or phrase makes it ambiguous.
-        if (kana and hangul) or (words and (len(words) > 1 or len(words[0]) > 2 or len(words[0]) >= cjk_count)):
+    if kana or hangul or han:
+        # Any Latin word, or two different CJK scripts, makes the spoken language a guess.
+        if (kana and hangul) or words:
             return None
-        return "ja" if kana else "ko" if hangul else "zh"
+        # Han alone cannot separate Mandarin from Cantonese; choose_subtitle accepts both.
+        return "ja" if kana else "ko" if hangul else "han"
     # Latin alone cannot distinguish English from e.g. an ASCII Spanish title.
     if not any(ch.isalpha() and not ch.isascii() for ch in title) and len(words) >= 2 and set(words) & {
         "english", "hello", "learn", "learning", "the", "this", "these", "those", "with",
@@ -67,17 +72,21 @@ def choose_subtitle(
     target = audio_family or infer_script_language(title, description)
     if target is None:
         return None
+    # An independent audio language stays strict. Han-only titles may be Cantonese.
+    allowed = {"zh", "yue"} if target == "han" else {target}
     candidates = []
     for track in tracks:
         language = re.sub(r"-orig$", "", re.sub(r"^a\.", "", track.language, flags=re.I), flags=re.I)
-        if language_family(language) != target or track.is_translated or is_translated_track({}, track.url):
+        family = language_family(language)
+        if family not in allowed or track.is_translated or is_translated_track({}, track.url):
             continue
-        if track.is_auto and policy == "manual_only":
-            continue
-        candidates.append((track, language))
-    if not candidates:
+        candidates.append((track, language, family))
+    # Both Mandarin and Cantonese listings means the Han title did not identify one.
+    if len({family for _, _, family in candidates}) != 1:
         return None
-    track, language = min(candidates, key=lambda entry: entry[0].is_auto)
+    track, language, _family = min(candidates, key=lambda entry: entry[0].is_auto)
+    if policy == "manual_only" and track.is_auto:
+        return None
     reason = "audio_language_match" if audio_family else "script_language_match"
     return track, {
         "source": "youtube_subtitle",

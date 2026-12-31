@@ -78,8 +78,9 @@ def _tikhub_original_audio(items, audio_language):
     if not candidates:
         return None, audio_language
     ranked = max(candidate[0] for candidate in candidates)
-    # Count the raw entries: removing dubs must not turn a multi-track source into a trusted single track.
-    if ranked == 0 and len(items) != 1:
+    # Rank 0 has no original marker and no independent audio-language match.
+    # A single leftover stream is still unverified; yt-dlp must fetch the original.
+    if ranked == 0:
         return None, audio_language
     best = [(url, language) for rank, url, language in candidates if rank == ranked]
     families = {language_family(language) for _, language in best}

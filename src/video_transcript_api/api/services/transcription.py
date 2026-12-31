@@ -100,6 +100,12 @@ task_queue = lazy_resource(get_task_queue)
 llm_task_queue = lazy_resource(get_llm_queue)
 executor = lazy_resource(get_executor)
 
+# ASR provenance. Runners write asr_capswriter; the result page also recognizes
+# asr_funasr. The bare names are the same family and are not platform subtitles.
+_ASR_TRANSCRIPT_SOURCES = frozenset({
+    "asr_capswriter", "asr_funasr", "capswriter", "funasr", "asr",
+})
+
 
 async def process_task_queue():
     """处理任务队列的后台任务"""
@@ -520,7 +526,12 @@ def process_transcription(
 
         if platform == "youtube" and cache_data:
             transcript_meta = cache_data.get("transcript_meta") or {}
-            if cache_data.get("transcript_type") != "funasr" and not transcript_meta.get("has_capswriter_signature"):
+            asr_cache = (
+                cache_data.get("transcript_type") == "funasr"
+                or transcript_meta.get("has_capswriter_signature")
+                or transcript_meta.get("source") in _ASR_TRANSCRIPT_SOURCES
+            )
+            if not asr_cache:
                 subtitle_policy = get_config().get("youtube", {}).get("subtitle_policy", "original_only")
                 if not transcript_meta.get("subtitle_decision_reason"):
                     logger.info(

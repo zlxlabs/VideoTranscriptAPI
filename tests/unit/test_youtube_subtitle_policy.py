@@ -69,6 +69,20 @@ def test_chinese_variants_share_a_family(language):
         ([SubtitleTrack("en", is_auto=True)], "How are you", "中文描述", None, "original_only", "en"),
         ([SubtitleTrack("en")], "Python Tutorial", "中文描述", None, "original_only", None),
         ([SubtitleTrack("zh")], "Python Tutorial", "中文描述", None, "original_only", None),
+        ([SubtitleTrack("zh-Hans")], "AI 中文字幕", "", None, "original_only", None),
+        ([SubtitleTrack("zh-Hans")], "UK 官方中字", "", None, "original_only", None),
+        ([SubtitleTrack("zh-Hans")], "官方中字", "", None, "original_only", None),
+        ([SubtitleTrack("zh-Hans")], "中文字幕", "", None, "original_only", None),
+        ([SubtitleTrack("zh-Hans")], "双语", "", None, "original_only", None),
+        ([SubtitleTrack("zh-Hans")], "熟肉", "", None, "original_only", None),
+        ([SubtitleTrack("zh-Hans")], "翻译", "", None, "original_only", None),
+        ([SubtitleTrack("zh-Hans")], "机翻", "", None, "original_only", None),
+        ([SubtitleTrack("zh-Hans")], "字幕版", "", None, "original_only", None),
+        ([SubtitleTrack("yue")], "纯汉字粤语标题", "", None, "original_only", "yue"),
+        ([SubtitleTrack("zh-Hans"), SubtitleTrack("yue")], "纯汉字粤语标题", "", None, "original_only", None),
+        ([SubtitleTrack("zh"), SubtitleTrack("yue", is_auto=True)], "纯汉字粤语标题", "", None, "manual_only", None),
+        ([SubtitleTrack("yue")], "纯汉字粤语标题", "", "zh", "original_only", None),
+        ([SubtitleTrack("yue"), SubtitleTrack("zh")], "纯汉字粤语标题", "", "zh", "original_only", "zh"),
         ([SubtitleTrack("en"), SubtitleTrack("live_chat_replay")], "", "", None, "original_only", None),
         ([SubtitleTrack("en", is_translated=True)], "", "", "en", "original_only", None),
         ([SubtitleTrack("en", url="https://example.test?lang=ja&tlang=")], "", "", "en", "original_only", None),
@@ -95,7 +109,12 @@ def test_policy_matrix(tracks, title, description, audio, policy, expected):
         ("TED Talk: Sleep (官方中字)", [("zh-Hans", "")], None, None, None),
         ("Python Tutorial 中文教程", [("zh-Hans", "")], None, None, None),
         ("Python Tutorial 中文教程", [("zh-Hans", ""), ("en", "&kind=asr")], "en", 1, "audio_language_match"),
-        ("人工智慧發展簡介：AI 時代", [("zh-Hans", "")], None, 0, "script_language_match"),
+        ("人工智慧發展簡介：AI 時代", [("zh-Hans", "")], None, None, None),
+        ("AI 中文字幕", [("zh-Hans", "")], None, None, None),
+        ("UK 官方中字", [("zh-Hans", "")], None, None, None),
+        ("纯汉字粤语标题", [("yue", "")], None, 0, "script_language_match"),
+        ("纯汉字粤语标题", [("zh-Hans", ""), ("yue", "")], None, None, None),
+        ("纯汉字粤语标题", [("yue", "")], "zh", None, None),
         ("日本のインタビュー", [("en", "&kind=asr"), ("ja", "&kind=asr")], None, 1, "script_language_match"),
         ("한국어 인터뷰", [("en", "&kind=asr")], None, None, None),
         ("123 !!!", [("en", "&kind=asr")], None, None, None),
@@ -176,7 +195,7 @@ def test_tikhub_manual_only_rejects_structured_automatic_tracks(entry, make_down
 @pytest.mark.parametrize(
     "tracks,audio_language,expected_index",
     [
-        ([""], None, 0),
+        ([""], None, None),
         (["", "?acont=dubbed-auto"], None, None),
         (["", {"audioTrack": {"isDubbed": True}}], None, None),
         ([{"language": "en"}, {"language": "en"}], None, None),
@@ -196,9 +215,15 @@ def test_tikhub_ambiguous_audio_requires_independent_evidence(tracks, audio_lang
         "title": "How the story began", "audio_language": audio_language, "audios": {"items": items},
     }})
 
-    assert downloader.get_download_info(URL).download_url == (
-        items[expected_index]["url"] if expected_index is not None else None
-    )
+    info = downloader.get_video_info(URL)
+    expected_url = items[expected_index]["url"] if expected_index is not None else None
+    assert info["video_title"] == "How the story began"
+    assert info["author"]
+    assert info["subtitle_items"] == []
+    assert info["download_url"] == expected_url
+    assert (info["filename"] is None) is (expected_url is None)
+    assert downloader.get_download_info(URL).download_url == expected_url
+    downloader.make_api_request.assert_called_once()
 
 
 def test_tikhub_metadata_survives_when_no_original_audio_is_available(make_downloader):
@@ -406,6 +431,10 @@ def test_server_subtitle_uses_video_language_if_track_language_evidence_is_absen
 @pytest.mark.parametrize("policy,offers_transcript,transcript_change,title", [
     ("manual_only", True, {"is_auto": True}, None),
     ("manual_only", True, {}, None),
+    ("manual_only", True, {"is_auto": False, "language": "a.en"}, None),
+    ("manual_only", True, {"is_auto": False, "language": "en-orig"}, None),
+    ("manual_only", True, {"is_auto": False, "language": "A.EN"}, None),
+    ("manual_only", True, {"is_auto": False, "language": "en-ORIG"}, None),
     ("off", False, {}, None),
     ("original_only", False, {}, None),
     ("original_only", True, {"is_auto": True, "audio_language": None}, "Recetas faciles para todos"),
@@ -461,6 +490,12 @@ def test_server_audio_request_modes(policy, offers_transcript, transcript_change
         ("youtube", "manual_only", {"source": "youtube_subtitle", "subtitle_decision_reason": "script_language_match",
                                      "subtitle_is_ai": False}, False, "hit"),
         ("youtube", None, {"source": "asr_capswriter", "task_id": "caps", "file_name": "audio.m4a"}, False, "hit"),
+        ("youtube", "off", {"source": "asr_capswriter"}, False, "hit"),
+        ("youtube", "manual_only", {"source": "asr_capswriter"}, False, "hit"),
+        ("youtube", None, {"source": "asr_funasr"}, False, "hit"),
+        ("youtube", "off", {"source": "capswriter"}, False, "hit"),
+        ("youtube", "manual_only", {"source": "funasr"}, False, "hit"),
+        ("youtube", None, {"source": "asr"}, False, "hit"),
         ("youtube", None, {"source": "asr_funasr"}, True, "hit"),
         ("youtube", "off", {"task_id": "caps", "file_name": "audio.m4a"}, False, "hit"),
         ("youtube", "manual_only", {"task_id": "caps", "file_name": "audio.m4a"}, False, "hit"),

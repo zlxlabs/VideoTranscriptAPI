@@ -187,10 +187,13 @@ class YouTubeApiClient:
             return None
         video_info = result.video_info
         audio_language = track.audio_language or (video_info.audio_language if video_info else None)
-        # An older server's missing is_auto flag does not prove a manual track.
+        # Missing is_auto does not prove a manual track. a.* / *-orig are automatic
+        # even when an older server explicitly says is_auto is false.
+        raw_lang = track.language or ""
+        lang_lower = raw_lang.lower()
+        is_auto = track.is_auto is not False or lang_lower.startswith("a.") or lang_lower.endswith("-orig")
         selected = choose_subtitle(
-            [SubtitleTrack(track.language or "", url=track.url,
-                           is_auto=track.is_auto is not False, is_translated=track.is_translated)],
+            [SubtitleTrack(raw_lang, url=track.url, is_auto=is_auto, is_translated=track.is_translated)],
             audio_language=audio_language,
             title=(video_info.title or "") if video_info else "",
             policy=self.subtitle_policy,
