@@ -151,6 +151,31 @@ def test_tikhub_download_info_locks_original_audio(via_url, make_downloader):
     downloader.make_api_request.assert_called_once()
 
 
+@pytest.mark.parametrize("entry", [{"code": "en-orig"}, {"code": "en", "isAuto": True}])
+def test_tikhub_manual_only_rejects_structured_automatic_tracks(entry, make_downloader, monkeypatch):
+    downloader = make_downloader("manual_only")
+    downloader.ytt_api.list = Mock(return_value=[])
+    downloader.make_api_request = Mock(return_value={"code": 200, "data": {
+        "title": "How the talk began", "subtitles": {"items": [{**entry, "url": "https://captions.example/en"}]},
+    }})
+    get = Mock(side_effect=AssertionError("Automatic subtitle was downloaded"))
+    monkeypatch.setattr("video_transcript_api.downloaders.youtube.requests.get", get)
+    assert downloader.get_subtitle_result(URL) is None
+    get.assert_not_called()
+
+
+def test_tikhub_metadata_survives_when_no_original_audio_is_available(make_downloader):
+    downloader = make_downloader()
+    downloader.make_api_request = Mock(return_value={"code": 200, "data": {
+        "title": "How the talk began",
+        "audio_language": "en",
+        "audios": {"items": [{"url": "https://audio.example/en.m4a?acont=dubbed-auto"}]},
+    }})
+    assert downloader.get_metadata(URL).title == "How the talk began"
+    assert downloader.get_download_info(URL).download_url is None
+    downloader.make_api_request.assert_called_once()
+
+
 def test_lookup_off_never_lists_or_downloads_subtitles(make_downloader):
     downloader = make_downloader("off")
     downloader.ytt_api.list = Mock()
@@ -291,6 +316,19 @@ def test_server_provenance_is_published_and_read(worker_cache, api_payload, make
     assert json.loads(sidecar.read_bytes()) == {**expected, "segments": segments}
     assert snapshot["transcript_meta"] == {**expected, "has_capswriter_signature": False}
     assert snapshot["segments"] == segments
+
+
+def test_server_subtitle_uses_video_language_if_track_language_evidence_is_absent(make_downloader, api_payload):
+    downloader = make_downloader(server=True)
+    client = downloader._youtube_api_client
+    del api_payload["files"]["transcript"]["audio_language"]
+    client.session.post = Mock(return_value=response(api_payload))
+    client.download_content = Mock(return_value=SRT.decode())
+
+    result = downloader.get_subtitle_result(URL)
+
+    assert result.metadata == {"source": "youtube_subtitle", "subtitle_lan": "en", "subtitle_is_ai": False,
+                               "subtitle_decision_reason": "audio_language_match", "audio_language": "en-US"}
 
 
 @pytest.mark.parametrize("policy", ["manual_only", "off", "original_only"])
