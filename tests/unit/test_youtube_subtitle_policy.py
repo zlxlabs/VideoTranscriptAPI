@@ -58,14 +58,18 @@ def test_chinese_variants_share_a_family(language):
         ([SubtitleTrack("yue", is_auto=True)], "", "", "yue-HK", "original_only", "yue"),
         ([SubtitleTrack("zh-Hans", is_auto=True), SubtitleTrack("cmn")], "", "", "zh-TW", "original_only", "cmn"),
         ([SubtitleTrack("en"), SubtitleTrack("zh")], "2026", "", None, "original_only", None),
-        ([SubtitleTrack("fr")], "2026", "", None, "original_only", "fr"),
+        ([SubtitleTrack("fr")], "2026", "", None, "original_only", None),
+        ([SubtitleTrack("fr")], "How cameras work", "", None, "original_only", None),
+        ([SubtitleTrack("fr")], "2026", "", None, "manual_only", None),
         ([SubtitleTrack("en")], "中文標題", "", None, "original_only", None),
         ([SubtitleTrack("en", is_auto=True)], "Recetas faciles para todos", "", None, "original_only", None),
-        ([SubtitleTrack("en"), SubtitleTrack("ko", is_auto=True)], "Episode 12", "한국어 설명", None, "original_only", "ko"),
+        ([SubtitleTrack("en"), SubtitleTrack("ko", is_auto=True)], "Episode 12", "한국어 설명", None, "original_only", None),
         ([SubtitleTrack("zh", is_auto=True)], "123 !!!", "中文描述", None, "original_only", None),
         ([SubtitleTrack("en", is_auto=True)], f"youtube_{VIDEO_ID}", "How are you", None, "original_only", None),
         ([SubtitleTrack("en", is_auto=True)], "How are you", "中文描述", None, "original_only", "en"),
-        ([SubtitleTrack("en"), SubtitleTrack("live_chat_replay")], "", "", None, "original_only", "en"),
+        ([SubtitleTrack("en")], "Python Tutorial", "中文描述", None, "original_only", None),
+        ([SubtitleTrack("zh")], "Python Tutorial", "中文描述", None, "original_only", None),
+        ([SubtitleTrack("en"), SubtitleTrack("live_chat_replay")], "", "", None, "original_only", None),
         ([SubtitleTrack("en", is_translated=True)], "", "", "en", "original_only", None),
         ([SubtitleTrack("en", url="https://example.test?lang=ja&tlang=")], "", "", "en", "original_only", None),
         ([SubtitleTrack("en", is_auto=True)], "How are you", "", "en", "manual_only", None),
@@ -87,6 +91,11 @@ def test_policy_matrix(tracks, title, description, audio, policy, expected):
         ("原声中文标题", [("en", "&kind=asr")], None, None, None),
         ("Translated headline", [("zh-Hans", ""), ("en", "&kind=asr"), ("en", "")], "en-US", 2, "audio_language_match"),
         ("How the talk began", [("zh-Hans", ""), ("en", "&kind=asr")], None, 1, "script_language_match"),
+        ("How AI Works - 中文字幕", [("zh-Hans", ""), ("en", "&kind=asr")], None, None, None),
+        ("TED Talk: Sleep (官方中字)", [("zh-Hans", "")], None, None, None),
+        ("Python Tutorial 中文教程", [("zh-Hans", "")], None, None, None),
+        ("Python Tutorial 中文教程", [("zh-Hans", ""), ("en", "&kind=asr")], "en", 1, "audio_language_match"),
+        ("人工智慧發展簡介：AI 時代", [("zh-Hans", "")], None, 0, "script_language_match"),
         ("日本のインタビュー", [("en", "&kind=asr"), ("ja", "&kind=asr")], None, 1, "script_language_match"),
         ("한국어 인터뷰", [("en", "&kind=asr")], None, None, None),
         ("123 !!!", [("en", "&kind=asr")], None, None, None),
@@ -162,6 +171,34 @@ def test_tikhub_manual_only_rejects_structured_automatic_tracks(entry, make_down
     monkeypatch.setattr("video_transcript_api.downloaders.youtube.requests.get", get)
     assert downloader.get_subtitle_result(URL) is None
     get.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "tracks,audio_language,expected_index",
+    [
+        ([""], None, 0),
+        (["", "?acont=dubbed-auto"], None, None),
+        (["", {"audioTrack": {"isDubbed": True}}], None, None),
+        ([{"language": "en"}, {"language": "en"}], None, None),
+        (["", ""], None, None),
+        ([{"language": "en"}, "?acont=dubbed-auto"], "en-US", 0),
+        ([{"language": "en"}, "?acont=dubbed-auto"], "zh", None),
+        ([{"audioTrack": {"id": "en.4"}}, "?acont=dubbed-auto"], None, 0),
+    ],
+)
+def test_tikhub_ambiguous_audio_requires_independent_evidence(tracks, audio_language, expected_index, make_downloader):
+    downloader = make_downloader()
+    items = []
+    for index, track in enumerate(tracks):
+        url = f"https://audio.example/{index}.m4a"
+        items.append({"url": url + track} if isinstance(track, str) else {"url": url, **track})
+    downloader.make_api_request = Mock(return_value={"code": 200, "data": {
+        "title": "How the story began", "audio_language": audio_language, "audios": {"items": items},
+    }})
+
+    assert downloader.get_download_info(URL).download_url == (
+        items[expected_index]["url"] if expected_index is not None else None
+    )
 
 
 def test_tikhub_metadata_survives_when_no_original_audio_is_available(make_downloader):
@@ -253,28 +290,43 @@ def test_standard_worker_passes_existing_metadata_and_publishes_local_provenance
     }
 
 
-@pytest.mark.parametrize("policy", ["original_only", "off"])
+@pytest.mark.parametrize("policy,has_original", [("original_only", True), ("off", True), ("original_only", False)])
 def test_standard_worker_uses_asr_when_subtitles_are_rejected_or_off(
-    worker_cache, make_downloader, policy, monkeypatch, tmp_path
+    worker_cache, bound_test_runtime, make_downloader, policy, has_original, monkeypatch, tmp_path
 ):
     downloader = make_downloader(policy)
+    bound_test_runtime.config["youtube"] = {"subtitle_policy": policy}
     original_audio = "https://audio.example/zh.m4a?acont=original"
+    items = [{"url": original_audio}] if has_original else [
+        {"url": "https://audio.example/unverified.m4a"},
+        {"url": "https://audio.example/dub.m4a?acont=dubbed-auto"},
+    ]
     downloader.make_api_request = Mock(return_value={"code": 200, "data": {
-        "title": "原声中文标题", "audios": {"items": [{"url": original_audio}]},
+        "title": "原声中文标题", "audios": {"items": items},
         "subtitles": {"items": [{"code": "en", "url": "https://captions.example/?kind=asr"}]},
     }})
     track = SimpleNamespace(language_code="en", is_generated=True, fetch=Mock())
     downloader.ytt_api.list = Mock(return_value=[track])
     audio_file = tmp_path / "original.m4a"
     audio_file.write_bytes(b"audio")
-    downloader.download_audio_for_transcription = Mock(return_value=None)
+    downloader.download_audio_for_transcription = Mock(return_value=None if has_original else {"audio_path": str(audio_file)})
     downloader.download_file = Mock(return_value=str(audio_file))
     get = Mock(side_effect=AssertionError("Rejected subtitle was downloaded"))
     monkeypatch.setattr("video_transcript_api.downloaders.youtube.requests.get", get)
     monkeypatch.setattr(transcription, "create_downloader", lambda _url: downloader)
     monkeypatch.setattr(transcription, "_ensure_audio_track", lambda _path: 12.0)
-    asr = Mock(return_value={"transcript": "Original audio transcript"})
+    asr = Mock(return_value={
+        "transcript": "Original audio transcript",
+        "funasr_json_data": {"task_id": "caps-task", "file_name": audio_file.name},
+    })
     monkeypatch.setattr(transcription, "Transcriber", lambda **kwargs: SimpleNamespace(transcribe=asr))
+    if policy == "off":
+        worker_cache.save_cache(
+            platform="youtube", url=URL, media_id=VIDEO_ID, use_speaker_recognition=False,
+            transcript_data="Previously admitted caption", transcript_type="capswriter",
+            extra_json_data={"source": "youtube_subtitle", "subtitle_decision_reason": "audio_language_match",
+                             "subtitle_is_ai": False},
+        )
     task = worker_cache.create_task(URL, platform="youtube", media_id=VIDEO_ID)
 
     assert transcription.process_transcription(task["task_id"], URL)["status"] == "success"
@@ -282,16 +334,29 @@ def test_standard_worker_uses_asr_when_subtitles_are_rejected_or_off(
     track.fetch.assert_not_called()
     get.assert_not_called()
     downloader.make_api_request.assert_called_once()
-    downloader.download_file.assert_called_once()
-    assert downloader.download_file.call_args.args[0] == original_audio
+    downloader.download_audio_for_transcription.assert_called_once_with(URL)
+    if has_original:
+        downloader.download_file.assert_called_once()
+        assert downloader.download_file.call_args.args[0] == original_audio
+    else:
+        downloader.download_file.assert_not_called()
     asr.assert_called_once()
     assert asr.call_args.args[0] == str(audio_file)
     snapshot = worker_cache.get_cache_strict("youtube", VIDEO_ID, use_speaker_recognition=False)
     assert snapshot["transcript_data"] == "Original audio transcript"
     assert snapshot["transcript_meta"]["source"] == "asr_capswriter"
+    assert snapshot["transcript_meta"]["has_capswriter_signature"] is True
 
 
-def test_server_provenance_is_published_and_read(worker_cache, api_payload, make_downloader, monkeypatch):
+@pytest.mark.parametrize("server_reason", ["server_selected_original", None])
+def test_server_provenance_is_published_and_read(server_reason, worker_cache, api_payload, make_downloader, monkeypatch):
+    track = api_payload["files"]["transcript"]
+    if server_reason is None:
+        del track["decision_reason"]
+        del track["is_auto"]
+        track["language"] = "a.en-orig"
+    else:
+        track["decision_reason"] = server_reason
     downloader = make_downloader(server=True)
     client = downloader._youtube_api_client
     client.session.get = Mock(return_value=response({"video_info": api_payload["video_info"]}))
@@ -309,13 +374,20 @@ def test_server_provenance_is_published_and_read(worker_cache, api_payload, make
     assert client.fetch_video_info(VIDEO_ID).video_info.audio_language == "en-US"
 
     snapshot = worker_cache.get_cache_strict("youtube", VIDEO_ID, use_speaker_recognition=False)
-    expected = {"source": "youtube_subtitle", "subtitle_lan": "en", "subtitle_is_ai": False,
-                "subtitle_decision_reason": "audio_language_match", "audio_language": "en-GB"}
+    expected = {"source": "youtube_subtitle", "subtitle_lan": "en", "subtitle_is_ai": server_reason is None,
+                "subtitle_decision_reason": server_reason or "audio_language_match", "audio_language": "en-GB"}
     segments = [{"start_time": 0.0, "end_time": 1.0, "text": "Provider caption"}]
     sidecar = worker_cache.cache_dir / snapshot["files_loc"] / "transcript_capswriter.json"
     assert json.loads(sidecar.read_bytes()) == {**expected, "segments": segments}
     assert snapshot["transcript_meta"] == {**expected, "has_capswriter_signature": False}
     assert snapshot["segments"] == segments
+
+    cached_hit = Mock(return_value={"branch": "hit"})
+    monkeypatch.setattr(transcription, "_try_handle_cache_hit", cached_hit)
+    second_task = worker_cache.create_task(URL, platform="youtube", media_id=VIDEO_ID)
+    assert transcription.process_transcription(second_task["task_id"], URL) == {"branch": "hit"}
+    cached_hit.assert_called_once()
+    assert client.session.post.call_count == get.call_count == 1
 
 
 def test_server_subtitle_uses_video_language_if_track_language_evidence_is_absent(make_downloader, api_payload):
@@ -331,16 +403,25 @@ def test_server_subtitle_uses_video_language_if_track_language_evidence_is_absen
                                "subtitle_decision_reason": "audio_language_match", "audio_language": "en-US"}
 
 
-@pytest.mark.parametrize("policy,offers_transcript", [
-    ("manual_only", True), ("off", False), ("original_only", False), ("original_only", True),
+@pytest.mark.parametrize("policy,offers_transcript,transcript_change,title", [
+    ("manual_only", True, {"is_auto": True}, None),
+    ("manual_only", True, {}, None),
+    ("off", False, {}, None),
+    ("original_only", False, {}, None),
+    ("original_only", True, {"is_auto": True, "audio_language": None}, "Recetas faciles para todos"),
+    ("original_only", True, {"language": "fr"}, None),
+    ("original_only", True, {"audio_language": None, "language": "fr"}, "How the story began"),
+    ("original_only", True, {"is_auto": False, "is_translated": True}, None),
+    ("original_only", True, {"is_auto": False, "url": "/api/v1/files/translation.srt?tlang=en"}, None),
 ])
-def test_server_audio_request_modes(policy, offers_transcript, make_downloader, api_payload):
+def test_server_audio_request_modes(policy, offers_transcript, transcript_change, title, make_downloader, api_payload):
     downloader = make_downloader(policy, server=True)
     client = downloader._youtube_api_client
-    api_payload["files"]["transcript"]["is_auto"] = True
-    if policy == "original_only" and offers_transcript:
-        api_payload["video_info"].update(title="Recetas faciles para todos", audio_language=None)
-        api_payload["files"]["transcript"].update(audio_language=None, decision_reason="script_language_match")
+    track = api_payload["files"]["transcript"]
+    del track["is_auto"]
+    track.update(transcript_change)
+    if title is not None:
+        api_payload["video_info"].update(title=title, audio_language=None)
     audio_file = {"url": "/api/v1/files/original.m4a", "format": "m4a", "size": 42}
     audio_payload = {**api_payload, "files": {"audio": audio_file, "transcript": None},
                      "result": {"has_transcript": False, "audio_fallback": not offers_transcript and policy != "off"}}
@@ -365,35 +446,47 @@ def test_server_audio_request_modes(policy, offers_transcript, make_downloader, 
 
 
 @pytest.mark.parametrize(
-    "platform,source,reason,speaker,expected",
+    "platform,policy,sidecar,speaker,expected",
     [
-        ("youtube", "youtube_subtitle", None, False, "miss"),
-        ("youtube", "youtube_subtitle", "script_language_match", False, "hit"),
-        ("youtube", "asr_capswriter", None, False, "hit"),
-        ("youtube", "asr_funasr", None, True, "hit"),
-        ("bilibili", "youtube_subtitle", None, False, "hit"),
+        ("youtube", None, {"source": "youtube_subtitle"}, False, "legacy_miss"),
+        ("youtube", None, None, False, "legacy_miss"),
+        ("youtube", None, {"segments": [{"text": "Stored transcript"}]}, False, "legacy_miss"),
+        ("youtube", None, {"source": "youtube_subtitle", "subtitle_decision_reason": "script_language_match"}, False, "hit"),
+        ("youtube", "off", {"source": "youtube_subtitle", "subtitle_decision_reason": "script_language_match",
+                             "subtitle_is_ai": False}, False, "policy_miss"),
+        ("youtube", "manual_only", {"source": "youtube_subtitle", "subtitle_decision_reason": "script_language_match",
+                                     "subtitle_is_ai": True}, False, "policy_miss"),
+        ("youtube", "manual_only", {"source": "youtube_subtitle", "subtitle_decision_reason": "script_language_match"},
+         False, "policy_miss"),
+        ("youtube", "manual_only", {"source": "youtube_subtitle", "subtitle_decision_reason": "script_language_match",
+                                     "subtitle_is_ai": False}, False, "hit"),
+        ("youtube", None, {"source": "asr_capswriter", "task_id": "caps", "file_name": "audio.m4a"}, False, "hit"),
+        ("youtube", None, {"source": "asr_funasr"}, True, "hit"),
+        ("youtube", "off", {"task_id": "caps", "file_name": "audio.m4a"}, False, "hit"),
+        ("youtube", "manual_only", {"task_id": "caps", "file_name": "audio.m4a"}, False, "hit"),
+        ("youtube", "off", {}, True, "hit"),
+        ("youtube", "manual_only", {}, True, "hit"),
+        ("bilibili", "off", {"source": "youtube_subtitle"}, False, "hit"),
     ],
 )
-def test_legacy_invalidation_is_only_at_new_task_cache_lookup(
-    platform, source, reason, speaker, expected, worker_cache, monkeypatch
+def test_youtube_cache_admission_is_only_at_new_task_lookup(
+    platform, policy, sidecar, speaker, expected, worker_cache, bound_test_runtime, monkeypatch
 ):
     url, media_id = (URL, VIDEO_ID) if platform == "youtube" else ("https://www.bilibili.com/video/BV1xx411c7mD", "BV1xx411c7mD")
-    meta = {"source": source}
-    if reason:
-        meta["subtitle_decision_reason"] = reason
+    bound_test_runtime.config["youtube"] = {} if policy is None else {"subtitle_policy": policy}
     body = "Stored transcript"
     original_task = worker_cache.create_task(url, platform=platform, media_id=media_id, use_speaker_recognition=speaker)
     worker_cache.save_cache(platform=platform, url=url, media_id=media_id, use_speaker_recognition=speaker,
-                            transcript_data={**meta, "segments": [{"text": body, "speaker": "0"}]} if speaker else body,
-                            transcript_type="funasr" if speaker else "capswriter", extra_json_data=meta)
+                            transcript_data={**sidecar, "segments": [{"text": body, "speaker": "0"}]} if speaker else body,
+                            transcript_type="funasr" if speaker else "capswriter", extra_json_data=sidecar)
     worker_cache.update_task_status(original_task["task_id"], "success", platform=platform, media_id=media_id)
-    if expected == "miss":
+    if expected != "hit":
         old_view = ViewTokenResolver(worker_cache).get_view_data_by_token(original_task["view_token"])
         assert old_view["transcript"] == body
-        assert old_view["transcript_provenance"] == "youtube_subtitle"
+        assert old_view["transcript_provenance"] == ("youtube_subtitle" if (sidecar or {}).get("source") else None)
 
     hit = Mock(return_value={"branch": "hit"})
-    miss = Mock(return_value={"branch": "miss"})
+    miss = Mock(return_value={"branch": expected})
     monkeypatch.setattr(transcription, "_try_handle_cache_hit", hit)
     monkeypatch.setattr(transcription, "create_downloader", Mock())
     monkeypatch.setattr(transcription, "_run_youtube_api_fast_path", lambda **kwargs: None)
@@ -413,4 +506,4 @@ def test_legacy_invalidation_is_only_at_new_task_cache_lookup(
         miss.assert_called_once()
     matching = [message for message in logs if "YOUTUBE-LEGACY-SUBTITLE-CACHE-MISS" in message]
     assert matching == ([f"YOUTUBE-LEGACY-SUBTITLE-CACHE-MISS task_id={new_task['task_id']} media_id={media_id} "
-                         "use_speaker_recognition=False"] if expected == "miss" else [])
+                         "use_speaker_recognition=False"] if expected == "legacy_miss" else [])

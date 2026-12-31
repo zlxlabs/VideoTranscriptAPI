@@ -183,6 +183,7 @@ def test_resubmit_queues_summary_and_logs_language_mismatch(language_config, mon
         "author": "cached author",
         "description": "cached desc",
         "transcript_type": "capswriter",
+        "transcript_meta": {"has_capswriter_signature": True},
         "transcript_data": "RAW uncalibrated transcript",
         "use_speaker_recognition": False,
         "llm_calibrated": "real calibrated text",

@@ -22,6 +22,7 @@ entirely. These tests lock down:
 All console output must be in English only (no emoji, no Chinese).
 """
 
+from functools import partial
 from unittest.mock import Mock
 
 from youtube_transcript_api._errors import IpBlocked, TranscriptsDisabled
@@ -50,6 +51,9 @@ class FakeSnippetMissingDuration:
 def _stub_catalog(downloader, language, snippets):
     track = Mock(language_code=language, is_generated=False, _url="", **{"fetch.return_value": snippets})
     downloader.ytt_api = Mock(**{"list.return_value": [track]})
+    downloader._fetch_youtube_transcript_result = partial(
+        downloader._fetch_youtube_transcript_result, audio_language=language,
+    )
     return track
 
 

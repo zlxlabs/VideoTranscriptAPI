@@ -23,7 +23,7 @@ from ..utils.outbound_request_policy import (
     max_download_bytes_from_config,
 )
 from .subtitle_types import SubtitleResult, sanitize_time_pair
-from .youtube_subtitle_policy import SubtitleTrack, choose_subtitle
+from .youtube_subtitle_policy import SubtitleTrack, choose_subtitle, is_translated_track
 from .youtube_api_errors import (
     YouTubeApiError,
     YouTubeApiTimeoutError,
@@ -58,6 +58,7 @@ class FileInfo:
     is_auto: Optional[bool] = None
     audio_language: Optional[str] = None
     decision_reason: Optional[str] = None
+    is_translated: bool = False
 
 
 @dataclass
@@ -186,23 +187,22 @@ class YouTubeApiClient:
             return None
         video_info = result.video_info
         audio_language = track.audio_language or (video_info.audio_language if video_info else None)
-        # Older servers omit the evidence needed to recheck their selected track.
-        if track.is_auto is not None and choose_subtitle(
-            [SubtitleTrack(track.language or "", is_auto=track.is_auto)],
+        # An older server's missing is_auto flag does not prove a manual track.
+        selected = choose_subtitle(
+            [SubtitleTrack(track.language or "", url=track.url,
+                           is_auto=track.is_auto is not False, is_translated=track.is_translated)],
             audio_language=audio_language,
             title=(video_info.title or "") if video_info else "",
-            description=(video_info.description or "") if video_info else "",
             policy=self.subtitle_policy,
-        ) is None:
+        )
+        if selected is None:
             return None
 
+        _, local_meta = selected
         subtitle = self.parse_srt_to_subtitle_result(self.download_content(track.url))
         subtitle.metadata = {
-            "source": "youtube_subtitle",
-            "subtitle_lan": track.language,
-            "subtitle_is_ai": track.is_auto,
-            "subtitle_decision_reason": track.decision_reason,
-            "audio_language": audio_language,
+            **local_meta,
+            "subtitle_decision_reason": track.decision_reason or local_meta["subtitle_decision_reason"],
         }
         return subtitle
 
@@ -499,6 +499,7 @@ class YouTubeApiClient:
                     is_auto=transcript_data.get("is_auto"),
                     audio_language=transcript_data.get("audio_language"),
                     decision_reason=transcript_data.get("decision_reason"),
+                    is_translated=is_translated_track(transcript_data, transcript_data["url"]),
                 )
 
         # 解析错误信息

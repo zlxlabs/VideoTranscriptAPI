@@ -236,6 +236,7 @@ def test_flow_cache_hit(monkeypatch, patch_runtime):
         "use_speaker_recognition": False,
         "llm_calibrated": "calibrated",
         "llm_summary": "summary",
+        "transcript_meta": {"has_capswriter_signature": True},
         # llm_status.json 是校对层"已提交完成"的权威标记（本地 codex
         # review 第 16 轮 Q2）；没有它，has_llm_calibrated=True 不再足以
         # 判定校对层已满足。这里模拟一次真正完整落盘（含状态文件）的
@@ -320,6 +321,7 @@ def test_flow_cache_hit_with_disabled_calibration_notifies_disclaimer(monkeypatc
         "transcript_type": "capswriter",
         "transcript_data": "cached transcript",
         "use_speaker_recognition": False,
+        "transcript_meta": {"has_capswriter_signature": True},
         "llm_calibrated": "locally formatted placeholder (never LLM-calibrated)",
         "llm_summary": "summary built from that placeholder",
         "llm_status": {
@@ -382,6 +384,7 @@ def test_flow_cache_hit_with_summary_disabled_shows_not_enabled_label(monkeypatc
         "transcript_data": "cached transcript",
         "use_speaker_recognition": False,
         "llm_calibrated": "calibrated",
+        "transcript_meta": {"has_capswriter_signature": True},
         # summarize=False never writes llm_summary.txt -- no "llm_summary" key.
         "llm_status": {
             "calibration_status": CalibrationStatus.FULL,
@@ -434,6 +437,7 @@ def test_flow_cache_hit_with_full_calibration_has_no_disclaimer(monkeypatch, pat
         "transcript_data": "cached transcript",
         "use_speaker_recognition": False,
         "llm_calibrated": "calibrated",
+        "transcript_meta": {"has_capswriter_signature": True},
         "llm_summary": "summary",
         "llm_status": {
             "calibration_status": CalibrationStatus.FULL,
@@ -1087,6 +1091,7 @@ class TestLlmHandoffRegistersBeforePut:
             "transcript_data": "cached transcript",
             "use_speaker_recognition": False,
             "llm_calibrated": "real calibrated text",
+            "transcript_meta": {"has_capswriter_signature": True},
             "llm_status": {"calibration_status": CalibrationStatus.FULL},
         }
         cache_manager = DummyCacheManager(cache_data=cache_data)
@@ -1655,6 +1660,7 @@ class TestHandoffToLlmStageFailureModes:
             "transcript_data": "cached transcript",
             "use_speaker_recognition": False,
             "llm_calibrated": "real calibrated text",
+            "transcript_meta": {"has_capswriter_signature": True},
             "llm_status": {"calibration_status": CalibrationStatus.FULL},
         }
         cache_manager = RaisingCalibratingCacheManager(cache_data=cache_data)

@@ -142,6 +142,7 @@ class TestYoutubeDownloaderCache:
             "video_id": video_id,
             "video_title": "Test Video",
             "author": "Test Author",
+            "audio_language": "en-US",
             "subtitle_items": [{
                 "url": "https://example.com/subtitle.xml",
                 "code": "en"
@@ -178,6 +179,7 @@ class TestYoutubeDownloaderCache:
         # Mock get_video_info
         video_info_result = {
             "video_id": video_id,
+            "audio_language": "en-US",
             "subtitle_items": [{
                 "url": "https://example.com/subtitle.xml",
                 "code": "en"

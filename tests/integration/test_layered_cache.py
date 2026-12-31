@@ -137,6 +137,7 @@ BASE_CACHE_DATA = {
     "author": "cached author",
     "description": "cached desc",
     "transcript_type": "capswriter",
+    "transcript_meta": {"has_capswriter_signature": True},
     "transcript_data": "RAW uncalibrated transcript",
     "use_speaker_recognition": False,
 }
@@ -185,7 +186,8 @@ def test_residual_summary_with_unsatisfied_status_is_requeued(real_cache, patch_
     url = "https://www.youtube.com/watch?v=abc123ABCDE"
     variant = dict(platform="youtube", media_id="abc123ABCDE", use_speaker_recognition=False)
     published = real_cache.save_cache(
-        url=url, transcript_data="raw transcript", transcript_type="capswriter", **variant
+        url=url, transcript_data="raw transcript", transcript_type="capswriter", **variant,
+        extra_json_data={"task_id": "caps-fixture", "file_name": "audio.m4a"},
     )
     generation = {**variant, "expected_files_loc": published["files_loc"]}
     real_cache.save_llm_result(llm_type="calibrated", content="calibrated text", **generation)
@@ -238,6 +240,7 @@ def test_plain_transcription_reads_exact_variant(real_cache, patch_runtime):
         assert real_cache.save_cache(
             **media, use_speaker_recognition=speaker,
             transcript_data=body, transcript_type="capswriter",
+            extra_json_data={"task_id": "caps-fixture", "file_name": "audio.m4a"},
         )
     task = real_cache.create_task(**media, use_speaker_recognition=False)
 
@@ -1166,6 +1169,7 @@ class TestFullHitMirrorsCacheStatusOnTaskRow:
             # values, so a naive "hardcode full/generated" fix would not
             # accidentally pass this assertion.
             published = real_cm.save_cache(
+                extra_json_data={"task_id": "caps-fixture", "file_name": "audio.m4a"},
                 platform="youtube",
                 url="https://www.youtube.com/watch?v=abc123ABCDE",
                 media_id="abc123ABCDE",
@@ -1247,6 +1251,7 @@ class TestFullHitMirrorsCacheStatusOnTaskRow:
         real_cm = CacheManager(cache_dir=str(tmp_path / "cache"))
         try:
             published = real_cm.save_cache(
+                extra_json_data={"task_id": "caps-fixture", "file_name": "audio.m4a"},
                 platform="youtube",
                 url="https://www.youtube.com/watch?v=abc123ABCDE",
                 media_id="abc123ABCDE",
@@ -1547,6 +1552,7 @@ class TestTranscriptOnlyCacheBothSwitchesOffIsNotFullHit:
             # ---- Seed a transcript-only cache: LLM has never run for this
             # media at all (no llm_calibrated/llm_summary/llm_status).
             published = real_cm.save_cache(
+                extra_json_data={"task_id": "caps-fixture", "file_name": "audio.m4a"},
                 platform="youtube",
                 url="https://www.youtube.com/watch?v=abc123ABCDE",
                 media_id="abc123ABCDE",
@@ -1692,6 +1698,7 @@ class TestCalibrateOnlyBackfillPreservesExistingSummaryNotification:
             # summary already exists, calibration is only a locally-formatted
             # disabled placeholder.
             published = real_cm.save_cache(
+                extra_json_data={"task_id": "caps-fixture", "file_name": "audio.m4a"},
                 platform="youtube",
                 url="https://www.youtube.com/watch?v=abc123ABCDE",
                 media_id="abc123ABCDE",
@@ -1853,6 +1860,7 @@ class TestCalibrateOnlyBackfillDoesNotMisreportSkippedShortAsSummary:
                 use_speaker_recognition=False,
                 transcript_data="RAW short transcript",
                 transcript_type="capswriter",
+                extra_json_data={"task_id": "caps-fixture", "file_name": "audio.m4a"},
                 title="cached title",
                 author="cached author",
                 description="cached desc",

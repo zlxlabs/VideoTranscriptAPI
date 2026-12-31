@@ -520,12 +520,18 @@ def process_transcription(
 
         if platform == "youtube" and cache_data:
             transcript_meta = cache_data.get("transcript_meta") or {}
-            if transcript_meta.get("source") == "youtube_subtitle" and not transcript_meta.get("subtitle_decision_reason"):
-                logger.info(
-                    "YOUTUBE-LEGACY-SUBTITLE-CACHE-MISS task_id={} media_id={} use_speaker_recognition={}",
-                    task_id, video_id, use_speaker_recognition,
-                )
-                cache_data = None
+            if cache_data.get("transcript_type") != "funasr" and not transcript_meta.get("has_capswriter_signature"):
+                subtitle_policy = get_config().get("youtube", {}).get("subtitle_policy", "original_only")
+                if not transcript_meta.get("subtitle_decision_reason"):
+                    logger.info(
+                        "YOUTUBE-LEGACY-SUBTITLE-CACHE-MISS task_id={} media_id={} use_speaker_recognition={}",
+                        task_id, video_id, use_speaker_recognition,
+                    )
+                    cache_data = None
+                elif subtitle_policy == "off" or (
+                    subtitle_policy == "manual_only" and transcript_meta.get("subtitle_is_ai") is not False
+                ):
+                    cache_data = None
 
         if cache_data:
             return _try_handle_cache_hit(

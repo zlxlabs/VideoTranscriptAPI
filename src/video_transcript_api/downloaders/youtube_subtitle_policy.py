@@ -24,22 +24,25 @@ def language_family(language: str | None) -> str | None:
 
 
 def infer_script_language(title: str, description: str = "") -> str | None:
-    if re.fullmatch(r"youtube_[\w-]+", title) or not any(ch.isalpha() for ch in title):
+    # Descriptions can be localized independently and are not original-language evidence.
+    if re.fullmatch(r"youtube_[\w-]+", title):
         return None
-    for text in (title, description if re.search(r"[A-Za-z]", title) else ""):
-        if re.search(r"[\u3041-\u30fa\uff66-\uff9f]", text):
-            return "ja"
-        if re.search(r"[\u1100-\u11ff\u3130-\u318f\uac00-\ud7a3]", text):
-            return "ko"
-        if re.search(r"[\u3400-\u4dbf\u4e00-\u9fff]", text):
-            return "zh"
-        # Latin alone cannot distinguish English from e.g. an ASCII Spanish title.
-        words = re.findall(r"\b[A-Za-z]+\b", text.lower())
-        if len(words) >= 2 and set(words) & {
-            "english", "hello", "learn", "learning", "the", "this", "these", "those", "with",
-            "about", "from", "what", "when", "where", "why", "how", "you", "your", "and", "are",
-        }:
-            return "en"
+    words = re.findall(r"[A-Za-z]+", title.lower())
+    kana = re.findall(r"[\u3041-\u30fa\uff66-\uff9f]", title)
+    hangul = re.findall(r"[\u1100-\u11ff\u3130-\u318f\uac00-\ud7a3]", title)
+    han = re.findall(r"[\u3400-\u4dbf\u4e00-\u9fff]", title)
+    cjk_count = len(kana) + len(hangul) + len(han)
+    if cjk_count:
+        # A short initialism can appear in a CJK title; a Latin word or phrase makes it ambiguous.
+        if (kana and hangul) or (words and (len(words) > 1 or len(words[0]) > 2 or len(words[0]) >= cjk_count)):
+            return None
+        return "ja" if kana else "ko" if hangul else "zh"
+    # Latin alone cannot distinguish English from e.g. an ASCII Spanish title.
+    if not any(ch.isalpha() and not ch.isascii() for ch in title) and len(words) >= 2 and set(words) & {
+        "english", "hello", "learn", "learning", "the", "this", "these", "those", "with",
+        "about", "from", "what", "when", "where", "why", "how", "you", "your", "and", "are",
+    }:
+        return "en"
     return None
 
 
@@ -61,26 +64,21 @@ def choose_subtitle(
     if policy == "off":
         return None
     audio_family = language_family(audio_language)
-    inferred = None if audio_family else infer_script_language(title, description)
-    target = audio_family or inferred
+    target = audio_family or infer_script_language(title, description)
+    if target is None:
+        return None
     candidates = []
     for track in tracks:
         language = re.sub(r"-orig$", "", re.sub(r"^a\.", "", track.language, flags=re.I), flags=re.I)
-        family = language_family(language)
-        if not family or track.is_translated or is_translated_track({}, track.url):
+        if language_family(language) != target or track.is_translated or is_translated_track({}, track.url):
             continue
-        if track.is_auto and (policy == "manual_only" or family != target):
+        if track.is_auto and policy == "manual_only":
             continue
-        if target and family != target:
-            if audio_family or inferred != "en" or family in {"zh", "yue", "ja", "ko"}:
-                continue
-        candidates.append((track, language, family))
-    matches = [entry for entry in candidates if entry[2] == target]
-    pool = matches or candidates
-    if len({entry[2] for entry in pool}) != 1:
+        candidates.append((track, language))
+    if not candidates:
         return None
-    track, language, _ = min(pool, key=lambda entry: entry[0].is_auto)
-    reason = "audio_language_match" if audio_family else "script_language_match" if matches else "manual_unambiguous"
+    track, language = min(candidates, key=lambda entry: entry[0].is_auto)
+    reason = "audio_language_match" if audio_family else "script_language_match"
     return track, {
         "source": "youtube_subtitle",
         "subtitle_lan": language,

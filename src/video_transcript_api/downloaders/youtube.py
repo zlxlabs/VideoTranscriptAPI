@@ -46,6 +46,7 @@ def _single_path_segment(remainder: str):
 
 def _tikhub_original_audio(items, audio_language):
     """Return the original stream URL and independently supported language."""
+    audio_family = language_family(audio_language)
     candidates = []
     for item in items:
         if not (url := item.get("url")):
@@ -68,17 +69,21 @@ def _tikhub_original_audio(items, audio_language):
         )
         language = (track.get("language") or track.get("languageCode")
                     or item.get("language") or item.get("code") or track_id.split(".")[0])
-        if not language_family(language):
+        family = language_family(language)
+        if not family:
             language = None
-        matches_audio = bool(audio_language and language_family(language) == language_family(audio_language))
+        matches_audio = audio_family is not None and family == audio_family
         rank = 3 if "original" in contents else 2 if original else 1 if matches_audio else 0
         candidates.append((rank, url, language))
     if not candidates:
         return None, audio_language
     ranked = max(candidate[0] for candidate in candidates)
+    # Count the raw entries: removing dubs must not turn a multi-track source into a trusted single track.
+    if ranked == 0 and len(items) != 1:
+        return None, audio_language
     best = [(url, language) for rank, url, language in candidates if rank == ranked]
     families = {language_family(language) for _, language in best}
-    if len(families) > 1 or (not ranked and len(best) > 1 and families == {None}):
+    if len(families) > 1:
         return None, audio_language
     url, language = best[0]
     return url, (language or audio_language) if ranked >= 2 else audio_language

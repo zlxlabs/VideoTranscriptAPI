@@ -77,6 +77,7 @@
 !src/video_transcript_api/downloaders/youtube.py
 !src/video_transcript_api/downloaders/youtube_api_client.py
 !src/video_transcript_api/downloaders/youtube_api_errors.py
+!src/video_transcript_api/downloaders/youtube_subtitle_policy.py
 !src/video_transcript_api/errors/__init__.py
 !src/video_transcript_api/errors/base.py
 !src/video_transcript_api/errors/download.py

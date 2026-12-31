@@ -43,6 +43,7 @@ def _seed_notes_cache(cache_manager, media_id):
         use_speaker_recognition=False,
         transcript_data="raw transcript",
         transcript_type="capswriter",
+        extra_json_data={"task_id": "caps-fixture", "file_name": "audio.m4a"},
         title="Observability demo",
         author="Fixture author",
     )["files_loc"]
