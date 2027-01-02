@@ -17,7 +17,6 @@ from ..context import (
     get_user_manager,
     lazy_resource,
 )
-import video_transcript_api.api.routes.task_convergence as task_convergence
 from .audit import check_view_token_ownership
 from .task_status_view import get_task_status_impl
 from ..inflight_registry import admit_new_task, release_task_admission
@@ -608,9 +607,10 @@ def _submit_recalibration(
     # summary backfill from the cache when calibrate_only is set.
     recalibrate_processing_options = normalize_processing_options(None)
     from ..context import get_inflight_registry
+    from .task_convergence import admit_or_converge_task, recalibrate_task_id_prefix
 
     task_id = (
-        task_convergence.recalibrate_task_id_prefix(expected_files_loc)
+        recalibrate_task_id_prefix(expected_files_loc)
         + cache_manager.generate_task_id().removeprefix("task_")
     )
     inflight_registry = get_inflight_registry()
@@ -623,7 +623,7 @@ def _submit_recalibration(
         except Exception as exc:
             logger.error(f"创建重新校对任务失败: {exc}")
             raise ApiError(500, "recalibration_creation_failed", error=str(exc)) from exc
-        converged_response, registration_owned = task_convergence.admit_or_converge_task(
+        converged_response, registration_owned = admit_or_converge_task(
             layer="recalibrate",
             cache_manager=cache_manager,
             admit_upload=_admit_upload_reprocess,
@@ -847,8 +847,10 @@ async def resummarize(
     inflight_registry = get_inflight_registry()
     registration_owned = False
     try:
+        from .task_convergence import admit_or_converge_task
+
         resum_webhooks = resolve_notify_targets(user_info, request_body)
-        converged_response, registration_owned = task_convergence.admit_or_converge_task(
+        converged_response, registration_owned = admit_or_converge_task(
             layer="summary",
             cache_manager=cache_manager,
             admit_upload=_admit_upload_reprocess,
@@ -1085,8 +1087,10 @@ async def generate_notes(
     task_id = cache_manager.generate_task_id()
     registration_owned = False
     try:
+        from .task_convergence import admit_or_converge_task
+
         notes_webhooks = resolve_notify_targets(user_info, request_body)
-        converged_response, registration_owned = task_convergence.admit_or_converge_task(
+        converged_response, registration_owned = admit_or_converge_task(
             layer="notes",
             cache_manager=cache_manager,
             admit_upload=_admit_upload_reprocess,

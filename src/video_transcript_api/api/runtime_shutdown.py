@@ -587,10 +587,11 @@ def _retry_terminal_write_pending(cache_manager, task_ids: set[str], logger) -> 
             "runtime_shutdown terminal status hook is not bound; "
             "import video_transcript_api.api.services.terminal_status first"
         )
+    finalize_terminal_status_and_notify = _terminal_status_finalizer
     still_pending = set()
     for task_id in task_ids:
         try:
-            _terminal_status_finalizer(
+            finalize_terminal_status_and_notify(
                 task_id, TaskStatus.FAILED,
                 error_message=t("error.task_failure.llm_submit_status_recovered"),
                 cache_manager=cache_manager,
