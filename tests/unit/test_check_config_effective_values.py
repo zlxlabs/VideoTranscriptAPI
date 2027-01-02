@@ -11,10 +11,12 @@
    的 8 个键「键存在即 config」：显式 ``null`` 也算 config 且 value 原样为
    ``null``；``structured_fallback_strategy`` 走真值派生，命中派生分支才标
    ``derived``；
-4. 凭据 sentinel（api_key / base_url / webhook / token）不出现在 stdout；
-5. 进程边界用真实 subprocess + 真实 stdout JSON 断言，不用 mock 冒充 CLI。
+4. 凭据 sentinel（api_key / base_url / webhook / token）不出现在 stdout/stderr；
+5. 进程边界由真实 subprocess + 真实 stdout JSON 冒烟锁定，值/来源矩阵在进程内
+   直调真实 load_and_validate_config 与 main.py._llm_effective_values。
 """
 
+import importlib.util
 import json
 import os
 import subprocess
@@ -29,6 +31,17 @@ from video_transcript_api.llm.core.config import LLMConfig
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 MAIN_PY = PROJECT_ROOT / "main.py"
+
+
+def _load_main_module():
+    spec = importlib.util.spec_from_file_location("vta_main_check_config", MAIN_PY)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+_MAIN_MODULE = _load_main_module()
 
 # 白名单 9 项，顺序按 from_dict 里的分组，不为凑数增删。
 WHITELIST_FIELDS = (
@@ -107,26 +120,32 @@ def test_startup_config_requires_boolean_funasr_send_terms(tmp_path, send_terms)
             load_and_validate_config(path)
 
 
-def _clean_env() -> dict:
+def _clean_env(tmp_path: Path) -> dict:
     """无会话身份的最小环境：不给任何 PI_LEAD_SESSION / 代理变量，
-    --check-config 的输出不能依赖操作者身份。"""
+    并隔离 VTAPI_USERS_JSON 避免读取仓库根目录真实 config/users.json。"""
     return {
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
         "HOME": str(Path(os.environ.get("HOME", "/tmp"))),
         "LANG": "C.UTF-8",
+        "VTAPI_USERS_JSON": str(tmp_path / "isolated_users.json"),
     }
+
+
+def _write_config(tmp_path: Path, llm_section: dict) -> tuple[Path, dict]:
+    config = _base_config(tmp_path)
+    config["llm"] = {**config["llm"], **llm_section}
+    config_path = tmp_path / "config.json"
+    config_path.write_text(json.dumps(config), encoding="utf-8")
+    return config_path, config
 
 
 def _run_check_config(tmp_path: Path, llm_section: dict):
     """真实 subprocess 跑 main.py --check-config，返回 CompletedProcess。
     argv 用绝对路径（main.py 与 Python 入口都是绝对路径），cwd 固定项目根，
     env 是干净最小集。"""
-    config = _base_config(tmp_path)
-    config["llm"] = {**config["llm"], **llm_section}
-    config_path = tmp_path / "config.json"
-    config_path.write_text(json.dumps(config), encoding="utf-8")
+    config_path, config = _write_config(tmp_path, llm_section)
 
-    env = _clean_env()
+    env = _clean_env(tmp_path)
     assert "PI_LEAD_SESSION" not in env
     argv = [
         sys.executable,
@@ -146,6 +165,16 @@ def _run_check_config(tmp_path: Path, llm_section: dict):
         text=True,
         check=False,
     ), config
+
+
+def _effective_in_process(
+    tmp_path: Path, monkeypatch, llm_section: dict
+) -> tuple[dict, dict]:
+    """进程内直调真实配置校验入口与 main.py 生效值计算函数，并隔离 users.json。"""
+    config_path, config = _write_config(tmp_path, llm_section)
+    monkeypatch.setenv("VTAPI_USERS_JSON", str(tmp_path / "isolated_users.json"))
+    validated = load_and_validate_config(config_path)
+    return _MAIN_MODULE._llm_effective_values(validated), config
 
 
 def _effective(result) -> dict:
@@ -175,14 +204,19 @@ def test_check_config_prints_exactly_nine_whitelisted_fields(tmp_path):
     assert tuple(sorted(effective)) == tuple(sorted(WHITELIST_FIELDS))
     for field in WHITELIST_FIELDS:
         assert set(effective[field]) == {"value", "source"}, field
+    for field in PLAIN_GET_FIELDS:
+        assert effective[field]["source"] == "default", field
+    assert effective["structured_fallback_strategy"] == {
+        "value": "formatted_original",
+        "source": "derived",
+    }
     _assert_matches_real_parser(effective, config)
 
 
-def test_missing_optional_sections_report_defaults_and_derived(tmp_path):
+def test_missing_optional_sections_report_defaults_and_derived(tmp_path, monkeypatch):
     """省略 segmentation / structured_calibration 段：8 项 default，
     structured_fallback_strategy 走真值派生 -> derived。"""
-    result, _ = _run_check_config(tmp_path, {})
-    effective = _effective(result)
+    effective, config = _effective_in_process(tmp_path, monkeypatch, {})
 
     for field in PLAIN_GET_FIELDS:
         assert effective[field]["source"] == "default", field
@@ -190,11 +224,13 @@ def test_missing_optional_sections_report_defaults_and_derived(tmp_path):
         "value": "formatted_original",
         "source": "derived",
     }
+    _assert_matches_real_parser(effective, config)
 
 
-def test_explicit_values_report_config_source(tmp_path):
-    result, config = _run_check_config(
+def test_explicit_values_report_config_source(tmp_path, monkeypatch):
+    effective, config = _effective_in_process(
         tmp_path,
+        monkeypatch,
         {
             "segmentation": {
                 "enable_threshold": 3000,
@@ -210,7 +246,6 @@ def test_explicit_values_report_config_source(tmp_path):
             "structured_calibration_for_plain": True,
         },
     )
-    effective = _effective(result)
 
     for field in PLAIN_GET_FIELDS:
         assert effective[field]["source"] == "config", field
@@ -223,14 +258,14 @@ def test_explicit_values_report_config_source(tmp_path):
     _assert_matches_real_parser(effective, config)
 
 
-def test_explicit_null_scalar_stays_config_source(tmp_path):
+def test_explicit_null_scalar_stays_config_source(tmp_path, monkeypatch):
     """裸 .get(key, default) 会保留显式 None，不回退 default——来源必须是
     config 而不是 default，value 原样为 null。"""
-    result, config = _run_check_config(
+    effective, config = _effective_in_process(
         tmp_path,
+        monkeypatch,
         {"segmentation": {"segment_size": None}, "structured_calibration": {"max_chunk_length": None}},
     )
-    effective = _effective(result)
 
     assert effective["segment_size"] == {"value": None, "source": "config"}
     assert effective["max_chunk_length"] == {"value": None, "source": "config"}
@@ -239,11 +274,10 @@ def test_explicit_null_scalar_stays_config_source(tmp_path):
     _assert_matches_real_parser(effective, config)
 
 
-def test_explicit_false_scalar_stays_config_source(tmp_path):
-    result, config = _run_check_config(
-        tmp_path, {"structured_calibration_for_plain": False}
+def test_explicit_false_scalar_stays_config_source(tmp_path, monkeypatch):
+    effective, config = _effective_in_process(
+        tmp_path, monkeypatch, {"structured_calibration_for_plain": False}
     )
-    effective = _effective(result)
 
     assert effective["structured_calibration_for_plain"] == {
         "value": False,
@@ -270,12 +304,11 @@ def test_explicit_false_scalar_stays_config_source(tmp_path):
     ],
 )
 def test_structured_fallback_strategy_follows_truthiness_branch(
-    tmp_path, calibration_section, expected
+    tmp_path, monkeypatch, calibration_section, expected
 ):
-    result, config = _run_check_config(
-        tmp_path, {"structured_calibration": calibration_section}
+    effective, config = _effective_in_process(
+        tmp_path, monkeypatch, {"structured_calibration": calibration_section}
     )
-    effective = _effective(result)
 
     entry = effective["structured_fallback_strategy"]
     assert entry["value"] == expected
@@ -285,7 +318,7 @@ def test_structured_fallback_strategy_follows_truthiness_branch(
 
 
 def test_output_never_leaks_credentials(tmp_path):
-    result, _ = _run_check_config(
+    result, config = _run_check_config(
         tmp_path,
         {
             "segmentation": {"enable_threshold": 3000},
@@ -293,6 +326,12 @@ def test_output_never_leaks_credentials(tmp_path):
         },
     )
     assert result.returncode == 0, result.stderr
+    effective = _effective(result)
+    assert effective["enable_threshold"] == {"value": 3000, "source": "config"}
+    assert effective["min_chunk_length"] == {"value": 111, "source": "config"}
+    assert effective["segment_size"]["source"] == "default"
+    assert effective["structured_fallback_strategy"]["source"] == "derived"
+    _assert_matches_real_parser(effective, config)
 
     for secret in (
         SENTINEL_API_KEY,
@@ -306,6 +345,7 @@ def test_output_never_leaks_credentials(tmp_path):
     # 连字段名也不该顺手带出凭据通道。
     for leaked_key in ("api_key", "base_url", "webhook", "auth_token"):
         assert leaked_key not in result.stdout, leaked_key
+        assert leaked_key not in result.stderr, leaked_key
 
 
 def test_disabled_backends_and_omitted_sections_still_report(tmp_path):
@@ -332,7 +372,7 @@ def test_missing_llm_section_still_fails_through_original_error_path(tmp_path):
     result = subprocess.run(
         [sys.executable, str(MAIN_PY), "--check-config", "--config", str(config_path)],
         cwd=str(PROJECT_ROOT),
-        env=_clean_env(),
+        env=_clean_env(tmp_path),
         capture_output=True,
         text=True,
         check=False,

@@ -196,7 +196,7 @@ def test_local_capacity_probe_exercises_real_http_payload_and_loopback_overlap(t
 def test_actual_guard_only_source_consumes_fixture_and_preserves_active_long_artifacts(tmp_path):
     repo = Path(__file__).resolve().parents[2]
     archive = subprocess.run(
-        ["git", "-C", str(repo), "archive", A_GUARD_ONLY_SHA],
+        ["git", "-C", str(repo), "archive", A_GUARD_ONLY_SHA, "--", ".", ":(exclude)BBDown"],
         check=False,
         capture_output=True,
         timeout=20,

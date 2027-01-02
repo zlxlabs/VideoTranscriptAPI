@@ -296,6 +296,11 @@ for (const width of [1279, 1280, 1366, 1440, 1535, 1536, 1720]) {
     const initial = await measureContainer(page);
     const assertPinnedLayout = async (viewportWidth: number) => {
       await expect(toc).toHaveClass(/\bpinned\b/);
+      if (viewportWidth >= 1280) {
+        await expect(page.locator('body')).toHaveClass(/\btoc-pinned-margin\b/);
+      } else {
+        await expect(page.locator('body')).not.toHaveClass(/\btoc-pinned-margin\b/);
+      }
       await toc.evaluate((el) => el.getAnimations().forEach((animation) => animation.finish()));
       const box = await toc.boundingBox();
       expect(box).not.toBeNull();
@@ -311,6 +316,13 @@ for (const width of [1279, 1280, 1366, 1440, 1535, 1536, 1720]) {
     await toc.hover();
     const hovered = await measureContainer(page);
     expect(Math.abs(hovered.left - initial.left)).toBeLessThanOrEqual(1);
+    await expect.poll(async () => toc.evaluate((el) => {
+      const header = el.querySelector('.toc-header');
+      const width = el.getBoundingClientRect().width;
+      const headerOpacity = header ? Number(getComputedStyle(header).opacity) : 0;
+      const running = el.getAnimations({ subtree: true }).some((animation) => animation.playState === 'running');
+      return width >= 280 && headerOpacity === 1 && !running;
+    })).toBe(true);
     await page.locator('#toc-pin-btn').click();
     await assertPinnedLayout(width);
     await page.reload();

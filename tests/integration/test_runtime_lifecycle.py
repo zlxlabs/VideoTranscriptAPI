@@ -7,6 +7,7 @@ import os
 import sqlite3
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -84,10 +85,115 @@ def _run_lifespan_probe(
     return _run_import(script, extra_env)
 
 
-def test_busy_lock_posture_missing_or_empty_fails_the_real_lifespan(tmp_path):
+def _isolated_probe_dir(root: Path, key: str) -> Path:
+    probe_dir = root / key
+    probe_dir.mkdir(parents=True, exist_ok=False)
+    return probe_dir
+
+
+_TEST_PROBE_KEYS: dict[str, tuple[str, ...]] = {
+    "test_busy_lock_posture_missing_or_empty_fails_the_real_lifespan": (
+        "missing",
+        "empty",
+    ),
+    "test_busy_lock_posture_existing_path_starts_the_real_lifespan": ("existing",),
+    "test_busy_lock_posture_disabled_starts_and_warns_once": ("disabled",),
+    "test_busy_lock_posture_unusable_path_fails_the_real_lifespan": ("unusable",),
+    "test_busy_lock_posture_near_miss_spelling_fails_the_real_lifespan": (
+        "near_miss",
+    ),
+    "test_lifespan_starts_with_retired_async_calibration_enabled": (
+        "retired_async_calibration",
+    ),
+    "test_context_and_services_import_without_a_cycle": (
+        "import_forward",
+        "import_reverse",
+    ),
+}
+
+
+@pytest.fixture(scope="module")
+def _bare_process_probes(
+    request: pytest.FixtureRequest,
+    tmp_path_factory: pytest.TempPathFactory,
+) -> dict[str, subprocess.CompletedProcess[str]]:
+    """Run only the selected independent bare-process probes in parallel.
+
+    Each probe gets its own isolated subdirectory so no config, audit DB, or
+    cache path is shared across concurrent subprocesses.
+    """
+    selected_keys = {
+        key
+        for item in request.session.items
+        if getattr(item, "module", None) is request.module
+        for key in _TEST_PROBE_KEYS.get(item.originalname, ())
+    }
+    if not selected_keys:
+        return {}
+
+    probe_root = tmp_path_factory.mktemp("runtime-lifecycle-probes")
+
+    def _run_existing() -> subprocess.CompletedProcess[str]:
+        existing_dir = _isolated_probe_dir(probe_root, "existing")
+        lock_path = existing_dir / ".deploy-state" / "busy.lock"
+        lock_path.parent.mkdir(parents=True)
+        lock_path.touch()
+        return _run_lifespan_probe(existing_dir, str(lock_path))
+
+    def _run_unusable() -> subprocess.CompletedProcess[str]:
+        unusable_dir = _isolated_probe_dir(probe_root, "unusable")
+        return _run_lifespan_probe(
+            unusable_dir, str(unusable_dir / "missing-dir" / "busy.lock")
+        )
+
+    def _run_retired_async_calibration() -> subprocess.CompletedProcess[str]:
+        retired_dir = _isolated_probe_dir(probe_root, "retired_async_calibration")
+        retired_config = _minimal_config(retired_dir)
+        retired_config["llm"]["async_calibration_backfill"] = True
+        return _run_lifespan_probe(retired_dir, "disabled", config=retired_config)
+
+    tasks = {
+        "missing": lambda: _run_lifespan_probe(
+            _isolated_probe_dir(probe_root, "missing"), None
+        ),
+        "empty": lambda: _run_lifespan_probe(
+            _isolated_probe_dir(probe_root, "empty"), ""
+        ),
+        "existing": _run_existing,
+        "disabled": lambda: _run_lifespan_probe(
+            _isolated_probe_dir(probe_root, "disabled"), "disabled"
+        ),
+        "unusable": _run_unusable,
+        "near_miss": lambda: _run_lifespan_probe(
+            _isolated_probe_dir(probe_root, "near_miss"), " disabled"
+        ),
+        "retired_async_calibration": _run_retired_async_calibration,
+        "import_forward": lambda: _run_import(
+            "import video_transcript_api.api.context as context\n"
+            "import video_transcript_api.api.services as services\n"
+            "assert context.get_llm_queue.__name__ == 'get_llm_queue'\n"
+            "assert services.process_llm_queue.__name__ == 'process_llm_queue'\n"
+            "print('import-ok')\n"
+        ),
+        "import_reverse": lambda: _run_import(
+            "import video_transcript_api.api.services as services\n"
+            "import video_transcript_api.api.context as context\n"
+            "assert services.process_llm_queue.__name__ == 'process_llm_queue'\n"
+            "assert context.RuntimeContext.__name__ == 'RuntimeContext'\n"
+            "print('import-ok')\n"
+        ),
+    }
+
+    selected_tasks = {key: tasks[key] for key in sorted(selected_keys)}
+    with ThreadPoolExecutor(max_workers=min(4, len(selected_tasks))) as executor:
+        futures = {key: executor.submit(fn) for key, fn in selected_tasks.items()}
+        return {key: future.result() for key, future in futures.items()}
+
+
+def test_busy_lock_posture_missing_or_empty_fails_the_real_lifespan(_bare_process_probes):
     """#425: no implicit lock path -- an unset or blank value aborts startup."""
-    for busy_lock_value in (None, ""):
-        completed = _run_lifespan_probe(tmp_path, busy_lock_value)
+    for probe_key in ("missing", "empty"):
+        completed = _bare_process_probes[probe_key]
         assert completed.returncode != 0
         assert "busy-lock-config-missing" in completed.stderr
         # The startup failure must name both legal choices, not just complain.
@@ -96,44 +202,38 @@ def test_busy_lock_posture_missing_or_empty_fails_the_real_lifespan(tmp_path):
         assert "lifespan-started" not in completed.stdout
 
 
-def test_busy_lock_posture_existing_path_starts_the_real_lifespan(tmp_path):
-    lock_path = tmp_path / ".deploy-state" / "busy.lock"
-    lock_path.parent.mkdir(parents=True)
-    lock_path.touch()
-    completed = _run_lifespan_probe(tmp_path, str(lock_path))
+def test_busy_lock_posture_existing_path_starts_the_real_lifespan(_bare_process_probes):
+    completed = _bare_process_probes["existing"]
     assert completed.returncode == 0, completed.stderr
     assert "lifespan-started" in completed.stdout
 
 
-def test_busy_lock_posture_disabled_starts_and_warns_once(tmp_path):
-    completed = _run_lifespan_probe(tmp_path, "disabled")
+def test_busy_lock_posture_disabled_starts_and_warns_once(_bare_process_probes):
+    completed = _bare_process_probes["disabled"]
     assert completed.returncode == 0, completed.stderr
     assert "lifespan-started" in completed.stdout
     combined = completed.stdout + completed.stderr
     assert combined.count("busy-lock-disabled") == 1
 
 
-def test_busy_lock_posture_unusable_path_fails_the_real_lifespan(tmp_path):
-    completed = _run_lifespan_probe(tmp_path, str(tmp_path / "missing-dir" / "busy.lock"))
+def test_busy_lock_posture_unusable_path_fails_the_real_lifespan(_bare_process_probes):
+    completed = _bare_process_probes["unusable"]
     assert completed.returncode != 0
     assert "busy-lock-config-invalid" in completed.stderr
     assert "existing deploy lock file" in completed.stderr
     assert "disabled" in completed.stderr
 
 
-def test_busy_lock_posture_near_miss_spelling_fails_the_real_lifespan(tmp_path):
+def test_busy_lock_posture_near_miss_spelling_fails_the_real_lifespan(_bare_process_probes):
     """#425: only the exact literal disables the lock; " disabled" must not."""
-    completed = _run_lifespan_probe(tmp_path, " disabled")
+    completed = _bare_process_probes["near_miss"]
     assert completed.returncode != 0
     assert "busy-lock-config-invalid" in completed.stderr
     assert "lifespan-started" not in completed.stdout
 
 
-def test_lifespan_starts_with_retired_async_calibration_enabled(tmp_path):
-    config = _minimal_config(tmp_path)
-    config["llm"]["async_calibration_backfill"] = True
-
-    completed = _run_lifespan_probe(tmp_path, "disabled", config=config)
+def test_lifespan_starts_with_retired_async_calibration_enabled(_bare_process_probes):
+    completed = _bare_process_probes["retired_async_calibration"]
 
     assert completed.returncode == 0, completed.stderr
     assert "lifespan-started" in completed.stdout
@@ -141,25 +241,13 @@ def test_lifespan_starts_with_retired_async_calibration_enabled(tmp_path):
     assert combined.count("deprecated-async-calibration-backfill") == 1
 
 
-def test_context_and_services_import_without_a_cycle():
+def test_context_and_services_import_without_a_cycle(_bare_process_probes):
     """Import the modules in both orders without installing runtime resources."""
-    forward = _run_import(
-        "import video_transcript_api.api.context as context\n"
-        "import video_transcript_api.api.services as services\n"
-        "assert context.get_llm_queue.__name__ == 'get_llm_queue'\n"
-        "assert services.process_llm_queue.__name__ == 'process_llm_queue'\n"
-        "print('import-ok')\n"
-    )
+    forward = _bare_process_probes["import_forward"]
     assert forward.returncode == 0, forward.stderr
     assert "import-ok" in forward.stdout
 
-    reverse = _run_import(
-        "import video_transcript_api.api.services as services\n"
-        "import video_transcript_api.api.context as context\n"
-        "assert services.process_llm_queue.__name__ == 'process_llm_queue'\n"
-        "assert context.RuntimeContext.__name__ == 'RuntimeContext'\n"
-        "print('import-ok')\n"
-    )
+    reverse = _bare_process_probes["import_reverse"]
     assert reverse.returncode == 0, reverse.stderr
     assert "import-ok" in reverse.stdout
 
@@ -367,6 +455,9 @@ def test_runtime_start_stop_drains_fifo_then_shutdown_sentinel(tmp_path, bind_te
             runtime.close()
 
 
+@pytest.mark.filterwarnings(
+    "ignore:Exception in thread terminal-notify-dispatcher:pytest.PytestUnhandledThreadExceptionWarning"
+)
 def test_health_reports_degraded_when_terminal_notify_thread_crashes_and_livez_stays_ok(
     tmp_path, monkeypatch
 ):

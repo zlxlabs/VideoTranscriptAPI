@@ -314,15 +314,31 @@ test('Chromium uploads raw media through production API, worker, shared ASR/LLM,
     samples_total: expect.any(Number),
   });
   const sdkFrames = events.asr_frames.map((raw: string) => JSON.parse(raw));
-  expect(sdkFrames).toHaveLength(1);
-  expect(sdkFrames[0]).toMatchObject({
-    task_id: events.asr_reply.task_id,
-    source: 'file',
-    encoding: 'flac',
+  expect(sdkFrames.length).toBeGreaterThanOrEqual(1);
+  const nonFinalFrames = sdkFrames.slice(0, -1);
+  const finalFrame = sdkFrames.at(-1);
+  for (const frame of sdkFrames) {
+    expect(frame).toMatchObject({
+      task_id: events.asr_reply.task_id,
+      source: 'file',
+      encoding: 'flac',
+    });
+  }
+  for (const frame of nonFinalFrames) {
+    expect(frame.is_final).toBe(false);
+    expect(frame.samples_total ?? null).toBeNull();
+  }
+  expect(finalFrame).toMatchObject({
     is_final: true,
+    samples_total: 48_000,
   });
-  expect(Buffer.from(sdkFrames[0].data, 'base64').length).toBeGreaterThan(0);
-  await writeFile(testInfo.outputPath('capswriter-sdk-frame.json'), events.asr_frames[0]);
+  const totalPayloadBytes = sdkFrames.reduce(
+    (sum: number, frame: { data: string }) => sum + Buffer.from(frame.data, 'base64').length,
+    0,
+  );
+  expect(totalPayloadBytes).toBeGreaterThan(0);
+  expect(totalPayloadBytes).toBe(events.asr_payload_bytes);
+  await writeFile(testInfo.outputPath('capswriter-sdk-frames.json'), JSON.stringify(sdkFrames, null, 2));
   expect(events.llm_requests.length).toBeGreaterThan(0);
   expect(events.llm_requests.some((entry: any) =>
     JSON.stringify(entry.messages).includes(ASR_TEXT))).toBe(true);
