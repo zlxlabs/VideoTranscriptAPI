@@ -54,4 +54,9 @@ fi
 
 # 常规模式:uv sync --frozen 已执行,先对齐 Makefile lint,再跑全量 tests。
 uv run --with ruff ruff check src tests --select F821
+if [ -n "${FILE_SIZE_RATCHET_BASE:-}" ]; then
+  python3 scripts/lint/file_size_ratchet.py --base "${FILE_SIZE_RATCHET_BASE}"
+else
+  python3 scripts/lint/file_size_ratchet.py
+fi
 uv run --frozen pytest -q -n 4 --dist loadfile tests
