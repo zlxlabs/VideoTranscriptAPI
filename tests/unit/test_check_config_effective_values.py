@@ -227,9 +227,72 @@ _CLI_SMOKE_LLM_SECTIONS = {
 }
 
 
+def _module_runs_on_single_worker(config: pytest.Config) -> bool:
+    """Return True only when all items in this module stay on one worker."""
+    workerinput = getattr(config, "workerinput", None)
+    if workerinput is None:
+        return True
+    if not isinstance(workerinput, dict):
+        return False
+    try:
+        workercount = int(workerinput.get("workercount", 1))
+    except (TypeError, ValueError):
+        return False
+    if workercount <= 1:
+        return True
+
+    mainargv = tuple(workerinput.get("mainargv", ()))
+    dist_mode = None
+    idx = 0
+    while idx < len(mainargv):
+        arg = mainargv[idx]
+        if arg == "--":
+            break
+        if arg == "--dist":
+            if idx + 1 >= len(mainargv):
+                return False
+            dist_mode = mainargv[idx + 1]
+            idx += 2
+            continue
+        if arg.startswith("--dist="):
+            dist_mode = arg.split("=", 1)[1]
+        idx += 1
+    return dist_mode in {"loadfile", "loadscope"}
+
+
+def _execute_cli_smoke(root_dir: Path, name: str):
+    probe_dir = root_dir / name
+    probe_dir.mkdir()
+    llm_section = _CLI_SMOKE_LLM_SECTIONS[name]
+    if llm_section is None:
+        result, config = _run_missing_llm_check_config(probe_dir)
+    else:
+        result, config = _run_check_config(probe_dir, llm_section)
+    return result, config, probe_dir
+
+
+class _OnDemandCliSmokes:
+    """Lazy per-worker runner used when xdist splits module tests across workers."""
+
+    def __init__(self, tmp_path_factory):
+        self._tmp_path_factory = tmp_path_factory
+        self._root_dir = None
+        self._results = {}
+
+    def __getitem__(self, name: str):
+        if name not in self._results:
+            if self._root_dir is None:
+                self._root_dir = self._tmp_path_factory.mktemp("check_config_cli_smoke")
+            self._results[name] = _execute_cli_smoke(self._root_dir, name)
+        return self._results[name]
+
+
 @pytest.fixture(scope="module")
 def _cli_smoke_results(request, tmp_path_factory):
-    """Run only the selected CLI smoke subprocesses concurrently with isolated dirs."""
+    """Run selected CLI smoke probes eagerly on one worker, or lazily under xdist."""
+    if not _module_runs_on_single_worker(request.config):
+        return _OnDemandCliSmokes(tmp_path_factory)
+
     this_file = Path(__file__).resolve()
     selected = [
         name
@@ -243,19 +306,13 @@ def _cli_smoke_results(request, tmp_path_factory):
         return {}
 
     root_dir = tmp_path_factory.mktemp("check_config_cli_smoke")
-
-    def _run_probe(name: str):
-        probe_dir = root_dir / name
-        probe_dir.mkdir()
-        llm_section = _CLI_SMOKE_LLM_SECTIONS[name]
-        if llm_section is None:
-            result, config = _run_missing_llm_check_config(probe_dir)
-        else:
-            result, config = _run_check_config(probe_dir, llm_section)
-        return name, (result, config, probe_dir)
-
     with ThreadPoolExecutor(max_workers=min(4, len(selected))) as pool:
-        return dict(pool.map(_run_probe, selected))
+        return dict(
+            zip(
+                selected,
+                pool.map(lambda name: _execute_cli_smoke(root_dir, name), selected),
+            )
+        )
 
 
 def test_check_config_prints_exactly_nine_whitelisted_fields(_cli_smoke_results):
