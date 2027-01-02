@@ -23,16 +23,6 @@ PROTECTED_ROOT_PACKAGES = ("i18n", "utils", "cache", "llm")
 API_SERVICES_PACKAGE = "video_transcript_api.api.services"
 API_ROUTES_PACKAGE = "video_transcript_api.api.routes"
 UTILS_PACKAGE = "video_transcript_api.utils"
-DYNAMIC_IMPORT_TARGETS: FrozenSet[str] = frozenset(
-    {
-        "importlib.import_module",
-        "import_module",
-        "__import__",
-        "builtins.__import__",
-        "importlib.util.spec_from_file_location",
-        "spec_from_file_location",
-    }
-)
 
 # Legacy SCC snapshot exported from build_import_graph (exact ratchet).
 FROZEN_API_CYCLE_MODULES: FrozenSet[str] = frozenset(
@@ -339,30 +329,34 @@ def _is_type_checking_guard(
     return False
 
 
+def _iter_runtime_nodes(
+    node: ast.AST,
+    typing_aliases: Set[str],
+    type_checking_names: Set[str],
+) -> Iterator[ast.AST]:
+    """Yield AST nodes outside verified ``if TYPE_CHECKING:`` bodies."""
+    if isinstance(node, ast.If) and _is_type_checking_guard(
+        node.test, typing_aliases, type_checking_names
+    ):
+        for else_stmt in node.orelse:
+            yield from _iter_runtime_nodes(
+                else_stmt, typing_aliases, type_checking_names
+            )
+        return
+    yield node
+    for child in ast.iter_child_nodes(node):
+        yield from _iter_runtime_nodes(child, typing_aliases, type_checking_names)
+
+
 def _iter_runtime_import_nodes(
     node: ast.AST,
     typing_aliases: Set[str],
     type_checking_names: Set[str],
 ) -> Iterator[ast.stmt]:
     """Yield runtime Import/ImportFrom nodes, skipping verified TYPE_CHECKING."""
-    for child in ast.iter_child_nodes(node):
-        if isinstance(child, ast.If) and _is_type_checking_guard(
-            child.test, typing_aliases, type_checking_names
-        ):
-            for else_stmt in child.orelse:
-                if isinstance(else_stmt, (ast.Import, ast.ImportFrom)):
-                    yield else_stmt
-                else:
-                    yield from _iter_runtime_import_nodes(
-                        else_stmt, typing_aliases, type_checking_names
-                    )
-            continue
+    for child in _iter_runtime_nodes(node, typing_aliases, type_checking_names):
         if isinstance(child, (ast.Import, ast.ImportFrom)):
             yield child
-        else:
-            yield from _iter_runtime_import_nodes(
-                child, typing_aliases, type_checking_names
-            )
 
 
 def _add_edge_with_ancestors(
@@ -541,26 +535,6 @@ def extract_cross_package_edges(
     return matched
 
 
-def _iter_runtime_nodes(
-    node: ast.AST,
-    typing_aliases: Set[str],
-    type_checking_names: Set[str],
-) -> Iterator[ast.AST]:
-    """Yield AST nodes outside verified ``if TYPE_CHECKING:`` bodies."""
-    for child in ast.iter_child_nodes(node):
-        if isinstance(child, ast.If) and _is_type_checking_guard(
-            child.test, typing_aliases, type_checking_names
-        ):
-            for else_stmt in child.orelse:
-                yield else_stmt
-                yield from _iter_runtime_nodes(
-                    else_stmt, typing_aliases, type_checking_names
-                )
-            continue
-        yield child
-        yield from _iter_runtime_nodes(child, typing_aliases, type_checking_names)
-
-
 def _dotted_call_name(func: ast.expr) -> Optional[str]:
     parts: List[str] = []
     current: ast.expr = func
@@ -573,17 +547,141 @@ def _dotted_call_name(func: ast.expr) -> Optional[str]:
     return None
 
 
+def _is_dynamic_attr(
+    mod_parts: List[str],
+    attr: str,
+    importlib_aliases: Set[str],
+    util_aliases: Set[str],
+    builtins_aliases: Set[str],
+) -> bool:
+    if len(mod_parts) == 1:
+        base = mod_parts[0]
+        return (
+            (base in importlib_aliases and attr == "import_module")
+            or (base in util_aliases and attr == "spec_from_file_location")
+            or (base in builtins_aliases and attr == "__import__")
+        )
+    return (
+        len(mod_parts) == 2
+        and mod_parts[0] in importlib_aliases
+        and mod_parts[1] == "util"
+        and attr == "spec_from_file_location"
+    )
+
+
+def _dynamic_target_for_expr(
+    expr: ast.expr,
+    importlib_aliases: Set[str],
+    util_aliases: Set[str],
+    builtins_aliases: Set[str],
+    func_aliases: Set[str],
+    track_bare_dunder: bool,
+) -> Optional[str]:
+    if isinstance(expr, ast.Name):
+        if expr.id in func_aliases:
+            return expr.id
+        return "__import__" if expr.id == "__import__" and track_bare_dunder else None
+    if isinstance(expr, ast.Attribute):
+        dotted = _dotted_call_name(expr)
+        parts = dotted.split(".") if dotted else []
+        if len(parts) >= 2 and _is_dynamic_attr(
+            parts[:-1], parts[-1], importlib_aliases, util_aliases, builtins_aliases
+        ):
+            return dotted
+        return None
+    if (
+        isinstance(expr, ast.Call)
+        and _dotted_call_name(expr.func) == "getattr"
+        and len(expr.args) >= 2
+        and isinstance(expr.args[1], ast.Constant)
+        and isinstance(expr.args[1].value, str)
+    ):
+        mod_name = _dotted_call_name(expr.args[0])
+        attr = expr.args[1].value
+        if mod_name and _is_dynamic_attr(
+            mod_name.split("."), attr, importlib_aliases, util_aliases, builtins_aliases
+        ):
+            return f"getattr({mod_name}, '{attr}')"
+    return None
+
+
 def find_dynamic_imports(modules: Dict[str, Path]) -> List[DynamicImportHit]:
-    """Find runtime dynamic import calls that bypass static AST import checks."""
+    """Find runtime dynamic import calls via alias-aware AST binding tracking."""
     hits: List[DynamicImportHit] = []
     for mod, path in sorted(modules.items()):
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         typing_aliases, type_checking_names = _collect_type_checking_bindings(tree)
-        for node in _iter_runtime_nodes(tree, typing_aliases, type_checking_names):
+        runtime_nodes = list(_iter_runtime_nodes(tree, typing_aliases, type_checking_names))
+        il_aliases: Set[str] = set()
+        util_aliases: Set[str] = set()
+        bi_aliases: Set[str] = set()
+        fn_aliases: Set[str] = set()
+        dunder_shadowed = dunder_from_builtins = False
+        bindings: List[Tuple[str, ast.expr]] = []
+
+        for node in runtime_nodes:
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    bound = alias.asname or alias.name.split(".")[0]
+                    if alias.name == "importlib":
+                        il_aliases.add(bound)
+                    elif alias.name == "importlib.util":
+                        (util_aliases if alias.asname else il_aliases).add(bound)
+                    elif alias.name == "builtins":
+                        bi_aliases.add(bound)
+                    elif bound == "__import__":
+                        dunder_shadowed = True
+            elif isinstance(node, ast.ImportFrom) and node.level == 0:
+                for alias in node.names:
+                    bound = alias.asname or alias.name
+                    if node.module == "importlib" and alias.name == "*":
+                        fn_aliases.add("import_module")
+                        util_aliases.add("util")
+                    elif node.module == "importlib" and alias.name == "import_module":
+                        fn_aliases.add(bound)
+                    elif node.module == "importlib" and alias.name == "util":
+                        util_aliases.add(bound)
+                    elif node.module == "importlib.util" and alias.name in ("*", "spec_from_file_location"):
+                        fn_aliases.add("spec_from_file_location" if alias.name == "*" else bound)
+                    elif node.module == "builtins" and alias.name == "__import__":
+                        fn_aliases.add(bound)
+                        dunder_from_builtins |= bound == "__import__"
+                    elif alias.name != "*" and bound == "__import__":
+                        dunder_shadowed = True
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name == "__import__":
+                dunder_shadowed = True
+            elif isinstance(node, ast.Assign):
+                bindings.extend((t.id, node.value) for t in node.targets if isinstance(t, ast.Name))
+            elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is not None:
+                bindings.append((node.target.id, node.value))
+            elif isinstance(node, ast.NamedExpr) and isinstance(node.target, ast.Name):
+                bindings.append((node.target.id, node.value))
+
+        track_bare = dunder_from_builtins or not dunder_shadowed
+        buckets = (il_aliases, util_aliases, bi_aliases, fn_aliases)
+        changed = True
+        while changed:
+            changed = False
+            for target_name, val in bindings:
+                if isinstance(val, ast.Name):
+                    for bucket in buckets:
+                        if val.id in bucket and target_name not in bucket:
+                            bucket.add(target_name)
+                            changed = True
+                dotted = _dotted_call_name(val)
+                if dotted and dotted.split(".")[-1] == "util" and len(dotted.split(".")) == 2 and dotted.split(".")[0] in il_aliases:
+                    if target_name not in util_aliases:
+                        util_aliases.add(target_name)
+                        changed = True
+                if target_name not in fn_aliases and _dynamic_target_for_expr(val, il_aliases, util_aliases, bi_aliases, fn_aliases, track_bare):
+                    fn_aliases.add(target_name)
+                    changed = True
+
+        for node in runtime_nodes:
             if isinstance(node, ast.Call):
-                call_name = _dotted_call_name(node.func)
-                if call_name in DYNAMIC_IMPORT_TARGETS:
-                    hits.append((mod, node.lineno, call_name))
+                hit = _dynamic_target_for_expr(node.func, il_aliases, util_aliases, bi_aliases, fn_aliases, track_bare)
+                if hit:
+                    hits.append((mod, node.lineno, hit))
     return sorted(hits)
 
 
@@ -1059,29 +1157,19 @@ def test_services_to_routes_freeze_rejects_new_import_and_allows_shrinking(
 
     modules = collect_modules(pkg, tmp_path)
     adjacency = build_import_graph(modules)
-    actual = extract_cross_package_edges(
-        adjacency,
-        "pkg.api.services",
-        dst_prefix="pkg.api.routes",
-    )
+    actual = extract_cross_package_edges(adjacency, "pkg.api.services", dst_prefix="pkg.api.routes")
     frozen = frozenset(
         {
             ("pkg.api.services.search", "pkg.api.routes"),
             ("pkg.api.services.search", "pkg.api.routes.audit"),
         }
     )
-    with pytest.raises(
-        AssertionError,
-        match=r"\('pkg\.api\.services\.search', 'pkg\.api\.routes\.views'\)",
-    ):
+    with pytest.raises(AssertionError, match=r"\('pkg\.api\.services\.search', 'pkg\.api\.routes\.views'\)"):
         _assert_edges_within_freeze(actual, frozen, "api.services -> api.routes")
 
     (services / "search.py").write_text("VALUE = 1\n", encoding="utf-8")
-    shrunk_adjacency = build_import_graph(collect_modules(pkg, tmp_path))
     shrunk_actual = extract_cross_package_edges(
-        shrunk_adjacency,
-        "pkg.api.services",
-        dst_prefix="pkg.api.routes",
+        build_import_graph(collect_modules(pkg, tmp_path)), "pkg.api.services", dst_prefix="pkg.api.routes"
     )
     with pytest.raises(AssertionError) as stale_exc:
         _assert_edges_within_freeze(shrunk_actual, frozen, "api.services -> api.routes")
@@ -1090,43 +1178,24 @@ def test_services_to_routes_freeze_rejects_new_import_and_allows_shrinking(
     assert "shrink the frozen constant to lock in the reduction" in stale_message
 
     shrunk_frozen: FrozenSet[Edge] = frozenset()
-    _assert_edges_within_freeze(
-        shrunk_actual, shrunk_frozen, "api.services -> api.routes"
-    )
+    _assert_edges_within_freeze(shrunk_actual, shrunk_frozen, "api.services -> api.routes")
     _assert_frozen_entries_valid(
-        modules,
-        frozenset(),
-        frozenset(),
-        shrunk_frozen,
-        frozenset(),
-        services_prefix="pkg.api.services",
-        routes_prefix="pkg.api.routes",
-        utils_prefix="pkg.utils",
+        modules, frozenset(), frozenset(), shrunk_frozen, frozenset(),
+        services_prefix="pkg.api.services", routes_prefix="pkg.api.routes", utils_prefix="pkg.utils",
     )
 
     (services / "search.py").write_text(
-        "def run():\n    from ..routes.audit import AUDIT\n    return AUDIT\n",
-        encoding="utf-8",
+        "def run():\n    from ..routes.audit import AUDIT\n    return AUDIT\n", encoding="utf-8"
     )
     reintroduced_actual = extract_cross_package_edges(
-        build_import_graph(collect_modules(pkg, tmp_path)),
-        "pkg.api.services",
-        dst_prefix="pkg.api.routes",
+        build_import_graph(collect_modules(pkg, tmp_path)), "pkg.api.services", dst_prefix="pkg.api.routes"
     )
-    with pytest.raises(
-        AssertionError,
-        match=r"new edges: .*\('pkg\.api\.services\.search', 'pkg\.api\.routes\.audit'\)",
-    ):
-        _assert_edges_within_freeze(
-            reintroduced_actual, shrunk_frozen, "api.services -> api.routes"
-        )
+    with pytest.raises(AssertionError, match=r"new edges: .*\('pkg\.api\.services\.search', 'pkg\.api\.routes\.audit'\)"):
+        _assert_edges_within_freeze(reintroduced_actual, shrunk_frozen, "api.services -> api.routes")
 
 
 @pytest.mark.parametrize("target_pkg", ["api", "llm", "transcriber"])
-def test_utils_upward_freeze_rejects_new_business_import(
-    tmp_path: Path,
-    target_pkg: str,
-) -> None:
+def test_utils_upward_freeze_rejects_new_business_import(tmp_path: Path, target_pkg: str) -> None:
     """Any new utils -> business-layer lazy import must fail the freeze check."""
     pkg = tmp_path / "pkg"
     utils = pkg / "utils"
@@ -1138,16 +1207,11 @@ def test_utils_upward_freeze_rejects_new_business_import(
     (business / "__init__.py").write_text("", encoding="utf-8")
     (business / "mod.py").write_text("VALUE = 1\n", encoding="utf-8")
     (utils / "helper.py").write_text(
-        f"def use():\n    from ..{target_pkg}.mod import VALUE\n    return VALUE\n",
-        encoding="utf-8",
+        f"def use():\n    from ..{target_pkg}.mod import VALUE\n    return VALUE\n", encoding="utf-8"
     )
 
     adjacency = build_import_graph(collect_modules(pkg, tmp_path))
-    actual = extract_cross_package_edges(
-        adjacency,
-        "pkg.utils",
-        exclude_dst_prefix="pkg.utils",
-    )
+    actual = extract_cross_package_edges(adjacency, "pkg.utils", exclude_dst_prefix="pkg.utils")
     with pytest.raises(AssertionError) as exc_info:
         _assert_edges_within_freeze(actual, frozenset(), "utils -> non-utils")
     assert f"('pkg.utils.helper', 'pkg.{target_pkg}.mod')" in str(exc_info.value)
@@ -1226,29 +1290,105 @@ def test_no_dynamic_imports_bypass_dependency_graph() -> None:
 
 
 @pytest.mark.parametrize(
-    "call_name",
-    sorted(DYNAMIC_IMPORT_TARGETS),
+    ("source", "expected"),
+    [
+        ("import importlib\ntop = importlib.import_module('a')\ndef f():\n    return importlib.import_module('b')\n", [(2, "importlib.import_module"), (4, "importlib.import_module")]),
+        ("import importlib as il\nil.import_module('a')\n", [(2, "il.import_module")]),
+        ("from importlib import import_module as im\nim('a')\n", [(2, "im")]),
+        ("import importlib.util as iu\niu.spec_from_file_location('m', 'p.py')\n", [(2, "iu.spec_from_file_location")]),
+        ("import builtins as b\nb.__import__('a')\n", [(2, "b.__import__")]),
+        ("from builtins import __import__ as bi\nbi('a')\n", [(2, "bi")]),
+        ("import importlib as il\nloader = il.import_module\nloader('a')\n", [(3, "loader")]),
+        ("import importlib as il\ngetattr(il, 'import_module')('a')\n", [(2, "getattr(il, 'import_module')")]),
+        ("fn = __import__\nfn('a')\n", [(2, "fn")]),
+    ],
 )
-def test_find_dynamic_imports_catches_top_level_and_in_function_calls(
+def test_find_dynamic_imports_catches_aliases_and_indirect_calls(
     tmp_path: Path,
-    call_name: str,
+    source: str,
+    expected: List[Tuple[int, str]],
 ) -> None:
-    """Every targeted dynamic import helper must be caught at top level and in defs."""
+    """Direct, aliased, rebound, and getattr dynamic imports must be caught."""
     pkg = tmp_path / "dyn"
     pkg.mkdir()
     (pkg / "__init__.py").write_text("", encoding="utf-8")
-    (pkg / "mod.py").write_text(
-        f"top = {call_name}('pkg.target')\n"
-        "def loader():\n"
-        f"    return {call_name}('pkg.other')\n",
+    (pkg / "mod.py").write_text(source, encoding="utf-8")
+    hits = find_dynamic_imports(collect_modules(pkg, tmp_path))
+    assert hits == [("dyn.mod", line, name) for line, name in expected]
+
+
+def test_find_dynamic_imports_ignores_unrelated_same_name_functions(
+    tmp_path: Path,
+) -> None:
+    """Local or helper functions named import_module/spec_from_file_location must pass."""
+    pkg = tmp_path / "dyn_clean"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "helper.py").write_text(
+        "def import_module(name):\n    return name\n"
+        "def spec_from_file_location(name, path):\n    return (name, path)\n",
         encoding="utf-8",
     )
+    (pkg / "user.py").write_text(
+        "from .helper import import_module, spec_from_file_location\n"
+        "import_module('x')\n"
+        "spec_from_file_location('x', 'y')\n"
+        "def local():\n"
+        "    def import_module(name):\n"
+        "        return name\n"
+        "    return import_module('z')\n"
+        "def use_obj(obj):\n"
+        "    return obj.import_module('w')\n",
+        encoding="utf-8",
+    )
+    assert find_dynamic_imports(collect_modules(pkg, tmp_path)) == []
 
-    hits = find_dynamic_imports(collect_modules(pkg, tmp_path))
-    assert hits == [
-        ("dyn.mod", 1, call_name),
-        ("dyn.mod", 3, call_name),
-    ]
+
+def test_nested_type_checking_elif_and_else_if_are_skipped(tmp_path: Path) -> None:
+    """Nested elif/else TYPE_CHECKING blocks must be skipped; real else is scanned."""
+    pkg = tmp_path / "nested_tc"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "b.py").write_text("VAL = 1\n", encoding="utf-8")
+    (pkg / "a.py").write_text(
+        "from typing import TYPE_CHECKING\n"
+        "import importlib\n"
+        "if TYPE_CHECKING:\n"
+        "    from .b import VAL\n"
+        "    importlib.import_module('t1')\n"
+        "elif TYPE_CHECKING:\n"
+        "    from .b import VAL\n"
+        "    importlib.import_module('t2')\n"
+        "else:\n"
+        "    if TYPE_CHECKING:\n"
+        "        from .b import VAL\n"
+        "        importlib.import_module('t3')\n"
+        "    else:\n"
+        "        from .b import VAL\n"
+        "        __import__('runtime_hit')\n",
+        encoding="utf-8",
+    )
+    modules = collect_modules(pkg, tmp_path)
+    assert build_import_graph(modules)["nested_tc.a"] == {"nested_tc.b"}
+    assert find_dynamic_imports(modules) == [("nested_tc.a", 15, "__import__")]
+
+    (pkg / "only_nested.py").write_text(
+        "from typing import TYPE_CHECKING\n"
+        "import importlib\n"
+        "if TYPE_CHECKING:\n"
+        "    from .b import VAL\n"
+        "elif TYPE_CHECKING:\n"
+        "    from .b import VAL\n"
+        "    importlib.import_module('t2')\n"
+        "else:\n"
+        "    if TYPE_CHECKING:\n"
+        "        from .b import VAL\n"
+        "        importlib.import_module('t3')\n",
+        encoding="utf-8",
+    )
+    modules2 = collect_modules(pkg, tmp_path)
+    assert build_import_graph(modules2)["nested_tc.only_nested"] == set()
+    assert [h for h in find_dynamic_imports(modules2) if h[0] == "nested_tc.only_nested"] == []
 
 
 def test_find_dynamic_imports_skips_type_checking_and_ignores_normal_calls(
@@ -1260,6 +1400,7 @@ def test_find_dynamic_imports_skips_type_checking_and_ignores_normal_calls(
     (pkg / "__init__.py").write_text("", encoding="utf-8")
     (pkg / "clean.py").write_text(
         "from typing import TYPE_CHECKING\n"
+        "import importlib\n"
         "if TYPE_CHECKING:\n"
         "    importlib.import_module('pkg.typing_only')\n"
         "def run(helper, obj):\n"
@@ -1269,6 +1410,7 @@ def test_find_dynamic_imports_skips_type_checking_and_ignores_normal_calls(
     )
     (pkg / "else_branch.py").write_text(
         "from typing import TYPE_CHECKING\n"
+        "import importlib\n"
         "if TYPE_CHECKING:\n"
         "    importlib.import_module('pkg.typing_only')\n"
         "else:\n"
@@ -1277,4 +1419,4 @@ def test_find_dynamic_imports_skips_type_checking_and_ignores_normal_calls(
     )
 
     hits = find_dynamic_imports(collect_modules(pkg, tmp_path))
-    assert hits == [("dyn_tc.else_branch", 5, "__import__")]
+    assert hits == [("dyn_tc.else_branch", 6, "__import__")]
