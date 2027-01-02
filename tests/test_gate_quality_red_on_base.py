@@ -31,6 +31,8 @@ if argv and argv[0] == "run":
     rest = argv[1:]
     if rest and rest[0] == "--frozen":
         rest = rest[1:]
+    if rest and rest[:3] == ["--with", "ruff", "ruff"]:
+        sys.exit(int(os.environ.get("GATE_TEST_FAKE_RUFF_EXIT", "0")))
     if rest and rest[0] == "pytest":
         junit = ""
         for arg in rest[1:]:
@@ -53,7 +55,7 @@ sys.exit(0)
 '''
 
 
-def _run_gate_quality(tmp_path, files_env=None, junit_env=None, pytest_exit=0):
+def _run_gate_quality(tmp_path, files_env=None, junit_env=None, pytest_exit=0, ruff_exit=0):
     """在 tmp_path 以 PATH 桩运行 scripts/gate-quality。
 
     tmp_path 预置 config/config.example.jsonc 供脚本临时补齐;返回
@@ -74,6 +76,7 @@ def _run_gate_quality(tmp_path, files_env=None, junit_env=None, pytest_exit=0):
     env["GATE_TEST_FAKE_UV_LOG"] = str(uv_log)
     env["GATE_TEST_FAKE_CWD_LOG"] = str(cwd_log)
     env["GATE_TEST_FAKE_PYTEST_EXIT"] = str(pytest_exit)
+    env["GATE_TEST_FAKE_RUFF_EXIT"] = str(ruff_exit)
     env.pop("GATE_RED_ON_BASE_PYTEST_FILES", None)
     env.pop("GATE_RED_ON_BASE_JUNIT", None)
     if files_env is not None:
@@ -155,14 +158,27 @@ def test_red_on_base_rejects_invalid_input(tmp_path, files_env, junit_env):
 
 
 def test_normal_mode_without_red_on_base_env_matches_make_test(tmp_path):
-    """常规模式:等价 make test,config.jsonc 临时补齐并在退出时清理。"""
+    """常规模式:等价 make lint + make test,config.jsonc 临时补齐并在退出时清理。"""
     proc, calls, cwd_events = _run_gate_quality(tmp_path)
     assert proc.returncode == 0, proc.stderr
     assert calls == [
         ["sync", "--frozen"],
+        ["run", "--with", "ruff", "ruff", "check", "src", "tests", "--select", "F821"],
         ["run", "--frozen", "pytest", "-q", "-n", "4", "--dist", "loadfile", "tests"],
     ]
     assert cwd_events == [{"config_jsonc": True}]
+    assert not (tmp_path / "config" / "config.jsonc").exists()
+
+
+def test_normal_mode_fails_fast_when_lint_fails(tmp_path):
+    """Normal mode: ruff failure exits non-zero immediately without running pytest."""
+    proc, calls, cwd_events = _run_gate_quality(tmp_path, ruff_exit=1)
+    assert proc.returncode == 1
+    assert calls == [
+        ["sync", "--frozen"],
+        ["run", "--with", "ruff", "ruff", "check", "src", "tests", "--select", "F821"],
+    ]
+    assert cwd_events == []
     assert not (tmp_path / "config" / "config.jsonc").exists()
 
 
@@ -176,6 +192,7 @@ def test_normal_mode_preserves_preexisting_config(tmp_path):
     assert proc.returncode == 0, proc.stderr
     assert calls == [
         ["sync", "--frozen"],
+        ["run", "--with", "ruff", "ruff", "check", "src", "tests", "--select", "F821"],
         ["run", "--frozen", "pytest", "-q", "-n", "4", "--dist", "loadfile", "tests"],
     ]
     assert cwd_events == [{"config_jsonc": True}]
