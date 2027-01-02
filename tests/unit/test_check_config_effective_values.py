@@ -204,6 +204,12 @@ def test_check_config_prints_exactly_nine_whitelisted_fields(tmp_path):
     assert tuple(sorted(effective)) == tuple(sorted(WHITELIST_FIELDS))
     for field in WHITELIST_FIELDS:
         assert set(effective[field]) == {"value", "source"}, field
+    for field in PLAIN_GET_FIELDS:
+        assert effective[field]["source"] == "default", field
+    assert effective["structured_fallback_strategy"] == {
+        "value": "formatted_original",
+        "source": "derived",
+    }
     _assert_matches_real_parser(effective, config)
 
 
@@ -312,7 +318,7 @@ def test_structured_fallback_strategy_follows_truthiness_branch(
 
 
 def test_output_never_leaks_credentials(tmp_path):
-    result, _ = _run_check_config(
+    result, config = _run_check_config(
         tmp_path,
         {
             "segmentation": {"enable_threshold": 3000},
@@ -320,6 +326,12 @@ def test_output_never_leaks_credentials(tmp_path):
         },
     )
     assert result.returncode == 0, result.stderr
+    effective = _effective(result)
+    assert effective["enable_threshold"] == {"value": 3000, "source": "config"}
+    assert effective["min_chunk_length"] == {"value": 111, "source": "config"}
+    assert effective["segment_size"]["source"] == "default"
+    assert effective["structured_fallback_strategy"]["source"] == "derived"
+    _assert_matches_real_parser(effective, config)
 
     for secret in (
         SENTINEL_API_KEY,
