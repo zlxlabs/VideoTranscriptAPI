@@ -53,20 +53,6 @@ EXCLUDED_DIRS = frozenset(
     }
 )
 
-GENERATED_HEADER_LINES = 20
-GENERATED_MARKERS = (
-    "@generated",
-    "Code generated",
-    "DO NOT EDIT",
-)
-COMMENT_PREFIXES = (
-    "#",
-    "//",
-    "/*",
-    "*",
-    "<!--",
-)
-
 TEST_DIR_NAMES = frozenset(
     {
         "tests",
@@ -201,26 +187,23 @@ def resolve_base_commit(repo_root: Path, explicit_base: str | None) -> tuple[str
 
     if os.environ.get("GITHUB_ACTIONS") == "true":
         gh_base_ref = os.environ.get("GITHUB_BASE_REF", "").strip()
-        if gh_base_ref:
+        event = os.environ.get("GITHUB_EVENT_NAME", "")
+        if gh_base_ref or event in {"pull_request", "pull_request_target"}:
+            if not gh_base_ref:
+                raise RatchetError("GitHub Actions base ref is missing; use --base")
             ref = f"refs/remotes/origin/{gh_base_ref}"
             sha = resolve_commit(repo_root, ref)
             if sha is not None:
                 return _with_merge_base(repo_root, sha, ref)
-            if resolve_commit(repo_root, "HEAD^2") is not None:
-                parent_sha = resolve_commit(repo_root, "HEAD^1")
-                if parent_sha is not None:
-                    return parent_sha, "HEAD^1"
             raise RatchetError(
                 f"cannot resolve GitHub Actions base ref '{ascii_safe(ref)}'"
             )
 
-        if os.environ.get("GITHUB_EVENT_NAME") == "push":
+        if event == "push":
             before = read_push_before_commit(repo_root)
             if before is not None:
                 return _with_merge_base(repo_root, before[0], before[1])
-            sha = resolve_commit(repo_root, "HEAD^1")
-            if sha is not None:
-                return sha, "HEAD^1"
+            raise RatchetError("cannot resolve push before commit; use --base")
 
     for candidate in ("origin/main", "main"):
         sha = resolve_commit(repo_root, candidate)
@@ -343,17 +326,6 @@ def is_binary(data: bytes) -> bool:
     return b"\x00" in data
 
 
-def is_generated(data: bytes) -> bool:
-    normalized = data.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
-    header_lines = normalized.split(b"\n", GENERATED_HEADER_LINES)[:GENERATED_HEADER_LINES]
-    for raw_line in header_lines:
-        line = raw_line.decode("utf-8", errors="replace").lstrip()
-        if any(line.startswith(prefix) for prefix in COMMENT_PREFIXES):
-            if any(marker in line for marker in GENERATED_MARKERS):
-                return True
-    return False
-
-
 def count_lines(data: bytes) -> int:
     if not data:
         return 0
@@ -430,7 +402,7 @@ def main(argv: list[str] | None = None) -> int:
                     f"failed to read '{ascii_safe(rel_path)}': {ascii_safe(str(exc))}"
                 ) from exc
 
-            if is_binary(new_data) or is_generated(new_data):
+            if is_binary(new_data):
                 continue
 
             if old_path is None:
