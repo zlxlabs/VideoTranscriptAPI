@@ -2138,9 +2138,7 @@ class TestRecalibrateInflightRegistryAdmission:
                 return owned
 
             monkeypatch.setattr(tasks_route, "check_view_token_ownership", sync_ownership)
-            from video_transcript_api.api.routes import task_convergence
-
-            admit_or_converge = task_convergence.admit_or_converge_task
+            admit_or_converge = tasks_route.task_convergence.admit_or_converge_task
 
             def check_admission_thread(**kwargs):
                 with pytest.raises(RuntimeError, match="no running event loop"):
@@ -2148,7 +2146,7 @@ class TestRecalibrateInflightRegistryAdmission:
                 return admit_or_converge(**kwargs)
 
             monkeypatch.setattr(
-                task_convergence, "admit_or_converge_task", check_admission_thread,
+                tasks_route.task_convergence, "admit_or_converge_task", check_admission_thread,
             )
             webhook = "https://8.8.8.8/recalibrate"
             notification_inputs = (
