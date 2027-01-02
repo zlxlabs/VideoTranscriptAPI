@@ -39,7 +39,7 @@ def _run_mixed_pytest(
     environment = os.environ.copy()
     environment.pop("VTAPI_TESTS_MANUAL", None)
     return subprocess.run(
-        [sys.executable, "-m", "pytest", UNIT_TEST_NODE, manual_target, *args],
+        [sys.executable, "-m", "pytest", "-p", "no:cacheprovider", UNIT_TEST_NODE, manual_target, *args],
         cwd=PROJECT_ROOT,
         env=environment,
         text=True,
@@ -90,7 +90,7 @@ def _run_pytest(value, *args):
     else:
         environment["VTAPI_TESTS_MANUAL"] = value
     return subprocess.run(
-        [sys.executable, "-m", "pytest", *args],
+        [sys.executable, "-m", "pytest", "-p", "no:cacheprovider", *args],
         cwd=PROJECT_ROOT,
         env=environment,
         text=True,
@@ -193,7 +193,7 @@ def _run_sandbox_pytest(root: Path, value, *args) -> subprocess.CompletedProcess
     else:
         environment["VTAPI_TESTS_MANUAL"] = value
     return subprocess.run(
-        [sys.executable, "-m", "pytest", *args],
+        [sys.executable, "-m", "pytest", "-p", "no:cacheprovider", *args],
         cwd=root,
         env=environment,
         text=True,
@@ -264,7 +264,7 @@ def _run_entrypoint_probe(name: str) -> subprocess.CompletedProcess[str]:
     environment = os.environ.copy()
     environment["VTAPI_TESTS_MANUAL"] = "1"
     return subprocess.run(
-        [sys.executable, "-m", "pytest", "--collect-only", "-q", *argv],
+        [sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "--collect-only", "-q", *argv],
         cwd=cwd,
         env=environment,
         text=True,
