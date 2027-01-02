@@ -1,9 +1,46 @@
 """LLM 统一配置类"""
 
 from dataclasses import dataclass, field
+import logging
 from typing import Dict, List, Optional, Union
 
 from .summary_budget import SummaryBudgetConfig
+
+_logger = logging.getLogger(__name__)
+
+# Allowed reasoning_effort values (2026 whitelist).
+_VALID_EFFORTS = frozenset(
+    {"disabled", "minimal", "low", "medium", "high", "max", "xhigh"}
+)
+
+
+def normalize_reasoning_effort(value: Optional[str]) -> Optional[str]:
+    """Normalize a reasoning_effort config value into the 2026 whitelist."""
+    if value is None or not isinstance(value, str):
+        return None
+
+    normalized = value.strip().lower()
+    if normalized in ("", "null"):
+        return None
+
+    # Legacy "none" means "disable thinking", not "unset".
+    if normalized == "none":
+        _logger.warning(
+            "reasoning_effort='none' is deprecated (legacy from 2024 Gemini 2.5); "
+            "migrating to 'disabled'. Update your config to use 'disabled' explicitly."
+        )
+        return "disabled"
+
+    if normalized not in _VALID_EFFORTS:
+        _logger.warning(
+            "Unknown reasoning_effort %r, treating as None (provider default). "
+            "Valid values: %s",
+            value,
+            sorted(_VALID_EFFORTS),
+        )
+        return None
+
+    return normalized
 
 
 @dataclass
@@ -169,9 +206,6 @@ class LLMConfig:
 
         segmentation_validation = segmentation_config.get("quality_validation", {})
         structured_validation = calibration_config.get("quality_validation", {})
-
-        # 导入 normalize_reasoning_effort 函数
-        from .. import normalize_reasoning_effort
 
         # 统一质量验证权重（默认值）
         if not score_weights:

@@ -27,6 +27,12 @@ guest / unknown）与核对通过的静态候选名；任何一条前提不成�
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
+from .speaker_labels import (
+    DUO_EVIDENCE_TIER,
+    build_fallback_label,
+    resolve_dialog_speaker,
+)
+
 # 主要说话人判定阈值（占比按 base dialogs 的发言条数计算）
 DUO_PRIMARY_SHARE = 0.15
 DUO_COMBINED_SHARE = 0.80
@@ -39,9 +45,6 @@ ROLE_HOST = "host"
 ROLE_GUEST = "guest"
 ROLE_UNKNOWN = "unknown"
 
-# meta 里标记「本显示名来自两人通路」的 tier 值
-DUO_EVIDENCE_TIER = "duo_metadata_role"
-
 # 显示名标注（与现行复合名同一套措辞）
 _MARKERS = {
     "title_credit": "标题关联推测",
@@ -50,18 +53,12 @@ _MARKERS = {
 
 
 def _speaker_counts(dialogs: List[Dict]) -> Dict[str, int]:
-    """统计每位说话人的发言条数。
-
-    标签解析复用 SpeakerInferencer 的别名链（speaker/spk/speaker_id），
-    延迟导入打断循环依赖：speaker_inferencer 在模块级导入本模块。
-    """
-    from .speaker_inferencer import SpeakerInferencer
-
+    """统计每位说话人的发言条数。"""
     counts: Dict[str, int] = {}
     for dialog in dialogs or []:
         if not isinstance(dialog, dict):
             continue
-        speaker = SpeakerInferencer.resolve_dialog_speaker(dialog)
+        speaker = resolve_dialog_speaker(dialog)
         if speaker is None:
             continue
         key = str(speaker)
@@ -171,9 +168,7 @@ def _pick_candidate(candidates: List[Dict], role: str) -> Dict:
 
 def _fallback_label(speaker: str, speakers: List[str]) -> str:
     """占位符编号（「说话人N」），与现行降级标签同一实现。"""
-    from .speaker_inferencer import SpeakerInferencer
-
-    return SpeakerInferencer._build_fallback_label(speaker, speakers)
+    return build_fallback_label(speaker, speakers)
 
 
 def _adopted_names(meta: Dict, mapping: Dict, exclude: str) -> set:

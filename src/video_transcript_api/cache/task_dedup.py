@@ -1,15 +1,12 @@
 """Task deduplication coordinated through an existing CacheManager."""
 
-from typing import TYPE_CHECKING, Any, Dict, Optional
+from typing import Any, Dict, Optional
 
 from .variant_isolation import (
     DOWNLOAD_SOURCE_NAMESPACE,
     resolve_media_storage_identity,
 )
 from ..utils.logging import setup_logger
-
-if TYPE_CHECKING:
-    from .cache_manager import CacheManager
 
 
 logger = setup_logger("task_dedup")
@@ -31,7 +28,7 @@ _NATIVE_LINK_NAMESPACE_SQL = (
 class TaskDedup:
     """Find existing tasks without owning database connections or state."""
 
-    def __init__(self, cache_manager: "CacheManager"):
+    def __init__(self, cache_manager: Any):
         """Use the application's existing CacheManager instance."""
         self._cache_manager = cache_manager
 

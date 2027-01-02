@@ -215,7 +215,7 @@ class WechatNotifier:
     
     def _clean_url(self, url):
         """Use the shared URL cleaning rules for legacy WeChat sends."""
-        from .channel import _clean_url
+        from .formatting import _clean_url
 
         return _clean_url(url)
 
@@ -237,7 +237,7 @@ class WechatNotifier:
         返回:
             bool: 发送是否成功
         """
-        from .channel import build_task_status_content
+        from .formatting import build_task_status_content
 
         content = build_task_status_content(
             url=url,

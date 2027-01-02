@@ -15,6 +15,8 @@ logger = setup_logger("cache_manager")
 # is never deleted physically, only retired from the database.
 CLEANUP_OUT_OF_ROOT_SKIPPED = "cleanup-out-of-root-skipped"
 
+_CLEANUP_MEDIA_LOCK_TIMEOUT_SECONDS = 5.0
+
 
 def resolve_cleanup_owned_path(root, candidate, *, relative_to_root=True):
     """Return the path a cleanup sweep may delete, or None when it escapes root.
@@ -131,6 +133,10 @@ class _CleanupMixin:
             logger.error(f"获取缓存统计失败: {e}")
             return {}
 
+    def _cleanup_media_lock_timeout_seconds(self) -> float:
+        """Return the lock wait limit used by cleanup_old_cache."""
+        return _CLEANUP_MEDIA_LOCK_TIMEOUT_SECONDS
+
     def cleanup_old_cache(self, days: int = 30, now: Optional[datetime.datetime] = None) -> int:
         """
         清理旧缓存
@@ -188,9 +194,7 @@ class _CleanupMixin:
         拿锁本身也是一道保护：写者（_save_llm_results/save_llm_status）持锁写入
         期间，这里的 acquire 会天然阻塞等待。
         """
-        # Read through the facade at call time: existing tests monkeypatch this
-        # public module constant to shorten lock waits.
-        from . import cache_manager as cache_manager_module
+        lock_timeout = self._cleanup_media_lock_timeout_seconds()
 
         try:
             effective_now = now if now is not None else datetime.datetime.now(datetime.timezone.utc)
@@ -218,7 +222,7 @@ class _CleanupMixin:
                 try:
                     with self.media_lock(
                         platform, media_id,
-                        timeout=cache_manager_module._CLEANUP_MEDIA_LOCK_TIMEOUT_SECONDS,
+                        timeout=lock_timeout,
                     ):
                         # 复核 1：该媒体是否有非终态任务排队/处理中——
                         # task_status 行在真正写入前就已落库，比 updated_at
@@ -357,7 +361,7 @@ class _CleanupMixin:
 
             self._reclaim_orphan_generations(
                 effective_now.timestamp() - _GENERATION_GRACE_SECONDS,
-                cache_manager_module._CLEANUP_MEDIA_LOCK_TIMEOUT_SECONDS,
+                lock_timeout,
             )
             logger.info(f"清理了 {deleted_count} 条旧缓存记录")
             return deleted_count

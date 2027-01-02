@@ -24,7 +24,12 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 
 from ...transcriber.segments import parse_time_to_seconds, sanitize_time_pair
 from ...utils.logging import setup_logger
-from ...utils.llm_status import ChaptersStatus
+from ...utils.llm_status import (
+    ChaptersStatus,
+    MIN_CHAPTER_COUNT as _MIN_CHAPTER_COUNT,
+    compute_segment_fingerprint as _compute_fingerprint,
+    has_usable_chapter_anchors,
+)
 from ..core.config import LLMConfig
 from ..core.llm_client import LLMClient
 from ..prompts import en as en_prompts
@@ -84,7 +89,6 @@ CHAPTERS_SCHEMA: Dict[str, Any] = {
 # 结构校验阈值
 # ============================================================
 
-_MIN_CHAPTER_COUNT = 2
 _MAX_CHAPTER_COUNT = 100
 _MIN_CHAPTER_SECONDS = 60          # 平均章节时长下限（秒），低于此值只 warning，不算失败
 _MAX_CHAPTER_SECONDS = 40 * 60     # 平均章节时长上限（秒）
@@ -280,121 +284,6 @@ def _sanitize_segment_time_fields(seg: Dict[str, Any], orig_idx: int) -> Dict[st
     sanitized_seg["start_time"] = sanitized_start
     sanitized_seg["end_time"] = sanitized_end
     return sanitized_seg
-
-
-def has_usable_chapter_anchors(segments: Any) -> bool:
-    """Return whether segments satisfy ChaptersProcessor's timeline gates:
-    >= _MIN_CHAPTER_COUNT non-blank entries and >= 1 non-estimated parseable start_time."""
-    if not isinstance(segments, list) or not segments:
-        return False
-    usable_count = 0
-    exact_timed = 0
-    for seg in segments:
-        if not isinstance(seg, dict):
-            continue
-        text = seg.get("text")
-        if not isinstance(text, str) or not text.strip():
-            continue
-        usable_count += 1
-        if seg.get("time_estimated"):
-            continue
-        start_raw = seg.get("start_time")
-        if start_raw is None:
-            start_raw = seg.get("start")
-        if parse_time_to_seconds(start_raw) is not None:
-            exact_timed += 1
-    return usable_count >= _MIN_CHAPTER_COUNT and exact_timed >= 1
-
-
-def _compute_fingerprint(indexed_segments: List[Tuple[int, Dict[str, Any]]]) -> str:
-    """计算 segments 的指纹（sha1 十六进制摘要），用于上层判断"原文是否变化"。
-
-    指纹覆盖每条 segment 的 text + 规范化后的 start_time/end_time + speaker，
-    而不是只哈希文本——否则上游对同一段文本重新做时间轴修正（segment 分组
-    不变，仅 start_time/end_time 变化）或说话人纠正（如"说话人2"改成真实
-    姓名，文本/时间不变）后指纹依然不变，未来若指纹被接入缓存层，会导致
-    复用一份挂着旧时间戳/旧说话人的章节结果——旧说话人尤其隐蔽：speaker
-    会拼进 LLM prompt（`[i] mm:ss speaker: text`，见 `_build_segment_lines`），
-    说话人纠正后章节梗概里引用的人名可能整段是错的，却因为指纹没变而被
-    缓存层静默判定为"原文未变"继续复用。
-
-    实现：结构化条目列表 + 规范化 JSON 序列化，而不是手工分隔符拼接。
-    早期实现用两级不可见字符分隔符（条目间 "\\x1f"、条目内字段间 "\\x1e"）
-    手工拼接字符串，但字段内容本身未经任何转义——一旦 speaker 恰好含有这两
-    个分隔符字符（哪怕是构造出来的边界情况），拼接结果可以与完全不同的
-    segment 序列产生字节级碰撞（例如一条"speaker 里塞了假分隔符"的 segment
-    可以伪造成两条独立 segment 拼接后的相同字节串），指纹从"内容摘要"退化
-    成"可被构造碰撞的弱校验"。同理，固定占位符方案（缺字段用 "\\x00" 代替）
-    本身也不安全：一旦真实数据里出现字面值恰好是占位符的 speaker（同样属于
-    构造/损坏数据），会与"字段缺失"混同。
-
-    改为对结构化条目列表做 `json.dumps(..., ensure_ascii=True,
-    separators=(",", ":"), sort_keys=True)` 后再 sha1：
-    - JSON 字符串会转义控制字符（含 "\\x1f"/"\\x1e"/"\\x00" 等），不存在
-      "字段内容里塞入分隔符即可伪造边界"的问题；
-    - 每条 segment 是数组里独立的一个 dict 元素，序列的分段方式由 JSON 语法
-      本身保证，不依赖任何自定义分隔符；
-    - "字段缺失" 用 dict 里显式**不放该 key** 表达（而不是某个固定占位符
-      字符串）：speaker 完全不存在时不放 "sp" 键，与 "sp" 恰好是任意字符串
-      （包括边界值如空串或 "\\x00"）在 JSON 层面就是两种不同的结构，不可能
-      混同；start_time/end_time 解析失败或缺失时 "s"/"e" 的值是 JSON
-      null，与合法秒数（哪怕是 0）用 JSON 数字表示，两者不可能重合。
-    - `separators=(",", ":")` 去掉默认的空格，`sort_keys=True` 固定键序，
-      保证同一逻辑输入不论 dict 构造顺序如何都序列化成同一段字节，指纹
-      仍然稳定可复现。
-
-    每条目额外携带 "i"（原始下标，过滤前的位置，即调用方传入的
-    `filtered_pairs`）——gate-r17 P2 修复：若不带原始下标，"幸存内容不变，
-    但前面多插入/删除了一个会被过滤掉的空白/非法条目" 这种输入会让所有
-    幸存条目的原始下标整体平移（如 0,1,2 -> 1,2,3），而 text/start_time/
-    end_time/speaker 均未变化，指纹会被误判为"内容未变"；但 start_seg/
-    end_seg 锚点（见 `Chapter` 类文档）恰恰就是按原始下标写死的，一旦缓存
-    层日后接入指纹判重，会复用一份锚点已经整体错位、指向完全不同 segment
-    的旧章节结果。带上 "i" 后，任何导致原始下标平移的输入变化都会被指纹
-    捕获到。
-
-    start_time/end_time 在写入前先用 `_to_seconds` 规范化（同一个时间不论用
-    float 还是 "HH:MM:SS" 字符串表示，指纹片段都一致）。speaker 写入前强转
-    str（上游 FunASR 原始 dict 的 speaker 可能是裸 int），避免类型不一致
-    导致同一说话人因表示类型不同（int 2 与字符串 "2"）产生不同指纹。
-
-    Args:
-        indexed_segments: (原始下标, segment) 二元组列表——原始下标必须是
-            过滤前的位置（调用方应直接传入 `filtered_pairs`），每条 segment
-            形如 {"text": str, "start_time": ..., "end_time": ...,
-            "speaker": 可选, ...}
-
-    Returns:
-        str: sha1 十六进制摘要
-    """
-    entries: List[Dict[str, Any]] = []
-    for orig_idx, seg in indexed_segments:
-        start_raw = seg.get("start_time")
-        if start_raw is None:
-            start_raw = seg.get("start")
-        end_raw = seg.get("end_time")
-        if end_raw is None:
-            end_raw = seg.get("end")
-        entry: Dict[str, Any] = {
-            "i": orig_idx,
-            "t": seg.get("text") or "",
-            "s": _to_seconds(start_raw),
-            "e": _to_seconds(end_raw),
-        }
-        if seg.get("time_estimated"):
-            entry["te"] = True
-        speaker = seg.get("speaker")
-        if speaker is not None:
-            # 显式区分"无 speaker 键"（缺失）与"speaker 为任意字符串"（含
-            # 空串、含分隔符字符等边界值）；强转 str 避免 int/str 表示同一
-            # 说话人时产生不同指纹（同 `_build_segment_lines` 的处理）。
-            entry["sp"] = str(speaker)
-        entries.append(entry)
-
-    fingerprint_source = json.dumps(
-        entries, ensure_ascii=True, separators=(",", ":"), sort_keys=True
-    )
-    return hashlib.sha1(fingerprint_source.encode("utf-8")).hexdigest()
 
 
 def _format_timestamp(seconds: Optional[float]) -> str:

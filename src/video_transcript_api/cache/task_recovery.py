@@ -193,6 +193,14 @@ class _TaskRecoveryMixin:
             )
             return frozenset(row[0] for row in cursor.fetchall())
 
+    def _default_sqlite_busy_timeout_ms(self) -> int:
+        """Return the SQLite busy timeout restored after shutdown drain."""
+        return _DEFAULT_SQLITE_BUSY_TIMEOUT_MS
+
+    def _runtime_reconcile_grace_seconds(self) -> float:
+        """Return the default grace period for runtime orphan reconciliation."""
+        return RUNTIME_RECONCILE_GRACE_SECONDS
+
     def _fail_non_terminal_tasks(
         self, *, reason: str, error_message: str, restrict_to_task_ids: Optional[frozenset] = None,
         deadline_seconds: Optional[float] = None,
@@ -257,10 +265,6 @@ class _TaskRecoveryMixin:
         Returns:
             int: 被标记为 failed 的任务数。
         """
-        # 门面是既有测试与调用方的 monkeypatch 兼容入口；局部导入避免
-        # cache_manager -> task_recovery -> cache_manager 的顶层循环导入。
-        from . import cache_manager as cache_manager_module
-
         # deadline 提前到 SELECT 之前计算 + 连接级 busy_timeout 收窄
         # （本地 codex review 第 12 轮 P2 发现 e）：deadline_seconds 此前
         # 只在下面的 Python 循环里被"尊重"——SELECT 和逐条 UPDATE 各自
@@ -366,7 +370,7 @@ class _TaskRecoveryMixin:
         finally:
             if busy_timeout_bounded:
                 self._apply_connection_busy_timeout_ms(
-                    cache_manager_module._DEFAULT_SQLITE_BUSY_TIMEOUT_MS
+                    self._default_sqlite_busy_timeout_ms()
                 )
 
     def recover_orphaned_tasks(self, restrict_to_task_ids: Optional[frozenset] = None) -> int:
@@ -535,12 +539,8 @@ class _TaskRecoveryMixin:
         Returns:
             int: 被收敛为 failed 的任务数。
         """
-        from . import cache_manager as cache_manager_module
-
         if grace_period_seconds is None:
-            grace_period_seconds = (
-                cache_manager_module.RUNTIME_RECONCILE_GRACE_SECONDS
-            )
+            grace_period_seconds = self._runtime_reconcile_grace_seconds()
         effective_now = (
             now if now is not None else datetime.datetime.now(datetime.timezone.utc)
         )
