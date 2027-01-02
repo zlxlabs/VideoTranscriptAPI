@@ -82,18 +82,23 @@ def _tikhub_original_audio(items, audio_language):
         rank = 3 if "original" in contents else 2 if original else 1 if matches_audio else 0
         candidates.append((rank, url, language))
     if not candidates:
-        return None, audio_language
+        return None, audio_language, False
     ranked = max(candidate[0] for candidate in candidates)
     # Rank 0 has no original marker and no independent audio-language match.
     # A single leftover stream is still unverified; yt-dlp must fetch the original.
     if ranked == 0:
-        return None, audio_language
+        return None, audio_language, False
     best = [(url, language) for rank, url, language in candidates if rank == ranked]
-    families = {f for _, lang in best if (f := language_family(lang)) is not None}
+    labeled = [(url, lang) for url, lang in best if lang is not None]
+    families = {language_family(lang) for _, lang in labeled}
     if len(families) > 1:
-        return None, audio_language
-    language = next((lang for _, lang in best if language_family(lang)), audio_language)
-    return best[0][0], language if ranked >= 2 else audio_language
+        return None, None, True
+    if audio_family is not None and families and families != {audio_family}:
+        return None, None, True
+    if labeled:
+        url, language = labeled[0]
+        return url, language, False
+    return best[0][0], audio_language, False
 
 
 # 创建调试目录
@@ -397,7 +402,7 @@ class YoutubeDownloader(BaseDownloader):
                               or data.get("audio_language") or data.get("audioLanguage"))
             if not language_family(audio_language):
                 audio_language = None
-            download_url, audio_language = _tikhub_original_audio(
+            download_url, audio_language, audio_language_conflict = _tikhub_original_audio(
                 (data.get("audios") or {}).get("items") or [], audio_language
             )
             if not download_url:
@@ -415,6 +420,7 @@ class YoutubeDownloader(BaseDownloader):
                 "platform": "youtube",
                 "subtitle_items": (data.get("subtitles") or {}).get("items") or [],
                 "audio_language": audio_language,
+                "audio_language_conflict": audio_language_conflict,
                 "download_method": "tikhub",
             }
 
@@ -462,6 +468,8 @@ class YoutubeDownloader(BaseDownloader):
                 return result if result and (result.text.strip() or result.segments) else None
         else:
             info = self._cached_video_info.get(video_id, {})
+            if info.get("audio_language_conflict"):
+                return None
             result = self._fetch_youtube_transcript_result(
                 video_id,
                 title=title or info.get("video_title", ""),
@@ -688,6 +696,8 @@ class YoutubeDownloader(BaseDownloader):
         try:
             video_id = self._extract_video_id(url)
             video_info = self._cached_video_info.get(video_id) or self.get_video_info(url)
+            if video_info.get("audio_language_conflict"):
+                return None
             tracks = []
             for item in video_info.get("subtitle_items", []):
                 if not (subtitle_url := item.get("url")):
