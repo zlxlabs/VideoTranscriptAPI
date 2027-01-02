@@ -52,5 +52,6 @@ if [ "${GATE_RED_ON_BASE_PYTEST_FILES+x}" = x ]; then
   exit "$pytest_status"
 fi
 
-# 常规模式:uv sync --frozen 已执行,跑全量 tests。
+# 常规模式:uv sync --frozen 已执行,先对齐 Makefile lint,再跑全量 tests。
+uv run --with ruff ruff check src tests --select F821
 uv run --frozen pytest -q -n 4 --dist loadfile tests
