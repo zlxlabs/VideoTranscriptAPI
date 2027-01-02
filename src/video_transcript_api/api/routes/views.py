@@ -1424,9 +1424,9 @@ async def _render_view_transcript(
                 )
             else:
                 return templates.TemplateResponse(
-                    "error.html",
-                    {
-                        "request": request,
+                    request=request,
+                    name="error.html",
+                    context={
                         "message": t("web.error.message_token"),
                         "view_token": view_token,
                         **_public_language_context(request, ui_language),
@@ -1458,9 +1458,9 @@ async def _render_view_transcript(
 
         if view_data["status"] == "processing":
             return templates.TemplateResponse(
-                "processing.html",
-                {
-                    "request": request,
+                request=request,
+                name="processing.html",
+                context={
                     **view_data,
                     **_public_language_context(request, ui_language),
                     "page_title": t(
@@ -1472,9 +1472,9 @@ async def _render_view_transcript(
             )
         if view_data["status"] == "failed":
             return templates.TemplateResponse(
-                "error.html",
-                {
-                    "request": request,
+                request=request,
+                name="error.html",
+                context={
                     "message": view_data.get("message", t("web.error.message_failed")),
                     **view_data,
                     **_public_language_context(request, ui_language),
@@ -1483,9 +1483,9 @@ async def _render_view_transcript(
             )
         if view_data["status"] == "file_cleaned":
             return templates.TemplateResponse(
-                "cleaned.html",
-                {
-                    "request": request,
+                request=request,
+                name="cleaned.html",
+                context={
                     **view_data,
                     **_public_language_context(request, ui_language),
                 },
@@ -1506,9 +1506,9 @@ async def _render_view_transcript(
         )
 
         return templates.TemplateResponse(
-            "transcript.html",
-            {
-                "request": request,
+            request=request,
+            name="transcript.html",
+            context={
                 **view_data,
                 "view_token": view_token,
                 "stats": stats,
@@ -1525,9 +1525,9 @@ async def _render_view_transcript(
         if raw:
             return _storage_read_response(exc)
         return templates.TemplateResponse(
-            "error.html",
-            {
-                "request": request,
+            request=request,
+            name="error.html",
+            context={
                 "message": t("web.error.message_view"),
                 "view_token": view_token,
                 **_public_language_context(request, ui_language),
@@ -1543,9 +1543,9 @@ async def _render_view_transcript(
                 headers={"X-VTA-Error-Code": "export_read_failed"},
             )
         return templates.TemplateResponse(
-            "error.html",
-            {
-                "request": request,
+            request=request,
+            name="error.html",
+            context={
                 "message": t("web.error.message_view"),
                 "view_token": view_token,
                 **_public_language_context(request, ui_language),
