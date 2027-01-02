@@ -17,7 +17,8 @@ permissions:
 
 jobs:
   chromium-regression:
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    # Only run PRs on the self-hosted pool when ready, from this repository, and not opened by dependabot[bot] (Refs #606).
+    if: github.event_name != 'pull_request' || (!github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login != 'dependabot[bot]')
     runs-on: [self-hosted, ci]
     timeout-minutes: 20
     steps:
