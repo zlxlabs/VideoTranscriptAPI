@@ -63,6 +63,26 @@ REAL_RUN = subprocess.run
 # 真实媒体样本：ffmpeg lavfi 现场生成，不依赖任何预置 fixture
 # ---------------------------------------------------------------------------
 
+# Module-scoped lazy cache for static ffmpeg-generated samples.
+# Each test receives an independent copy via shutil.copyfile into its own tmp_path.
+_SAMPLE_CACHE_DIR: Path | None = None
+_SAMPLE_CACHE: dict[tuple[str, str], Path] = {}
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _module_sample_cache(tmp_path_factory: pytest.TempPathFactory):
+    global _SAMPLE_CACHE_DIR
+    cache_dir = tmp_path_factory.mktemp("audio_admission_samples")
+    _SAMPLE_CACHE_DIR = cache_dir
+    _SAMPLE_CACHE.clear()
+    try:
+        yield cache_dir
+    finally:
+        _SAMPLE_CACHE.clear()
+        _SAMPLE_CACHE_DIR = None
+        shutil.rmtree(cache_dir)
+
+
 def _ffmpeg_build(args: list[str], out_path: Path) -> None:
     cmd = [FFMPEG, "-hide_banner", "-loglevel", "error", "-y", *args, str(out_path)]
     proc = REAL_RUN(cmd, capture_output=True, text=True)
@@ -70,33 +90,48 @@ def _ffmpeg_build(args: list[str], out_path: Path) -> None:
     assert out_path.exists() and out_path.stat().st_size > 0
 
 
+def _build_cached_sample(name: str, args: list[str], path: Path) -> Path:
+    if _SAMPLE_CACHE_DIR is None:
+        _ffmpeg_build(args, path)
+        return path
+    key = (name, path.suffix)
+    cached = _SAMPLE_CACHE.get(key)
+    if cached is None:
+        cached = _SAMPLE_CACHE_DIR / f"{name}{path.suffix}"
+        _ffmpeg_build(args, cached)
+        _SAMPLE_CACHE[key] = cached
+    shutil.copyfile(cached, path)
+    return path
+
+
 def build_video_only(path: Path) -> Path:
     """纯视频、无音轨（-an 显式丢弃音频）。"""
-    _ffmpeg_build(
+    return _build_cached_sample(
+        "video_only",
         [
             "-f", "lavfi", "-i", "testsrc=size=160x120:rate=10:duration=2",
             "-an", "-c:v", "libx264", "-pix_fmt", "yuv420p",
         ],
         path,
     )
-    return path
 
 
 def build_audio_only(path: Path) -> Path:
     """纯音频、无视频。"""
-    _ffmpeg_build(
+    return _build_cached_sample(
+        "audio_only",
         [
             "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=16000:duration=2",
             "-vn", "-c:a", "aac",
         ],
         path,
     )
-    return path
 
 
 def build_mixed(path: Path) -> Path:
     """音视频混合。"""
-    _ffmpeg_build(
+    return _build_cached_sample(
+        "mixed",
         [
             "-f", "lavfi", "-i", "testsrc=size=160x120:rate=10:duration=2",
             "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=16000:duration=2",
@@ -104,7 +139,6 @@ def build_mixed(path: Path) -> Path:
         ],
         path,
     )
-    return path
 
 
 # ---------------------------------------------------------------------------
