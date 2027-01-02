@@ -55,30 +55,57 @@ sys.exit(0)
 '''
 
 
-def _run_gate_quality(tmp_path, files_env=None, junit_env=None, pytest_exit=0, ruff_exit=0):
-    """在 tmp_path 以 PATH 桩运行 scripts/gate-quality。
+FAKE_RATCHET_SOURCE = '''#!/usr/bin/env python3
+import json
+import os
+import sys
 
-    tmp_path 预置 config/config.example.jsonc 供脚本临时补齐;返回
-    (proc, uv 调用 argv 列表, pytest 调用时 cwd config.jsonc 在场记录)。
+argv = sys.argv[1:]
+with open(os.environ["GATE_TEST_FAKE_RATCHET_LOG"], "a", encoding="utf-8") as fh:
+    fh.write(json.dumps(argv) + "\\n")
+sys.exit(int(os.environ.get("GATE_TEST_FAKE_RATCHET_EXIT", "0")))
+'''
+
+
+def _run_gate_quality(
+    tmp_path,
+    files_env=None,
+    junit_env=None,
+    pytest_exit=0,
+    ruff_exit=0,
+    ratchet_exit=0,
+):
+    """Run scripts/gate-quality in tmp_path with uv and file_size_ratchet stubs.
+
+    Pre-populates config/config.example.jsonc and scripts/lint/file_size_ratchet.py
+    and returns (proc, uv_calls, cwd_events, ratchet_calls).
     """
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(exist_ok=True)
     shim = bin_dir / "uv"
     shim.write_text(FAKE_UV_SOURCE, encoding="utf-8")
     shim.chmod(0o755)
+    ratchet_shim = tmp_path / "scripts" / "lint" / "file_size_ratchet.py"
+    ratchet_shim.parent.mkdir(parents=True, exist_ok=True)
+    ratchet_shim.write_text(FAKE_RATCHET_SOURCE, encoding="utf-8")
+    ratchet_shim.chmod(0o755)
     (tmp_path / "uv.lock").write_text("", encoding="utf-8")
     (tmp_path / "config").mkdir(exist_ok=True)
     (tmp_path / "config" / "config.example.jsonc").write_text("{}", encoding="utf-8")
     uv_log = tmp_path / "uv-log.jsonl"
     cwd_log = tmp_path / "cwd-log.jsonl"
+    ratchet_log = tmp_path / "ratchet-log.jsonl"
     env = dict(os.environ)
     env["PATH"] = f"{bin_dir}{os.pathsep}{env['PATH']}"
     env["GATE_TEST_FAKE_UV_LOG"] = str(uv_log)
     env["GATE_TEST_FAKE_CWD_LOG"] = str(cwd_log)
+    env["GATE_TEST_FAKE_RATCHET_LOG"] = str(ratchet_log)
     env["GATE_TEST_FAKE_PYTEST_EXIT"] = str(pytest_exit)
     env["GATE_TEST_FAKE_RUFF_EXIT"] = str(ruff_exit)
+    env["GATE_TEST_FAKE_RATCHET_EXIT"] = str(ratchet_exit)
     env.pop("GATE_RED_ON_BASE_PYTEST_FILES", None)
     env.pop("GATE_RED_ON_BASE_JUNIT", None)
+    env.pop("FILE_SIZE_RATCHET_BASE", None)
     if files_env is not None:
         env["GATE_RED_ON_BASE_PYTEST_FILES"] = files_env
     if junit_env is not None:
@@ -92,13 +119,16 @@ def _run_gate_quality(tmp_path, files_env=None, junit_env=None, pytest_exit=0, r
     cwd_events = []
     if cwd_log.exists():
         cwd_events = [json.loads(line) for line in cwd_log.read_text(encoding="utf-8").splitlines()]
-    return proc, calls, cwd_events
+    ratchet_calls = []
+    if ratchet_log.exists():
+        ratchet_calls = [json.loads(line) for line in ratchet_log.read_text(encoding="utf-8").splitlines()]
+    return proc, calls, cwd_events, ratchet_calls
 
 
 def test_red_on_base_runs_only_selected_files_with_junitxml(tmp_path):
     """子集模式:只跑指定文件,JUnit XML 落盘,config.jsonc 临时在场且退出清理。"""
     junit = tmp_path / "out" / "junit.xml"
-    proc, calls, cwd_events = _run_gate_quality(
+    proc, calls, cwd_events, ratchet_calls = _run_gate_quality(
         tmp_path,
         files_env="tests/test_a.py\ntests/sub/test_b.py\n",
         junit_env=str(junit),
@@ -109,6 +139,7 @@ def test_red_on_base_runs_only_selected_files_with_junitxml(tmp_path):
         ["run", "--frozen", "pytest", "-q", f"--junitxml={junit}", "--",
          "tests/test_a.py", "tests/sub/test_b.py"],
     ]
+    assert ratchet_calls == []
     ET.parse(junit)
     assert "gate-quality: mode=red_on_base selected=2 tests=tests/test_a.py tests/sub/test_b.py" in proc.stdout
     assert cwd_events == [{"config_jsonc": True}]
@@ -118,7 +149,7 @@ def test_red_on_base_runs_only_selected_files_with_junitxml(tmp_path):
 def test_red_on_base_propagates_pytest_failure_and_keeps_junit(tmp_path):
     """子集失败:pytest 非零退出码原样传播,JUnit XML 仍保留供对照。"""
     junit = tmp_path / "junit.xml"
-    proc, calls, _ = _run_gate_quality(
+    proc, calls, _, ratchet_calls = _run_gate_quality(
         tmp_path,
         files_env="tests/test_x.py\n",
         junit_env=str(junit),
@@ -129,6 +160,7 @@ def test_red_on_base_propagates_pytest_failure_and_keeps_junit(tmp_path):
         ["sync", "--frozen"],
         ["run", "--frozen", "pytest", "-q", f"--junitxml={junit}", "--", "tests/test_x.py"],
     ]
+    assert ratchet_calls == []
     ET.parse(junit)
 
 
@@ -149,35 +181,51 @@ def test_red_on_base_rejects_invalid_input(tmp_path, files_env, junit_env):
     junit = tmp_path / "out" / "junit.xml"
     if junit_env == "SET":
         junit_env = str(junit)
-    proc, calls, _ = _run_gate_quality(tmp_path, files_env=files_env, junit_env=junit_env)
+    proc, calls, _, ratchet_calls = _run_gate_quality(tmp_path, files_env=files_env, junit_env=junit_env)
     assert proc.returncode == 2
     assert "gate-quality: red_on_base input invalid:" in proc.stderr
     assert calls == [["sync", "--frozen"]]
+    assert ratchet_calls == []
     assert not junit.exists()
     assert not (tmp_path / "config" / "config.jsonc").exists()
 
 
 def test_normal_mode_without_red_on_base_env_matches_make_test(tmp_path):
     """常规模式:等价 make lint + make test,config.jsonc 临时补齐并在退出时清理。"""
-    proc, calls, cwd_events = _run_gate_quality(tmp_path)
+    proc, calls, cwd_events, ratchet_calls = _run_gate_quality(tmp_path)
     assert proc.returncode == 0, proc.stderr
     assert calls == [
         ["sync", "--frozen"],
         ["run", "--with", "ruff", "ruff", "check", "src", "tests", "--select", "F821"],
         ["run", "--frozen", "pytest", "-q", "-n", "4", "--dist", "loadfile", "tests"],
     ]
+    assert ratchet_calls == [[]]
     assert cwd_events == [{"config_jsonc": True}]
     assert not (tmp_path / "config" / "config.jsonc").exists()
 
 
 def test_normal_mode_fails_fast_when_lint_fails(tmp_path):
     """Normal mode: ruff failure exits non-zero immediately without running pytest."""
-    proc, calls, cwd_events = _run_gate_quality(tmp_path, ruff_exit=1)
+    proc, calls, cwd_events, ratchet_calls = _run_gate_quality(tmp_path, ruff_exit=1)
     assert proc.returncode == 1
     assert calls == [
         ["sync", "--frozen"],
         ["run", "--with", "ruff", "ruff", "check", "src", "tests", "--select", "F821"],
     ]
+    assert ratchet_calls == []
+    assert cwd_events == []
+    assert not (tmp_path / "config" / "config.jsonc").exists()
+
+
+def test_normal_mode_fails_fast_when_ratchet_fails(tmp_path):
+    """Normal mode: file-size-ratchet failure exits non-zero immediately without running pytest."""
+    proc, calls, cwd_events, ratchet_calls = _run_gate_quality(tmp_path, ratchet_exit=1)
+    assert proc.returncode == 1
+    assert calls == [
+        ["sync", "--frozen"],
+        ["run", "--with", "ruff", "ruff", "check", "src", "tests", "--select", "F821"],
+    ]
+    assert ratchet_calls == [[]]
     assert cwd_events == []
     assert not (tmp_path / "config" / "config.jsonc").exists()
 
@@ -188,12 +236,13 @@ def test_normal_mode_preserves_preexisting_config(tmp_path):
     config_dir.mkdir(exist_ok=True)
     config = config_dir / "config.jsonc"
     config.write_text('{"pre": true}', encoding="utf-8")
-    proc, calls, cwd_events = _run_gate_quality(tmp_path)
+    proc, calls, cwd_events, ratchet_calls = _run_gate_quality(tmp_path)
     assert proc.returncode == 0, proc.stderr
     assert calls == [
         ["sync", "--frozen"],
         ["run", "--with", "ruff", "ruff", "check", "src", "tests", "--select", "F821"],
         ["run", "--frozen", "pytest", "-q", "-n", "4", "--dist", "loadfile", "tests"],
     ]
+    assert ratchet_calls == [[]]
     assert cwd_events == [{"config_jsonc": True}]
     assert config.read_text(encoding="utf-8") == '{"pre": true}'
