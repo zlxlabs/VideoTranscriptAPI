@@ -33,7 +33,7 @@ from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
-from .language import DEFAULT_LANGUAGE, SUPPORTED_LANGUAGES, validate_language
+from ..utils.language import DEFAULT_LANGUAGE, SUPPORTED_LANGUAGES, validate_language
 
 _LOCALES_DIR = Path(__file__).resolve().parent / "locales"
 
@@ -54,9 +54,9 @@ def get_language() -> str:
     Raises:
         ValueError: the configured language is not supported.
     """
-    # Imported here, not at module level: utils.logging.logger imports this
-    # module to validate the config it just parsed, so a module-level import of
-    # load_config here would be a cycle.
+    # Imported lazily: utils.logging.logger is the config loader entry point,
+    # and keeping this import inside get_language() avoids eager config loading
+    # when callers only import i18n symbols.
     from ..utils.logging.logger import load_config
 
     return validate_language(load_config().get("language", DEFAULT_LANGUAGE))

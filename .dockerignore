@@ -97,11 +97,13 @@
 !src/video_transcript_api/llm/core/speaker_confidence_level.py
 !src/video_transcript_api/llm/core/speaker_duo_inference.py
 !src/video_transcript_api/llm/core/speaker_inferencer.py
+!src/video_transcript_api/llm/core/speaker_labels.py
 !src/video_transcript_api/llm/core/speaker_naming_rules.py
 !src/video_transcript_api/llm/core/speaker_self_intro_verifier.py
 !src/video_transcript_api/llm/core/summary_budget.py
 !src/video_transcript_api/llm/core/usage_context.py
 !src/video_transcript_api/llm/llm.py
+!src/video_transcript_api/llm/usage_context.py
 !src/video_transcript_api/llm/processors/__init__.py
 !src/video_transcript_api/llm/processors/chapters_processor.py
 !src/video_transcript_api/llm/processors/chapters_validation.py
@@ -155,6 +157,7 @@
 !src/video_transcript_api/utils/accounts/user_manager.py
 !src/video_transcript_api/utils/asr_monitor.py
 !src/video_transcript_api/utils/busy_lock.py
+!src/video_transcript_api/utils/language.py
 !src/video_transcript_api/utils/llm_status.py
 !src/video_transcript_api/utils/logging/__init__.py
 !src/video_transcript_api/utils/logging/audit_logger.py
@@ -164,6 +167,7 @@
 !src/video_transcript_api/utils/notifications/__init__.py
 !src/video_transcript_api/utils/notifications/channel.py
 !src/video_transcript_api/utils/notifications/completion_share.py
+!src/video_transcript_api/utils/notifications/formatting.py
 !src/video_transcript_api/utils/notifications/router.py
 !src/video_transcript_api/utils/notifications/slow_alert.py
 !src/video_transcript_api/utils/notifications/targets.py
@@ -187,6 +191,7 @@
 !src/video_transcript_api/utils/task_status.py
 !src/video_transcript_api/utils/tempfile_manager.py
 !src/video_transcript_api/utils/text_split.py
+!src/video_transcript_api/utils/time_parsing.py
 !src/video_transcript_api/utils/timeutil/__init__.py
 !src/video_transcript_api/utils/timeutil/timezone_helper.py
 !src/video_transcript_api/utils/url_parser.py

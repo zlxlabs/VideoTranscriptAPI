@@ -33,7 +33,7 @@ class Allow(NamedTuple):
 
 # Exact calls, not names; all three are stdlib logging.Logger (its own formatter understands printf).
 ALLOW = (
-    Allow("src/video_transcript_api/llm/__init__.py", "warning", "Unknown reasoning_effort %r, treating as None (provider default). Valid values: %s"),
+    Allow("src/video_transcript_api/llm/core/config.py", "warning", "Unknown reasoning_effort %r, treating as None (provider default). Valid values: %s"),
     Allow("src/video_transcript_api/llm/llm.py", "info", "[LLM] %s: %s (%s) | thinking=%s(%s)"),
     Allow("src/video_transcript_api/llm/llm.py", "warning", "[LLM] Failed to describe task %r: %s"),
 )
@@ -55,7 +55,7 @@ class BindingContract(NamedTuple):
 BINDING_CONTRACTS = tuple(
     BindingContract(path, name, alias, tuple(a for a in ALLOW if a.path == path))
     for path, name, alias in (
-        ("src/video_transcript_api/llm/__init__.py", "_logger", "logging"), ("src/video_transcript_api/llm/llm.py", "_log", "_logging"),
+        ("src/video_transcript_api/llm/core/config.py", "_logger", "logging"), ("src/video_transcript_api/llm/llm.py", "_log", "_logging"),
     )
 )
 

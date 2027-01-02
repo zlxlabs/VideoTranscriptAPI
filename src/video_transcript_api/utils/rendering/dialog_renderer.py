@@ -3,7 +3,7 @@ import re
 import json
 import os
 from typing import List, Dict, Optional, Any
-from ...transcriber.segments import parse_time_to_seconds
+from ..time_parsing import parse_time_to_seconds
 from ..logging import setup_logger
 from ...i18n import t
 from .speaker_roster import (

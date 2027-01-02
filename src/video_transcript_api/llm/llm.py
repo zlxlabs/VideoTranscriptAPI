@@ -21,28 +21,13 @@ from llm_compat.providers import (
     describe_from_payload,
 )
 
-# 注意：不能在模块顶层 `from .core.usage_context import ...`——
-# `llm/__init__.py` 先加载 `.llm`（本模块）再加载 `.core`，而
-# `llm/core/__init__.py` 会连带加载 `llm_client.py`，其内部又
-# `from ..llm import call_llm_api, ...`，若本模块顶层提前触发
-# `.core` 包初始化会形成循环导入（此时 call_llm_api 还未定义）。
-# 因此 usage 记录钩子改为在函数体内按需延迟导入，详见 `_record_chat_usage`。
+# Usage bridge lives in llm/usage_context.py (above llm/core) so importing it
+# does not initialize llm/core/__init__.py or llm/core/llm_client.py.
+from .usage_context import record_chat_result_usage
 
 
 def _record_chat_usage(model: str, result: Any) -> None:
-    """记录一次 llm-compat ChatResult 的 usage 快照，供 llm_client.call() 读取。
-
-    延迟导入 `usage_context` 是为了避免与 `llm/core` 包之间的模块级循环导入
-    （见上方注释）；调用发生在运行时（远早于任何循环导入窗口），此时
-    `video_transcript_api.llm.llm` 已完全初始化，延迟导入是安全的。
-
-    Args:
-        model: 本次请求使用的模型名（未 fallback 时的原始值）
-        result: llm-compat 返回的 ChatResult（用 getattr 兜底读取，兼容测试用的
-            轻量 fake ChatResult / 未来 llm-compat 版本可能缺失某些字段的情况）
-    """
-    from .core.usage_context import record_chat_result_usage
-
+    """Record one llm-compat ChatResult usage snapshot for llm_client.call()."""
     record_chat_result_usage(
         model=getattr(result, "model", None) or model,
         usage=getattr(result, "usage", None),

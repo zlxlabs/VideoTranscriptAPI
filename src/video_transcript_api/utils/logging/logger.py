@@ -78,9 +78,10 @@ def load_config(config_path=None, *, use_cache=True):
     # 不抢注释权。
     #
     # In-function import keeps tests/conftest.py standalone module prewarm
-    # fast, and targets i18n.language directly to avoid importing i18n.__init__.
+    # fast. Target utils.language (below i18n) so config loading never triggers
+    # i18n/__init__.py.
     if isinstance(parsed, dict) and "language" in parsed:
-        from ...i18n.language import validate_language
+        from ..language import validate_language
 
         validate_language(parsed["language"])
 

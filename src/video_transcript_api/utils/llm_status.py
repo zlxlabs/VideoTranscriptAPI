@@ -24,9 +24,24 @@ import uuid
 from enum import StrEnum
 from typing import Any
 
-from ..transcriber.segments import parse_time_to_seconds
+from .time_parsing import parse_time_to_seconds
 
 MIN_CHAPTER_COUNT = 2
+SPEAKER_MAPPING_SCHEMA_VERSION = 2
+
+
+def generation_layer_language(layer_record: Any) -> str:
+    """Return the language stamped on a provenance layer record.
+
+    A missing or empty ``language`` field is treated as ``zh-CN`` so legacy
+    artifacts keep their original Chinese meaning without a migration.
+    """
+    if not isinstance(layer_record, dict):
+        return "zh-CN"
+    language = layer_record.get("language")
+    if not isinstance(language, str) or not language:
+        return "zh-CN"
+    return language
 
 
 def has_usable_chapter_anchors(segments: Any) -> bool:
@@ -554,7 +569,6 @@ def artifact_layer_validity(
     if status not in _TRUSTED_TERMINAL_LAYER_STATUSES[layer] or not has_artifact:
         return LayerValidity.REDO
     if require_generation_language and layer != "calibration":
-        from ..cache.cache_manager import generation_layer_language
         from ..i18n import get_language
 
         provenance = _mapping(status_data.get("artifact_provenance"))

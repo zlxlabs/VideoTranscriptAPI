@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from ..llm.prompts.schemas.speaker_mapping import SPEAKER_MAPPING_SCHEMA_VERSION
+from ..utils.llm_status import SPEAKER_MAPPING_SCHEMA_VERSION
 from ..utils.logging import setup_logger
 from .variant_isolation import resolve_variant_artifact_dir
 

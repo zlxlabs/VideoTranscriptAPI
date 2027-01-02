@@ -13,7 +13,10 @@ import threading
 import time
 from ..utils.logging import setup_logger
 from ..utils.task_status import TaskStatus
-from ..llm.prompts.schemas.speaker_mapping import SPEAKER_MAPPING_SCHEMA_VERSION
+from ..utils.llm_status import (
+    SPEAKER_MAPPING_SCHEMA_VERSION,
+    generation_layer_language,
+)
 from .variant_isolation import CacheGenerationMismatch, require_cache_generation, resolve_variant_artifact_dir
 from .schema import _SchemaMixin
 from .local_upload_store import _LocalUploadStoreMixin
@@ -49,20 +52,6 @@ _GENERATION_LAYER_FILES = {
     "notes": ("llm_notes", "llm_notes.txt"),
     "chapters": ("llm_chapters", "llm_chapters.json"),
 }
-
-
-def generation_layer_language(layer_record: Any) -> str:
-    """Return the language stamped on a provenance layer record.
-
-    A missing or empty ``language`` field is treated as ``zh-CN`` so legacy
-    artifacts keep their original Chinese meaning without a migration.
-    """
-    if not isinstance(layer_record, dict):
-        return "zh-CN"
-    language = layer_record.get("language")
-    if not isinstance(language, str) or not language:
-        return "zh-CN"
-    return language
 
 
 def language_mismatched_generation_layers(

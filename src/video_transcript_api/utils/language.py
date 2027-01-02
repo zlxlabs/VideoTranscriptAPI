@@ -1,7 +1,7 @@
-"""Pure language constants and validation for i18n.
+"""Pure language constants and validation shared across i18n and utils.
 
-Kept free of configuration-loading imports so ``utils.logging.logger`` can
-validate the ``language`` key without importing the ``i18n`` package root.
+Lives in ``utils`` (below ``i18n``) so ``utils.logging.logger`` can validate
+the ``language`` config key without triggering ``i18n/__init__.py``.
 """
 
 from typing import Any
