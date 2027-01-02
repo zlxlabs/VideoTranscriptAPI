@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import fnmatch
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -58,6 +59,13 @@ GENERATED_MARKERS = (
     "Code generated",
     "DO NOT EDIT",
 )
+COMMENT_PREFIXES = (
+    "#",
+    "//",
+    "/*",
+    "*",
+    "<!--",
+)
 
 TEST_DIR_NAMES = frozenset(
     {
@@ -94,10 +102,15 @@ def ascii_safe(value: str) -> str:
     return value.encode("ascii", errors="backslashreplace").decode("ascii")
 
 
-def run_git(repo_root: Path, args: list[str]) -> subprocess.CompletedProcess[bytes]:
+def run_git(
+    repo_root: Path,
+    args: list[str],
+    *,
+    global_args: list[str] | None = None,
+) -> subprocess.CompletedProcess[bytes]:
     try:
         return subprocess.run(
-            ["git", "-C", str(repo_root), *args],
+            ["git", *(global_args or []), "-C", str(repo_root), *args],
             capture_output=True,
             check=False,
         )
@@ -127,6 +140,55 @@ def resolve_commit(repo_root: Path, rev: str) -> str | None:
     return sha or None
 
 
+def resolve_merge_base(repo_root: Path, base_sha: str, label: str) -> str:
+    proc = run_git(repo_root, ["merge-base", "--end-of-options", base_sha, "HEAD"])
+    if proc.returncode != 0:
+        err = proc.stderr.decode("utf-8", errors="replace").strip()
+        raise RatchetError(
+            f"cannot resolve merge-base for '{ascii_safe(label)}' and HEAD: "
+            f"{ascii_safe(err)}"
+        )
+    sha = proc.stdout.decode("utf-8", errors="replace").strip()
+    if not sha:
+        raise RatchetError(
+            f"git merge-base returned empty output for '{ascii_safe(label)}'"
+        )
+    return sha
+
+
+def _with_merge_base(repo_root: Path, ref_sha: str, label: str) -> tuple[str, str]:
+    mb_sha = resolve_merge_base(repo_root, ref_sha, label)
+    if mb_sha != ref_sha:
+        return mb_sha, f"merge-base({label},HEAD)"
+    return mb_sha, label
+
+
+def read_push_before_commit(repo_root: Path) -> tuple[str, str] | None:
+    event_path = os.environ.get("GITHUB_EVENT_PATH", "").strip()
+    if not event_path:
+        return None
+    try:
+        payload = json.loads(Path(event_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    before = payload.get("before")
+    if not isinstance(before, str):
+        return None
+    before_sha = before.strip().lower()
+    if (
+        len(before_sha) != 40
+        or before_sha == "0" * 40
+        or any(ch not in "0123456789abcdef" for ch in before_sha)
+    ):
+        return None
+    resolved = resolve_commit(repo_root, before_sha)
+    if resolved is None:
+        return None
+    return resolved, f"push.before:{before_sha[:12]}"
+
+
 def resolve_base_commit(repo_root: Path, explicit_base: str | None) -> tuple[str, str]:
     if explicit_base is not None:
         base_input = explicit_base.strip()
@@ -135,20 +197,27 @@ def resolve_base_commit(repo_root: Path, explicit_base: str | None) -> tuple[str
         sha = resolve_commit(repo_root, base_input)
         if sha is None:
             raise RatchetError(f"cannot resolve explicit --base '{ascii_safe(base_input)}'")
-        return sha, base_input
+        return _with_merge_base(repo_root, sha, base_input)
 
     if os.environ.get("GITHUB_ACTIONS") == "true":
         gh_base_ref = os.environ.get("GITHUB_BASE_REF", "").strip()
         if gh_base_ref:
             ref = f"refs/remotes/origin/{gh_base_ref}"
             sha = resolve_commit(repo_root, ref)
-            if sha is None:
-                raise RatchetError(
-                    f"cannot resolve GitHub Actions base ref '{ascii_safe(ref)}'"
-                )
-            return sha, ref
+            if sha is not None:
+                return _with_merge_base(repo_root, sha, ref)
+            if resolve_commit(repo_root, "HEAD^2") is not None:
+                parent_sha = resolve_commit(repo_root, "HEAD^1")
+                if parent_sha is not None:
+                    return parent_sha, "HEAD^1"
+            raise RatchetError(
+                f"cannot resolve GitHub Actions base ref '{ascii_safe(ref)}'"
+            )
 
         if os.environ.get("GITHUB_EVENT_NAME") == "push":
+            before = read_push_before_commit(repo_root)
+            if before is not None:
+                return _with_merge_base(repo_root, before[0], before[1])
             sha = resolve_commit(repo_root, "HEAD^1")
             if sha is not None:
                 return sha, "HEAD^1"
@@ -156,26 +225,53 @@ def resolve_base_commit(repo_root: Path, explicit_base: str | None) -> tuple[str
     for candidate in ("origin/main", "main"):
         sha = resolve_commit(repo_root, candidate)
         if sha is not None:
-            return sha, candidate
+            return _with_merge_base(repo_root, sha, candidate)
 
     raise RatchetError("cannot resolve base commit (tried origin/main, main)")
 
 
-def collect_changed_paths(repo_root: Path, base_sha: str) -> list[str]:
-    seen: set[str] = set()
+def collect_changed_paths(repo_root: Path, base_sha: str) -> list[tuple[str | None, str]]:
+    entries: dict[str, str | None] = {}
 
     diff_proc = run_git(
         repo_root,
-        ["diff", "--name-only", "-z", "--diff-filter=d", "--end-of-options", base_sha],
+        [
+            "diff",
+            "--name-status",
+            "-z",
+            "-M",
+            "--diff-filter=d",
+            "--end-of-options",
+            base_sha,
+        ],
     )
     if diff_proc.returncode != 0:
         err = diff_proc.stderr.decode("utf-8", errors="replace").strip()
         raise RatchetError(
             f"git diff failed against '{ascii_safe(base_sha)}': {ascii_safe(err)}"
         )
-    for raw in diff_proc.stdout.split(b"\x00"):
-        if raw:
-            seen.add(raw.decode("utf-8", errors="surrogateescape"))
+
+    tokens = diff_proc.stdout.split(b"\x00")
+    idx = 0
+    while idx < len(tokens):
+        raw_status = tokens[idx]
+        if not raw_status:
+            idx += 1
+            continue
+        status = raw_status.decode("ascii", errors="replace")
+        if status.startswith(("R", "C")):
+            if idx + 2 >= len(tokens) or not tokens[idx + 1] or not tokens[idx + 2]:
+                raise RatchetError("unexpected truncated git diff --name-status record")
+            old_path = tokens[idx + 1].decode("utf-8", errors="surrogateescape")
+            new_path = tokens[idx + 2].decode("utf-8", errors="surrogateescape")
+            entries[new_path] = old_path
+            idx += 3
+        else:
+            if idx + 1 >= len(tokens) or not tokens[idx + 1]:
+                raise RatchetError("unexpected truncated git diff --name-status record")
+            path = tokens[idx + 1].decode("utf-8", errors="surrogateescape")
+            entries[path] = None if status.startswith("A") else path
+            idx += 2
 
     untracked_proc = run_git(
         repo_root,
@@ -186,25 +282,35 @@ def collect_changed_paths(repo_root: Path, base_sha: str) -> list[str]:
         raise RatchetError(f"git ls-files failed: {ascii_safe(err)}")
     for raw in untracked_proc.stdout.split(b"\x00"):
         if raw:
-            seen.add(raw.decode("utf-8", errors="surrogateescape"))
+            rel_path = raw.decode("utf-8", errors="surrogateescape")
+            entries.setdefault(rel_path, None)
 
-    return sorted(seen)
+    return [(entries[path], path) for path in sorted(entries)]
 
 
 def read_base_blob(repo_root: Path, base_sha: str, rel_path: str) -> bytes | None:
+    expected_path = os.fsencode(rel_path)
     tree_proc = run_git(
         repo_root,
         ["ls-tree", "-z", "--end-of-options", base_sha, "--", rel_path],
+        global_args=["--literal-pathspecs"],
     )
     if tree_proc.returncode != 0:
         err = tree_proc.stderr.decode("utf-8", errors="replace").strip()
         raise RatchetError(
             f"git ls-tree failed for '{ascii_safe(rel_path)}': {ascii_safe(err)}"
         )
-    entries = [entry for entry in tree_proc.stdout.split(b"\x00") if entry]
-    if not entries:
+    matched_meta: bytes | None = None
+    for entry in tree_proc.stdout.split(b"\x00"):
+        if not entry:
+            continue
+        meta_part, sep, path_part = entry.partition(b"\t")
+        if sep and path_part == expected_path:
+            matched_meta = meta_part
+            break
+    if matched_meta is None:
         return None
-    meta = entries[0].split(b"\t", 1)[0].split()
+    meta = matched_meta.split()
     if len(meta) < 3 or meta[1] != b"blob":
         return None
     oid = meta[2].decode("ascii", errors="strict")
@@ -239,11 +345,13 @@ def is_binary(data: bytes) -> bool:
 
 def is_generated(data: bytes) -> bool:
     normalized = data.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
-    header_bytes = b"\n".join(
-        normalized.split(b"\n", GENERATED_HEADER_LINES)[:GENERATED_HEADER_LINES]
-    )
-    header_text = header_bytes.decode("utf-8", errors="replace")
-    return any(marker in header_text for marker in GENERATED_MARKERS)
+    header_lines = normalized.split(b"\n", GENERATED_HEADER_LINES)[:GENERATED_HEADER_LINES]
+    for raw_line in header_lines:
+        line = raw_line.decode("utf-8", errors="replace").lstrip()
+        if any(line.startswith(prefix) for prefix in COMMENT_PREFIXES):
+            if any(marker in line for marker in GENERATED_MARKERS):
+                return True
+    return False
 
 
 def count_lines(data: bytes) -> int:
@@ -307,7 +415,7 @@ def main(argv: list[str] | None = None) -> int:
         checked = 0
         violations: list[str] = []
 
-        for rel_path in changed_paths:
+        for old_path, rel_path in changed_paths:
             if is_excluded_path(rel_path):
                 continue
 
@@ -325,11 +433,14 @@ def main(argv: list[str] | None = None) -> int:
             if is_binary(new_data) or is_generated(new_data):
                 continue
 
-            old_data = read_base_blob(repo_root, base_sha, rel_path)
-            if old_data is None or is_binary(old_data):
+            if old_path is None:
                 old_lines = None
             else:
-                old_lines = count_lines(old_data)
+                old_data = read_base_blob(repo_root, base_sha, old_path)
+                if old_data is None or is_binary(old_data):
+                    old_lines = None
+                else:
+                    old_lines = count_lines(old_data)
 
             new_lines = count_lines(new_data)
             checked += 1

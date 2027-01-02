@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import json
 import os
 from pathlib import Path
 import shutil
@@ -24,6 +25,7 @@ def _clean_env(extra: dict[str, str] | None = None) -> dict[str, str]:
         "GITHUB_ACTIONS",
         "GITHUB_BASE_REF",
         "GITHUB_EVENT_NAME",
+        "GITHUB_EVENT_PATH",
         "FILE_SIZE_RATCHET_BASE",
     ):
         env.pop(key, None)
@@ -102,7 +104,7 @@ def test_script_is_stdlib_ascii_and_has_no_private_paths() -> None:
     allowed = sys.stdlib_module_names | {"__future__"}
     for node in ast.walk(tree):
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
-            if node.value.startswith("/") and not node.value.startswith("//"):
+            if node.value.startswith("/") and node.value not in {"//", "/*"}:
                 raise AssertionError(f"unexpected absolute path literal: {node.value!r}")
         elif isinstance(node, ast.Import):
             for alias in node.names:
@@ -441,3 +443,211 @@ def test_gate_quality_executes_ratchet_and_preserves_red_on_base(tmp_path: Path)
     assert red_on_base.returncode == 0, red_on_base.stderr
     assert "mode=red_on_base" in red_on_base.stdout
     assert MARKER not in red_on_base.stderr
+
+
+def test_diverged_branch_uses_merge_base(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path)
+    target = repo / "src" / "shared.py"
+    _write_lines(target, 1600)
+    _git(repo, "add", "src/shared.py")
+    _git(repo, "commit", "-m", "add shared prod file")
+    base_sha = _git(repo, "rev-parse", "HEAD")
+
+    # Feature branch adds +121 lines over the common ancestor (must fail).
+    _git(repo, "checkout", "-b", "feature")
+    _write_lines(target, 1721)
+    _git(repo, "add", "src/shared.py")
+    _git(repo, "commit", "-m", "grow shared by 121 on feature")
+
+    # Target branch advances with an even larger unrelated edit (must not offset feature).
+    _git(repo, "checkout", "main")
+    _write_lines(target, 1900)
+    _git(repo, "add", "src/shared.py")
+    _git(repo, "commit", "-m", "grow shared on main")
+    _write_lines(repo / "src" / "main_only_new.py", 1500)
+    _git(repo, "add", "src/main_only_new.py")
+    _git(repo, "commit", "-m", "add unrelated big file on main")
+    main_sha = _git(repo, "rev-parse", "HEAD")
+
+    _git(repo, "checkout", "feature")
+    bad_proc = _run_ratchet(repo)
+    assert bad_proc.returncode == 1
+    assert MARKER in bad_proc.stderr
+    assert "1600 to 1721" in bad_proc.stderr
+    assert "src/main_only_new.py" not in bad_proc.stderr
+
+    # Explicit --base pointing at diverged main must also use merge-base.
+    bad_explicit = _run_ratchet(repo, ["--base", main_sha])
+    assert bad_explicit.returncode == 1
+    assert "1600 to 1721" in bad_explicit.stderr
+    assert "src/main_only_new.py" not in bad_explicit.stderr
+
+    # Feature branch with +120 lines passes even though main diverged further.
+    _write_lines(target, 1720)
+    _git(repo, "add", "src/shared.py")
+    _git(repo, "commit", "--amend", "-m", "grow shared by 120 on feature")
+    ok_proc = _run_ratchet(repo)
+    assert ok_proc.returncode == 0, ok_proc.stderr
+    assert "merge-base(main,HEAD)" in ok_proc.stdout
+    assert base_sha != main_sha
+
+
+def test_diverged_unrelated_history_fails_closed(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path)
+    _git(repo, "checkout", "--orphan", "orphan-branch")
+    _git(repo, "rm", "-rf", ".")
+    _write_lines(repo / "README.md", 2)
+    _git(repo, "add", "README.md")
+    _git(repo, "commit", "-m", "unrelated root")
+
+    proc = _run_ratchet(repo, ["--base", "main"])
+    assert proc.returncode == 1
+    assert MARKER in proc.stderr
+    assert "merge-base" in proc.stderr
+
+
+def test_push_event_uses_github_event_path_before_sha(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path)
+    before_sha = _git(repo, "rev-parse", "HEAD")
+
+    # First commit adds an oversized file; second commit only touches a small file.
+    _write_lines(repo / "src" / "earlier_big.py", 1201)
+    _git(repo, "add", "src/earlier_big.py")
+    _git(repo, "commit", "-m", "first commit with big file")
+
+    _write_lines(repo / "src" / "later_small.py", 10)
+    _git(repo, "add", "src/later_small.py")
+    _git(repo, "commit", "-m", "second small commit")
+
+    event_file = tmp_path / "push_event.json"
+    event_file.write_text(json.dumps({"before": before_sha}), encoding="utf-8")
+
+    # With GITHUB_EVENT_PATH.before, the earlier commit's violation is caught.
+    bad_proc = _run_ratchet(
+        repo,
+        env=_clean_env(
+            {
+                "GITHUB_ACTIONS": "true",
+                "GITHUB_EVENT_NAME": "push",
+                "GITHUB_EVENT_PATH": str(event_file),
+            }
+        ),
+    )
+    assert bad_proc.returncode == 1
+    assert MARKER in bad_proc.stderr
+    assert "src/earlier_big.py" in bad_proc.stderr
+
+    # Zero SHA falls back cleanly to HEAD^1 (which only sees later_small.py).
+    event_file.write_text(json.dumps({"before": "0" * 40}), encoding="utf-8")
+    fallback_proc = _run_ratchet(
+        repo,
+        env=_clean_env(
+            {
+                "GITHUB_ACTIONS": "true",
+                "GITHUB_EVENT_NAME": "push",
+                "GITHUB_EVENT_PATH": str(event_file),
+            }
+        ),
+    )
+    assert fallback_proc.returncode == 0, fallback_proc.stderr
+    assert "base=HEAD^1" in fallback_proc.stdout
+
+
+def test_generated_marker_only_matches_comment_lines(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path)
+
+    # Marker inside a source string literal must NOT exempt the file.
+    string_marker = repo / "src" / "string_marker.py"
+    _write_lines(string_marker, 1201, header=['TAG = "@generated"'])
+    bad_proc = _run_ratchet(repo)
+    assert bad_proc.returncode == 1
+    assert MARKER in bad_proc.stderr
+    assert "src/string_marker.py" in bad_proc.stderr
+    string_marker.unlink()
+
+    # Markers in comment lines within the header window must exempt the file.
+    _write_lines(repo / "src" / "py_gen.py", 1500, header=["  # @generated"])
+    _write_lines(repo / "src" / "js_gen.js", 1500, header=["// Code generated by tool"])
+    _write_lines(repo / "src" / "css_gen.css", 1500, header=["/*", " * DO NOT EDIT", " */"])
+    _write_lines(repo / "src" / "vue_gen.vue", 1500, header=["<!-- @generated -->"])
+    ok_proc = _run_ratchet(repo)
+    assert ok_proc.returncode == 0, ok_proc.stderr
+
+
+def test_literal_pathspec_handles_glob_metacharacters(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path)
+    # Create an existing large file 'src/a.py' and a new file 'src/[a].py' and 'src/a*.py'.
+    _write_lines(repo / "src" / "a.py", 1600)
+    _git(repo, "add", "src/a.py")
+    _git(repo, "commit", "-m", "add src/a.py")
+
+    bracket_file = repo / "src" / "[a].py"
+    _write_lines(bracket_file, 1201)
+    bad_bracket = _run_ratchet(repo)
+    assert bad_bracket.returncode == 1
+    assert MARKER in bad_bracket.stderr
+    assert "src/[a].py" in bad_bracket.stderr
+    assert "new file" in bad_bracket.stderr
+    bracket_file.unlink()
+
+    # Also verify exact match when the glob-named file itself exists at base.
+    _write_lines(repo / "src" / "b*.py", 1600)
+    _write_lines(repo / "src" / "bx.py", 100)
+    _git(repo, "add", "src/b*.py", "src/bx.py")
+    _git(repo, "commit", "-m", "add literal star and sibling")
+
+    _write_lines(repo / "src" / "b*.py", 1720)
+    ok_star = _run_ratchet(repo)
+    assert ok_star.returncode == 0, ok_star.stderr
+
+    _write_lines(repo / "src" / "b*.py", 1721)
+    bad_star = _run_ratchet(repo)
+    assert bad_star.returncode == 1
+    assert "src/b*.py" in bad_star.stderr
+    assert "1600 to 1721" in bad_star.stderr
+
+
+def test_pr_merge_commit_falls_back_to_first_parent_when_remote_ref_missing(
+    tmp_path: Path,
+) -> None:
+    repo = _init_repo(tmp_path)
+    _git(repo, "checkout", "-b", "pr-branch")
+    _write_lines(repo / "src" / "pr_big.py", 1201)
+    _git(repo, "add", "src/pr_big.py")
+    _git(repo, "commit", "-m", "add big file on PR branch")
+
+    _git(repo, "checkout", "main")
+    _git(repo, "merge", "--no-ff", "pr-branch", "-m", "merge PR")
+
+    env = _clean_env(
+        {
+            "GITHUB_ACTIONS": "true",
+            "GITHUB_EVENT_NAME": "pull_request",
+            "GITHUB_BASE_REF": "main",
+        }
+    )
+    bad_proc = _run_ratchet(repo, env=env)
+    assert bad_proc.returncode == 1
+    assert MARKER in bad_proc.stderr
+    assert "src/pr_big.py" in bad_proc.stderr
+
+
+def test_renamed_large_file_uses_old_path_baseline(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path)
+    old_file = repo / "src" / "legacy_big.py"
+    _write_lines(old_file, 1600)
+    _git(repo, "add", "src/legacy_big.py")
+    _git(repo, "commit", "-m", "add legacy 1600-line file")
+
+    new_file = repo / "src" / "renamed_big.py"
+    _git(repo, "mv", "src/legacy_big.py", "src/renamed_big.py")
+    _write_lines(new_file, 1610)
+    ok_proc = _run_ratchet(repo)
+    assert ok_proc.returncode == 0, ok_proc.stderr
+
+    _write_lines(new_file, 1721)
+    bad_proc = _run_ratchet(repo)
+    assert bad_proc.returncode == 1
+    assert MARKER in bad_proc.stderr
+    assert "src/renamed_big.py" in bad_proc.stderr
+    assert "1600 to 1721" in bad_proc.stderr
