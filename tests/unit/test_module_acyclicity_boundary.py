@@ -21,28 +21,114 @@ def _module_name_for(path: Path, src_root: Path) -> str:
     return ".".join(parts)
 
 
-def _is_type_checking_guard(test: ast.expr) -> bool:
-    if isinstance(test, ast.Name) and test.id == "TYPE_CHECKING":
+def _collect_type_checking_bindings(tree: ast.Module) -> tuple[Set[str], Set[str]]:
+    """Collect module-level ``typing`` and ``TYPE_CHECKING`` import bindings.
+
+    Fail-closed: any non-typing import or rebinding/shadowing of a collected
+    name anywhere in the module removes it from the allowlist so the guard is
+    scanned instead of silently skipped.
+    """
+    typing_aliases: Set[str] = set()
+    type_checking_names: Set[str] = set()
+    typing_import_nodes: Set[ast.AST] = set()
+    type_checking_import_nodes: Set[ast.AST] = set()
+
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Import):
+            for alias in stmt.names:
+                if alias.name == "typing":
+                    typing_aliases.add(alias.asname or alias.name)
+                    typing_import_nodes.add(alias)
+        elif isinstance(stmt, ast.ImportFrom):
+            if stmt.level == 0 and stmt.module == "typing":
+                for alias in stmt.names:
+                    if alias.name == "TYPE_CHECKING":
+                        type_checking_names.add(alias.asname or alias.name)
+                        type_checking_import_nodes.add(alias)
+
+    if not typing_aliases and not type_checking_names:
+        return set(), set()
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            typing_aliases.discard(node.id)
+            type_checking_names.discard(node.id)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            typing_aliases.discard(node.name)
+            type_checking_names.discard(node.name)
+        elif isinstance(node, ast.arg):
+            typing_aliases.discard(node.arg)
+            type_checking_names.discard(node.arg)
+        elif isinstance(node, ast.ExceptHandler) and node.name:
+            typing_aliases.discard(node.name)
+            type_checking_names.discard(node.name)
+        elif isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name:
+            typing_aliases.discard(node.name)
+            type_checking_names.discard(node.name)
+        elif isinstance(node, ast.MatchMapping) and node.rest:
+            typing_aliases.discard(node.rest)
+            type_checking_names.discard(node.rest)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                bound = alias.asname or alias.name.split(".")[0]
+                if alias not in typing_import_nodes:
+                    typing_aliases.discard(bound)
+                if alias not in type_checking_import_nodes:
+                    type_checking_names.discard(bound)
+        elif isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                if alias.name == "*":
+                    continue
+                bound = alias.asname or alias.name
+                if alias not in typing_import_nodes:
+                    typing_aliases.discard(bound)
+                if alias not in type_checking_import_nodes:
+                    type_checking_names.discard(bound)
+
+    return typing_aliases, type_checking_names
+
+
+def _is_type_checking_guard(
+    test: ast.expr,
+    typing_aliases: Set[str],
+    type_checking_names: Set[str],
+) -> bool:
+    if isinstance(test, ast.Name) and test.id in type_checking_names:
         return True
-    if isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING":
+    if (
+        isinstance(test, ast.Attribute)
+        and isinstance(test.value, ast.Name)
+        and test.value.id in typing_aliases
+        and test.attr == "TYPE_CHECKING"
+    ):
         return True
     return False
 
 
-def _iter_runtime_import_nodes(node: ast.AST) -> Iterator[ast.stmt]:
-    """Yield runtime Import/ImportFrom nodes, skipping ``if TYPE_CHECKING:``."""
+def _iter_runtime_import_nodes(
+    node: ast.AST,
+    typing_aliases: Set[str],
+    type_checking_names: Set[str],
+) -> Iterator[ast.stmt]:
+    """Yield runtime Import/ImportFrom nodes, skipping verified TYPE_CHECKING."""
     for child in ast.iter_child_nodes(node):
-        if isinstance(child, ast.If) and _is_type_checking_guard(child.test):
+        if isinstance(child, ast.If) and _is_type_checking_guard(
+            child.test, typing_aliases, type_checking_names
+        ):
             for else_stmt in child.orelse:
                 if isinstance(else_stmt, (ast.Import, ast.ImportFrom)):
                     yield else_stmt
                 else:
-                    yield from _iter_runtime_import_nodes(else_stmt)
+                    yield from _iter_runtime_import_nodes(
+                        else_stmt, typing_aliases, type_checking_names
+                    )
             continue
         if isinstance(child, (ast.Import, ast.ImportFrom)):
             yield child
         else:
-            yield from _iter_runtime_import_nodes(child)
+            yield from _iter_runtime_import_nodes(
+                child, typing_aliases, type_checking_names
+            )
 
 
 def _add_edge_with_ancestors(
@@ -91,7 +177,8 @@ def build_import_graph(modules: Dict[str, Path]) -> Dict[str, Set[str]]:
         is_pkg = path.name == "__init__.py"
         pkg_parts = mod.split(".") if is_pkg else mod.split(".")[:-1]
 
-        for node in _iter_runtime_import_nodes(tree):
+        typing_aliases, type_checking_names = _collect_type_checking_bindings(tree)
+        for node in _iter_runtime_import_nodes(tree, typing_aliases, type_checking_names):
             if isinstance(node, ast.Import):
                 for alias in node.names:
                     parts = alias.name.split(".")
@@ -247,17 +334,17 @@ def test_find_cycles_catches_parent_package_init_cycle(tmp_path: Path) -> None:
 
 
 def test_find_cycles_skips_type_checking_imports(tmp_path: Path) -> None:
-    """Imports guarded by TYPE_CHECKING must not create false runtime cycles."""
+    """Verified typing.TYPE_CHECKING guards must not create false cycles."""
     pkg = tmp_path / "tc"
     pkg.mkdir()
     (pkg / "__init__.py").write_text("", encoding="utf-8")
     (pkg / "a.py").write_text(
         "from __future__ import annotations\n"
         "from typing import TYPE_CHECKING\n"
-        "import typing\n"
+        "import typing as t\n"
         "if TYPE_CHECKING:\n"
         "    from .b import Helper\n"
-        "if typing.TYPE_CHECKING:\n"
+        "if t.TYPE_CHECKING:\n"
         "    from .c import Other\n"
         "class Owner:\n"
         "    pass\n",
@@ -267,6 +354,73 @@ def test_find_cycles_skips_type_checking_imports(tmp_path: Path) -> None:
     (pkg / "c.py").write_text("from .a import Owner\nclass Other: pass\n", encoding="utf-8")
 
     assert scan_package_cycles(pkg, tmp_path) == []
+
+
+def test_find_cycles_catches_non_typing_type_checking_attribute(tmp_path: Path) -> None:
+    """Arbitrary obj.TYPE_CHECKING attributes must NOT be skipped."""
+    pkg = tmp_path / "attr_tc"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "cfg.py").write_text("TYPE_CHECKING = True\n", encoding="utf-8")
+    (pkg / "a.py").write_text(
+        "from . import cfg\n"
+        "if cfg.TYPE_CHECKING:\n"
+        "    from .b import VALUE\n"
+        "OWNER = 1\n",
+        encoding="utf-8",
+    )
+    (pkg / "b.py").write_text("from .a import OWNER\nVALUE = OWNER\n", encoding="utf-8")
+
+    assert scan_package_cycles(pkg, tmp_path) == [["attr_tc.a", "attr_tc.b"]]
+
+
+def test_find_cycles_catches_unbound_or_rebound_type_checking_name(tmp_path: Path) -> None:
+    """Unimported or rebound TYPE_CHECKING names must NOT be skipped."""
+    pkg = tmp_path / "rebind_tc"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "a.py").write_text(
+        "TYPE_CHECKING = True\n"
+        "if TYPE_CHECKING:\n"
+        "    from .b import VAL_B\n"
+        "OWNER_A = 1\n",
+        encoding="utf-8",
+    )
+    (pkg / "b.py").write_text("from .a import OWNER_A\nVAL_B = OWNER_A\n", encoding="utf-8")
+    (pkg / "c.py").write_text(
+        "from typing import TYPE_CHECKING\n"
+        "TYPE_CHECKING = True\n"
+        "if TYPE_CHECKING:\n"
+        "    from .d import VAL_D\n"
+        "OWNER_C = 1\n",
+        encoding="utf-8",
+    )
+    (pkg / "d.py").write_text("from .c import OWNER_C\nVAL_D = OWNER_C\n", encoding="utf-8")
+
+    assert scan_package_cycles(pkg, tmp_path) == [
+        ["rebind_tc.a", "rebind_tc.b"],
+        ["rebind_tc.c", "rebind_tc.d"],
+    ]
+
+
+def test_find_cycles_catches_rebound_typing_alias(tmp_path: Path) -> None:
+    """Rebound typing aliases must NOT be treated as typing.TYPE_CHECKING."""
+    pkg = tmp_path / "rebind_typing"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "cfg.py").write_text("TYPE_CHECKING = True\n", encoding="utf-8")
+    (pkg / "a.py").write_text(
+        "import typing as t\n"
+        "from . import cfg\n"
+        "t = cfg\n"
+        "if t.TYPE_CHECKING:\n"
+        "    from .b import VAL\n"
+        "OWNER = 1\n",
+        encoding="utf-8",
+    )
+    (pkg / "b.py").write_text("from .a import OWNER\nVAL = OWNER\n", encoding="utf-8")
+
+    assert scan_package_cycles(pkg, tmp_path) == [["rebind_typing.a", "rebind_typing.b"]]
 
 
 def test_find_cycles_resolves_parent_relative_and_absolute_imports(tmp_path: Path) -> None:
