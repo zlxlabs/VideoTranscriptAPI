@@ -81,6 +81,7 @@ def _run_std(task_id: str, audio: Path, task_dir: Path, tracker: PerfTracker, *,
         temp_manager=SimpleNamespace(get_task_dir=lambda _t: str(task_dir)),
         _finalize_presentation_fields=lambda t, a, d: (t, a, d),
         _fail_task_and_notify=lambda msg, **k: {"status": "failed", "message": msg},
+        _facade=transcription_facade,
     )
 
 
@@ -118,6 +119,7 @@ def _run_yt(task_id: str, audio: Path, tracker: PerfTracker):
         task_notifier=None,
         _finalize_presentation_fields=lambda t, a, d: (t, a, d),
         _fail_task_and_notify=lambda msg, **k: {"status": "failed", "message": msg},
+        _facade=transcription_facade,
     )
 
 

@@ -43,7 +43,10 @@ from ...utils.perf_tracker import PerfTracker
 from ...utils.task_status import TaskStatus
 from .llm_handoff import LLMJob
 from .terminal_status import (
-    deliver_terminal_notification, finalize_terminal_status_and_notify, load_task_targets,
+    bind_completion_body_renderer,
+    deliver_terminal_notification,
+    finalize_terminal_status_and_notify,
+    load_task_targets,
 )
 from ...utils.llm_status import (
     ARTIFACT_VALIDITY_NOT_SATISFIED, TRANSCRIPT_SOURCE_FINGERPRINT_KEY,
@@ -54,25 +57,162 @@ from ...i18n import t
 from ...cache.cache_manager import language_mismatched_generation_layers
 from ...cache.variant_isolation import CacheGenerationMismatch, require_cache_generation
 
-# ---- 拆分后的 re-export（保持 llm_ops.<name> 兼容；此处"未使用"的导入是有意的）----
+# ---- Facade wrappers (keep llm_ops.<name> compatible with zero back-imports) ----
 from .llm_notes import (
-    _NOTES_STALE_CHAPTERS_ERROR, _handle_notes_generation,
-    _resolve_chapters_timeline_segments, _validate_notes_commit_fingerprint,
+    _NOTES_STALE_CHAPTERS_ERROR,
+    _handle_notes_generation as _impl_handle_notes_generation,
+    _resolve_chapters_timeline_segments as _impl_resolve_chapters_timeline_segments,
+    _validate_notes_commit_fingerprint,
 )
 from .speaker_refresh import (
-    _refresh_speaker_names_in_existing_structured_artifact, _replace_speaker_labels_in_text,
-    _restore_real_names_after_identity_fallback, structured_artifact_is_refreshable,
+    _refresh_speaker_names_in_existing_structured_artifact as _impl_refresh_speaker_names,
+    _replace_speaker_labels_in_text,
+    _restore_real_names_after_identity_fallback as _impl_restore_real_names,
+    structured_artifact_is_refreshable,
     structured_dialogs_consistent_with_mapping,
 )
 from .llm_persistence import (
-    CalibrationPublishDowngrade, _atomic_write_json, _save_llm_results,
+    CalibrationPublishDowngrade,
+    _atomic_write_json,
+    _save_llm_results as _impl_save_llm_results,
 )
 from .llm_presentation import (
-    _build_calibration_warning, _build_result_dict, _generate_title_if_needed,
-    _plain_structured_calibrate_requested, _prepare_llm_content, _provenance_layers,
-    _render_completion_body, _requires_llm_title, _resolve_plain_structured_segments,
-    _restore_cached_summary_for_notification, _structured_calibration_for_plain_enabled,
-    log_language_mismatch_regenerate,
+    _build_calibration_warning,
+    _build_result_dict,
+    _generate_title_if_needed as _impl_generate_title_if_needed,
+    _plain_structured_calibrate_requested as _impl_plain_structured_calibrate_requested,
+    _prepare_llm_content as _impl_prepare_llm_content,
+    _provenance_layers,
+    _render_completion_body,
+    _requires_llm_title,
+    _resolve_plain_structured_segments as _impl_resolve_plain_structured_segments,
+    _restore_cached_summary_for_notification as _impl_restore_cached_summary_for_notification,
+    _structured_calibration_for_plain_enabled as _impl_structured_calibration_for_plain_enabled,
+    log_language_mismatch_regenerate as _impl_log_language_mismatch_regenerate,
+)
+
+
+class _LlmOpsFacade:
+    """Live attribute view over llm_ops globals so monkeypatches stay visible."""
+
+    @property
+    def logger(self):
+        return logger
+
+    @property
+    def config(self):
+        return config
+
+    @property
+    def cache_manager(self):
+        return cache_manager
+
+    @property
+    def llm_coordinator(self):
+        return llm_coordinator
+
+    @property
+    def NotesProcessor(self):
+        return NotesProcessor
+
+    @property
+    def finalize_terminal_status_and_notify(self):
+        return finalize_terminal_status_and_notify
+
+    @property
+    def get_notification_router(self):
+        return get_notification_router
+
+    @property
+    def normalize_processing_options(self):
+        return normalize_processing_options
+
+    @property
+    def log_language_mismatch_regenerate(self):
+        return log_language_mismatch_regenerate
+
+    @property
+    def _atomic_write_json(self):
+        return _atomic_write_json
+
+    @property
+    def _refresh_speaker_names_in_existing_structured_artifact(self):
+        return _refresh_speaker_names_in_existing_structured_artifact
+
+    @property
+    def _replace_speaker_labels_in_text(self):
+        return _replace_speaker_labels_in_text
+
+    @property
+    def _restore_real_names_after_identity_fallback(self):
+        return _restore_real_names_after_identity_fallback
+
+
+_LLM_OPS_FACADE = _LlmOpsFacade()
+
+
+def _resolve_chapters_timeline_segments(*args, **kwargs):
+    return _impl_resolve_chapters_timeline_segments(
+        *args, _facade=_LLM_OPS_FACADE, **kwargs
+    )
+
+
+def _handle_notes_generation(*args, **kwargs):
+    return _impl_handle_notes_generation(*args, _facade=_LLM_OPS_FACADE, **kwargs)
+
+
+def _refresh_speaker_names_in_existing_structured_artifact(*args, **kwargs):
+    return _impl_refresh_speaker_names(*args, _facade=_LLM_OPS_FACADE, **kwargs)
+
+
+def _restore_real_names_after_identity_fallback(*args, **kwargs):
+    return _impl_restore_real_names(*args, _facade=_LLM_OPS_FACADE, **kwargs)
+
+
+def _save_llm_results(*args, **kwargs):
+    return _impl_save_llm_results(*args, _facade=_LLM_OPS_FACADE, **kwargs)
+
+
+def log_language_mismatch_regenerate(*args, **kwargs):
+    return _impl_log_language_mismatch_regenerate(
+        *args, _facade=_LLM_OPS_FACADE, **kwargs
+    )
+
+
+def _generate_title_if_needed(*args, **kwargs):
+    return _impl_generate_title_if_needed(*args, _facade=_LLM_OPS_FACADE, **kwargs)
+
+
+def _structured_calibration_for_plain_enabled(*args, **kwargs):
+    return _impl_structured_calibration_for_plain_enabled(
+        *args, _facade=_LLM_OPS_FACADE, **kwargs
+    )
+
+
+def _plain_structured_calibrate_requested(*args, **kwargs):
+    return _impl_plain_structured_calibrate_requested(
+        *args, _facade=_LLM_OPS_FACADE, **kwargs
+    )
+
+
+def _resolve_plain_structured_segments(*args, **kwargs):
+    return _impl_resolve_plain_structured_segments(
+        *args, _facade=_LLM_OPS_FACADE, **kwargs
+    )
+
+
+def _prepare_llm_content(*args, **kwargs):
+    return _impl_prepare_llm_content(*args, _facade=_LLM_OPS_FACADE, **kwargs)
+
+
+def _restore_cached_summary_for_notification(*args, **kwargs):
+    return _impl_restore_cached_summary_for_notification(
+        *args, _facade=_LLM_OPS_FACADE, **kwargs
+    )
+
+
+bind_completion_body_renderer(
+    lambda *args, **kwargs: _render_completion_body(*args, **kwargs)
 )
 
 logger = lazy_resource(get_logger)

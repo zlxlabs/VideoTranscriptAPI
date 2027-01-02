@@ -10,10 +10,35 @@ import asyncio
 import concurrent.futures
 import queue
 import time
+from typing import Any, Callable
 
 from ..i18n import t
 from ..utils.logging import shutdown_logger
 from ..utils.task_status import TaskStatus
+
+_worker_stop_timeout_getter: Callable[[], float] | None = None
+_terminal_status_finalizer: Callable[..., Any] | None = None
+
+
+def bind_shutdown_hooks(
+    *,
+    worker_stop_timeout_getter: Callable[[], float] | None = None,
+    terminal_status_finalizer: Callable[..., Any] | None = None,
+) -> None:
+    """Register dynamic hooks from higher layers without reverse imports."""
+    global _worker_stop_timeout_getter, _terminal_status_finalizer
+    if worker_stop_timeout_getter is not None:
+        _worker_stop_timeout_getter = worker_stop_timeout_getter
+    if terminal_status_finalizer is not None:
+        _terminal_status_finalizer = terminal_status_finalizer
+
+
+def _get_worker_stop_timeout() -> float:
+    if _worker_stop_timeout_getter is None:
+        raise RuntimeError(
+            "runtime_shutdown timeout hook is not bound; import video_transcript_api.api.context first"
+        )
+    return _worker_stop_timeout_getter()
 
 
 class _RuntimeShutdownMixin:
@@ -28,8 +53,7 @@ class _RuntimeShutdownMixin:
         同一份预算基准——预算因此在这些阶段之间累计消耗，不会每进入一个
         阶段就重新充满。详见 WORKER_STOP_TIMEOUT_SECONDS 上方的说明。
         """
-        from . import context as context_module  # 动态读取，见 __init__ 内说明
-        return time.monotonic() + context_module.WORKER_STOP_TIMEOUT_SECONDS
+        return time.monotonic() + _get_worker_stop_timeout()
 
     def _remaining_shutdown_budget(self, deadline: float) -> float:
         """deadline 相对当前 monotonic 时间的剩余可用秒数，钳制到 >= 0。
@@ -558,11 +582,15 @@ def _retry_terminal_write_pending(cache_manager, task_ids: set[str], logger) -> 
     """
     if not task_ids:
         return set()
+    if _terminal_status_finalizer is None:
+        raise RuntimeError(
+            "runtime_shutdown terminal status hook is not bound; "
+            "import video_transcript_api.api.services.terminal_status first"
+        )
+    finalize_terminal_status_and_notify = _terminal_status_finalizer
     still_pending = set()
     for task_id in task_ids:
         try:
-            from .services.terminal_status import finalize_terminal_status_and_notify
-
             finalize_terminal_status_and_notify(
                 task_id, TaskStatus.FAILED,
                 error_message=t("error.task_failure.llm_submit_status_recovered"),

@@ -569,6 +569,7 @@ def test_notes_commit_merge_fails_closed_on_storage_read_error(tmp_path, monkeyp
                 processing_options={},
                 expected_files_loc=published["files_loc"],
                 notes_outcome={},
+                _facade=llm_ops,
             )
 
         assert call_count == 2
@@ -865,6 +866,7 @@ def test_notes_generation_with_corrupt_share_card_succeeds(tmp_path, monkeypatch
             processing_options={},
             expected_files_loc=published["files_loc"],
             notes_outcome=notes_outcome,
+            _facade=llm_ops,
         )
 
         assert notes_outcome["notes_status"] == NotesStatus.GENERATED
@@ -944,7 +946,8 @@ def test_plain_structured_segments_ignores_corrupt_share_card(tmp_path, monkeypa
 
         monkeypatch.setattr(llm_ops, "cache_manager", cm)
         segments = llm_presentation._resolve_plain_structured_segments(
-            {"platform": "youtube", "media_id": "vid1"}
+            {"platform": "youtube", "media_id": "vid1"},
+            _facade=llm_ops,
         )
 
         assert segments is not None
@@ -986,6 +989,7 @@ def test_chapter_seed_segments_ignores_corrupt_share_card(tmp_path, monkeypatch)
             platform="youtube",
             media_id="vid1",
             use_speaker_recognition=False,
+            _facade=llm_ops,
         )
 
         assert source_kind == "segments"

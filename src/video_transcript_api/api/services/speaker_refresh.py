@@ -138,6 +138,7 @@ def _refresh_speaker_names_in_existing_structured_artifact(
     new_speaker_mapping: Any,
     speaker_inference_source: Optional[str] = None,
     new_speaker_inference_meta: Any = None,
+    _facade,
 ) -> Optional[dict]:
     """Prepare a complete display-name refresh without changing calibrated text.
 
@@ -145,8 +146,6 @@ def _refresh_speaker_names_in_existing_structured_artifact(
     mapping. A cache hit may still need a refresh if older display names differ.
     Legacy dialogs without usable IDs and identity fallbacks are left alone.
     """
-    from . import llm_ops as _facade
-
     logger = _facade.logger
 
     if speaker_inference_source == "identity_fallback":
@@ -262,6 +261,7 @@ def _restore_real_names_after_identity_fallback(
     media_id: str,
     existing_snapshot: Optional[dict],
     structured_data: dict,
+    _facade,
 ) -> Tuple[dict, Dict[str, str]]:
     """本轮说话人推断退化为 identity_fallback 时，用既有产物里真实推断过的
     姓名修补本轮刚生成的 dialogs/speaker_mapping（按 speaker_id 精确匹配），
@@ -342,9 +342,7 @@ def _restore_real_names_after_identity_fallback(
               行首说话人标签替换。未发生修补（含指纹校验未通过被跳过）时
               为空 dict。
     """
-    # 被测试 monkeypatch 的门面属性：函数体内动态读取，禁止顶层早绑定。
-    from . import llm_ops as _facade
-
+    # Read facade attributes dynamically at call time so monkeypatches stay intact.
     logger = _facade.logger
     cache_manager = _facade.cache_manager
 

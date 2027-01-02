@@ -42,6 +42,7 @@
 !src/video_transcript_api/api/services/search.py
 !src/video_transcript_api/api/services/speaker_refresh.py
 !src/video_transcript_api/api/services/summary_ratio_stats.py
+!src/video_transcript_api/api/services/task_attribution.py
 !src/video_transcript_api/api/services/terminal_status.py
 !src/video_transcript_api/api/services/transcription.py
 !src/video_transcript_api/api/services/transcription_asr_runner.py
@@ -179,6 +180,7 @@
 !src/video_transcript_api/utils/perf_tracker.py
 !src/video_transcript_api/utils/pinned_ip_adapter.py
 !src/video_transcript_api/utils/rendering/__init__.py
+!src/video_transcript_api/utils/rendering/a7s_head.py
 !src/video_transcript_api/utils/rendering/dialog_renderer.py
 !src/video_transcript_api/utils/rendering/home_page.py
 !src/video_transcript_api/utils/rendering/i18n_jinja.py

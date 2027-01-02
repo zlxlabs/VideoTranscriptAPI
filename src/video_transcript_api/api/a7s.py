@@ -12,6 +12,11 @@ import httpx
 from fastapi import FastAPI, Request
 from fastapi.responses import Response
 
+from ..utils.rendering.a7s_head import (
+    get_a7s_site_key,
+    inject_a7s_head,
+    render_a7s_head_snippet,
+)
 from .context import get_logger
 
 A7S_SCRIPT_URL = "https://a7s.ai/js/a7s.js"
@@ -61,37 +66,6 @@ _SKIPPED_EXACT_PATHS = frozenset({"/js/a7s.js", "/api/event"})
 # Strong references for fire-and-forget collect tasks so GC cannot drop them
 # before completion.
 _BACKGROUND_TASKS: set[asyncio.Task[Any]] = set()
-
-
-def get_a7s_site_key() -> str:
-    site_key = os.environ.get("A7S_SITE_KEY", "").strip()
-    if site_key and not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", site_key):
-        get_logger().warning("A7S-SITE-KEY-INVALID")
-        return ""
-    return site_key
-
-
-def render_a7s_head_snippet(site_key: str | None = None) -> str:
-    if site_key is None:
-        site_key = get_a7s_site_key()
-    if not site_key or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", site_key):
-        return ""
-    return (
-        '<script>window.a7s=window.a7s||function(){(window.a7s.q=window.a7s.q||[]).push(arguments)};</script>\n'
-        f'<script defer data-site="{site_key}" data-api="/api/event" '
-        'data-scroll-depth data-outbound-links data-file-downloads '
-        'data-form-submissions data-hash-routing src="/js/a7s.js"></script>'
-    )
-
-
-def inject_a7s_head(html: str, site_key: str | None = None) -> str:
-    snippet = render_a7s_head_snippet(site_key)
-    if not snippet:
-        return html
-    match = re.search(r"</head>", html, flags=re.IGNORECASE)
-    if match is None:
-        return html
-    return html[:match.start()] + snippet + "\n" + html[match.start():]
 
 
 def is_automated_user_agent(ua: str) -> bool:

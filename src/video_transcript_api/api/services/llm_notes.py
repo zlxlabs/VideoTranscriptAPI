@@ -42,6 +42,7 @@ def _resolve_chapters_timeline_segments(
     platform: Optional[str],
     media_id: Optional[str],
     use_speaker_recognition: bool,
+    _facade,
 ) -> tuple[Optional[list], str]:
     """Resolve the pre-coordinator seed; this-round dialogs have priority there."""
     task_kind = llm_task.get("timeline_segments_kind")
@@ -50,9 +51,6 @@ def _resolve_chapters_timeline_segments(
     task_segments = llm_task.get("timeline_segments")
     if isinstance(task_segments, list) and task_segments:
         return task_segments, task_kind or "segments"
-
-    # Resolve facade dependencies at call time so tests can patch them.
-    from . import llm_ops as _facade
 
     logger = _facade.logger
     cache_manager = _facade.cache_manager
@@ -118,11 +116,9 @@ def _handle_notes_generation(
     processing_options: dict,
     expected_files_loc: str,
     notes_outcome: dict,
+    _facade,
 ) -> Optional[dict]:
     """Run and persist a notes-only task without touching existing LLM layers."""
-    # 被测试 monkeypatch 的门面属性：函数体内动态读取，禁止顶层早绑定。
-    from . import llm_ops as _facade
-
     logger = _facade.logger
     cache_manager = _facade.cache_manager
     llm_coordinator = _facade.llm_coordinator

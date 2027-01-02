@@ -51,8 +51,8 @@ from .config_validation import (
     validate_config,
 )
 from .inflight_registry import _InflightTaskRegistry
-from .runtime_context import RuntimeContext
-from .runtime_shutdown import _retry_terminal_write_pending
+from .runtime_context import RuntimeContext, bind_runtime_context_hooks
+from .runtime_shutdown import _retry_terminal_write_pending, bind_shutdown_hooks
 
 
 def _default_deep_read_prompt(language: str) -> dict[str, str | bool]:
@@ -409,3 +409,12 @@ def get_templates() -> Jinja2Templates:
 
 def get_static_dir() -> Path:
     return Path(__file__).resolve().parents[2] / "web" / "static"
+
+
+bind_runtime_context_hooks(
+    llm_queue_maxsize_getter=lambda: LLM_QUEUE_MAXSIZE,
+    default_runtime_state_getter=lambda: (get_runtime, _runtime_var),
+)
+bind_shutdown_hooks(
+    worker_stop_timeout_getter=lambda: WORKER_STOP_TIMEOUT_SECONDS,
+)

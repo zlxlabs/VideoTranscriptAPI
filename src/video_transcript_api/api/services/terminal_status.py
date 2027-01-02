@@ -40,10 +40,20 @@ import threading
 from typing import Any, Dict, Optional
 
 from ..context import get_cache_manager, get_logger, lazy_resource
+from ..runtime_shutdown import bind_shutdown_hooks
+from .llm_presentation import _render_completion_body as _default_render_completion_body
 from ...utils.busy_lock import release_for_task
 from ...utils.notifications import get_notification_router, slow_alert
 from ...utils.notifications.targets import resolve_notify_targets
 from ...utils.task_status import TaskStatus
+
+_completion_body_renderer = _default_render_completion_body
+
+
+def bind_completion_body_renderer(renderer) -> None:
+    """Allow llm_ops to expose monkeypatchable completion body rendering."""
+    global _completion_body_renderer
+    _completion_body_renderer = renderer
 
 logger = lazy_resource(get_logger)
 
@@ -321,9 +331,7 @@ def _render_success_body(task, view_url, status):
         if view_url:
             degraded += f"\n\n🔗 查看：{view_url}"
         return degraded
-    from .llm_ops import _render_completion_body
-
-    return _render_completion_body(
+    return _completion_body_renderer(
         result,
         view_url or "",
         use_speaker_recognition=snapshot.get("use_speaker_recognition", False),
@@ -646,3 +654,10 @@ def _task_notify_targets(task: dict) -> Dict[str, str]:
     if not user:
         return {}
     return resolve_notify_targets(user, {})
+
+
+bind_shutdown_hooks(
+    terminal_status_finalizer=lambda *args, **kwargs: finalize_terminal_status_and_notify(
+        *args, **kwargs
+    ),
+)

@@ -153,7 +153,7 @@ _LLM_JOB_FIELD_DEFAULTS = {
 }
 
 
-def _register_llm_handoff(task_id: str) -> None:
+def _register_llm_handoff(task_id: str, *, _facade) -> None:
     """转录 worker 把任务通过 llm_task_queue.put() 交给 LLM 阶段前，先登记
     进 inflight_registry 的 "llm" 桶（本地 codex review 第 13 轮唯一发现，
     详见 _InflightTaskRegistry.register_internal 的方法文档）。
@@ -175,8 +175,6 @@ def _register_llm_handoff(task_id: str) -> None:
     辑），保证这里的登记调用在测试环境下是安全的纯
     粹 no-op，不会连带让下面真正重要的 llm_task_queue.put() 交接失败。
     """
-    from . import transcription as _facade
-
     _facade.get_inflight_registry().register_internal("llm", task_id)
 
 
@@ -188,6 +186,7 @@ def _handoff_to_llm_stage(
     task_notifier,
     log_context: str,
     observability: dict,
+    _facade,
 ) -> Optional[dict]:
     """把已完成转录、待补 LLM 层的任务交给 LLM 阶段——转录到 LLM 的五处内部
     交接（process_transcription 的缓存复用分支、YouTube API Server 的两条快速路
@@ -241,8 +240,6 @@ def _handoff_to_llm_stage(
         None 表示交接成功；否则返回调用方应直接 return 的 failed 响应 dict
         （含 "status"/"message" 两个键）。
     """
-    from . import transcription as _facade
-
     logger = _facade.logger
     cache_manager = _facade.cache_manager
     llm_task_queue = _facade.llm_task_queue

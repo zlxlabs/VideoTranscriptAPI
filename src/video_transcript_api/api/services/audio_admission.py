@@ -57,7 +57,7 @@ def _probe_media_duration(probe_data: dict) -> Optional[float]:
     return _finite_time_or_none(raw_duration)
 
 
-def _ensure_audio_track(local_file: str) -> Optional[float]:
+def _ensure_audio_track(local_file: str, *, _facade) -> Optional[float]:
     """音轨准入：确认媒体至少含一条 audio 流，否则终止任务（issue #159）。
 
     这是本仓 ASR 入口唯一的共享准入判定，无状态、不依赖 downloader 实例
@@ -77,8 +77,6 @@ def _ensure_audio_track(local_file: str) -> Optional[float]:
     预算使用；容器未提供 ``format.duration`` 时为 ``None``。拒绝路径仍走异常，
     消息与判级一个字未改。
     """
-    from . import transcription as _facade
-
     logger = _facade.logger
 
     import json
@@ -166,6 +164,8 @@ def _ensure_audio_track(local_file: str) -> Optional[float]:
 
 def _local_upload_write_admission(
     task_id: str,
+    *,
+    _facade,
 ) -> Callable[[Path, int], bool]:
     """Reserve the real local-upload atomic-write peak before creating a tmp file.
 
@@ -175,8 +175,6 @@ def _local_upload_write_admission(
     updates the same RuntimeContext reservation. This keeps source bytes,
     already-written products, and replacement peaks in one source of truth.
     """
-    from . import transcription as _facade
-
     runtime = _facade.get_runtime()
     temp_manager = _facade.get_temp_manager()
     task_dir = temp_manager.get_task_dir(task_id)
