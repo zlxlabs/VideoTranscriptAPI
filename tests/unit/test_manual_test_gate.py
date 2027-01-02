@@ -296,32 +296,79 @@ def _probe_key_for_item(item: pytest.Item) -> tuple | None:
     return None
 
 
+def _module_runs_on_single_worker(config: pytest.Config) -> bool:
+    """Return True only when this module's items are guaranteed on one worker.
+
+    Inside pytest-xdist workers ``config.option.dist`` is always ``"no"``, so
+    inspect ``config.workerinput`` (``workercount`` and ``mainargv``) instead.
+    Fail safe to False when uncertain so per-item distribution never duplicates
+    the full probe set on every worker.
+    """
+    workerinput = getattr(config, "workerinput", None)
+    if workerinput is None:
+        return True
+    try:
+        workercount = int(workerinput["workercount"])
+    except (KeyError, TypeError, ValueError):
+        return False
+    if workercount <= 1:
+        return True
+
+    mainargv = tuple(workerinput.get("mainargv", ()))
+    dist_mode: str | None = None
+    index = 0
+    while index < len(mainargv):
+        arg = mainargv[index]
+        if arg == "--":
+            break
+        if arg == "--dist":
+            if index + 1 < len(mainargv):
+                dist_mode = mainargv[index + 1]
+                index += 2
+                continue
+            return False
+        if arg.startswith("--dist="):
+            dist_mode = arg.split("=", 1)[1]
+        index += 1
+    return dist_mode in ("loadfile", "loadscope")
+
+
+class _OnDemandProbes:
+    """Lazy probe mapping for multi-worker per-item xdist distribution."""
+
+    def __init__(self, runner):
+        self._runner = runner
+        self._cache: dict[tuple, subprocess.CompletedProcess[str]] = {}
+
+    def __getitem__(self, key: tuple) -> subprocess.CompletedProcess[str]:
+        if key not in self._cache:
+            self._cache[key] = self._runner(key)
+        return self._cache[key]
+
+
 @pytest.fixture(scope="module")
 def _manual_gate_probes(
     request: pytest.FixtureRequest,
     tmp_path_factory: pytest.TempPathFactory,
-) -> dict[tuple, subprocess.CompletedProcess[str]]:
-    """Run only the selected independent read-only subprocess probes in parallel.
+):
+    """Run selected independent read-only subprocess probes once per session.
+
+    When all items of this module stay on one worker (non-xdist, ``-n 1``, or
+    ``--dist loadfile``/``loadscope``), pre-run only the selected probes in
+    parallel with up to 4 workers. Under per-item xdist distribution (such as
+    default ``pytest -n N``), run each probe lazily on demand so workers never
+    duplicate probes assigned to sibling workers.
 
     Each sandbox config-injection probe gets its own isolated subdirectory under
     tmp_path_factory so no probe shares state or writes to the real worktree.
     """
-    selected_keys = list(
-        dict.fromkeys(
-            key
-            for item in request.session.items
-            if getattr(item, "module", None) is request.module
-            and (key := _probe_key_for_item(item)) is not None
-        )
-    )
-    if not selected_keys:
-        return {}
+    sandbox_base: Path | None = None
 
-    sandbox_base = (
-        tmp_path_factory.mktemp("manual-gate-sandboxes")
-        if any(key[0] == "sandbox_config" for key in selected_keys)
-        else None
-    )
+    def _get_sandbox_base() -> Path:
+        nonlocal sandbox_base
+        if sandbox_base is None:
+            sandbox_base = tmp_path_factory.mktemp("manual-gate-sandboxes")
+        return sandbox_base
 
     def _run_probe(key: tuple) -> subprocess.CompletedProcess[str]:
         kind = key[0]
@@ -338,11 +385,27 @@ def _manual_gate_probes(
         if kind == "manual_collected":
             return _run_pytest("1", MANUAL_FILE, "--collect-only", "-q")
         if kind == "sandbox_config":
-            assert sandbox_base is not None
-            return _run_sandbox_probe(sandbox_base, key[1], key[2])
+            return _run_sandbox_probe(_get_sandbox_base(), key[1], key[2])
         if kind == "entrypoint":
             return _run_entrypoint_probe(key[1])
         raise KeyError(f"Unknown probe key: {key!r}")
+
+    if not _module_runs_on_single_worker(request.config):
+        return _OnDemandProbes(_run_probe)
+
+    selected_keys = list(
+        dict.fromkeys(
+            key
+            for item in request.session.items
+            if getattr(item, "module", None) is request.module
+            and (key := _probe_key_for_item(item)) is not None
+        )
+    )
+    if not selected_keys:
+        return {}
+
+    if any(key[0] == "sandbox_config" for key in selected_keys):
+        _get_sandbox_base()
 
     with ThreadPoolExecutor(max_workers=min(4, len(selected_keys))) as executor:
         futures = {key: executor.submit(_run_probe, key) for key in selected_keys}
