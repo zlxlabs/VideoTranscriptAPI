@@ -5,7 +5,6 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import os
 from pathlib import Path
-import shutil
 import sqlite3
 import subprocess
 import sys
@@ -386,10 +385,6 @@ def test_resolver_uses_real_subprocess_environment_and_sqlite(tmp_path):
     upload = _accepted_upload(manager, retention="never")
     _finish_with_transcript(manager, upload)
     manager.close()
-    cache_disabled = tmp_path / "cache_disabled"
-    cache_enabled = tmp_path / "cache_enabled"
-    shutil.copytree(cache_root, cache_disabled)
-    shutil.copytree(cache_root, cache_enabled)
 
     script = (
         "import sys; "
@@ -402,31 +397,28 @@ def test_resolver_uses_real_subprocess_environment_and_sqlite(tmp_path):
     )
     disabled_env = os.environ.copy()
     disabled_env.pop("VTA_UPLOADS_ENABLED", None)
-    enabled_env = disabled_env | {"VTA_UPLOADS_ENABLED": "true"}
-    repo_root = str(Path(__file__).resolve().parents[2])
-
-    def _run_probe(env, cache_dir):
-        argv = [sys.executable, "-c", script, str(cache_dir), upload["view_token"]]
-        return subprocess.run(
-            argv,
-            cwd=repo_root,
-            env=env,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        disabled_future = pool.submit(_run_probe, disabled_env, cache_disabled)
-        enabled_future = pool.submit(_run_probe, enabled_env, cache_enabled)
-        disabled = disabled_future.result()
-        enabled = enabled_future.result()
-
+    disabled = subprocess.run(
+        [sys.executable, "-c", script, str(cache_root), upload["view_token"]],
+        cwd=str(Path(__file__).resolve().parents[2]),
+        env=disabled_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
     assert disabled.returncode == 0, disabled.stderr
     assert "UPLOAD_DISABLED" in disabled.stdout
     assert "RESULT=NONE" in disabled.stdout
     assert "BODY=NONE" in disabled.stdout
 
+    enabled_env = disabled_env | {"VTA_UPLOADS_ENABLED": "true"}
+    enabled = subprocess.run(
+        [sys.executable, "-c", script, str(cache_root), upload["view_token"]],
+        cwd=str(Path(__file__).resolve().parents[2]),
+        env=enabled_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
     assert enabled.returncode == 0, enabled.stderr
     assert "RESULT=success" in enabled.stdout
     assert "BODY=A real local transcript." in enabled.stdout
