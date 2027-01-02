@@ -296,7 +296,7 @@ def test_tikhub_original_audio_tolerates_unlabeled_peer_and_malformed_items(make
             ],
             "en",
             None,
-            "en",
+            None,
         ),
         (
             [
@@ -304,7 +304,7 @@ def test_tikhub_original_audio_tolerates_unlabeled_peer_and_malformed_items(make
             ],
             "en",
             None,
-            "en",
+            None,
         ),
         (
             [
@@ -340,7 +340,7 @@ def test_tikhub_original_audio_tolerates_unlabeled_peer_and_malformed_items(make
             ],
             "en",
             None,
-            "en",
+            None,
         ),
         (
             [
@@ -350,6 +350,14 @@ def test_tikhub_original_audio_tolerates_unlabeled_peer_and_malformed_items(make
             "en",
             1,
             "en",
+        ),
+        (
+            [
+                {"url": "https://audio.example/0.m4a", "language": "en-GB"},
+            ],
+            "en-US",
+            0,
+            "en-GB",
         ),
     ],
 )
@@ -367,6 +375,26 @@ def test_tikhub_original_audio_same_track_and_conflict_fail_closed(
     assert info["download_url"] == expected_url
     assert info["audio_language"] == expected_language
     downloader.make_api_request.assert_called_once()
+
+
+def test_tikhub_original_audio_conflict_blocks_subtitle_admission(make_downloader, monkeypatch):
+    downloader = make_downloader()
+    downloader.make_api_request = Mock(return_value={"code": 200, "data": {
+        "title": "Translated headline",
+        "audio_language": "en",
+        "audios": {"items": [
+            {"url": "https://audio.example/0.m4a?acont=original", "language": "zh-Hant"},
+        ]},
+        "subtitles": {"items": [
+            {"code": "en", "url": "https://captions.example/0?lang=en"},
+        ]},
+    }})
+    downloader.ytt_api.list = Mock(return_value=[])
+    get = Mock(side_effect=AssertionError("Conflicting subtitle was downloaded"))
+    monkeypatch.setattr("video_transcript_api.downloaders.youtube.requests.get", get)
+    assert downloader.get_subtitle_result(URL, title="Translated headline", description="") is None
+    downloader.make_api_request.assert_called_once()
+    get.assert_not_called()
 
 
 def test_lookup_off_never_lists_or_downloads_subtitles(make_downloader):

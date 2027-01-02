@@ -92,12 +92,11 @@ def _tikhub_original_audio(items, audio_language):
     labeled = [(url, lang) for url, lang in best if lang is not None]
     families = {language_family(lang) for _, lang in labeled}
     if len(families) > 1:
-        return None, audio_language
+        return None, None
     if audio_family is not None and families and families != {audio_family}:
-        return None, audio_language
+        return None, None
     if labeled:
-        url, language = labeled[0]
-        return url, language if ranked >= 2 else audio_language
+        return labeled[0]
     return best[0][0], audio_language
 
 
