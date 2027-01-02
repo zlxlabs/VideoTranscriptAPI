@@ -427,11 +427,7 @@ class _LocalUploadStoreMixin:
         expires_at = upload.get("expires_at")
         if not expires_at:
             return upload.get("root_status") not in {"success", "failed", None}
-        # Local import avoids a module-import cycle and preserves the original
-        # staticmethod's explicit CacheManager reference.
-        from .cache_manager import CacheManager
-
-        now_text = CacheManager._utc_sql_timestamp(
+        now_text = _LocalUploadStoreMixin._utc_sql_timestamp(
             now or datetime.datetime.now(datetime.timezone.utc)
         )
         return expires_at > now_text

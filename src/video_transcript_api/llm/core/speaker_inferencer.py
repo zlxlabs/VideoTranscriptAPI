@@ -16,6 +16,11 @@ from typing import Any, Dict, List, Optional, Tuple
 from ...utils.logging import setup_logger
 from .llm_client import LLMClient
 from .key_info_extractor import KeyInfo
+from .speaker_labels import (
+    CALL_RESPONSE_WINDOW,
+    build_fallback_label as _shared_build_fallback_label,
+    resolve_dialog_speaker as _shared_resolve_dialog_speaker,
+)
 from .speaker_self_intro_verifier import apply_self_intro_review
 from .speaker_naming_rules import build_corroboration_meta, finalize_speaker_naming, find_corroboration_cache_entry, is_generic_honorific_name, verify_call_response_full_scan
 from ..prompts import (
@@ -149,7 +154,7 @@ class SpeakerInferencer:
     # 说话人即「应答者」，应答者必须恰好是被采样说话人本人（收紧判据，见
     # _collect_call_response_evidence docstring）。coerce 后的对话无空文本段，
     # 首个发言段即 P 的紧邻下一段；窗口常数对含空文本段的原始输入保留「3 段内」语义。
-    _CALL_RESPONSE_WINDOW = 3
+    _CALL_RESPONSE_WINDOW = CALL_RESPONSE_WINDOW
 
     # 单条旁证短句截断上限（字符）。旁证只承担「别人怎么称呼他」的指向
     # 作用，截到短句足够。
@@ -181,17 +186,8 @@ class SpeakerInferencer:
     def resolve_dialog_speaker(dialog: Dict) -> Optional[object]:
         """解析单条 dialog 的说话人标签，遍历 speaker/spk/speaker_id 别名链，
         is not None 判定（保留数字 0 这种合法但 falsy 的说话人 ID，不会被
-        误判成"无标签"）。未命中任何别名字段时返回 None。
-
-        供本类 input_fingerprint/extract_speaker_labels 与
-        SpeakerAwareProcessor._coerce_dialogs 共用同一份别名解析逻辑（本地
-        codex review 第 7 轮 H7），避免三处各自手写同一段 if/for 链、未来
-        改动其中一处忘了同步另外两处。
-        """
-        for field in ("speaker", "spk", "speaker_id"):
-            if field in dialog and dialog[field] is not None:
-                return dialog[field]
-        return None
+        误判成"无标签"）。未命中任何别名字段时返回 None。"""
+        return _shared_resolve_dialog_speaker(dialog)
 
     @staticmethod
     def resolve_dialog_text(dialog: Dict) -> Optional[object]:
@@ -1449,22 +1445,8 @@ class SpeakerInferencer:
 
     @staticmethod
     def _build_fallback_label(speaker: str, speakers: List[str]) -> str:
-        """构造降级占位符「说话人N」/「Speaker N」
-
-        N 优先取原始标签中的数字序号（如 Speaker3 -> 3）；
-        标签中没有数字时，按其在 speakers 列表中的出现顺序编号（1 基）。
-        输出语言跟随全局 ``language``：zh-CN 为 ``说话人N``，en 为 ``Speaker N``。
-        """
-        match = re.search(r"(\d+)", speaker)
-        if match:
-            n = match.group(1)
-        else:
-            n = str(speakers.index(speaker) + 1)
-        from ...i18n import get_language
-
-        if get_language() == "en":
-            return f"Speaker {n}"
-        return f"说话人{n}"
+        """构造降级占位符「说话人N」/「Speaker N」"""
+        return _shared_build_fallback_label(speaker, speakers)
 
     def _identity_fallback(self, speakers: List[str]) -> Dict:
         """无法推断时的兜底：所有说话人使用原始标签，标记为未采信。

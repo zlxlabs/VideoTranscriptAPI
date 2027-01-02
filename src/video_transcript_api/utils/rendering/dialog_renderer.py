@@ -3,10 +3,14 @@ import re
 import json
 import os
 from typing import List, Dict, Optional, Any
-from ...transcriber.segments import parse_time_to_seconds
+from ..time_parsing import parse_time_to_seconds
 from ..logging import setup_logger
 from ...i18n import t
-from . import speaker_roster
+from .speaker_roster import (
+    assign_speaker_colors,
+    dialog_highlight_attrs,
+    prepare_render_context,
+)
 from .speaker_level_badge import render_speaker_tag
 
 logger = setup_logger("dialog_renderer")
@@ -277,7 +281,7 @@ class DialogRenderer:
                 return self._render_normal_text(text)
 
             # 按发言段数的主角优先配色（无 speaker_id，降级按展示名）
-            colors = speaker_roster.assign_speaker_colors(
+            colors = assign_speaker_colors(
                 dialogs, [d["speaker"] for d in dialogs]
             )
 
@@ -470,7 +474,7 @@ class DialogRenderer:
                 speaker_meta = structured_data.get("speaker_inference", {})
 
             # Per-dialog display/key/color prepared once; roster built here too.
-            contexts, roster_html = speaker_roster.prepare_render_context(
+            contexts, roster_html = prepare_render_context(
                 dialogs, segment_overrides, speaker_meta, self.SPEAKER_COLORS[0]
             )
 
@@ -585,7 +589,7 @@ class DialogRenderer:
                 # DOM ids follow raw indexes; segment IDs remain metadata for chapter jumps.
                 item_attrs = (
                     f'id="dlg-{dlg_index}" class="dialog-item"'
-                    f'{speaker_roster.dialog_highlight_attrs(speaker_key, safe_key, color)}'
+                    f'{dialog_highlight_attrs(speaker_key, safe_key, color)}'
                 )
                 if segment_id:
                     safe_segment_id = html.escape(str(segment_id), quote=True)

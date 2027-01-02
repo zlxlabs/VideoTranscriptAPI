@@ -16,13 +16,101 @@
     utils/task_status.py 的先例)。
 """
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 import hashlib
 import json
 import re
 import uuid
 from enum import StrEnum
 from typing import Any
+
+from .time_parsing import parse_time_to_seconds
+
+MIN_CHAPTER_COUNT = 2
+SPEAKER_MAPPING_SCHEMA_VERSION = 2
+
+
+def generation_layer_language(layer_record: Any) -> str:
+    """Return the language stamped on a provenance layer record.
+
+    A missing or empty ``language`` field is treated as ``zh-CN`` so legacy
+    artifacts keep their original Chinese meaning without a migration.
+    """
+    if not isinstance(layer_record, dict):
+        return "zh-CN"
+    language = layer_record.get("language")
+    if not isinstance(language, str) or not language:
+        return "zh-CN"
+    return language
+
+
+def has_usable_chapter_anchors(segments: Any) -> bool:
+    """Return whether segments satisfy ChaptersProcessor's timeline gates."""
+    if not isinstance(segments, list) or not segments:
+        return False
+    usable_count = 0
+    exact_timed = 0
+    for seg in segments:
+        if not isinstance(seg, dict):
+            continue
+        text = seg.get("text")
+        if not isinstance(text, str) or not text.strip():
+            continue
+        usable_count += 1
+        if seg.get("time_estimated"):
+            continue
+        start_raw = seg.get("start_time")
+        if start_raw is None:
+            start_raw = seg.get("start")
+        if parse_time_to_seconds(start_raw) is not None:
+            exact_timed += 1
+    return usable_count >= MIN_CHAPTER_COUNT and exact_timed >= 1
+
+
+def compute_segment_fingerprint(indexed_segments: Sequence[tuple[int, Mapping[str, Any]]]) -> str:
+    """Compute a stable SHA-1 digest over indexed segments and normalized times."""
+    entries: list[dict[str, Any]] = []
+    for orig_idx, seg in indexed_segments:
+        start_raw = seg.get("start_time")
+        if start_raw is None:
+            start_raw = seg.get("start")
+        end_raw = seg.get("end_time")
+        if end_raw is None:
+            end_raw = seg.get("end")
+        entry: dict[str, Any] = {
+            "i": orig_idx,
+            "t": seg.get("text") or "",
+            "s": parse_time_to_seconds(start_raw),
+            "e": parse_time_to_seconds(end_raw),
+        }
+        if seg.get("time_estimated"):
+            entry["te"] = True
+        speaker = seg.get("speaker")
+        if speaker is not None:
+            entry["sp"] = str(speaker)
+        entries.append(entry)
+
+    fingerprint_source = json.dumps(
+        entries, ensure_ascii=True, separators=(",", ":"), sort_keys=True
+    )
+    return hashlib.sha1(fingerprint_source.encode("utf-8")).hexdigest()
+
+
+def compute_notes_anchor_fingerprint(segments: Sequence[Any]) -> str | None:
+    """Compute the same filtered SHA-1 anchor fingerprint as the chapters view."""
+    if not segments:
+        return None
+    filtered_pairs: list[tuple[int, Mapping[str, Any]]] = []
+    for original_index, segment in enumerate(segments):
+        if not isinstance(segment, dict):
+            continue
+        text = segment.get("text")
+        if not isinstance(text, str) or not text.strip():
+            continue
+        filtered_pairs.append((original_index, segment))
+    if not filtered_pairs:
+        return None
+    return compute_segment_fingerprint(filtered_pairs)
 
 
 class CalibrationStatus(StrEnum):
@@ -318,8 +406,6 @@ def snapshot_transcript_fingerprint(cache_data, *, formatted_transcript=None) ->
 
 def snapshot_chapter_timeline(cache_data, *, current_transcript_fingerprint=None) -> tuple[list | None, str]:
     """Select the usable chapter anchors and their kind from the same cache snapshot."""
-    from ..llm.processors.chapters_processor import has_usable_chapter_anchors
-
     dialogs = _mapping(cache_data.get("llm_processed")).get("dialogs")
     if has_usable_chapter_anchors(dialogs) and artifact_layer_source_matches(
         cache_data, layer="calibration", structured=True,
@@ -336,8 +422,6 @@ def snapshot_chapter_timeline(cache_data, *, current_transcript_fingerprint=None
 
 def chapter_timeline_fingerprint(segments: list | None) -> str:
     """Stamp the selected usable chapter anchors, or the absence of a timeline."""
-    from ..llm.processors.notes_processor import compute_notes_anchor_fingerprint
-
     return compute_notes_anchor_fingerprint(segments or []) or "none"
 
 
@@ -417,8 +501,6 @@ def artifact_layer_source_matches(
             return False
         if not isinstance(segments, list):
             return False
-        from ..llm.processors.notes_processor import compute_notes_anchor_fingerprint
-
         return compute_notes_anchor_fingerprint(segments) == fingerprint
     return True
 
@@ -487,7 +569,6 @@ def artifact_layer_validity(
     if status not in _TRUSTED_TERMINAL_LAYER_STATUSES[layer] or not has_artifact:
         return LayerValidity.REDO
     if require_generation_language and layer != "calibration":
-        from ..cache.cache_manager import generation_layer_language
         from ..i18n import get_language
 
         provenance = _mapping(status_data.get("artifact_provenance"))

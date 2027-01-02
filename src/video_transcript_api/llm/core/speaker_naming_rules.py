@@ -22,18 +22,14 @@ card-vta-261207-speaker-algo（SPEAKER_EVIDENCE_RULES_VERSION=9）把四块新�
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
-# 泛称黑名单：完整候选名（strip().casefold()）精确命中即拦截。带姓氏的
-# 称呼（王老师/郭律师/冯律）不是完整命中，正常通过。
-GENERIC_HONORIFIC_NAMES = frozenset({
-    "老板", "老师", "同学", "朋友", "主持", "主持人", "嘉宾",
-    "主播", "大家", "观众", "host", "guest", "speaker",
-})
-
-# solo_host_metadata：单主播主导 + 多连麦者的元数据推测通路 tier 值。
-SOLO_HOST_EVIDENCE_TIER = "solo_host_metadata"
-
-# duo_roster_exclusion：双人简介名单排除法通路 tier 值。
-DUO_ROSTER_EVIDENCE_TIER = "duo_roster_exclusion"
+from .speaker_labels import (
+    CALL_RESPONSE_WINDOW,
+    DUO_ROSTER_EVIDENCE_TIER,
+    GENERIC_HONORIFIC_NAMES,
+    SOLO_HOST_EVIDENCE_TIER,
+    build_fallback_label,
+    is_generic_honorific_name,
+)
 
 # 主导说话人的发言条数占比下限（base dialogs 口径，与 duo 通路同源）。
 SOLO_HOST_MIN_SHARE = 0.45
@@ -44,13 +40,6 @@ _TIER_MARKERS = {
     "author_host": "作者关联推测",
     "description_roster": "简介关联推测",
 }
-
-
-def is_generic_honorific_name(name: Any) -> bool:
-    """候选名是否为无姓氏的通用泛称；非字符串一律不算。"""
-    if not isinstance(name, str):
-        return False
-    return name.strip().casefold() in GENERIC_HONORIFIC_NAMES
 
 
 def verify_call_response_full_scan(
@@ -70,8 +59,6 @@ def verify_call_response_full_scan(
     命中时返回 corroboration 元数据（与旁证缓存条目同形状，另带
     ``full_scan: True`` 标注来源），供 meta 审计。
     """
-    from .speaker_inferencer import SpeakerInferencer
-
     if not isinstance(quote, str) or not quote:
         return None
     target = str(target_speaker)
@@ -86,7 +73,7 @@ def verify_call_response_full_scan(
             continue
         if str(call_speaker) == target:
             continue
-        window_end = min(idx + 1 + SpeakerInferencer._CALL_RESPONSE_WINDOW, len(dialogs))
+        window_end = min(idx + 1 + CALL_RESPONSE_WINDOW, len(dialogs))
         for follow in dialogs[idx + 1: window_end]:
             if not isinstance(follow, dict):
                 continue
@@ -252,10 +239,8 @@ def apply_solo_host_metadata(
         and _extra_at_mentions(title, name) >= 1
     ):
         return result
-    from .speaker_inferencer import SpeakerInferencer
-
     marker = _TIER_MARKERS[candidate["evidence_type"]]
-    mapping[dom] = f"{SpeakerInferencer._build_fallback_label(dom, speakers)}｜{marker}:{name}"
+    mapping[dom] = f"{build_fallback_label(dom, speakers)}｜{marker}:{name}"
     entry["applied"] = True
     entry["evidence_tier"] = SOLO_HOST_EVIDENCE_TIER
     entry["role"] = "host"
@@ -346,10 +331,8 @@ def apply_duo_roster_exclusion(
     target_folded_name = next(iter(target_folded))
     if target_folded_name in _adopted_name_bag_of_others(meta, mapping, target):
         return result
-    from .speaker_inferencer import SpeakerInferencer
-
     mapping[target] = (
-        f"{SpeakerInferencer._build_fallback_label(target, speakers)}"
+        f"{build_fallback_label(target, speakers)}"
         f"｜{_TIER_MARKERS['description_roster']}:{target_name}"
     )
     entry = meta[target]
@@ -381,9 +364,7 @@ def apply_name_conflict_guard(result: Dict) -> Dict:
         return 0 if not entry.get("evidence_tier") else 1
 
     def _revert(speaker: str) -> None:
-        from .speaker_inferencer import SpeakerInferencer
-
-        mapping[speaker] = SpeakerInferencer._build_fallback_label(speaker, list(meta))
+        mapping[speaker] = build_fallback_label(speaker, list(meta))
         entry = meta[speaker]
         entry["applied"] = False
         entry.pop("evidence_tier", None)

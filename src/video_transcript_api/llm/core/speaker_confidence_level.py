@@ -24,8 +24,8 @@ basis 四键全 null。medium 档的 guess_name 从实际采用的核对通过�
 import re
 from typing import Any, Dict, Optional, Tuple
 
-from .speaker_duo_inference import DUO_EVIDENCE_TIER
-from .speaker_naming_rules import (
+from .speaker_labels import (
+    DUO_EVIDENCE_TIER,
     DUO_ROSTER_EVIDENCE_TIER,
     SOLO_HOST_EVIDENCE_TIER,
     is_generic_honorific_name,

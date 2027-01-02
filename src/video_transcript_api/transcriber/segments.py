@@ -23,139 +23,17 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 from ..utils.logging import setup_logger
+from ..utils.time_parsing import (
+    _CLOCK_INTEGER_COMPONENT_PATTERN,
+    _CLOCK_SECONDS_COMPONENT_PATTERN,
+    parse_time_to_seconds,
+)
 
 logger = setup_logger("segments_adapter")
 
 # 允许作为"时间片段来源文件"的候选文件名，按优先级从高到低排列。
 # funasr 原生输出优先；capswriter 的 FunASR 兼容 JSON（无 speaker 字段）次之。
 _SEGMENT_SOURCE_FILENAMES = ("transcript_funasr.json", "transcript_capswriter.json")
-
-# "HH:MM:SS"/"MM:SS" 字符串里，非末位分量（小时/分钟）合法的写法：纯数字。
-# 用于在 float() 转换之前拒绝 float() 能接受、但时钟分量不该出现的写法——
-# 小数（"0.5"）、科学计数法（"1e2"）、PEP 515 数字分组下划线（"1_0"）——
-# 见 parse_time_to_seconds 中的用法说明（gate-r25 P2）。
-_CLOCK_INTEGER_COMPONENT_PATTERN = re.compile(r"\d+")
-# 末位分量（秒）额外放宽：允许一个可选的小数部分，兼容 "00:01:23.4" 这类
-# 带小数秒精度的合法写法——秒是唯一可以合法带小数的时钟单位。
-_CLOCK_SECONDS_COMPONENT_PATTERN = re.compile(r"\d+(\.\d+)?")
-
-
-def parse_time_to_seconds(value: Any) -> Optional[float]:
-    """把多种时间表示形式解析为秒数（float）。
-
-    支持的输入形态：
-        - int / float：直接当作秒数。
-        - 纯数字字符串，如 `"12.5"`。
-        - `"HH:MM:SS"` / `"MM:SS"` 字符串（如 llm_processed.json 里的
-          dialog 时间 `"00:00:41"`）。
-
-    无法解析的情况（None、空串/纯空白、非法结构、垃圾字符串、负数、
-    非数字类型等）一律返回 `None`，绝不抛异常——调用方无需 try/except 包裹。
-    负数被视为非法时间（时间不可能为负），同样返回 `None`。
-
-    非有限值同样视为非法时间，一律返回 `None`：`float("inf")`、`nan`、
-    以及会因溢出变成 `inf` 的超大数字字符串（如 `"1e309"`）都不例外——
-    否则下游对时间做 `int()` 转换时会直接崩溃。用 `math.isfinite` 兜底，
-    覆盖 int/float 直传和字符串解析两类入口。
-
-    损坏的时钟分量不得伪装成合法时间：`"HH:MM:SS"`（三段）要求分钟、秒
-    分量均 `< 60`（小时不限——长录音的小时数可以合法超过 99）；
-    `"MM:SS"`（两段）只要求秒分量 `< 60`（分钟不限，`"125:30"` 这类
-    "总分钟数" 表示是合法输入）。任一分量越界（如 `"00:99:00"`、
-    `"00:00:99"`）一律返回 `None`，而不是像 `total = h*3600+m*60+s` 那样
-    静默换算出一个看似合理、实则被污染的秒数。
-
-    JSON 允许任意精度整数，反序列化后可能拿到 `10**400` 这类超出 double 可
-    表示范围的 Python int——`float()` 转换会抛 `OverflowError`（而不是像
-    字符串解析那样静默变成 `inf`），同样按非法时间处理，返回 `None`。
-
-    Args:
-        value: 任意来源的原始时间值。
-
-    Returns:
-        解析成功返回秒数（float，>= 0 且为有限值）；解析失败返回 None。
-    """
-    if value is None:
-        return None
-
-    # bool 是 int 的子类，显式排除，避免 True/False 被误当成 1/0 秒
-    if isinstance(value, bool):
-        return None
-
-    if isinstance(value, (int, float)):
-        try:
-            seconds = float(value)
-        except OverflowError:
-            # JSON 允许任意精度整数，反序列化后可能拿到 10**400 这类天文数字的
-            # Python int；float() 转换会因超出 double 可表示范围抛
-            # OverflowError，与本函数"绝不抛异常"的契约冲突，按非法时间处理。
-            return None
-        return seconds if math.isfinite(seconds) and seconds >= 0 else None
-
-    if isinstance(value, str):
-        text = value.strip()
-        if not text:
-            return None
-
-        if ":" in text:
-            parts = [p.strip() for p in text.split(":")]
-            if len(parts) not in (2, 3):
-                return None
-            # 逐分量校验格式，而不是等 float() 转换完再兜底（gate-r25 P2）：
-            # float() 能接受的写法比"时钟分量"该有的写法宽得多——小数
-            # ("0.5")、科学计数法（"1e2"）、PEP 515 数字分组下划线
-            # ("1_0")——这些对小时/分钟这类整数时钟单位而言都是非法输入，
-            # 不能被静默接受成合法时间（如 "0.5:00:00"、"1e2:00"、"1_0:00"
-            # 均须判定为非法）。唯一例外是末位分量（秒）：额外放宽允许一个
-            # 可选的小数部分，兼容 "00:01:23.4" 这类带小数秒的合法写法。
-            #
-            # 这层校验同时覆盖了负号分量的拒绝：像 "01:-01:00" 这样单个分量
-            # 为负、但 hours*3600+minutes*60+seconds 累加后总和恰好仍是正数
-            # 的畸形时间，之前需要专门的字符串前缀判断（不能等 float() 转换
-            # 完再用 `n < 0` 判断，因为 "-00" 会被解析成 -0.0，而 -0.0 < 0
-            # 在 IEEE 754 下为 False）——纯数字正则天然不匹配任何带 "-" 前缀
-            # 的分量，因此这条规则不需要再单独写一遍。
-            for idx, part in enumerate(parts):
-                is_seconds_component = idx == len(parts) - 1
-                component_pattern = (
-                    _CLOCK_SECONDS_COMPONENT_PATTERN
-                    if is_seconds_component
-                    else _CLOCK_INTEGER_COMPONENT_PATTERN
-                )
-                if not component_pattern.fullmatch(part):
-                    return None
-            try:
-                numbers = [float(p) for p in parts]
-            except ValueError:
-                return None
-            if not all(math.isfinite(n) for n in numbers):
-                return None
-            if len(numbers) == 2:
-                hours = 0.0
-                minutes, seconds_part = numbers
-                # 两段 "MM:SS"：分钟不设上限（"125:30" 这类总分钟数表示是
-                # 合法输入），但秒分量仍是一个真实的时钟单位，必须 < 60，
-                # 否则 "00:99" 这类损坏值会被静默换算成 99 秒。
-                if not (seconds_part < 60):
-                    return None
-            else:
-                hours, minutes, seconds_part = numbers
-                # 三段 "HH:MM:SS"：分钟、秒都是时钟单位，均须 < 60；小时
-                # 不限（长录音的小时数可以合法超过 99）。
-                if not (minutes < 60 and seconds_part < 60):
-                    return None
-            total = hours * 3600 + minutes * 60 + seconds_part
-            return total if math.isfinite(total) and total >= 0 else None
-
-        try:
-            seconds = float(text)
-        except ValueError:
-            return None
-        return seconds if math.isfinite(seconds) and seconds >= 0 else None
-
-    # 其他类型（list/dict/自定义对象等）一律视为垃圾值
-    return None
-
 
 def sanitize_time_pair(
     start: Optional[float], end: Optional[float]

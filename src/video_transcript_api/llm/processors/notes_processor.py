@@ -21,7 +21,7 @@ from ...transcriber.segments import (
     sanitize_time_pair,
 )
 from ...utils.logging import setup_logger
-from ...utils.llm_status import NotesStatus
+from ...utils.llm_status import NotesStatus, compute_notes_anchor_fingerprint
 from ..core.config import LLMConfig
 from ..core.llm_client import LLMClient
 from ..prompts import en as en_prompts
@@ -32,7 +32,6 @@ from ..prompts.localized import (
     notes_system_prompt,
 )
 from ..utils.language_detector import detect_language
-from .chapters_processor import _compute_fingerprint
 
 
 logger = setup_logger(__name__)
@@ -85,27 +84,6 @@ class NotesResult:
     error: Optional[str] = None
     fingerprint: Optional[str] = None
     chapter_count: int = 0
-
-
-def compute_notes_anchor_fingerprint(
-    segments: Sequence[Any],
-) -> Optional[str]:
-    """Compute the same filtered SHA-1 anchor fingerprint as the chapters view."""
-    if not segments:
-        return None
-
-    filtered_pairs: List[Tuple[int, Dict[str, Any]]] = []
-    for original_index, segment in enumerate(segments):
-        if not isinstance(segment, dict):
-            continue
-        text = segment.get("text")
-        if not isinstance(text, str) or not text.strip():
-            continue
-        filtered_pairs.append((original_index, segment))
-
-    if not filtered_pairs:
-        return None
-    return _compute_fingerprint(filtered_pairs)
 
 
 def _read_json_file(path: Path) -> Optional[Dict[str, Any]]:

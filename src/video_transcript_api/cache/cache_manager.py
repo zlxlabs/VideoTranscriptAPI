@@ -13,13 +13,16 @@ import threading
 import time
 from ..utils.logging import setup_logger
 from ..utils.task_status import TaskStatus
-from ..llm.prompts.schemas.speaker_mapping import SPEAKER_MAPPING_SCHEMA_VERSION
+from ..utils.llm_status import (
+    SPEAKER_MAPPING_SCHEMA_VERSION,
+    generation_layer_language,
+)
 from .variant_isolation import CacheGenerationMismatch, require_cache_generation, resolve_variant_artifact_dir
 from .schema import _SchemaMixin
 from .local_upload_store import _LocalUploadStoreMixin
 from .artifact_store import _ArtifactStoreMixin
 from .speaker_mapping_store import _SpeakerMappingStoreMixin
-from .cleanup import _CleanupMixin
+from .cleanup import _CLEANUP_MEDIA_LOCK_TIMEOUT_SECONDS, _CleanupMixin
 from .task_store import _TaskStoreMixin
 from .task_recovery import (
     MAX_EXPECTED_TASK_DURATION_SECONDS,
@@ -38,14 +41,8 @@ logger = setup_logger("cache_manager")
 # aclose() 秒级的整体有界性承诺。
 _SHUTDOWN_DRAIN_MIN_BUSY_TIMEOUT_MS = 50
 
-# 周期清理（cleanup_old_cache）逐条抢占媒体锁的最长等待秒数（U1，PR3 review
-# hardening）：写者（llm_ops._save_llm_results / CacheManager.save_llm_status）
-# 持有 media_lock 的范围只覆盖磁盘 I/O 本身（判断分层缓存是否已存在 -> 写文件
-# -> 合并落盘 llm_status.json），不包含耗时的 LLM API 调用（那部分发生在拿锁
-# 之前）——量级是毫秒到低个位数秒。取与 _DEFAULT_SQLITE_BUSY_TIMEOUT_MS 相同
-# 量级的 5 秒上限：真等满说明存在异常阻塞，跳过这一条留给下一轮周期清理重试，
-# 避免单条记录卡死整个清理任务（媒体锁不可用时的降级策略见 cleanup_old_cache）。
-_CLEANUP_MEDIA_LOCK_TIMEOUT_SECONDS = 5.0
+# _CLEANUP_MEDIA_LOCK_TIMEOUT_SECONDS is imported from .cleanup and kept at
+# module level on cache_manager so existing monkeypatches remain effective.
 
 # Generation layers judged by artifact_provenance.language.
 # Calibration is intentionally absent: language mismatch must not rerun it.
@@ -55,20 +52,6 @@ _GENERATION_LAYER_FILES = {
     "notes": ("llm_notes", "llm_notes.txt"),
     "chapters": ("llm_chapters", "llm_chapters.json"),
 }
-
-
-def generation_layer_language(layer_record: Any) -> str:
-    """Return the language stamped on a provenance layer record.
-
-    A missing or empty ``language`` field is treated as ``zh-CN`` so legacy
-    artifacts keep their original Chinese meaning without a migration.
-    """
-    if not isinstance(layer_record, dict):
-        return "zh-CN"
-    language = layer_record.get("language")
-    if not isinstance(language, str) or not language:
-        return "zh-CN"
-    return language
 
 
 def language_mismatched_generation_layers(
@@ -346,6 +329,16 @@ class CacheManager(
                 if self._media_lock_refcounts[key] <= 0:
                     self._media_locks.pop(key, None)
                     self._media_lock_refcounts.pop(key, None)
+
+    def _cleanup_media_lock_timeout_seconds(self) -> float:
+        # Read module globals on cache_manager so existing monkeypatches stay effective.
+        return _CLEANUP_MEDIA_LOCK_TIMEOUT_SECONDS
+
+    def _default_sqlite_busy_timeout_ms(self) -> int:
+        return _DEFAULT_SQLITE_BUSY_TIMEOUT_MS
+
+    def _runtime_reconcile_grace_seconds(self) -> float:
+        return RUNTIME_RECONCILE_GRACE_SECONDS
 
     def close(self):
         """关闭数据库连接"""

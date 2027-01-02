@@ -77,12 +77,11 @@ def load_config(config_path=None, *, use_cache=True):
     # 报错换成一句与真实原因无关的话；不再由本行判定就原样往下走，既不吞错也
     # 不抢注释权。
     #
-    # 函数内 import（而非模块顶层）：i18n 包的 ``get_language()`` 反向 import
-    # 本模块的 load_config，顶层互相 import 会成环；而且 tests/conftest.py 会
-    # 把本模块作为独立模块预热进 sys.modules（不带父包），顶层相对 import 会
-    # 在那一刻拉进整个包初始化链，破坏预热的目的。
+    # In-function import keeps tests/conftest.py standalone module prewarm
+    # fast. Target utils.language (below i18n) so config loading never triggers
+    # i18n/__init__.py.
     if isinstance(parsed, dict) and "language" in parsed:
-        from ...i18n import validate_language
+        from ..language import validate_language
 
         validate_language(parsed["language"])
 

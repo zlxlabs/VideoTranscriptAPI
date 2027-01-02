@@ -33,12 +33,7 @@ from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
-#: Language used when the config has no ``language`` key (all existing
-#: deployments predate the key and must keep their current Chinese output).
-DEFAULT_LANGUAGE = "zh-CN"
-
-#: Every language that has a catalog in ``locales/``.
-SUPPORTED_LANGUAGES = ("zh-CN", "en")
+from ..utils.language import DEFAULT_LANGUAGE, SUPPORTED_LANGUAGES, validate_language
 
 _LOCALES_DIR = Path(__file__).resolve().parent / "locales"
 
@@ -50,23 +45,6 @@ _catalogs: dict[str, dict[str, str]] = {}
 _ui_language: ContextVar[str | None] = ContextVar("vta_ui_language", default=None)
 
 
-def validate_language(value: Any) -> str:
-    """Return ``value`` if it is a supported language tag, else raise.
-
-    The error message always lists the legal values, because the only way a
-    user sees it is a startup failure on a typo in their config file.
-
-    Raises:
-        ValueError: ``value`` is not one of ``SUPPORTED_LANGUAGES``.
-    """
-    if not isinstance(value, str) or value not in SUPPORTED_LANGUAGES:
-        supported = ", ".join(SUPPORTED_LANGUAGES)
-        raise ValueError(
-            f"unsupported language {value!r}: supported values are {supported}"
-        )
-    return value
-
-
 def get_language() -> str:
     """Return the validated global language from the loaded configuration.
 
@@ -76,9 +54,9 @@ def get_language() -> str:
     Raises:
         ValueError: the configured language is not supported.
     """
-    # Imported here, not at module level: utils.logging.logger imports this
-    # module to validate the config it just parsed, so a module-level import of
-    # load_config here would be a cycle.
+    # Imported lazily: utils.logging.logger is the config loader entry point,
+    # and keeping this import inside get_language() avoids eager config loading
+    # when callers only import i18n symbols.
     from ..utils.logging.logger import load_config
 
     return validate_language(load_config().get("language", DEFAULT_LANGUAGE))
