@@ -782,13 +782,30 @@ test.describe('real FastAPI + Chromium cross-boundary regression (#422, #438, #4
 
     // Select webhook + search term: actual GET /api/audit/history includes both, URL hides secret webhook
     await page.locator('#filterWebhook').selectOption(REAL_E2E_WEBHOOK_A);
+    const debounceResPromise = page.waitForResponse((res) => {
+      const u = new URL(res.url());
+      return res.request().method() === 'GET'
+        && u.pathname === '/api/audit/history'
+        && u.searchParams.get('q') === '跨零点搜索目标';
+    });
     await page.locator('#filterQ').fill('跨零点搜索目标');
+    // Wait for the 500ms #filterQ input debounce request to settle before clicking Search,
+    // because applyFilter() does not clear searchDebounce and would otherwise race with it.
+    expect((await debounceResPromise).status()).toBe(200);
+    await expect(page.locator('.task-row')).toHaveCount(1);
     const searchReqPromise = page.waitForRequest((req) => {
       const u = new URL(req.url());
       return u.pathname === '/api/audit/history' && u.searchParams.get('q') === '跨零点搜索目标';
     });
+    const searchResPromise = page.waitForResponse((res) => {
+      const u = new URL(res.url());
+      return res.request().method() === 'GET'
+        && u.pathname === '/api/audit/history'
+        && u.searchParams.get('q') === '跨零点搜索目标';
+    });
     await page.locator('.filter-actions .btn-primary').click();
-    const searchReq = await searchReqPromise;
+    const [searchReq, searchRes] = await Promise.all([searchReqPromise, searchResPromise]);
+    expect(searchRes.status()).toBe(200);
     const searchUrl = new URL(searchReq.url());
     expect(searchUrl.searchParams.get('webhook')).toBe(REAL_E2E_WEBHOOK_A);
     expect(searchUrl.searchParams.get('q')).toBe('跨零点搜索目标');
@@ -799,8 +816,24 @@ test.describe('real FastAPI + Chromium cross-boundary regression (#422, #438, #4
     await expect(page.locator('.task-row[data-vt="vt-t-shanghai-a"] .task-time')).toHaveText('2026-06-02 00:05');
 
     // Asia/Shanghai calendar date filtering for both URL and upload sources
+    const resetResPromise = page.waitForResponse((res) => {
+      const u = new URL(res.url());
+      return res.request().method() === 'GET'
+        && u.pathname === '/api/audit/history'
+        && u.searchParams.get('source') === 'url'
+        && u.searchParams.get('status') === 'success'
+        && !u.searchParams.has('start_date')
+        && !u.searchParams.has('end_date')
+        && !u.searchParams.has('webhook')
+        && !u.searchParams.has('platform')
+        && !u.searchParams.has('author')
+        && !u.searchParams.has('q');
+    });
     await page.locator('.filter-actions .btn-ghost').click();
+    const resetRes = await resetResPromise;
+    expect(resetRes.status()).toBe(200);
     await expect(page.locator('#filterWebhook')).toHaveValue('');
+    await expect(page.locator('.task-row[data-vt="vt-t-before"]')).toBeVisible();
     await page.locator('#filterStartDate').fill('2026-06-02');
     await page.locator('#filterEndDate').fill('2026-06-02');
     await page.locator('.filter-actions .btn-primary').click();
