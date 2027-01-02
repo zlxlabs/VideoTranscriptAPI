@@ -7,6 +7,7 @@ its truth test must be defined in exactly one place. The behaviour tests below
 assert real subprocess exit codes and real collection results.
 """
 
+from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
 import shutil
@@ -38,7 +39,7 @@ def _run_mixed_pytest(
     environment = os.environ.copy()
     environment.pop("VTAPI_TESTS_MANUAL", None)
     return subprocess.run(
-        [sys.executable, "-m", "pytest", UNIT_TEST_NODE, manual_target, *args],
+        [sys.executable, "-m", "pytest", "-p", "no:cacheprovider", UNIT_TEST_NODE, manual_target, *args],
         cwd=PROJECT_ROOT,
         env=environment,
         text=True,
@@ -47,20 +48,18 @@ def _run_mixed_pytest(
     )
 
 
-def test_manual_gate_skips_only_manual_items_in_mixed_session():
+def test_manual_gate_skips_only_manual_items_in_mixed_session(_manual_gate_probes):
     """A sibling unit test runs while a safe manual test is skipped."""
-    result = _run_mixed_pytest(SAFE_MANUAL_TEST_NODE, "-rs")
+    result = _manual_gate_probes[("mixed_skip",)]
 
     assert result.returncode == 0, result.stdout + result.stderr
     assert "1 passed" in result.stdout
     assert "1 skipped" in result.stdout
 
 
-def test_manual_network_marker_does_not_deselect_sibling_unit_items():
+def test_manual_network_marker_does_not_deselect_sibling_unit_items(_manual_gate_probes):
     """A high-risk manual test is only collected when checking marker scope."""
-    result = _run_mixed_pytest(
-        HIGH_RISK_MANUAL_TEST_FILE, "-m", "not network", "--collect-only"
-    )
+    result = _manual_gate_probes[("mixed_marker",)]
 
     assert result.returncode == 0, result.stdout + result.stderr
     assert "test_default_message" in result.stdout
@@ -91,7 +90,7 @@ def _run_pytest(value, *args):
     else:
         environment["VTAPI_TESTS_MANUAL"] = value
     return subprocess.run(
-        [sys.executable, "-m", "pytest", *args],
+        [sys.executable, "-m", "pytest", "-p", "no:cacheprovider", *args],
         cwd=PROJECT_ROOT,
         env=environment,
         text=True,
@@ -103,7 +102,7 @@ def _run_pytest(value, *args):
 @pytest.mark.parametrize(
     "value", REPRESENTATIVE_SWITCH_VALUES, ids=lambda v: "unset" if v is None else v
 )
-def test_default_suite_passes_regardless_of_switch_value(value):
+def test_default_suite_passes_regardless_of_switch_value(_manual_gate_probes, value):
     """`make test` semantics match across representative switch states.
 
     Subprocess coverage checks unset, historical regression spelling "true", and
@@ -112,7 +111,7 @@ def test_default_suite_passes_regardless_of_switch_value(value):
     Regression: VTAPI_TESTS_MANUAL=true used to disable the placeholder-config
     seeding and turn the main gate red while running zero manual tests.
     """
-    result = _run_pytest(value, "-q", CONFIG_SENSITIVE_NODE)
+    result = _manual_gate_probes[("default_suite", value)]
 
     assert result.returncode == 0, result.stdout + result.stderr
     assert "failed" not in result.stdout
@@ -123,12 +122,12 @@ def test_default_suite_passes_regardless_of_switch_value(value):
     REPRESENTATIVE_NON_TRUTHY_VALUES,
     ids=lambda v: "unset" if v is None else repr(v),
 )
-def test_manual_file_is_skipped_without_truthy_value(value):
+def test_manual_file_is_skipped_without_truthy_value(_manual_gate_probes, value):
     """Skip manual tests in a subprocess for unset and regression spelling "true".
 
     The full 8-spelling non-truthy matrix is pinned in-process by SWITCH_MATRIX.
     """
-    result = _run_pytest(value, MANUAL_FILE, "-rs")
+    result = _manual_gate_probes[("manual_skipped", value)]
 
     assert result.returncode == 0, result.stdout + result.stderr
     assert "no tests ran" not in result.stdout.lower()
@@ -136,8 +135,8 @@ def test_manual_file_is_skipped_without_truthy_value(value):
     assert "manual tests require VTAPI_TESTS_MANUAL=1" in result.stdout
 
 
-def test_manual_file_is_collected_when_switch_is_one():
-    result = _run_pytest("1", MANUAL_FILE, "--collect-only", "-q")
+def test_manual_file_is_collected_when_switch_is_one(_manual_gate_probes):
+    result = _manual_gate_probes[("manual_collected",)]
 
     assert result.returncode == 0, result.stdout + result.stderr
     collected = _collected_count(result.stdout, MANUAL_FILE)
@@ -194,7 +193,7 @@ def _run_sandbox_pytest(root: Path, value, *args) -> subprocess.CompletedProcess
     else:
         environment["VTAPI_TESTS_MANUAL"] = value
     return subprocess.run(
-        [sys.executable, "-m", "pytest", *args],
+        [sys.executable, "-m", "pytest", "-p", "no:cacheprovider", *args],
         cwd=root,
         env=environment,
         text=True,
@@ -207,7 +206,9 @@ def _run_sandbox_pytest(root: Path, value, *args) -> subprocess.CompletedProcess
     "value", REPRESENTATIVE_SWITCH_VALUES, ids=lambda v: "unset" if v is None else v
 )
 @pytest.mark.parametrize("config_present", [False, True], ids=["no-config", "config-present"])
-def test_placeholder_config_is_injected_in_both_disk_states(tmp_path, value, config_present):
+def test_placeholder_config_is_injected_in_both_disk_states(
+    _manual_gate_probes, value, config_present
+):
     """The injected placeholder wins over disk for representative switch values and both disk states.
 
     Subprocess coverage checks unset, historical regression spelling "true", and
@@ -222,12 +223,7 @@ def test_placeholder_config_is_injected_in_both_disk_states(tmp_path, value, con
     The run happens in a tmp sandbox holding a copy of tests/conftest.py, so the
     real worktree is never written to; see _build_sandbox.
     """
-    root = _build_sandbox(tmp_path / "sandbox", config_present)
-    (root / "tests" / "test_placeholder_seed_probe.py").write_text(
-        PROBE_BODY, encoding="utf-8"
-    )
-
-    result = _run_sandbox_pytest(root, value, "-q", "tests/test_placeholder_seed_probe.py")
+    result = _manual_gate_probes[("sandbox_config", value, config_present)]
 
     assert result.returncode == 0, result.stdout + result.stderr
     assert "1 passed" in result.stdout
@@ -247,8 +243,177 @@ MANUAL_ENTRYPOINTS = {
 }
 
 
+def _run_sandbox_probe(
+    sandbox_base: Path, value: str | None, config_present: bool
+) -> subprocess.CompletedProcess[str]:
+    label = "unset" if value is None else value
+    state = "config-present" if config_present else "no-config"
+    root = _build_sandbox(sandbox_base / f"{state}-{label}", config_present)
+    (root / "tests" / "test_placeholder_seed_probe.py").write_text(
+        PROBE_BODY, encoding="utf-8"
+    )
+    return _run_sandbox_pytest(
+        root, value, "-q", "tests/test_placeholder_seed_probe.py"
+    )
+
+
+def _run_entrypoint_probe(name: str) -> subprocess.CompletedProcess[str]:
+    cwd, argv = MANUAL_ENTRYPOINTS[name]
+    if cwd == PROJECT_ROOT:
+        return _run_pytest("1", "--collect-only", "-q", *argv)
+    environment = os.environ.copy()
+    environment["VTAPI_TESTS_MANUAL"] = "1"
+    return subprocess.run(
+        [sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "--collect-only", "-q", *argv],
+        cwd=cwd,
+        env=environment,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+
+def _probe_key_for_item(item: pytest.Item) -> tuple | None:
+    name = item.originalname
+    if name == "test_manual_gate_skips_only_manual_items_in_mixed_session":
+        return ("mixed_skip",)
+    if name == "test_manual_network_marker_does_not_deselect_sibling_unit_items":
+        return ("mixed_marker",)
+    if name == "test_default_suite_passes_regardless_of_switch_value":
+        return ("default_suite", item.callspec.params["value"])
+    if name == "test_manual_file_is_skipped_without_truthy_value":
+        return ("manual_skipped", item.callspec.params["value"])
+    if name == "test_manual_file_is_collected_when_switch_is_one":
+        return ("manual_collected",)
+    if name == "test_placeholder_config_is_injected_in_both_disk_states":
+        return (
+            "sandbox_config",
+            item.callspec.params["value"],
+            item.callspec.params["config_present"],
+        )
+    if name == "test_manual_gate_resolves_from_every_common_entrypoint":
+        return ("entrypoint", item.callspec.params["name"])
+    return None
+
+
+def _module_runs_on_single_worker(config: pytest.Config) -> bool:
+    """Return True only when this module's items are guaranteed on one worker.
+
+    Inside pytest-xdist workers ``config.option.dist`` is always ``"no"``, so
+    inspect ``config.workerinput`` (``workercount`` and ``mainargv``) instead.
+    Fail safe to False when uncertain so per-item distribution never duplicates
+    the full probe set on every worker.
+    """
+    workerinput = getattr(config, "workerinput", None)
+    if workerinput is None:
+        return True
+    try:
+        workercount = int(workerinput["workercount"])
+    except (KeyError, TypeError, ValueError):
+        return False
+    if workercount <= 1:
+        return True
+
+    mainargv = tuple(workerinput.get("mainargv", ()))
+    dist_mode: str | None = None
+    index = 0
+    while index < len(mainargv):
+        arg = mainargv[index]
+        if arg == "--":
+            break
+        if arg == "--dist":
+            if index + 1 < len(mainargv):
+                dist_mode = mainargv[index + 1]
+                index += 2
+                continue
+            return False
+        if arg.startswith("--dist="):
+            dist_mode = arg.split("=", 1)[1]
+        index += 1
+    return dist_mode in ("loadfile", "loadscope")
+
+
+class _OnDemandProbes:
+    """Lazy probe mapping for multi-worker per-item xdist distribution."""
+
+    def __init__(self, runner):
+        self._runner = runner
+        self._cache: dict[tuple, subprocess.CompletedProcess[str]] = {}
+
+    def __getitem__(self, key: tuple) -> subprocess.CompletedProcess[str]:
+        if key not in self._cache:
+            self._cache[key] = self._runner(key)
+        return self._cache[key]
+
+
+@pytest.fixture(scope="module")
+def _manual_gate_probes(
+    request: pytest.FixtureRequest,
+    tmp_path_factory: pytest.TempPathFactory,
+):
+    """Run selected independent read-only subprocess probes once per session.
+
+    When all items of this module stay on one worker (non-xdist, ``-n 1``, or
+    ``--dist loadfile``/``loadscope``), pre-run only the selected probes in
+    parallel with up to 4 workers. Under per-item xdist distribution (such as
+    default ``pytest -n N``), run each probe lazily on demand so workers never
+    duplicate probes assigned to sibling workers.
+
+    Each sandbox config-injection probe gets its own isolated subdirectory under
+    tmp_path_factory so no probe shares state or writes to the real worktree.
+    """
+    sandbox_base: Path | None = None
+
+    def _get_sandbox_base() -> Path:
+        nonlocal sandbox_base
+        if sandbox_base is None:
+            sandbox_base = tmp_path_factory.mktemp("manual-gate-sandboxes")
+        return sandbox_base
+
+    def _run_probe(key: tuple) -> subprocess.CompletedProcess[str]:
+        kind = key[0]
+        if kind == "mixed_skip":
+            return _run_mixed_pytest(SAFE_MANUAL_TEST_NODE, "-rs")
+        if kind == "mixed_marker":
+            return _run_mixed_pytest(
+                HIGH_RISK_MANUAL_TEST_FILE, "-m", "not network", "--collect-only"
+            )
+        if kind == "default_suite":
+            return _run_pytest(key[1], "-q", CONFIG_SENSITIVE_NODE)
+        if kind == "manual_skipped":
+            return _run_pytest(key[1], MANUAL_FILE, "-rs")
+        if kind == "manual_collected":
+            return _run_pytest("1", MANUAL_FILE, "--collect-only", "-q")
+        if kind == "sandbox_config":
+            return _run_sandbox_probe(_get_sandbox_base(), key[1], key[2])
+        if kind == "entrypoint":
+            return _run_entrypoint_probe(key[1])
+        raise KeyError(f"Unknown probe key: {key!r}")
+
+    if not _module_runs_on_single_worker(request.config):
+        return _OnDemandProbes(_run_probe)
+
+    selected_keys = list(
+        dict.fromkeys(
+            key
+            for item in request.session.items
+            if getattr(item, "module", None) is request.module
+            and (key := _probe_key_for_item(item)) is not None
+        )
+    )
+    if not selected_keys:
+        return {}
+
+    if any(key[0] == "sandbox_config" for key in selected_keys):
+        _get_sandbox_base()
+
+    with ThreadPoolExecutor(max_workers=min(4, len(selected_keys))) as executor:
+        futures = {key: executor.submit(_run_probe, key) for key in selected_keys}
+        return {key: future.result() for key, future in futures.items()}
+
+
 @pytest.mark.parametrize("name", sorted(MANUAL_ENTRYPOINTS))
-def test_manual_gate_resolves_from_every_common_entrypoint(name):
+def test_manual_gate_resolves_from_every_common_entrypoint(_manual_gate_probes, name):
     """The gate must find the single truth definition from any entrypoint.
 
     tests/manual/conftest.py looks the definition up in sys.modules["tests.conftest"]
@@ -258,19 +423,7 @@ def test_manual_gate_resolves_from_every_common_entrypoint(name):
     skipping. Four entrypoints cannot prove "every entrypoint", so this locks the
     ones people actually use, and the error message names them.
     """
-    cwd, argv = MANUAL_ENTRYPOINTS[name]
-    result = _run_pytest("1", "--collect-only", "-q", *argv) if cwd == PROJECT_ROOT else None
-    if result is None:
-        environment = os.environ.copy()
-        environment["VTAPI_TESTS_MANUAL"] = "1"
-        result = subprocess.run(
-            [sys.executable, "-m", "pytest", "--collect-only", "-q", *argv],
-            cwd=cwd,
-            env=environment,
-            text=True,
-            capture_output=True,
-            check=False,
-        )
+    result = _manual_gate_probes[("entrypoint", name)]
 
     assert result.returncode == 0, result.stdout + result.stderr
     assert "RuntimeError" not in result.stdout + result.stderr
