@@ -235,8 +235,8 @@ def _module_runs_on_single_worker(config: pytest.Config) -> bool:
     if not isinstance(workerinput, dict):
         return False
     try:
-        workercount = int(workerinput.get("workercount", 1))
-    except (TypeError, ValueError):
+        workercount = int(workerinput["workercount"])
+    except (KeyError, TypeError, ValueError):
         return False
     if workercount <= 1:
         return True
