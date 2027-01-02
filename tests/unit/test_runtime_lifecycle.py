@@ -8,7 +8,6 @@ import subprocess
 import sys
 import threading
 import time
-from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -2738,47 +2737,18 @@ def test_startup_recovery_failure_still_boots_and_sets_recovery_pending(tmp_path
 
 # --- --check-config must validate the users.json a real boot will load ----
 #
-# UserManager has no config-driven override for where users.json lives: both
-# RuntimeContext.start() (src/video_transcript_api/api/context.py) and the
-# legacy get_user_manager() singleton (utils/accounts/user_manager.py)
-# construct UserManager(...) without a users_config_path, so it always
-# resolves to the hardcoded default `<project_root>/config/users.json`
-# (see UserManager.__init__). These tests exercise the real --check-config
-# subprocess (to pin down real exit codes / stderr text), which means the
-# only way to control which users.json content a run actually sees is a
-# path override UserManager itself understands.
-#
-# V4 fix (PR3 review hardening): the old fixture (_real_users_json) achieved
-# this by directly unlinking/overwriting the REAL
-# <project_root>/config/users.json (gitignored, may hold real API tokens),
-# saving/restoring a backup around each run. A killed test process (before
-# the `finally` restore ran) meant real credentials lost; two of these
-# tests running concurrently (e.g. pytest-xdist) meant they'd stomp on each
-# other's temp content mid-run. UserManager.__init__ now also honors the
-# VTAPI_USERS_JSON env var (see USERS_CONFIG_PATH_ENV_OVERRIDE in
-# utils/accounts/user_manager.py) purely as a test-injection seam -- unset
-# in every real boot path, so --check-config <-> real-boot parity is
-# unaffected. _isolated_users_json below writes content to a pytest
-# tmp_path file and _run_check_config forwards it to the subprocess via
-# that env var; the real config/users.json is never read, written, or
-# deleted by any test in this module.
+# UserManager honors VTAPI_USERS_JSON (see USERS_CONFIG_PATH_ENV_OVERRIDE in
+# utils/accounts/user_manager.py) so tests isolate users.json in tmp_path and
+# never touch <project_root>/config/users.json.
+# Keep 2 real CLI subprocess smokes (valid+side-effect-free, invalid+stderr)
+# and run the full variant matrix in-process via load_and_validate_config.
 
 
-@contextmanager
-def _isolated_users_json(tmp_path: Path, content: str | None):
-    """Write `content` to an isolated tmp file the --check-config subprocess
-    will be pointed at via VTAPI_USERS_JSON, instead of ever touching the
-    real <project_root>/config/users.json.
-
-    content=None deliberately leaves the path non-existent -- this mirrors
-    UserManager._read_validated_users(allow_missing=True), which treats a
-    missing file as the legacy single-token fallback (empty user map), the
-    exact case test_check_config_allows_missing_users_json exercises.
-    """
+def _isolated_users_json_path(tmp_path: Path, content: str | None) -> Path:
     path = tmp_path / "isolated_users.json"
     if content is not None:
         path.write_text(content, encoding="utf-8")
-    yield path
+    return path
 
 
 def _run_check_config(tmp_path: Path, *, users_json_path: Path):
@@ -2787,7 +2757,7 @@ def _run_check_config(tmp_path: Path, *, users_json_path: Path):
     env = dict(os.environ)
     env["VTAPI_USERS_JSON"] = str(users_json_path)
     return subprocess.run(
-        [sys.executable, "main.py", "--check-config", "--config", str(config_path)],
+        [sys.executable, str(PROJECT_ROOT / "main.py"), "--check-config", "--config", str(config_path)],
         cwd=PROJECT_ROOT,
         env=env,
         capture_output=True,
@@ -2796,16 +2766,7 @@ def _run_check_config(tmp_path: Path, *, users_json_path: Path):
     )
 
 
-def test_check_config_allows_missing_users_json(tmp_path):
-    """No users.json at all is the one legacy-fallback case: single-token
-    mode via config.api.auth_token, not an error."""
-    with _isolated_users_json(tmp_path, None) as users_json_path:
-        result = _run_check_config(tmp_path, users_json_path=users_json_path)
-    assert result.returncode == 0, result.stderr
-    assert "Configuration OK" in result.stdout
-
-
-def test_check_config_accepts_valid_users_json(tmp_path):
+def test_check_config_accepts_valid_users_json_and_is_side_effect_free(tmp_path):
     valid = json.dumps(
         {
             "users": {
@@ -2817,81 +2778,79 @@ def test_check_config_accepts_valid_users_json(tmp_path):
             }
         }
     )
-    with _isolated_users_json(tmp_path, valid) as users_json_path:
-        result = _run_check_config(tmp_path, users_json_path=users_json_path)
-    assert result.returncode == 0, result.stderr
-    assert "Configuration OK" in result.stdout
-
-
-def test_check_config_rejects_empty_users_json(tmp_path):
-    """An existing-but-empty file is a real deployment mistake (e.g. a
-    truncated write), not the legacy-fallback case -- only a fully absent
-    file gets that pass."""
-    with _isolated_users_json(tmp_path, "") as users_json_path:
-        result = _run_check_config(tmp_path, users_json_path=users_json_path)
-    assert result.returncode != 0
-    assert "users" in result.stderr
-
-
-def test_check_config_rejects_malformed_users_json(tmp_path):
-    with _isolated_users_json(tmp_path, "{not valid json") as users_json_path:
-        result = _run_check_config(tmp_path, users_json_path=users_json_path)
-    assert result.returncode != 0
-    assert "users" in result.stderr
-
-
-def test_check_config_rejects_duplicate_user_id_in_users_json(tmp_path):
-    duplicated = json.dumps(
-        {
-            "users": {
-                "token-one": {"user_id": "same", "name": "One", "permissions": []},
-                "token-two": {"user_id": "same", "name": "Two", "permissions": []},
-            }
-        }
-    )
-    with _isolated_users_json(tmp_path, duplicated) as users_json_path:
-        result = _run_check_config(tmp_path, users_json_path=users_json_path)
-    assert result.returncode != 0
-    assert "duplicate user_id" in result.stderr
-
-
-def test_check_config_rejects_invalid_permission_in_users_json(tmp_path):
-    bad_permission = json.dumps(
-        {
-            "users": {
-                "token-one": {
-                    "user_id": "carol",
-                    "name": "Carol",
-                    "permissions": ["root"],
-                }
-            }
-        }
-    )
-    with _isolated_users_json(tmp_path, bad_permission) as users_json_path:
-        result = _run_check_config(tmp_path, users_json_path=users_json_path)
-    assert result.returncode != 0
-    assert "permission" in result.stderr
-
-
-def test_check_config_users_json_validation_is_side_effect_free(tmp_path):
-    """Same invariant as test_check_config_is_side_effect_free, specifically
-    for the added users.json read: validating a valid users.json during
-    --check-config must not create a database, nor touch cache/workspace
-    directories.
-
-    It deliberately says nothing about threads: --check-config runs in a
-    subprocess, so this (pytest parent) process's thread count carries no
-    information about what the child did, and asserting on it only made the
-    test flaky (#153)."""
-    valid = json.dumps(
-        {"users": {"token-a": {"user_id": "a", "name": "A", "permissions": []}}}
-    )
-    with _isolated_users_json(tmp_path, valid) as users_json_path:
-        result = _run_check_config(tmp_path, users_json_path=users_json_path)
+    users_json_path = _isolated_users_json_path(tmp_path, valid)
+    result = _run_check_config(tmp_path, users_json_path=users_json_path)
     assert result.returncode == 0, result.stderr
     assert "Configuration OK" in result.stdout
     assert not (tmp_path / "cache").exists()
     assert not (tmp_path / "workspace").exists()
+
+
+def test_check_config_rejects_malformed_users_json_cli(tmp_path):
+    users_json_path = _isolated_users_json_path(tmp_path, "{not valid json")
+    result = _run_check_config(tmp_path, users_json_path=users_json_path)
+    assert result.returncode != 0
+    assert "users" in result.stderr
+
+
+def test_check_config_allows_missing_users_json(tmp_path, monkeypatch):
+    """Missing users.json is the legacy single-token fallback, not an error."""
+    from video_transcript_api.api.context import load_and_validate_config
+
+    config_path = tmp_path / "config.jsonc"
+    config_path.write_text(json.dumps(_minimal_config(tmp_path)), encoding="utf-8")
+    users_json_path = _isolated_users_json_path(tmp_path, None)
+    monkeypatch.setenv("VTAPI_USERS_JSON", str(users_json_path))
+    validated = load_and_validate_config(config_path)
+    assert validated["api"]["auth_token"] == "test-token"
+    assert not (tmp_path / "cache").exists()
+    assert not (tmp_path / "workspace").exists()
+
+
+@pytest.mark.parametrize(
+    "content, error_pattern",
+    [
+        ("", r"users"),
+        ("{not valid json", r"users"),
+        (
+            json.dumps(
+                {
+                    "users": {
+                        "token-one": {"user_id": "same", "name": "One", "permissions": []},
+                        "token-two": {"user_id": "same", "name": "Two", "permissions": []},
+                    }
+                }
+            ),
+            r"duplicate user_id",
+        ),
+        (
+            json.dumps(
+                {
+                    "users": {
+                        "token-one": {
+                            "user_id": "carol",
+                            "name": "Carol",
+                            "permissions": ["root"],
+                        }
+                    }
+                }
+            ),
+            r"permission",
+        ),
+    ],
+    ids=["empty", "malformed_json", "duplicate_user_id", "invalid_permission"],
+)
+def test_check_config_rejects_invalid_users_json_in_process(
+    tmp_path, monkeypatch, content, error_pattern
+):
+    from video_transcript_api.api.context import ConfigError, load_and_validate_config
+
+    config_path = tmp_path / "config.jsonc"
+    config_path.write_text(json.dumps(_minimal_config(tmp_path)), encoding="utf-8")
+    users_json_path = _isolated_users_json_path(tmp_path, content)
+    monkeypatch.setenv("VTAPI_USERS_JSON", str(users_json_path))
+    with pytest.raises(ConfigError, match=error_pattern):
+        load_and_validate_config(config_path)
 
 
 # --- _LazyResource must not shadow the proxied object's own methods --------
