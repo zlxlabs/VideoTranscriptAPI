@@ -91,27 +91,66 @@ def _isolated_probe_dir(root: Path, key: str) -> Path:
     return probe_dir
 
 
+_TEST_PROBE_KEYS: dict[str, tuple[str, ...]] = {
+    "test_busy_lock_posture_missing_or_empty_fails_the_real_lifespan": (
+        "missing",
+        "empty",
+    ),
+    "test_busy_lock_posture_existing_path_starts_the_real_lifespan": ("existing",),
+    "test_busy_lock_posture_disabled_starts_and_warns_once": ("disabled",),
+    "test_busy_lock_posture_unusable_path_fails_the_real_lifespan": ("unusable",),
+    "test_busy_lock_posture_near_miss_spelling_fails_the_real_lifespan": (
+        "near_miss",
+    ),
+    "test_lifespan_starts_with_retired_async_calibration_enabled": (
+        "retired_async_calibration",
+    ),
+    "test_context_and_services_import_without_a_cycle": (
+        "import_forward",
+        "import_reverse",
+    ),
+}
+
+
 @pytest.fixture(scope="module")
 def _bare_process_probes(
+    request: pytest.FixtureRequest,
     tmp_path_factory: pytest.TempPathFactory,
 ) -> dict[str, subprocess.CompletedProcess[str]]:
-    """Run all independent read-only bare-process probes in parallel.
+    """Run only the selected independent bare-process probes in parallel.
 
     Each probe gets its own isolated subdirectory so no config, audit DB, or
     cache path is shared across concurrent subprocesses.
     """
+    selected_keys = {
+        key
+        for item in request.session.items
+        if getattr(item, "module", None) is request.module
+        for key in _TEST_PROBE_KEYS.get(item.originalname, ())
+    }
+    if not selected_keys:
+        return {}
+
     probe_root = tmp_path_factory.mktemp("runtime-lifecycle-probes")
 
-    existing_dir = _isolated_probe_dir(probe_root, "existing")
-    lock_path = existing_dir / ".deploy-state" / "busy.lock"
-    lock_path.parent.mkdir(parents=True)
-    lock_path.touch()
+    def _run_existing() -> subprocess.CompletedProcess[str]:
+        existing_dir = _isolated_probe_dir(probe_root, "existing")
+        lock_path = existing_dir / ".deploy-state" / "busy.lock"
+        lock_path.parent.mkdir(parents=True)
+        lock_path.touch()
+        return _run_lifespan_probe(existing_dir, str(lock_path))
 
-    unusable_dir = _isolated_probe_dir(probe_root, "unusable")
+    def _run_unusable() -> subprocess.CompletedProcess[str]:
+        unusable_dir = _isolated_probe_dir(probe_root, "unusable")
+        return _run_lifespan_probe(
+            unusable_dir, str(unusable_dir / "missing-dir" / "busy.lock")
+        )
 
-    retired_dir = _isolated_probe_dir(probe_root, "retired_async_calibration")
-    retired_config = _minimal_config(retired_dir)
-    retired_config["llm"]["async_calibration_backfill"] = True
+    def _run_retired_async_calibration() -> subprocess.CompletedProcess[str]:
+        retired_dir = _isolated_probe_dir(probe_root, "retired_async_calibration")
+        retired_config = _minimal_config(retired_dir)
+        retired_config["llm"]["async_calibration_backfill"] = True
+        return _run_lifespan_probe(retired_dir, "disabled", config=retired_config)
 
     tasks = {
         "missing": lambda: _run_lifespan_probe(
@@ -120,19 +159,15 @@ def _bare_process_probes(
         "empty": lambda: _run_lifespan_probe(
             _isolated_probe_dir(probe_root, "empty"), ""
         ),
-        "existing": lambda: _run_lifespan_probe(existing_dir, str(lock_path)),
+        "existing": _run_existing,
         "disabled": lambda: _run_lifespan_probe(
             _isolated_probe_dir(probe_root, "disabled"), "disabled"
         ),
-        "unusable": lambda: _run_lifespan_probe(
-            unusable_dir, str(unusable_dir / "missing-dir" / "busy.lock")
-        ),
+        "unusable": _run_unusable,
         "near_miss": lambda: _run_lifespan_probe(
             _isolated_probe_dir(probe_root, "near_miss"), " disabled"
         ),
-        "retired_async_calibration": lambda: _run_lifespan_probe(
-            retired_dir, "disabled", config=retired_config
-        ),
+        "retired_async_calibration": _run_retired_async_calibration,
         "import_forward": lambda: _run_import(
             "import video_transcript_api.api.context as context\n"
             "import video_transcript_api.api.services as services\n"
@@ -149,8 +184,9 @@ def _bare_process_probes(
         ),
     }
 
-    with ThreadPoolExecutor(max_workers=4) as executor:
-        futures = {key: executor.submit(fn) for key, fn in tasks.items()}
+    selected_tasks = {key: tasks[key] for key in sorted(selected_keys)}
+    with ThreadPoolExecutor(max_workers=min(4, len(selected_tasks))) as executor:
+        futures = {key: executor.submit(fn) for key, fn in selected_tasks.items()}
         return {key: future.result() for key, future in futures.items()}
 
 
