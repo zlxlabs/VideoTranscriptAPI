@@ -1,12 +1,13 @@
-"""Enforce module acyclicity and shrink-only dependency freezes.
+"""Enforce module acyclicity and exact-ratchet dependency freezes.
 
 Uses stdlib AST parsing (top-level and in-function imports, skipping
 ``if TYPE_CHECKING:`` blocks), models Python cross-package parent
-``__init__.py`` initialization edges, and runs Tarjan's SCC algorithm with:
+``__init__.py`` initialization edges, forbids dynamic import calls that
+would bypass static AST scanning, and runs Tarjan's SCC algorithm with:
 - zero cycles outside ``video_transcript_api.api``,
-- shrink-only freezes for the legacy full-package SCC (members and edges),
-- shrink-only freeze for ``api.services -> api.routes`` reverse imports, and
-- shrink-only freeze for ``utils -> non-utils`` upward imports.
+- exact-ratchet freezes for the legacy full-package SCC (members and edges),
+- exact-ratchet freeze for ``api.services -> api.routes`` reverse imports, and
+- exact-ratchet freeze for ``utils -> non-utils`` upward imports.
 """
 
 import ast
@@ -16,13 +17,24 @@ from typing import Dict, FrozenSet, Iterable, Iterator, List, Optional, Set, Tup
 import pytest
 
 Edge = Tuple[str, str]
+DynamicImportHit = Tuple[str, int, str]
 
 PROTECTED_ROOT_PACKAGES = ("i18n", "utils", "cache", "llm")
 API_SERVICES_PACKAGE = "video_transcript_api.api.services"
 API_ROUTES_PACKAGE = "video_transcript_api.api.routes"
 UTILS_PACKAGE = "video_transcript_api.utils"
+DYNAMIC_IMPORT_TARGETS: FrozenSet[str] = frozenset(
+    {
+        "importlib.import_module",
+        "import_module",
+        "__import__",
+        "builtins.__import__",
+        "importlib.util.spec_from_file_location",
+        "spec_from_file_location",
+    }
+)
 
-# Legacy SCC snapshot exported from build_import_graph (shrink-only).
+# Legacy SCC snapshot exported from build_import_graph (exact ratchet).
 FROZEN_API_CYCLE_MODULES: FrozenSet[str] = frozenset(
     {
         "video_transcript_api.api",
@@ -529,6 +541,52 @@ def extract_cross_package_edges(
     return matched
 
 
+def _iter_runtime_nodes(
+    node: ast.AST,
+    typing_aliases: Set[str],
+    type_checking_names: Set[str],
+) -> Iterator[ast.AST]:
+    """Yield AST nodes outside verified ``if TYPE_CHECKING:`` bodies."""
+    for child in ast.iter_child_nodes(node):
+        if isinstance(child, ast.If) and _is_type_checking_guard(
+            child.test, typing_aliases, type_checking_names
+        ):
+            for else_stmt in child.orelse:
+                yield else_stmt
+                yield from _iter_runtime_nodes(
+                    else_stmt, typing_aliases, type_checking_names
+                )
+            continue
+        yield child
+        yield from _iter_runtime_nodes(child, typing_aliases, type_checking_names)
+
+
+def _dotted_call_name(func: ast.expr) -> Optional[str]:
+    parts: List[str] = []
+    current: ast.expr = func
+    while isinstance(current, ast.Attribute):
+        parts.append(current.attr)
+        current = current.value
+    if isinstance(current, ast.Name):
+        parts.append(current.id)
+        return ".".join(reversed(parts))
+    return None
+
+
+def find_dynamic_imports(modules: Dict[str, Path]) -> List[DynamicImportHit]:
+    """Find runtime dynamic import calls that bypass static AST import checks."""
+    hits: List[DynamicImportHit] = []
+    for mod, path in sorted(modules.items()):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        typing_aliases, type_checking_names = _collect_type_checking_bindings(tree)
+        for node in _iter_runtime_nodes(tree, typing_aliases, type_checking_names):
+            if isinstance(node, ast.Call):
+                call_name = _dotted_call_name(node.func)
+                if call_name in DYNAMIC_IMPORT_TARGETS:
+                    hits.append((mod, node.lineno, call_name))
+    return sorted(hits)
+
+
 def _assert_scc_within_freeze(
     adjacency: Dict[str, Set[str]],
     frozen_modules: FrozenSet[str],
@@ -537,14 +595,26 @@ def _assert_scc_within_freeze(
     actual_modules, actual_edges = extract_scc_members_and_edges(adjacency)
     new_modules = sorted(actual_modules - frozen_modules)
     new_edges = sorted(actual_edges - frozen_edges)
-    if new_modules or new_edges:
-        details: List[str] = []
-        if new_modules:
-            details.append(f"new SCC modules: {new_modules}")
-        if new_edges:
-            details.append(f"new SCC edges: {new_edges}")
+    stale_modules = sorted(frozen_modules - actual_modules)
+    stale_edges = sorted(frozen_edges - actual_edges)
+    details: List[str] = []
+    if new_modules:
+        details.append(f"new SCC modules: {new_modules}")
+    if new_edges:
+        details.append(f"new SCC edges: {new_edges}")
+    if stale_modules:
+        details.append(
+            "stale frozen SCC modules removed from codebase; "
+            f"shrink FROZEN_API_CYCLE_* to lock in the reduction: {stale_modules}"
+        )
+    if stale_edges:
+        details.append(
+            "stale frozen SCC edges removed from codebase; "
+            f"shrink FROZEN_API_CYCLE_* to lock in the reduction: {stale_edges}"
+        )
+    if details:
         raise AssertionError(
-            "full-package import cycle freeze exceeded; " + "; ".join(details)
+            "full-package import cycle freeze mismatch; " + "; ".join(details)
         )
 
 
@@ -554,8 +624,17 @@ def _assert_edges_within_freeze(
     label: str,
 ) -> None:
     new_edges = sorted(actual_edges - frozen_edges)
+    stale_edges = sorted(frozen_edges - actual_edges)
+    details: List[str] = []
     if new_edges:
-        raise AssertionError(f"{label} freeze exceeded; new edges: {new_edges}")
+        details.append(f"new edges: {new_edges}")
+    if stale_edges:
+        details.append(
+            "stale frozen edges removed from codebase; "
+            f"shrink the frozen constant to lock in the reduction: {stale_edges}"
+        )
+    if details:
+        raise AssertionError(f"{label} freeze mismatch; " + "; ".join(details))
 
 
 def _assert_frozen_entries_valid(
@@ -571,8 +650,9 @@ def _assert_frozen_entries_valid(
 ) -> None:
     """Reject misspelled, deleted-module, or out-of-scope freeze entries.
 
-    Validates module existence and layer scope rather than exact equality with
-    current graph edges so removing a legacy bad import stays green.
+    Validates module existence and layer scope independently from the exact
+    ratchet comparisons in ``_assert_scc_within_freeze`` and
+    ``_assert_edges_within_freeze``.
     """
     missing_cycle_modules = sorted(m for m in frozen_cycle_modules if m not in modules)
     if missing_cycle_modules:
@@ -920,7 +1000,7 @@ def test_cycle_freeze_rejects_new_in_function_edge_inside_existing_scc(
 
 
 def test_cycle_freeze_allows_removing_existing_edge(tmp_path: Path) -> None:
-    """Shrinking an existing SCC or breaking it entirely must remain green."""
+    """Removing a frozen SCC edge requires shrinking and blocks reintroduction."""
     pkg = tmp_path / "pkg"
     pkg.mkdir()
     (pkg / "__init__.py").write_text("", encoding="utf-8")
@@ -938,13 +1018,29 @@ def test_cycle_freeze_allows_removing_existing_edge(tmp_path: Path) -> None:
             ("pkg.a", "pkg.c"),
         }
     )
-    _assert_scc_within_freeze(adjacency, frozen_modules, frozen_edges)
+    with pytest.raises(AssertionError) as exc_info:
+        _assert_scc_within_freeze(adjacency, frozen_modules, frozen_edges)
+    message = str(exc_info.value)
+    assert "stale frozen SCC modules removed from codebase" in message
+    assert "stale frozen SCC edges removed from codebase" in message
+    assert "shrink FROZEN_API_CYCLE_* to lock in the reduction" in message
+
+    shrunk_modules: FrozenSet[str] = frozenset()
+    shrunk_edges: FrozenSet[Edge] = frozenset()
+    _assert_scc_within_freeze(adjacency, shrunk_modules, shrunk_edges)
+
+    (pkg / "c.py").write_text("from .a import VAL_A\nVAL_C = VAL_A\n", encoding="utf-8")
+    reintroduced_adj = build_import_graph(collect_modules(pkg, tmp_path))
+    with pytest.raises(AssertionError) as reintro_exc:
+        _assert_scc_within_freeze(reintroduced_adj, shrunk_modules, shrunk_edges)
+    assert "new SCC edges" in str(reintro_exc.value)
+    assert "('pkg.c', 'pkg.a')" in str(reintro_exc.value)
 
 
 def test_services_to_routes_freeze_rejects_new_import_and_allows_shrinking(
     tmp_path: Path,
 ) -> None:
-    """New services -> routes imports must fail; removed frozen imports pass."""
+    """New or reintroduced services -> routes edges fail; shrinking locks them out."""
     pkg = tmp_path / "pkg"
     services = pkg / "api" / "services"
     routes = pkg / "api" / "routes"
@@ -987,17 +1083,43 @@ def test_services_to_routes_freeze_rejects_new_import_and_allows_shrinking(
         "pkg.api.services",
         dst_prefix="pkg.api.routes",
     )
-    _assert_edges_within_freeze(shrunk_actual, frozen, "api.services -> api.routes")
+    with pytest.raises(AssertionError) as stale_exc:
+        _assert_edges_within_freeze(shrunk_actual, frozen, "api.services -> api.routes")
+    stale_message = str(stale_exc.value)
+    assert "stale frozen edges removed from codebase" in stale_message
+    assert "shrink the frozen constant to lock in the reduction" in stale_message
+
+    shrunk_frozen: FrozenSet[Edge] = frozenset()
+    _assert_edges_within_freeze(
+        shrunk_actual, shrunk_frozen, "api.services -> api.routes"
+    )
     _assert_frozen_entries_valid(
         modules,
         frozenset(),
         frozenset(),
-        frozen,
+        shrunk_frozen,
         frozenset(),
         services_prefix="pkg.api.services",
         routes_prefix="pkg.api.routes",
         utils_prefix="pkg.utils",
     )
+
+    (services / "search.py").write_text(
+        "def run():\n    from ..routes.audit import AUDIT\n    return AUDIT\n",
+        encoding="utf-8",
+    )
+    reintroduced_actual = extract_cross_package_edges(
+        build_import_graph(collect_modules(pkg, tmp_path)),
+        "pkg.api.services",
+        dst_prefix="pkg.api.routes",
+    )
+    with pytest.raises(
+        AssertionError,
+        match=r"new edges: .*\('pkg\.api\.services\.search', 'pkg\.api\.routes\.audit'\)",
+    ):
+        _assert_edges_within_freeze(
+            reintroduced_actual, shrunk_frozen, "api.services -> api.routes"
+        )
 
 
 @pytest.mark.parametrize("target_pkg", ["api", "llm", "transcriber"])
@@ -1094,3 +1216,65 @@ def test_frozen_entry_validation_rejects_dead_or_out_of_scope_entries(
             frozenset({("pkg.utils.u1", "pkg.utils.u2")}),
             **prefixes,
         )
+
+
+def test_no_dynamic_imports_bypass_dependency_graph() -> None:
+    """Reject dynamic import calls in runtime source that evade AST checks."""
+    modules, _ = _load_full_repo_graph()
+    hits = find_dynamic_imports(modules)
+    assert not hits, f"dynamic imports bypass static dependency freezes: {hits}"
+
+
+@pytest.mark.parametrize(
+    "call_name",
+    sorted(DYNAMIC_IMPORT_TARGETS),
+)
+def test_find_dynamic_imports_catches_top_level_and_in_function_calls(
+    tmp_path: Path,
+    call_name: str,
+) -> None:
+    """Every targeted dynamic import helper must be caught at top level and in defs."""
+    pkg = tmp_path / "dyn"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "mod.py").write_text(
+        f"top = {call_name}('pkg.target')\n"
+        "def loader():\n"
+        f"    return {call_name}('pkg.other')\n",
+        encoding="utf-8",
+    )
+
+    hits = find_dynamic_imports(collect_modules(pkg, tmp_path))
+    assert hits == [
+        ("dyn.mod", 1, call_name),
+        ("dyn.mod", 3, call_name),
+    ]
+
+
+def test_find_dynamic_imports_skips_type_checking_and_ignores_normal_calls(
+    tmp_path: Path,
+) -> None:
+    """Verified TYPE_CHECKING blocks and normal calls must not trigger false hits."""
+    pkg = tmp_path / "dyn_tc"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "clean.py").write_text(
+        "from typing import TYPE_CHECKING\n"
+        "if TYPE_CHECKING:\n"
+        "    importlib.import_module('pkg.typing_only')\n"
+        "def run(helper, obj):\n"
+        "    helper.load('pkg.target')\n"
+        "    return obj.import_module('not_importlib')\n",
+        encoding="utf-8",
+    )
+    (pkg / "else_branch.py").write_text(
+        "from typing import TYPE_CHECKING\n"
+        "if TYPE_CHECKING:\n"
+        "    importlib.import_module('pkg.typing_only')\n"
+        "else:\n"
+        "    __import__('pkg.runtime')\n",
+        encoding="utf-8",
+    )
+
+    hits = find_dynamic_imports(collect_modules(pkg, tmp_path))
+    assert hits == [("dyn_tc.else_branch", 5, "__import__")]
