@@ -1,5 +1,5 @@
 # Draft PRs cannot be merged, so the heavy Chromium regression is skipped while a
-# PR is a draft to save self-hosted runner capacity. Turning the PR ready emits
+# PR is a draft to save runner capacity. Turning the PR ready emits
 # ready_for_review, which immediately triggers the full blocking chromium-regression
 # check, and push to main keeps full coverage for every merged change, so real page
 # coverage before and after merge is unchanged.
@@ -17,9 +17,9 @@ permissions:
 
 jobs:
   chromium-regression:
-    # Only run PRs on the self-hosted pool when ready, from this repository, and not opened by dependabot[bot] (Refs #606).
-    if: github.event_name != 'pull_request' || (!github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login != 'dependabot[bot]')
-    runs-on: [self-hosted, ci]
+    # Run on GitHub-hosted ubuntu-latest so all ready PRs (including fork and dependabot PRs) stay blocked without self-hosted exposure (Refs #606).
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v6
@@ -77,17 +77,30 @@ jobs:
           print(f'Browser scope: run={run}, reason={reason}')
           PY
 
-      - name: Verify runner-provided toolchain
+      - uses: actions/setup-python@v5
         if: steps.scope.outputs.run_browser == 'true'
-        run: which uv && uv --version && uv cache dir && npm config get cache
-      - name: Install Python dependencies
+        with:
+          python-version: "3.11"
+      - uses: astral-sh/setup-uv@v5
         if: steps.scope.outputs.run_browser == 'true'
-        run: uv sync --frozen
-
+        with:
+          enable-cache: true
+      - name: Ensure ffmpeg and ffprobe are available
+        if: steps.scope.outputs.run_browser == 'true'
+        run: |
+          if ! command -v ffmpeg >/dev/null 2>&1 || ! command -v ffprobe >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y ffmpeg
+          fi
       - uses: actions/setup-node@v4
         if: steps.scope.outputs.run_browser == 'true'
         with:
           node-version: "22"
+      - name: Verify toolchain
+        if: steps.scope.outputs.run_browser == 'true'
+        run: which uv && uv --version && which python3 && python3 --version && which ffmpeg && which ffprobe && which node && node --version
+      - name: Install Python dependencies
+        if: steps.scope.outputs.run_browser == 'true'
+        run: uv sync --frozen
       - name: Install root Node dependencies
         if: steps.scope.outputs.run_browser == 'true'
         run: npm ci
@@ -98,7 +111,7 @@ jobs:
       - name: Install canonical Chromium browser
         if: steps.scope.outputs.run_browser == 'true'
         working-directory: e2e
-        run: npx playwright install chromium
+        run: npx playwright install --with-deps chromium
 
       - name: Run existing Vitest web contracts
         if: steps.scope.outputs.run_browser == 'true'
