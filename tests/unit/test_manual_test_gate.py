@@ -70,7 +70,6 @@ def test_manual_network_marker_does_not_deselect_sibling_unit_items():
 # ---------------------------------------------------------------------------
 # Behaviour of the VTAPI_TESTS_MANUAL switch (issue #116)
 # ---------------------------------------------------------------------------
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
 MANUAL_FILE = "tests/manual/test_wechat_real.py"
 # This node fails outright when the placeholder config was not seeded.
 CONFIG_SENSITIVE_NODE = (
@@ -78,9 +77,10 @@ CONFIG_SENSITIVE_NODE = (
     "::TestSummaryShareButton::test_share_text_format_documents_optional_original_url_line"
 )
 
-# Values the switch must ignore (everything except "1").
-NON_TRUTHY_VALUES = [None, "true", "yes", "TRUE", "0", ""]
-ALL_VALUES = ["1", "true", "yes", "TRUE", None]
+# Representative subprocess boundary values (unset, #116 regression "true", "1").
+# The full 8-spelling matrix is pinned in-process by SWITCH_MATRIX below.
+REPRESENTATIVE_NON_TRUTHY_VALUES = [None, "true"]
+REPRESENTATIVE_SWITCH_VALUES = [None, "true", "1"]
 
 
 def _run_pytest(value, *args):
@@ -100,9 +100,14 @@ def _run_pytest(value, *args):
     )
 
 
-@pytest.mark.parametrize("value", ALL_VALUES, ids=lambda v: "unset" if v is None else v)
+@pytest.mark.parametrize(
+    "value", REPRESENTATIVE_SWITCH_VALUES, ids=lambda v: "unset" if v is None else v
+)
 def test_default_suite_passes_regardless_of_switch_value(value):
-    """`make test` semantics are identical for every spelling of the switch.
+    """`make test` semantics match across representative switch states.
+
+    Subprocess coverage checks unset, historical regression spelling "true", and
+    "1"; the full 8-spelling matrix is pinned in-process by SWITCH_MATRIX.
 
     Regression: VTAPI_TESTS_MANUAL=true used to disable the placeholder-config
     seeding and turn the main gate red while running zero manual tests.
@@ -113,8 +118,16 @@ def test_default_suite_passes_regardless_of_switch_value(value):
     assert "failed" not in result.stdout
 
 
-@pytest.mark.parametrize("value", NON_TRUTHY_VALUES, ids=lambda v: "unset" if v is None else repr(v))
+@pytest.mark.parametrize(
+    "value",
+    REPRESENTATIVE_NON_TRUTHY_VALUES,
+    ids=lambda v: "unset" if v is None else repr(v),
+)
 def test_manual_file_is_skipped_without_truthy_value(value):
+    """Skip manual tests in a subprocess for unset and regression spelling "true".
+
+    The full 8-spelling non-truthy matrix is pinned in-process by SWITCH_MATRIX.
+    """
     result = _run_pytest(value, MANUAL_FILE, "-rs")
 
     assert result.returncode == 0, result.stdout + result.stderr
@@ -190,10 +203,16 @@ def _run_sandbox_pytest(root: Path, value, *args) -> subprocess.CompletedProcess
     )
 
 
-@pytest.mark.parametrize("value", [None, "true", "yes", "1"], ids=lambda v: "unset" if v is None else v)
+@pytest.mark.parametrize(
+    "value", REPRESENTATIVE_SWITCH_VALUES, ids=lambda v: "unset" if v is None else v
+)
 @pytest.mark.parametrize("config_present", [False, True], ids=["no-config", "config-present"])
 def test_placeholder_config_is_injected_in_both_disk_states(tmp_path, value, config_present):
-    """The injected placeholder wins over disk, for every switch value and both disk states.
+    """The injected placeholder wins over disk for representative switch values and both disk states.
+
+    Subprocess coverage checks unset, historical regression spelling "true", and
+    "1" across both disk states; the full 8-spelling matrix is pinned in-process
+    by SWITCH_MATRIX.
 
     Both halves of the promise are parameterised on purpose. An earlier version
     only ran the "config.jsonc missing" state while its docstring claimed both,
