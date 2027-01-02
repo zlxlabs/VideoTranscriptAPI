@@ -281,8 +281,91 @@ def test_tikhub_original_audio_tolerates_unlabeled_peer_and_malformed_items(make
         ]},
     }})
     info = downloader.get_video_info(URL)
-    assert info["download_url"] == first
+    assert info["download_url"] == second
     assert info["audio_language"] == "zh-Hant"
+    downloader.make_api_request.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "items,audio_language,expected_index,expected_language",
+    [
+        (
+            [
+                {"url": "https://audio.example/0.m4a?acont=original", "audioTrack": "not-a-dict"},
+                {"url": "https://audio.example/1.m4a?acont=original", "language": "zh-Hant"},
+            ],
+            "en",
+            None,
+            "en",
+        ),
+        (
+            [
+                {"url": "https://audio.example/0.m4a?acont=original", "language": "zh-Hant"},
+            ],
+            "en",
+            None,
+            "en",
+        ),
+        (
+            [
+                {"url": "https://audio.example/0.m4a?acont=original", "audioTrack": "not-a-dict"},
+                {"url": "https://audio.example/1.m4a?acont=original", "language": "en-GB"},
+            ],
+            "en",
+            1,
+            "en-GB",
+        ),
+        (
+            [
+                {"url": "https://audio.example/0.m4a?acont=original"},
+                {"url": "https://audio.example/1.m4a?acont=original"},
+            ],
+            "en",
+            0,
+            "en",
+        ),
+        (
+            [
+                {"url": "https://audio.example/0.m4a?acont=original", "language": "en"},
+                {"url": "https://audio.example/1.m4a?acont=original", "language": "zh-Hant"},
+            ],
+            None,
+            None,
+            None,
+        ),
+        (
+            [
+                {"url": "https://audio.example/0.m4a?acont=original", "language": "en"},
+                {"url": "https://audio.example/1.m4a?acont=original", "language": "zh-Hant"},
+            ],
+            "en",
+            None,
+            "en",
+        ),
+        (
+            [
+                {"url": "https://audio.example/0.m4a?acont=dubbed-auto", "language": "zh-Hant"},
+                {"url": "https://audio.example/1.m4a?acont=original", "language": "en"},
+            ],
+            "en",
+            1,
+            "en",
+        ),
+    ],
+)
+def test_tikhub_original_audio_same_track_and_conflict_fail_closed(
+    items, audio_language, expected_index, expected_language, make_downloader
+):
+    downloader = make_downloader()
+    downloader.make_api_request = Mock(return_value={"code": 200, "data": {
+        "title": "How the story began",
+        "audio_language": audio_language,
+        "audios": {"items": items},
+    }})
+    info = downloader.get_video_info(URL)
+    expected_url = items[expected_index]["url"] if expected_index is not None else None
+    assert info["download_url"] == expected_url
+    assert info["audio_language"] == expected_language
     downloader.make_api_request.assert_called_once()
 
 
