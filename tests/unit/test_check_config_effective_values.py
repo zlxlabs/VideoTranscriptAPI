@@ -16,6 +16,7 @@
    直调真实 load_and_validate_config 与 main.py._llm_effective_values。
 """
 
+from concurrent.futures import ThreadPoolExecutor
 import importlib.util
 import json
 import os
@@ -197,8 +198,70 @@ def _assert_matches_real_parser(effective: dict, config: dict) -> None:
         assert effective[field]["value"] == getattr(real, field), field
 
 
-def test_check_config_prints_exactly_nine_whitelisted_fields(tmp_path):
-    result, config = _run_check_config(tmp_path, {})
+def _run_missing_llm_check_config(tmp_path: Path):
+    """Run main.py --check-config with required llm section removed."""
+    config = _base_config(tmp_path)
+    config.pop("llm")
+    config_path = tmp_path / "config.json"
+    config_path.write_text(json.dumps(config), encoding="utf-8")
+
+    result = subprocess.run(
+        [sys.executable, str(MAIN_PY), "--check-config", "--config", str(config_path)],
+        cwd=str(PROJECT_ROOT),
+        env=_clean_env(tmp_path),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return result, config
+
+
+_CLI_SMOKE_LLM_SECTIONS = {
+    "test_check_config_prints_exactly_nine_whitelisted_fields": {},
+    "test_output_never_leaks_credentials": {
+        "segmentation": {"enable_threshold": 3000},
+        "structured_calibration": {"min_chunk_length": 111},
+    },
+    "test_disabled_backends_and_omitted_sections_still_report": {},
+    "test_missing_llm_section_still_fails_through_original_error_path": None,
+}
+
+
+@pytest.fixture(scope="module")
+def _cli_smoke_results(request, tmp_path_factory):
+    """Run only the selected CLI smoke subprocesses concurrently with isolated dirs."""
+    this_file = Path(__file__).resolve()
+    selected = [
+        name
+        for name in _CLI_SMOKE_LLM_SECTIONS
+        if any(
+            Path(item.path).resolve() == this_file and item.originalname == name
+            for item in request.session.items
+        )
+    ]
+    if not selected:
+        return {}
+
+    root_dir = tmp_path_factory.mktemp("check_config_cli_smoke")
+
+    def _run_probe(name: str):
+        probe_dir = root_dir / name
+        probe_dir.mkdir()
+        llm_section = _CLI_SMOKE_LLM_SECTIONS[name]
+        if llm_section is None:
+            result, config = _run_missing_llm_check_config(probe_dir)
+        else:
+            result, config = _run_check_config(probe_dir, llm_section)
+        return name, (result, config, probe_dir)
+
+    with ThreadPoolExecutor(max_workers=min(4, len(selected))) as pool:
+        return dict(pool.map(_run_probe, selected))
+
+
+def test_check_config_prints_exactly_nine_whitelisted_fields(_cli_smoke_results):
+    result, config, _probe_dir = _cli_smoke_results[
+        "test_check_config_prints_exactly_nine_whitelisted_fields"
+    ]
     effective = _effective(result)
 
     assert tuple(sorted(effective)) == tuple(sorted(WHITELIST_FIELDS))
@@ -317,14 +380,10 @@ def test_structured_fallback_strategy_follows_truthiness_branch(
     _assert_matches_real_parser(effective, config)
 
 
-def test_output_never_leaks_credentials(tmp_path):
-    result, config = _run_check_config(
-        tmp_path,
-        {
-            "segmentation": {"enable_threshold": 3000},
-            "structured_calibration": {"min_chunk_length": 111},
-        },
-    )
+def test_output_never_leaks_credentials(_cli_smoke_results):
+    result, config, _probe_dir = _cli_smoke_results[
+        "test_output_never_leaks_credentials"
+    ]
     assert result.returncode == 0, result.stderr
     effective = _effective(result)
     assert effective["enable_threshold"] == {"value": 3000, "source": "config"}
@@ -348,35 +407,27 @@ def test_output_never_leaks_credentials(tmp_path):
         assert leaked_key not in result.stderr, leaked_key
 
 
-def test_disabled_backends_and_omitted_sections_still_report(tmp_path):
+def test_disabled_backends_and_omitted_sections_still_report(_cli_smoke_results):
     """llm 只填 4 个硬键、下游后端显式关闭：--check-config 仍成功，仍给出
     9 项生效值，且不创建任何运行期目录/文件。"""
-    result, config = _run_check_config(tmp_path, {})
+    result, config, probe_dir = _cli_smoke_results[
+        "test_disabled_backends_and_omitted_sections_still_report"
+    ]
     assert result.returncode == 0, result.stderr
     effective = _effective(result)
     assert set(effective) == set(WHITELIST_FIELDS)
 
     for created in ("cache", "workspace", "temp", "audit.db", "app.log"):
-        assert not (tmp_path / created).exists(), created
+        assert not (probe_dir / created).exists(), created
     _assert_matches_real_parser(effective, config)
 
 
-def test_missing_llm_section_still_fails_through_original_error_path(tmp_path):
+def test_missing_llm_section_still_fails_through_original_error_path(_cli_smoke_results):
     """诊断只在成功路径追加输出；缺必填 llm 段继续沿原错误路径，不新增
     catch/fallback。"""
-    config = _base_config(tmp_path)
-    config.pop("llm")
-    config_path = tmp_path / "config.json"
-    config_path.write_text(json.dumps(config), encoding="utf-8")
-
-    result = subprocess.run(
-        [sys.executable, str(MAIN_PY), "--check-config", "--config", str(config_path)],
-        cwd=str(PROJECT_ROOT),
-        env=_clean_env(tmp_path),
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    result, _config, _probe_dir = _cli_smoke_results[
+        "test_missing_llm_section_still_fails_through_original_error_path"
+    ]
     assert result.returncode != 0
     assert "Configuration OK" not in result.stdout
     assert "llm" in result.stderr
