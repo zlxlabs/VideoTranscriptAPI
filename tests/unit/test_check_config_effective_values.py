@@ -228,7 +228,13 @@ _CLI_SMOKE_LLM_SECTIONS = {
 
 
 def _module_runs_on_single_worker(config: pytest.Config) -> bool:
-    """Return True only when all items in this module stay on one worker."""
+    """Return True only when all items in this module stay on one worker.
+
+    Inside pytest-xdist workers `config.option.dist` is always `'no'`, so
+    worker-level distribution must be read from `config.workerinput["workercount"]`
+    and `mainargv`. Unknown or missing metadata fails safe to `False` so
+    per-item xdist never duplicates subprocess smokes across workers.
+    """
     workerinput = getattr(config, "workerinput", None)
     if workerinput is None:
         return True
