@@ -271,6 +271,7 @@ def test_missing_task_dir_fails_fast_with_visibility_code(tmp_path, monkeypatch)
                 temp_manager=missing_tm,
                 _finalize_presentation_fields=lambda t, a, d: (t, a, d),
                 _fail_task_and_notify=lambda msg, **_k: {"status": "failed", "message": msg},
+                _facade=transcription,
             )
 
         yt_dl, _rec = make_youtube_api_downloader(
@@ -293,6 +294,7 @@ def test_missing_task_dir_fails_fast_with_visibility_code(tmp_path, monkeypatch)
             task_notifier=SimpleNamespace(),
             _finalize_presentation_fields=lambda t, a, d: (t, a, d),
             _fail_task_and_notify=lambda msg, **_k: failures.append(msg) or {"status": "failed", "message": msg},
+            _facade=transcription,
         )
     finally:
         loguru_logger.remove(sink_id)

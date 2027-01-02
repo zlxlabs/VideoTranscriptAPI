@@ -25,6 +25,11 @@ from ..context import (
     lazy_resource,
 )
 from ..services.summary_ratio_stats import compute_summary_ratio_stats
+from ..services.task_attribution import (
+    SUBMISSION_ENDPOINTS,
+    _submission_log_join_condition,
+    _task_attribution_condition,
+)
 from ..services.transcription import TranscribeResponse, verify_token
 from ...llm.core.summary_budget import SummaryBudgetConfig
 from ..services.view_token_resolver import ViewTokenResolver
@@ -56,80 +61,6 @@ usage_recorder = lazy_resource(get_usage_recorder)
 user_manager = lazy_resource(get_user_manager)
 
 router = APIRouter(prefix="/api/audit", tags=["audit"])
-
-# Endpoints that create a new task_id and are therefore eligible to establish
-# history/summary ownership as a *legacy* fallback -- used both by the
-# tenancy condition in get_history() and the ownership check inside
-# get_task_summary() below. Must be kept in sync with the literal endpoint
-# strings routes/tasks.py passes to audit_logger.log_api_call() in
-# transcribe_video()/recalibrate() -- deliberately excludes
-# f"/api/task/{task_id}" (get_task_status's progress-query endpoint): polling
-# is a designed-for read-only capability (routes/tasks.py::get_task_status)
-# and must never grant history ownership, only submission does.
-SUBMISSION_ENDPOINTS = ("/api/transcribe", "/api/recalibrate")
-
-
-def _submission_log_join_condition() -> tuple[str, list]:
-    """构造 `LEFT JOIN api_audit_logs a` 的 ON 子句限制条件：只关联提交类
-    端点（/api/transcribe、/api/recalibrate）产生的那一行审计记录，不关联
-    同一 task_id 下可能存在的、任意多条 GET /api/task/{task_id} 轮询行。
-
-    本地 codex review 第 6 轮 G1：驱动表反转（见 _task_attribution_
-    condition 的说明）后，所有查询都以 task_audit_snapshots s 为 FROM 表、
-    api_audit_logs a 只是 LEFT JOIN 上去补充展示字段（video_url/
-    wechat_webhook/api_key_masked/request_time）或legacy 归属判断。这条
-    限制条件必须放进 ON 子句而不是 WHERE：调用方现在都是 `FROM s LEFT JOIN
-    a`，如果限制条件写进 WHERE，等价于把 LEFT JOIN 退化成 INNER JOIN——
-    提交日志行缺失（写库失败等）的快照会被整体过滤掉，重新引入本函数要
-    防止的"任务从历史里消失"。写进 ON 则只影响 a 侧关联到哪一行（至多
-    一行——同一 task_id 在提交类端点上全局只会有一条记录，见 create_task
-    每次生成全新 task_id 的既有假设），不影响 s 侧行本身的去留，也不会
-    像 `a.user_id = ?` 那样在 s 侧行沿用 a 值时引入按用户过滤的副作用。
-
-    Returns:
-        (sql_fragment, params)：sql_fragment 拼进
-        `ON a.task_id = s.task_id AND {sql_fragment}`；params 是对应的
-        绑定参数（SUBMISSION_ENDPOINTS 的值）。
-    """
-    placeholders = ",".join("?" for _ in SUBMISSION_ENDPOINTS)
-    return f"a.endpoint IN ({placeholders})", list(SUBMISSION_ENDPOINTS)
-
-
-def _task_attribution_condition(user_id: Optional[str]) -> tuple[str, list]:
-    """共享的任务归属谓词，供任何以 `task_audit_snapshots s` 为驱动表、
-    并按 `_submission_log_join_condition()` LEFT JOIN 了 `api_audit_logs a`
-    的查询复用（目前 get_history()、get_filter_options()、
-    get_task_summary() 的 _check_ownership 三处）。
-
-    驱动表反转（本地 codex review 第 6 轮 G1）：此前 get_history()/
-    get_filter_options() 仍以 api_audit_logs a 为 FROM 表，
-    task_audit_snapshots.submitted_by 只是 JOIN 上去的附加判断条件——而
-    AuditLogger.log_api_call() 会吞掉所有 SQLite 异常并返回 False，调用方
-    （routes/tasks.py）从不检查这个返回值。一旦"提交类端点"那一行审计日志
-    写失败，任务依然有完整、正确归属的 task_audit_snapshots 快照（
-    submitted_by 由 create_task() 从调用方的内存态 user_id 直接写入，不
-    依赖审计日志是否写成功），但以 a 为驱动表会漏掉没有提交审计行的任务。
-
-    修复：所有三处查询翻转为 `FROM task_audit_snapshots s LEFT JOIN
-    api_audit_logs a`，s.submitted_by 成为唯一权威判定，不再要求 a 存在。
-    本函数只负责这条归属谓词本身：submitted_by 有值（任务创建时由
-    /api/transcribe、/api/recalibrate 写入）就是权威判定，与 a 是否存在
-    无关；为 NULL（本 PR 迁移前的存量任务）时退回旧的审计行判断——但
-    a 已经在 ON 子句里被 _submission_log_join_condition() 限制到提交类
-    端点，这里只需再比较 a.user_id，无需重复写 endpoint 条件。
-
-    Args:
-        user_id: 当前调用方的 user_id，用于 submitted_by / a.user_id 比较。
-
-    Returns:
-        (sql_fragment, params)：sql_fragment 是一段可直接拼进 WHERE 子句的
-        括号表达式；params 是按 sql_fragment 中占位符顺序绑定的参数列表
-        （user_id 出现两次，OR 的两个分支各一次），调用方直接原样拼进自己
-        的 params 列表即可。
-    """
-    condition = "(s.submitted_by = ? OR (s.submitted_by IS NULL AND a.user_id = ?))"
-    params = [user_id, user_id]
-    return condition, params
 
 
 def _normalize_history_status(status: Optional[str]) -> str:

@@ -17,7 +17,7 @@ from ..context import (
     get_user_manager,
     lazy_resource,
 )
-from . import task_convergence
+import video_transcript_api.api.routes.task_convergence as task_convergence
 from .audit import check_view_token_ownership
 from .task_status_view import get_task_status_impl
 from ..inflight_registry import admit_new_task, release_task_admission

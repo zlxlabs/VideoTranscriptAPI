@@ -20,7 +20,7 @@ from ...utils.timeutil.timezone_helper import (
     get_configured_timezone_name,
     local_date_range_to_utc_bounds,
 )
-from ..routes.audit import (
+from .task_attribution import (
     _submission_log_join_condition,
     _task_attribution_condition,
 )

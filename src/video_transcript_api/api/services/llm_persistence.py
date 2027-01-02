@@ -56,10 +56,10 @@ def _save_llm_results(
     summary_backfill: bool = False,
     processing_options: Optional[dict] = None,
     plain_structured_active: bool = False,
+    *,
+    _facade,
 ):
     """Publish one round, preserving layers this round did not request."""
-    from . import llm_ops as _facade
-
     logger = _facade.logger
     cache_manager = _facade.cache_manager
     stats = result_dict.get("stats", {})

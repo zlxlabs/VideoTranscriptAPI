@@ -303,6 +303,7 @@ class TestRunnerProvenanceWrite:
             notification_channel=None, notification_webhooks={}, tracker=_FakeTracker(),
             task_notifier=None, _finalize_presentation_fields=lambda t, a, d: (t, a, d),
             _fail_task_and_notify=lambda msg, **k: {"status": "failed", "message": msg},
+            _facade=transcription_facade,
         )
         assert out["status"] == "success"
         cached = cm.get_cache_strict("youtube", "ytfast1", use_speaker_recognition=False)
@@ -330,6 +331,7 @@ class TestRunnerProvenanceWrite:
             notification_channel=None, notification_webhooks={}, tracker=_FakeTracker(),
             task_notifier=None, _finalize_presentation_fields=lambda t, a, d: (t, a, d),
             _fail_task_and_notify=lambda msg, **k: {"status": "failed", "message": msg},
+            _facade=transcription_facade,
         )
         assert out["status"] == "success"
         cached = cm.get_cache_strict("youtube", "ytfastasr", use_speaker_recognition=False)
@@ -351,7 +353,7 @@ class TestRunnerProvenanceWrite:
             _fail_task_and_notify=lambda msg, **k: {"status": "failed", "message": msg},
         )
         kwargs.update(overrides)
-        return _run_standard_download_and_asr(**kwargs)
+        return _run_standard_download_and_asr(_facade=transcription_facade, **kwargs)
 
     def test_standard_runner_bilibili_youtube_subtitle_and_capswriter_asr(self, monkeypatch, cm, tmp_path):
         audio, task_dir = _patch_asr_common(monkeypatch, cm, tmp_path)

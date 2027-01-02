@@ -59,14 +59,13 @@ def _run_standard_download_and_asr(
     _finalize_presentation_fields,
     _fail_task_and_notify,
     metadata_obj=None,
+    _facade,
 ) -> dict:
     """平台字幕直通或下载 + 音轨准入 + ASR 落盘，并交接 LLM 阶段。
 
     Returns:
         调用方应直接 return 的响应 dict。
     """
-    from . import transcription as _facade
-
     if has_separate_download_url:
         platform, video_id = resolve_media_storage_identity(
             platform, media_id or video_id, download_url=download_url
@@ -435,7 +434,7 @@ def _run_standard_download_and_asr(
                     transcriber = _facade.Transcriber(output_dir=str(task_dir))
                     if local_media_path is not None:
                         transcriber.capswriter_client.write_admission = (
-                            _local_upload_write_admission(task_id)
+                            _local_upload_write_admission(task_id, _facade=_facade)
                         )
                     temp_output_base = (
                         f"{time.strftime('%y%m%d-%H%M%S')}-{task_id or uuid.uuid4().hex[:8]}"

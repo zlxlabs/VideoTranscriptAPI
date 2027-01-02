@@ -3,6 +3,8 @@ import json
 from pathlib import Path
 from typing import Optional, Any
 
+from fastapi import Header, Request
+
 from ..processing_options import ProcessingOptions, normalize_processing_options
 from .request_models import (
     GenerateNotesRequest,
@@ -70,25 +72,155 @@ from .audio_admission import (
     _AUDIO_ADMISSION_PROBE_FAILED_MSG,
     _AUDIO_ADMISSION_PROBE_TIMEOUT,
     _bounded_stderr_head,
-    _ensure_audio_track,
+    _ensure_audio_track as _impl_ensure_audio_track,
     _extract_speaker_labels,
-    _local_upload_write_admission,
+    _local_upload_write_admission as _impl_local_upload_write_admission,
     _probe_media_duration,
     _rebuild_text_from_segments,
 )
-from .llm_handoff import _handoff_to_llm_stage, _register_llm_handoff
+from .llm_handoff import (
+    _handoff_to_llm_stage as _impl_handoff_to_llm_stage,
+    _register_llm_handoff as _impl_register_llm_handoff,
+)
 from .media_metadata import (
     TranscribeResponse,
     extract_filename_from_url,
-    finalize_presentation_metadata,
+    finalize_presentation_metadata as _impl_finalize_presentation_metadata,
     generate_media_id_from_url,
-    merge_metadata,
+    merge_metadata as _impl_merge_metadata,
     normalize_presentation_fields,
-    verify_token,
+    verify_token as _impl_verify_token,
 )
-from .transcription_asr_runner import _run_standard_download_and_asr
-from .transcription_cache_hit import _try_handle_cache_hit
-from .transcription_youtube_fast_path import _run_youtube_api_fast_path
+from .transcription_asr_runner import (
+    _run_standard_download_and_asr as _impl_run_standard_download_and_asr,
+)
+from .transcription_cache_hit import (
+    _try_handle_cache_hit as _impl_try_handle_cache_hit,
+)
+from .transcription_youtube_fast_path import (
+    _run_youtube_api_fast_path as _impl_run_youtube_api_fast_path,
+)
+
+
+class _TranscriptionFacade:
+    """Live attribute view over transcription globals so monkeypatches stay visible."""
+
+    @property
+    def logger(self):
+        return logger
+
+    @property
+    def cache_manager(self):
+        return cache_manager
+
+    @property
+    def llm_task_queue(self):
+        return llm_task_queue
+
+    @property
+    def user_manager(self):
+        return user_manager
+
+    @property
+    def get_config(self):
+        return get_config
+
+    @property
+    def get_runtime(self):
+        return get_runtime
+
+    @property
+    def get_temp_manager(self):
+        return get_temp_manager
+
+    @property
+    def get_inflight_registry(self):
+        return get_inflight_registry
+
+    @property
+    def create_downloader(self):
+        return create_downloader
+
+    @property
+    def FunASRSpeakerClient(self):
+        return FunASRSpeakerClient
+
+    @property
+    def Transcriber(self):
+        return Transcriber
+
+    @property
+    def _TERMINAL_RESOLVER_ERRORS(self):
+        return _TERMINAL_RESOLVER_ERRORS
+
+    @property
+    def _ensure_audio_track(self):
+        return _ensure_audio_track
+
+    @property
+    def _handoff_to_llm_stage(self):
+        return _handoff_to_llm_stage
+
+    @property
+    def _register_llm_handoff(self):
+        return _register_llm_handoff
+
+    @property
+    def finalize_terminal_status_and_notify(self):
+        return finalize_terminal_status_and_notify
+
+
+_TRANSCRIPTION_FACADE = _TranscriptionFacade()
+
+
+def _ensure_audio_track(*args, **kwargs):
+    return _impl_ensure_audio_track(*args, _facade=_TRANSCRIPTION_FACADE, **kwargs)
+
+
+def _local_upload_write_admission(*args, **kwargs):
+    return _impl_local_upload_write_admission(
+        *args, _facade=_TRANSCRIPTION_FACADE, **kwargs
+    )
+
+
+def _handoff_to_llm_stage(*args, **kwargs):
+    return _impl_handoff_to_llm_stage(*args, _facade=_TRANSCRIPTION_FACADE, **kwargs)
+
+
+def _register_llm_handoff(*args, **kwargs):
+    return _impl_register_llm_handoff(*args, _facade=_TRANSCRIPTION_FACADE, **kwargs)
+
+
+def merge_metadata(*args, **kwargs):
+    return _impl_merge_metadata(*args, _facade=_TRANSCRIPTION_FACADE, **kwargs)
+
+
+def finalize_presentation_metadata(*args, **kwargs):
+    return _impl_finalize_presentation_metadata(
+        *args, _facade=_TRANSCRIPTION_FACADE, **kwargs
+    )
+
+
+async def verify_token(authorization: str = Header(None), request: Request = None):
+    return await _impl_verify_token(
+        authorization=authorization, request=request, _facade=_TRANSCRIPTION_FACADE
+    )
+
+
+def _run_standard_download_and_asr(*args, **kwargs):
+    return _impl_run_standard_download_and_asr(
+        *args, _facade=_TRANSCRIPTION_FACADE, **kwargs
+    )
+
+
+def _try_handle_cache_hit(*args, **kwargs):
+    return _impl_try_handle_cache_hit(*args, _facade=_TRANSCRIPTION_FACADE, **kwargs)
+
+
+def _run_youtube_api_fast_path(*args, **kwargs):
+    return _impl_run_youtube_api_fast_path(
+        *args, _facade=_TRANSCRIPTION_FACADE, **kwargs
+    )
 
 # 阶段模块在本文件只做 re-export：对外 API 与全部既有 monkeypatch 目标不变。
 logger = lazy_resource(get_logger)

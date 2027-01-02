@@ -41,6 +41,7 @@ def _run_youtube_api_fast_path(
     task_notifier,
     _finalize_presentation_fields,
     _fail_task_and_notify,
+    _facade,
 ) -> Optional[dict]:
     """跑 YouTube API Server 快速路径。
 
@@ -48,8 +49,6 @@ def _run_youtube_api_fast_path(
         处理完成时的响应 dict；``None`` 表示本路径不适用（调用方继续走常规下载
         与 ASR 路径）。
     """
-    from . import transcription as _facade
-
     # ========== YouTube API Server 快速路径 ==========
     # 如果提供了 download_url，则跳过 API Server，强制使用 download_url 下载
     if has_separate_download_url:
@@ -80,7 +79,9 @@ def _run_youtube_api_fast_path(
                 'description': api_result["description"],
                 'platform': api_result["platform"],
             }
-            youtube_merged = merge_metadata(api_metadata, metadata_override, url)
+            youtube_merged = merge_metadata(
+                api_metadata, metadata_override, url, _facade=_facade
+            )
 
             video_title = youtube_merged.get('title', '')
             author = youtube_merged.get('author', '')

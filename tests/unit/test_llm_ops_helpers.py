@@ -149,7 +149,7 @@ def test_transcription_handoff_publishes_llm_job_only_for_valid_task_id(monkeypa
 
     if error:
         with pytest.raises(ValueError, match=f"^{error}$"):
-            _handoff_to_llm_stage("handoff", payload, **kwargs)
+            _handoff_to_llm_stage("handoff", payload, _facade=transcription, **kwargs)
         finalize.assert_called_once_with(
             "handoff",
             TaskStatus.FAILED,
@@ -162,7 +162,7 @@ def test_transcription_handoff_publishes_llm_job_only_for_valid_task_id(monkeypa
         register.assert_not_called()
         assert output.empty()
     else:
-        assert _handoff_to_llm_stage("handoff", payload, **kwargs) is None
+        assert _handoff_to_llm_stage("handoff", payload, _facade=transcription, **kwargs) is None
         finalize.assert_not_called()
         cache_manager.update_task_status.assert_called_once_with("handoff", TaskStatus.CALIBRATING)
         register.assert_called_once_with("handoff")

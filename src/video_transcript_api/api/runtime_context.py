@@ -14,6 +14,7 @@ import datetime
 import queue
 import threading
 from contextlib import contextmanager, nullcontext
+from typing import Any, Callable
 
 from ..utils.logging import setup_logger
 
@@ -22,6 +23,31 @@ from .inflight_registry import _InflightTaskRegistry
 from .runtime_shutdown import _RuntimeShutdownMixin
 
 DEFAULT_CAPSWRITER_MAX_CONCURRENCY = 2
+
+_llm_queue_maxsize_getter: Callable[[], int] | None = None
+_default_runtime_state_getter: Callable[[], tuple[Callable[[], Any], Any]] | None = None
+
+
+def bind_runtime_context_hooks(
+    *,
+    llm_queue_maxsize_getter: Callable[[], int] | None = None,
+    default_runtime_state_getter: Callable[[], tuple[Callable[[], Any], Any]] | None = None,
+) -> None:
+    """Register dynamic accessors owned by api.context without reverse imports."""
+    global _llm_queue_maxsize_getter, _default_runtime_state_getter
+    if llm_queue_maxsize_getter is not None:
+        _llm_queue_maxsize_getter = llm_queue_maxsize_getter
+    if default_runtime_state_getter is not None:
+        _default_runtime_state_getter = default_runtime_state_getter
+
+
+def _get_llm_queue_maxsize() -> int:
+    if _llm_queue_maxsize_getter is None:
+        raise RuntimeError(
+            "runtime_context LLM queue size hook is not bound; "
+            "import video_transcript_api.api.context first"
+        )
+    return _llm_queue_maxsize_getter()
 
 
 def acquire_capswriter_slot(facade, tracker=None):
@@ -33,12 +59,16 @@ def acquire_capswriter_slot(facade, tracker=None):
     and ``facade.get_runtime`` is the unmodified default accessor, returns a
     no-op context instead of failing unrelated tests.
     """
-    from . import context as context_module
-
+    if _default_runtime_state_getter is None:
+        raise RuntimeError(
+            "runtime_context runtime state hook is not bound; "
+            "import video_transcript_api.api.context first"
+        )
+    default_get_runtime, runtime_var = _default_runtime_state_getter()
     get_runtime = facade.get_runtime
     if (
-        get_runtime is context_module.get_runtime
-        and context_module._runtime_var.get() is None
+        get_runtime is default_get_runtime
+        and runtime_var.get() is None
     ):
         return nullcontext(lambda: None)
     return get_runtime().capswriter_slot(tracker)
@@ -48,12 +78,10 @@ class RuntimeContext(_RuntimeShutdownMixin):
     """Resources owned by one FastAPI lifespan."""
 
     def __init__(self, config: dict):
-        # WORKER_STOP_TIMEOUT_SECONDS / LLM_QUEUE_MAXSIZE 仍定义在 context.py：
-        # 测试通过 monkeypatch.setattr(<context module>, ...) 改写的就是那里的
-        # 模块属性，本模块必须在调用时动态读取——顶层静态导入会绕过 patch、
-        # 读到拆分前的旧绑定。运行期导入不构成顶层循环导入，依赖方向保持
-        # context -> runtime_context 单向。
-        from . import context as context_module
+        # WORKER_STOP_TIMEOUT_SECONDS / LLM_QUEUE_MAXSIZE remain owned by
+        # context.py so test monkeypatches there are read dynamically via the
+        # bound accessor hooks without importing context back into this module.
+        llm_queue_maxsize = _get_llm_queue_maxsize()
 
         self.config = validate_config(config)
         self.logger = setup_logger("api_server", config=config, bootstrap=False)
@@ -78,7 +106,7 @@ class RuntimeContext(_RuntimeShutdownMixin):
         self.inflight_registry = _InflightTaskRegistry(
             {
                 "transcription": self.config["concurrent"]["queue_size"],
-                "llm": context_module.LLM_QUEUE_MAXSIZE,
+                "llm": llm_queue_maxsize,
             }
         )
         # LLM 消费泵容量闸门（本地 codex review 第 14 轮，补第 12 轮验收
@@ -102,7 +130,7 @@ class RuntimeContext(_RuntimeShutdownMixin):
         # 不看登记表当前积压了多少，因此第一次 submit 永远能立刻成功，
         # 不存在这个死锁窗口。
         self.llm_submit_semaphore = threading.BoundedSemaphore(
-            context_module.LLM_QUEUE_MAXSIZE
+            llm_queue_maxsize
         )
         # Process-level CapsWriter concurrency gate (issue #601): bounds how
         # many requests enter Transcriber.transcribe concurrently without
@@ -207,8 +235,7 @@ class RuntimeContext(_RuntimeShutdownMixin):
         self.executor = concurrent.futures.ThreadPoolExecutor(
             max_workers=concurrency_config["max_workers"], thread_name_prefix="transcription"
         )
-        from . import context as context_module  # 动态读取 LLM_QUEUE_MAXSIZE，见 __init__ 内说明
-        self.llm_queue = queue.Queue(maxsize=context_module.LLM_QUEUE_MAXSIZE)
+        self.llm_queue = queue.Queue(maxsize=_get_llm_queue_maxsize())
         self.llm_executor = concurrent.futures.ThreadPoolExecutor(
             max_workers=concurrency_config["llm_max_workers"], thread_name_prefix="llm"
         )

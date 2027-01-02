@@ -100,6 +100,7 @@ def _invoke_cache_hit(monkeypatch, cache_data, *, registry, processing_options=N
         tracker=PerfTracker(task_id="task-next"),
         task_notifier=SimpleNamespace(notify_task_status=MagicMock()),
         is_generic_downloader=False,
+        _facade=transcription,
     )
     return result, work_queue.items, mock_logger, finalize_calls
 

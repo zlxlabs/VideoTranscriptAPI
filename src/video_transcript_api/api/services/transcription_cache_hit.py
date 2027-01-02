@@ -41,6 +41,7 @@ def _try_handle_cache_hit(
     tracker,
     task_notifier,
     is_generic_downloader,
+    _facade,
 ) -> dict:
     """处理分层缓存命中：全命中直接置终态 success，部分命中则补层排队。
 
@@ -63,8 +64,6 @@ def _try_handle_cache_hit(
     Returns:
         调用方应直接 return 的响应 dict（含 "status"/"message"/"data"）。
     """
-    from . import transcription as _facade
-
     _facade.logger.info("[缓存检测] ✅ 缓存命中，直接返回")
     _facade.logger.info("找到已存在的缓存记录，跳过下载和转录步骤")
     video_title = cache_data.get("title", "已缓存视频")
@@ -151,7 +150,7 @@ def _try_handle_cache_hit(
     need_speaker_names = False
     if infer_speaker_names_requested and has_speaker_recognition:
         from ...llm.core.speaker_inferencer import SpeakerInferencer
-        from .llm_ops import (
+        from .speaker_refresh import (
             structured_artifact_is_refreshable,
             structured_dialogs_consistent_with_mapping,
         )
@@ -466,6 +465,7 @@ def _try_handle_cache_hit(
         title=video_title,
         author=author,
         description=description,
+        _facade=_facade,
     )
 
     handoff_payload = {

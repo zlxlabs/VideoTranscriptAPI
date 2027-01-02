@@ -93,7 +93,13 @@ def normalize_presentation_fields(
     )
 
 
-def merge_metadata(parsed_metadata: Optional[dict], metadata_override: Optional[dict], url: str) -> dict:
+def merge_metadata(
+    parsed_metadata: Optional[dict],
+    metadata_override: Optional[dict],
+    url: str,
+    *,
+    _facade,
+) -> dict:
     """
     合并解析的元数据和用户提供的元数据覆盖
 
@@ -105,8 +111,6 @@ def merge_metadata(parsed_metadata: Optional[dict], metadata_override: Optional[
     返回:
         dict: 合并后的完整元数据
     """
-    from . import transcription as _facade
-
     logger = _facade.logger
 
     # 步骤1：元数据合并
@@ -182,6 +186,7 @@ def finalize_presentation_metadata(
     title: str,
     author: str,
     description: str,
+    _facade,
 ) -> tuple[str, str, str]:
     """Persist-boundary resolver for presentation fields.
 
@@ -206,8 +211,6 @@ def finalize_presentation_metadata(
     展示字段在兜底之前先过一遍写入边界归一化（issue #484）：标题/作者单行化并
     限宽，标题被改动的原文无损保存进 description。
     """
-    from . import transcription as _facade
-
     logger = _facade.logger
 
     def _accepted_str(value: Any) -> str:
@@ -274,12 +277,15 @@ def finalize_presentation_metadata(
     return resolved_title or "Untitled", resolved_author or "Unknown", resolved_description
 
 
-async def verify_token(authorization: str = Header(None), request: Request = None):
+async def verify_token(
+    authorization: str = Header(None),
+    request: Request = None,
+    *,
+    _facade,
+):
     """
     验证API令牌（支持多用户）
     """
-    from . import transcription as _facade
-
     logger = _facade.logger
     user_manager = _facade.user_manager
 

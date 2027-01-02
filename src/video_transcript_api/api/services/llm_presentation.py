@@ -39,11 +39,10 @@ def _provenance_layers(llm_status: Any) -> dict:
     return {}
 
 
-def log_language_mismatch_regenerate(layer: str, old_language: str, new_language: str) -> None:
+def log_language_mismatch_regenerate(
+    layer: str, old_language: str, new_language: str, *, _facade
+) -> None:
     """Emit the locked LANGUAGE-MISMATCH-REGENERATE warning."""
-    # 被测试 monkeypatch 的门面属性：函数体内动态读取，禁止顶层早绑定。
-    from . import llm_ops as _facade
-
     logger = _facade.logger
 
     logger.warning(
@@ -69,7 +68,9 @@ def _requires_llm_title(
     )
 
 
-def _generate_title_if_needed(llm_task: dict, video_title: str, transcript: str) -> str:
+def _generate_title_if_needed(
+    llm_task: dict, video_title: str, transcript: str, *, _facade
+) -> str:
     """通用下载器场景下使用 LLM 生成标题
 
     Args:
@@ -80,9 +81,6 @@ def _generate_title_if_needed(llm_task: dict, video_title: str, transcript: str)
     Returns:
         str: 标题（可能是生成的或原始的）
     """
-    # 被测试 monkeypatch 的门面属性：函数体内动态读取，禁止顶层早绑定。
-    from . import llm_ops as _facade
-
     logger = _facade.logger
     config = _facade.config
     llm_coordinator = _facade.llm_coordinator
@@ -139,15 +137,12 @@ def _generate_title_if_needed(llm_task: dict, video_title: str, transcript: str)
         return "自定义文件总结"
 
 
-def _structured_calibration_for_plain_enabled() -> bool:
+def _structured_calibration_for_plain_enabled(*, _facade) -> bool:
     """读取 llm.structured_calibration_for_plain 开关（默认 True，T9 验收后翻正）。
 
     配置缺键按 True（与 LLMConfig 默认值一致）；读取异常按 False 兜底——
     失败必须倒向旧 plain 路径行为。
     """
-    # 被测试 monkeypatch 的门面属性：函数体内动态读取，禁止顶层早绑定。
-    from . import llm_ops as _facade
-
     logger = _facade.logger
     config = _facade.config
 
@@ -161,7 +156,7 @@ def _structured_calibration_for_plain_enabled() -> bool:
         return False
 
 
-def _plain_structured_calibrate_requested(llm_task: dict) -> bool:
+def _plain_structured_calibrate_requested(llm_task: dict, *, _facade) -> bool:
     """本轮是否为「plain 源 + 开关开 + 请求校对」的结构化校对（T8 S4）。
 
     仅 calibrate_requested=True（含 recalibrate/calibrate_only——两者都会在
@@ -169,12 +164,9 @@ def _plain_structured_calibrate_requested(llm_task: dict) -> bool:
     calibrate=false 的补层任务必须维持纯文本输入——否则本轮未校准的段落
     会覆盖章节输入，并与缓存里已校准段落的指纹永久 mismatch（永久 nolink）。
     """
-    # 被测试 monkeypatch 的门面属性：函数体内动态读取，禁止顶层早绑定。
-    from . import llm_ops as _facade
-
     normalize_processing_options = _facade.normalize_processing_options
 
-    if not _structured_calibration_for_plain_enabled():
+    if not _structured_calibration_for_plain_enabled(_facade=_facade):
         return False
     processing_options = normalize_processing_options(
         llm_task.get("processing_options")
@@ -182,7 +174,7 @@ def _plain_structured_calibrate_requested(llm_task: dict) -> bool:
     return bool(processing_options.get("calibrate", True))
 
 
-def _resolve_plain_structured_segments(llm_task: dict) -> Optional[list]:
+def _resolve_plain_structured_segments(llm_task: dict, *, _facade) -> Optional[list]:
     """为 plain 源（无说话人识别）任务解析可用于结构化校对的 segments。
 
     来源梯度：
@@ -197,9 +189,6 @@ def _resolve_plain_structured_segments(llm_task: dict) -> Optional[list]:
     plain 缓存同样返回 None——调用方继续走纯文本降级（规格硬要求：老缓存
     行为不变）。任何读取失败都按 None 兜底。
     """
-    # 被测试 monkeypatch 的门面属性：函数体内动态读取，禁止顶层早绑定。
-    from . import llm_ops as _facade
-
     logger = _facade.logger
     cache_manager = _facade.cache_manager
 
@@ -240,7 +229,9 @@ def _resolve_plain_structured_segments(llm_task: dict) -> Optional[list]:
     return None
 
 
-def _prepare_llm_content(llm_task: dict, transcript: str, use_speaker_recognition: bool):
+def _prepare_llm_content(
+    llm_task: dict, transcript: str, use_speaker_recognition: bool, *, _facade
+):
     """准备 LLM 协调器的输入内容
 
     Args:
@@ -251,9 +242,6 @@ def _prepare_llm_content(llm_task: dict, transcript: str, use_speaker_recognitio
     Returns:
         内容参数（字符串或列表）
     """
-    # 被测试 monkeypatch 的门面属性：函数体内动态读取，禁止顶层早绑定。
-    from . import llm_ops as _facade
-
     logger = _facade.logger
 
     if use_speaker_recognition and llm_task.get("transcription_data"):
@@ -271,8 +259,10 @@ def _prepare_llm_content(llm_task: dict, transcript: str, use_speaker_recognitio
     # T8 S4：plain 源结构化校对（开关门控，仅 calibrate 请求轮）。协调器对
     # list 输入的 isinstance 路由自然走 SpeakerAwareProcessor，has_speaker
     # 自动判定为 False。
-    if not use_speaker_recognition and _plain_structured_calibrate_requested(llm_task):
-        segments = _resolve_plain_structured_segments(llm_task)
+    if not use_speaker_recognition and _plain_structured_calibrate_requested(
+        llm_task, _facade=_facade
+    ):
+        segments = _resolve_plain_structured_segments(llm_task, _facade=_facade)
         if segments:
             return segments
     return transcript
@@ -331,7 +321,9 @@ def _build_result_dict(coordinator_result: dict) -> dict:
     return result_dict
 
 
-def _restore_cached_summary_for_notification(result_dict: dict, merged_snapshot: Optional[dict]) -> None:
+def _restore_cached_summary_for_notification(
+    result_dict: dict, merged_snapshot: Optional[dict], *, _facade
+) -> None:
     """分层缓存"只补校对"场景下，用缓存里已有的总结文本回填通知用的结果字典。
 
     背景（codex-review R8 #1）：coordinator 本轮若因
@@ -365,9 +357,6 @@ def _restore_cached_summary_for_notification(result_dict: dict, merged_snapshot:
         merged_snapshot: cache_manager.get_cache(...) 返回的合并后缓存快照，
             可能为 None（缓存未命中）
     """
-    # 被测试 monkeypatch 的门面属性：函数体内动态读取，禁止顶层早绑定。
-    from . import llm_ops as _facade
-
     logger = _facade.logger
 
     if result_dict.get("内容总结") is not None:

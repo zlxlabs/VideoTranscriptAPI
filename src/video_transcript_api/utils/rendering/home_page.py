@@ -5,6 +5,7 @@ that returns a frozen HTML constant.
 """
 
 from ...i18n import get_language, t
+from .a7s_head import inject_a7s_head
 
 _HOME_SKELETON = """\
 <!DOCTYPE html>
@@ -117,8 +118,6 @@ _HOME_SKELETON = """\
 
 def render_home_html() -> str:
     """Return the landing page HTML for the current UI language."""
-    from ...api.a7s import inject_a7s_head
-
     html = _HOME_SKELETON
     replacements = (
         ("@@LANG@@", get_language()),
