@@ -1,16 +1,238 @@
-"""Enforce acyclic module dependencies outside the legacy api package.
+"""Enforce module acyclicity and shrink-only dependency freezes.
 
 Uses stdlib AST parsing (top-level and in-function imports, skipping
 ``if TYPE_CHECKING:`` blocks), models Python cross-package parent
-``__init__.py`` initialization edges, and runs Tarjan's SCC algorithm with
-zero ignore entries.
+``__init__.py`` initialization edges, and runs Tarjan's SCC algorithm with:
+- zero cycles outside ``video_transcript_api.api``,
+- shrink-only freezes for the legacy full-package SCC (members and edges),
+- shrink-only freeze for ``api.services -> api.routes`` reverse imports, and
+- shrink-only freeze for ``utils -> non-utils`` upward imports.
 """
 
 import ast
 from pathlib import Path
-from typing import Dict, Iterable, Iterator, List, Set
+from typing import Dict, FrozenSet, Iterable, Iterator, List, Optional, Set, Tuple
+
+import pytest
+
+Edge = Tuple[str, str]
 
 PROTECTED_ROOT_PACKAGES = ("i18n", "utils", "cache", "llm")
+API_SERVICES_PACKAGE = "video_transcript_api.api.services"
+API_ROUTES_PACKAGE = "video_transcript_api.api.routes"
+UTILS_PACKAGE = "video_transcript_api.utils"
+
+# Legacy SCC snapshot exported from build_import_graph (shrink-only).
+FROZEN_API_CYCLE_MODULES: FrozenSet[str] = frozenset(
+    {
+        "video_transcript_api.api",
+        "video_transcript_api.api.a7s",
+        "video_transcript_api.api.app",
+        "video_transcript_api.api.context",
+        "video_transcript_api.api.routes",
+        "video_transcript_api.api.routes.audit",
+        "video_transcript_api.api.routes.health",
+        "video_transcript_api.api.routes.metadata",
+        "video_transcript_api.api.routes.search",
+        "video_transcript_api.api.routes.task_convergence",
+        "video_transcript_api.api.routes.task_status_view",
+        "video_transcript_api.api.routes.tasks",
+        "video_transcript_api.api.routes.uploads",
+        "video_transcript_api.api.routes.users",
+        "video_transcript_api.api.routes.views",
+        "video_transcript_api.api.runtime_context",
+        "video_transcript_api.api.runtime_shutdown",
+        "video_transcript_api.api.server",
+        "video_transcript_api.api.services",
+        "video_transcript_api.api.services.audio_admission",
+        "video_transcript_api.api.services.llm_handoff",
+        "video_transcript_api.api.services.llm_notes",
+        "video_transcript_api.api.services.llm_ops",
+        "video_transcript_api.api.services.llm_persistence",
+        "video_transcript_api.api.services.llm_presentation",
+        "video_transcript_api.api.services.media_metadata",
+        "video_transcript_api.api.services.metadata_editor",
+        "video_transcript_api.api.services.search",
+        "video_transcript_api.api.services.speaker_refresh",
+        "video_transcript_api.api.services.terminal_status",
+        "video_transcript_api.api.services.transcription",
+        "video_transcript_api.api.services.transcription_asr_runner",
+        "video_transcript_api.api.services.transcription_cache_hit",
+        "video_transcript_api.api.services.transcription_youtube_fast_path",
+        "video_transcript_api.api.services.view_token_resolver",
+        "video_transcript_api.utils.rendering.home_page",
+    }
+)
+
+FROZEN_API_CYCLE_EDGES: FrozenSet[Edge] = frozenset(
+    {
+        ("video_transcript_api.api", "video_transcript_api.api.server"),
+        ("video_transcript_api.api.a7s", "video_transcript_api.api.context"),
+        ("video_transcript_api.api.app", "video_transcript_api.api.a7s"),
+        ("video_transcript_api.api.app", "video_transcript_api.api.context"),
+        ("video_transcript_api.api.app", "video_transcript_api.api.routes"),
+        ("video_transcript_api.api.app", "video_transcript_api.api.routes.audit"),
+        ("video_transcript_api.api.app", "video_transcript_api.api.routes.health"),
+        ("video_transcript_api.api.app", "video_transcript_api.api.routes.metadata"),
+        ("video_transcript_api.api.app", "video_transcript_api.api.routes.search"),
+        ("video_transcript_api.api.app", "video_transcript_api.api.routes.tasks"),
+        ("video_transcript_api.api.app", "video_transcript_api.api.routes.uploads"),
+        ("video_transcript_api.api.app", "video_transcript_api.api.routes.users"),
+        ("video_transcript_api.api.app", "video_transcript_api.api.routes.views"),
+        ("video_transcript_api.api.app", "video_transcript_api.api.services"),
+        ("video_transcript_api.api.app", "video_transcript_api.api.services.terminal_status"),
+        ("video_transcript_api.api.app", "video_transcript_api.api.services.transcription"),
+        ("video_transcript_api.api.context", "video_transcript_api.api.runtime_context"),
+        ("video_transcript_api.api.context", "video_transcript_api.api.runtime_shutdown"),
+        ("video_transcript_api.api.routes", "video_transcript_api.api.routes.audit"),
+        ("video_transcript_api.api.routes", "video_transcript_api.api.routes.tasks"),
+        ("video_transcript_api.api.routes", "video_transcript_api.api.routes.users"),
+        ("video_transcript_api.api.routes", "video_transcript_api.api.routes.views"),
+        ("video_transcript_api.api.routes.audit", "video_transcript_api.api.context"),
+        ("video_transcript_api.api.routes.audit", "video_transcript_api.api.services"),
+        ("video_transcript_api.api.routes.audit", "video_transcript_api.api.services.transcription"),
+        ("video_transcript_api.api.routes.audit", "video_transcript_api.api.services.view_token_resolver"),
+        ("video_transcript_api.api.routes.health", "video_transcript_api.api.context"),
+        ("video_transcript_api.api.routes.metadata", "video_transcript_api.api.context"),
+        ("video_transcript_api.api.routes.metadata", "video_transcript_api.api.routes.audit"),
+        ("video_transcript_api.api.routes.metadata", "video_transcript_api.api.services"),
+        ("video_transcript_api.api.routes.metadata", "video_transcript_api.api.services.metadata_editor"),
+        ("video_transcript_api.api.routes.metadata", "video_transcript_api.api.services.transcription"),
+        ("video_transcript_api.api.routes.metadata", "video_transcript_api.api.services.view_token_resolver"),
+        ("video_transcript_api.api.routes.search", "video_transcript_api.api.context"),
+        ("video_transcript_api.api.routes.search", "video_transcript_api.api.routes.audit"),
+        ("video_transcript_api.api.routes.search", "video_transcript_api.api.services"),
+        ("video_transcript_api.api.routes.search", "video_transcript_api.api.services.search"),
+        ("video_transcript_api.api.routes.search", "video_transcript_api.api.services.transcription"),
+        ("video_transcript_api.api.routes.task_convergence", "video_transcript_api.api.context"),
+        ("video_transcript_api.api.routes.task_convergence", "video_transcript_api.api.services"),
+        ("video_transcript_api.api.routes.task_convergence", "video_transcript_api.api.services.transcription"),
+        ("video_transcript_api.api.routes.task_status_view", "video_transcript_api.api.context"),
+        ("video_transcript_api.api.routes.task_status_view", "video_transcript_api.api.services"),
+        ("video_transcript_api.api.routes.task_status_view", "video_transcript_api.api.services.transcription"),
+        ("video_transcript_api.api.routes.tasks", "video_transcript_api.api.context"),
+        ("video_transcript_api.api.routes.tasks", "video_transcript_api.api.routes"),
+        ("video_transcript_api.api.routes.tasks", "video_transcript_api.api.routes.audit"),
+        ("video_transcript_api.api.routes.tasks", "video_transcript_api.api.routes.task_convergence"),
+        ("video_transcript_api.api.routes.tasks", "video_transcript_api.api.routes.task_status_view"),
+        ("video_transcript_api.api.routes.tasks", "video_transcript_api.api.services"),
+        ("video_transcript_api.api.routes.tasks", "video_transcript_api.api.services.terminal_status"),
+        ("video_transcript_api.api.routes.tasks", "video_transcript_api.api.services.transcription"),
+        ("video_transcript_api.api.routes.tasks", "video_transcript_api.api.services.view_token_resolver"),
+        ("video_transcript_api.api.routes.uploads", "video_transcript_api.api.context"),
+        ("video_transcript_api.api.routes.uploads", "video_transcript_api.api.services"),
+        ("video_transcript_api.api.routes.uploads", "video_transcript_api.api.services.transcription"),
+        ("video_transcript_api.api.routes.users", "video_transcript_api.api.context"),
+        ("video_transcript_api.api.routes.users", "video_transcript_api.api.services"),
+        ("video_transcript_api.api.routes.users", "video_transcript_api.api.services.transcription"),
+        ("video_transcript_api.api.routes.views", "video_transcript_api.api.a7s"),
+        ("video_transcript_api.api.routes.views", "video_transcript_api.api.context"),
+        ("video_transcript_api.api.routes.views", "video_transcript_api.api.services"),
+        ("video_transcript_api.api.routes.views", "video_transcript_api.api.services.view_token_resolver"),
+        ("video_transcript_api.api.routes.views", "video_transcript_api.utils.rendering.home_page"),
+        ("video_transcript_api.api.runtime_context", "video_transcript_api.api"),
+        ("video_transcript_api.api.runtime_context", "video_transcript_api.api.context"),
+        ("video_transcript_api.api.runtime_context", "video_transcript_api.api.runtime_shutdown"),
+        ("video_transcript_api.api.runtime_shutdown", "video_transcript_api.api"),
+        ("video_transcript_api.api.runtime_shutdown", "video_transcript_api.api.context"),
+        ("video_transcript_api.api.runtime_shutdown", "video_transcript_api.api.services"),
+        ("video_transcript_api.api.runtime_shutdown", "video_transcript_api.api.services.terminal_status"),
+        ("video_transcript_api.api.server", "video_transcript_api.api.app"),
+        ("video_transcript_api.api.server", "video_transcript_api.api.context"),
+        ("video_transcript_api.api.services", "video_transcript_api.api.services.transcription"),
+        ("video_transcript_api.api.services.audio_admission", "video_transcript_api.api.services"),
+        ("video_transcript_api.api.services.audio_admission", "video_transcript_api.api.services.transcription"),
+        ("video_transcript_api.api.services.llm_handoff", "video_transcript_api.api.services"),
+        ("video_transcript_api.api.services.llm_handoff", "video_transcript_api.api.services.transcription"),
+        ("video_transcript_api.api.services.llm_notes", "video_transcript_api.api.context"),
+        ("video_transcript_api.api.services.llm_notes", "video_transcript_api.api.services"),
+        ("video_transcript_api.api.services.llm_notes", "video_transcript_api.api.services.llm_ops"),
+        ("video_transcript_api.api.services.llm_notes", "video_transcript_api.api.services.llm_presentation"),
+        ("video_transcript_api.api.services.llm_ops", "video_transcript_api.api.context"),
+        ("video_transcript_api.api.services.llm_ops", "video_transcript_api.api.services.llm_handoff"),
+        ("video_transcript_api.api.services.llm_ops", "video_transcript_api.api.services.llm_notes"),
+        ("video_transcript_api.api.services.llm_ops", "video_transcript_api.api.services.llm_persistence"),
+        ("video_transcript_api.api.services.llm_ops", "video_transcript_api.api.services.llm_presentation"),
+        ("video_transcript_api.api.services.llm_ops", "video_transcript_api.api.services.speaker_refresh"),
+        ("video_transcript_api.api.services.llm_ops", "video_transcript_api.api.services.terminal_status"),
+        ("video_transcript_api.api.services.llm_persistence", "video_transcript_api.api.services"),
+        ("video_transcript_api.api.services.llm_persistence", "video_transcript_api.api.services.llm_ops"),
+        ("video_transcript_api.api.services.llm_presentation", "video_transcript_api.api.services"),
+        ("video_transcript_api.api.services.llm_presentation", "video_transcript_api.api.services.llm_ops"),
+        ("video_transcript_api.api.services.media_metadata", "video_transcript_api.api.context"),
+        ("video_transcript_api.api.services.media_metadata", "video_transcript_api.api.services"),
+        ("video_transcript_api.api.services.media_metadata", "video_transcript_api.api.services.transcription"),
+        ("video_transcript_api.api.services.metadata_editor", "video_transcript_api.api.context"),
+        ("video_transcript_api.api.services.search", "video_transcript_api.api.routes"),
+        ("video_transcript_api.api.services.search", "video_transcript_api.api.routes.audit"),
+        ("video_transcript_api.api.services.search", "video_transcript_api.api.services.view_token_resolver"),
+        ("video_transcript_api.api.services.speaker_refresh", "video_transcript_api.api.services"),
+        ("video_transcript_api.api.services.speaker_refresh", "video_transcript_api.api.services.llm_ops"),
+        ("video_transcript_api.api.services.terminal_status", "video_transcript_api.api.context"),
+        ("video_transcript_api.api.services.terminal_status", "video_transcript_api.api.services.llm_ops"),
+        ("video_transcript_api.api.services.transcription", "video_transcript_api.api.context"),
+        ("video_transcript_api.api.services.transcription", "video_transcript_api.api.services.audio_admission"),
+        ("video_transcript_api.api.services.transcription", "video_transcript_api.api.services.llm_handoff"),
+        ("video_transcript_api.api.services.transcription", "video_transcript_api.api.services.llm_ops"),
+        ("video_transcript_api.api.services.transcription", "video_transcript_api.api.services.media_metadata"),
+        ("video_transcript_api.api.services.transcription", "video_transcript_api.api.services.terminal_status"),
+        ("video_transcript_api.api.services.transcription", "video_transcript_api.api.services.transcription_asr_runner"),
+        ("video_transcript_api.api.services.transcription", "video_transcript_api.api.services.transcription_cache_hit"),
+        ("video_transcript_api.api.services.transcription", "video_transcript_api.api.services.transcription_youtube_fast_path"),
+        ("video_transcript_api.api.services.transcription_asr_runner", "video_transcript_api.api.context"),
+        ("video_transcript_api.api.services.transcription_asr_runner", "video_transcript_api.api.runtime_context"),
+        ("video_transcript_api.api.services.transcription_asr_runner", "video_transcript_api.api.services"),
+        ("video_transcript_api.api.services.transcription_asr_runner", "video_transcript_api.api.services.audio_admission"),
+        ("video_transcript_api.api.services.transcription_asr_runner", "video_transcript_api.api.services.transcription"),
+        ("video_transcript_api.api.services.transcription_cache_hit", "video_transcript_api.api.services"),
+        ("video_transcript_api.api.services.transcription_cache_hit", "video_transcript_api.api.services.audio_admission"),
+        ("video_transcript_api.api.services.transcription_cache_hit", "video_transcript_api.api.services.llm_ops"),
+        ("video_transcript_api.api.services.transcription_cache_hit", "video_transcript_api.api.services.media_metadata"),
+        ("video_transcript_api.api.services.transcription_cache_hit", "video_transcript_api.api.services.transcription"),
+        ("video_transcript_api.api.services.transcription_youtube_fast_path", "video_transcript_api.api.context"),
+        ("video_transcript_api.api.services.transcription_youtube_fast_path", "video_transcript_api.api.runtime_context"),
+        ("video_transcript_api.api.services.transcription_youtube_fast_path", "video_transcript_api.api.services"),
+        ("video_transcript_api.api.services.transcription_youtube_fast_path", "video_transcript_api.api.services.audio_admission"),
+        ("video_transcript_api.api.services.transcription_youtube_fast_path", "video_transcript_api.api.services.media_metadata"),
+        ("video_transcript_api.api.services.transcription_youtube_fast_path", "video_transcript_api.api.services.transcription"),
+        ("video_transcript_api.api.services.view_token_resolver", "video_transcript_api.api.context"),
+        ("video_transcript_api.utils.rendering.home_page", "video_transcript_api.api"),
+        ("video_transcript_api.utils.rendering.home_page", "video_transcript_api.api.a7s"),
+    }
+)
+
+# Includes the parent __init__.py edge added by build_import_graph for routes.audit.
+FROZEN_SERVICES_TO_ROUTES_EDGES: FrozenSet[Edge] = frozenset(
+    {
+        ("video_transcript_api.api.services.search", "video_transcript_api.api.routes"),
+        ("video_transcript_api.api.services.search", "video_transcript_api.api.routes.audit"),
+    }
+)
+
+# All runtime utils -> non-utils edges exported from build_import_graph (shrink-only).
+FROZEN_UTILS_UPWARD_EDGES: FrozenSet[Edge] = frozenset(
+    {
+        ("video_transcript_api.utils.llm_status", "video_transcript_api.i18n"),
+        ("video_transcript_api.utils.llm_status", "video_transcript_api.transcriber"),
+        ("video_transcript_api.utils.llm_status", "video_transcript_api.transcriber.funasr_client"),
+        ("video_transcript_api.utils.notifications.formatting", "video_transcript_api.risk_control"),
+        ("video_transcript_api.utils.notifications.wechat", "video_transcript_api.risk_control"),
+        ("video_transcript_api.utils.rendering.dialog_renderer", "video_transcript_api.i18n"),
+        ("video_transcript_api.utils.rendering.home_page", "video_transcript_api.api"),
+        ("video_transcript_api.utils.rendering.home_page", "video_transcript_api.api.a7s"),
+        ("video_transcript_api.utils.rendering.home_page", "video_transcript_api.i18n"),
+        ("video_transcript_api.utils.rendering.i18n_jinja", "video_transcript_api.i18n"),
+        ("video_transcript_api.utils.rendering.og_card", "video_transcript_api.i18n"),
+        ("video_transcript_api.utils.rendering.og_card", "video_transcript_api.llm"),
+        ("video_transcript_api.utils.rendering.og_card", "video_transcript_api.llm.processors"),
+        ("video_transcript_api.utils.rendering.og_card", "video_transcript_api.llm.processors.share_card_processor"),
+        ("video_transcript_api.utils.rendering.og_card", "video_transcript_api.llm.prompts"),
+        ("video_transcript_api.utils.rendering.og_card", "video_transcript_api.llm.prompts.schemas"),
+        ("video_transcript_api.utils.rendering.og_card", "video_transcript_api.llm.prompts.schemas.share_card"),
+        ("video_transcript_api.utils.rendering.speaker_level_badge", "video_transcript_api.i18n"),
+        ("video_transcript_api.utils.rendering.speaker_roster", "video_transcript_api.i18n"),
+    }
+)
 
 
 def _module_name_for(path: Path, src_root: Path) -> str:
@@ -266,6 +488,148 @@ def scan_package_cycles(
     return find_module_sccs(build_import_graph(modules))
 
 
+def _is_in_package(module: str, prefix: str) -> bool:
+    return module == prefix or module.startswith(prefix + ".")
+
+
+def extract_scc_members_and_edges(
+    adjacency: Dict[str, Set[str]],
+) -> Tuple[Set[str], Set[Edge]]:
+    """Return the union of non-trivial SCC members and their internal edges."""
+    members: Set[str] = set()
+    edges: Set[Edge] = set()
+    for component in find_module_sccs(adjacency):
+        comp_set = set(component)
+        members.update(comp_set)
+        for src in comp_set:
+            for dst in adjacency.get(src, ()):
+                if dst in comp_set:
+                    edges.add((src, dst))
+    return members, edges
+
+
+def extract_cross_package_edges(
+    adjacency: Dict[str, Set[str]],
+    src_prefix: str,
+    *,
+    dst_prefix: Optional[str] = None,
+    exclude_dst_prefix: Optional[str] = None,
+) -> Set[Edge]:
+    """Return directed edges from ``src_prefix`` matching destination filters."""
+    matched: Set[Edge] = set()
+    for src, targets in adjacency.items():
+        if not _is_in_package(src, src_prefix):
+            continue
+        for dst in targets:
+            if dst_prefix is not None and not _is_in_package(dst, dst_prefix):
+                continue
+            if exclude_dst_prefix is not None and _is_in_package(dst, exclude_dst_prefix):
+                continue
+            matched.add((src, dst))
+    return matched
+
+
+def _assert_scc_within_freeze(
+    adjacency: Dict[str, Set[str]],
+    frozen_modules: FrozenSet[str],
+    frozen_edges: FrozenSet[Edge],
+) -> None:
+    actual_modules, actual_edges = extract_scc_members_and_edges(adjacency)
+    new_modules = sorted(actual_modules - frozen_modules)
+    new_edges = sorted(actual_edges - frozen_edges)
+    if new_modules or new_edges:
+        details: List[str] = []
+        if new_modules:
+            details.append(f"new SCC modules: {new_modules}")
+        if new_edges:
+            details.append(f"new SCC edges: {new_edges}")
+        raise AssertionError(
+            "full-package import cycle freeze exceeded; " + "; ".join(details)
+        )
+
+
+def _assert_edges_within_freeze(
+    actual_edges: Set[Edge],
+    frozen_edges: FrozenSet[Edge],
+    label: str,
+) -> None:
+    new_edges = sorted(actual_edges - frozen_edges)
+    if new_edges:
+        raise AssertionError(f"{label} freeze exceeded; new edges: {new_edges}")
+
+
+def _assert_frozen_entries_valid(
+    modules: Dict[str, Path],
+    frozen_cycle_modules: FrozenSet[str],
+    frozen_cycle_edges: FrozenSet[Edge],
+    frozen_services_to_routes_edges: FrozenSet[Edge],
+    frozen_utils_upward_edges: FrozenSet[Edge],
+    *,
+    services_prefix: str = API_SERVICES_PACKAGE,
+    routes_prefix: str = API_ROUTES_PACKAGE,
+    utils_prefix: str = UTILS_PACKAGE,
+) -> None:
+    """Reject misspelled, deleted-module, or out-of-scope freeze entries.
+
+    Validates module existence and layer scope rather than exact equality with
+    current graph edges so removing a legacy bad import stays green.
+    """
+    missing_cycle_modules = sorted(m for m in frozen_cycle_modules if m not in modules)
+    if missing_cycle_modules:
+        raise AssertionError(
+            f"FROZEN_API_CYCLE_MODULES contains unknown modules: {missing_cycle_modules}"
+        )
+
+    invalid_cycle_edges = sorted(
+        (src, dst)
+        for src, dst in frozen_cycle_edges
+        if src not in modules
+        or dst not in modules
+        or src == dst
+        or src not in frozen_cycle_modules
+        or dst not in frozen_cycle_modules
+    )
+    if invalid_cycle_edges:
+        raise AssertionError(
+            f"FROZEN_API_CYCLE_EDGES contains invalid entries: {invalid_cycle_edges}"
+        )
+
+    invalid_s2r_edges = sorted(
+        (src, dst)
+        for src, dst in frozen_services_to_routes_edges
+        if src not in modules
+        or dst not in modules
+        or not _is_in_package(src, services_prefix)
+        or not _is_in_package(dst, routes_prefix)
+    )
+    if invalid_s2r_edges:
+        raise AssertionError(
+            "FROZEN_SERVICES_TO_ROUTES_EDGES contains invalid entries: "
+            f"{invalid_s2r_edges}"
+        )
+
+    invalid_utils_edges = sorted(
+        (src, dst)
+        for src, dst in frozen_utils_upward_edges
+        if src not in modules
+        or dst not in modules
+        or not _is_in_package(src, utils_prefix)
+        or _is_in_package(dst, utils_prefix)
+    )
+    if invalid_utils_edges:
+        raise AssertionError(
+            f"FROZEN_UTILS_UPWARD_EDGES contains invalid entries: {invalid_utils_edges}"
+        )
+
+
+def _load_full_repo_graph() -> Tuple[Dict[str, Path], Dict[str, Set[str]]]:
+    repo_root = Path(__file__).resolve().parents[2]
+    src_root = repo_root / "src"
+    package_dir = src_root / "video_transcript_api"
+    modules = collect_modules(package_dir, src_root)
+    return modules, build_import_graph(modules)
+
+
 def test_non_api_modules_are_acyclic() -> None:
     """Assert zero runtime module cycles across all non-api modules."""
     repo_root = Path(__file__).resolve().parents[2]
@@ -449,3 +813,284 @@ def test_find_cycles_accepts_acyclic_dag(tmp_path: Path) -> None:
     (pkg / "top.py").write_text("from .leaf import VALUE\nentry = VALUE\n", encoding="utf-8")
 
     assert scan_package_cycles(pkg, tmp_path) == []
+
+
+def test_full_package_cycles_do_not_grow() -> None:
+    """Freeze legacy SCC modules and internal edges across the full package."""
+    modules, adjacency = _load_full_repo_graph()
+    assert any(
+        _is_in_package(name, "video_transcript_api.api") for name in modules
+    ), "expected video_transcript_api.api to be scanned"
+    _assert_scc_within_freeze(
+        adjacency,
+        FROZEN_API_CYCLE_MODULES,
+        FROZEN_API_CYCLE_EDGES,
+    )
+
+
+def test_api_services_do_not_add_routes_imports() -> None:
+    """Freeze reverse runtime imports from api.services to api.routes."""
+    modules, adjacency = _load_full_repo_graph()
+    assert any(_is_in_package(name, API_SERVICES_PACKAGE) for name in modules)
+    assert any(_is_in_package(name, API_ROUTES_PACKAGE) for name in modules)
+    actual = extract_cross_package_edges(
+        adjacency,
+        API_SERVICES_PACKAGE,
+        dst_prefix=API_ROUTES_PACKAGE,
+    )
+    _assert_edges_within_freeze(
+        actual,
+        FROZEN_SERVICES_TO_ROUTES_EDGES,
+        "api.services -> api.routes",
+    )
+
+
+def test_utils_do_not_add_upward_imports() -> None:
+    """Freeze upward runtime imports from utils to non-utils packages."""
+    modules, adjacency = _load_full_repo_graph()
+    assert any(_is_in_package(name, UTILS_PACKAGE) for name in modules)
+    actual = extract_cross_package_edges(
+        adjacency,
+        UTILS_PACKAGE,
+        exclude_dst_prefix=UTILS_PACKAGE,
+    )
+    _assert_edges_within_freeze(
+        actual,
+        FROZEN_UTILS_UPWARD_EDGES,
+        "utils -> non-utils",
+    )
+
+
+def test_frozen_dependency_entries_reference_existing_modules() -> None:
+    """Prevent typos or out-of-scope entries in dependency freeze constants."""
+    modules, _ = _load_full_repo_graph()
+    _assert_frozen_entries_valid(
+        modules,
+        FROZEN_API_CYCLE_MODULES,
+        FROZEN_API_CYCLE_EDGES,
+        FROZEN_SERVICES_TO_ROUTES_EDGES,
+        FROZEN_UTILS_UPWARD_EDGES,
+    )
+
+
+def test_cycle_freeze_rejects_new_module_pulled_into_scc(tmp_path: Path) -> None:
+    """Pulling a new module into an existing SCC must fail the freeze check."""
+    pkg = tmp_path / "pkg"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "a.py").write_text("from .c import VALUE\n", encoding="utf-8")
+    (pkg / "b.py").write_text("from .a import VALUE\n", encoding="utf-8")
+    (pkg / "c.py").write_text("from .b import VALUE\n", encoding="utf-8")
+
+    adjacency = build_import_graph(collect_modules(pkg, tmp_path))
+    frozen_modules = frozenset({"pkg.a", "pkg.b"})
+    frozen_edges = frozenset({("pkg.a", "pkg.b"), ("pkg.b", "pkg.a")})
+    with pytest.raises(AssertionError, match=r"new SCC modules: \['pkg\.c'\]"):
+        _assert_scc_within_freeze(adjacency, frozen_modules, frozen_edges)
+
+
+def test_cycle_freeze_rejects_new_in_function_edge_inside_existing_scc(
+    tmp_path: Path,
+) -> None:
+    """A new lazy edge inside an existing SCC must fail even with zero new modules."""
+    pkg = tmp_path / "pkg"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "a.py").write_text(
+        "from .b import VAL_B\n"
+        "VAL_A = VAL_B\n"
+        "def lazy():\n"
+        "    from .c import VAL_C\n"
+        "    return VAL_C\n",
+        encoding="utf-8",
+    )
+    (pkg / "b.py").write_text("from .c import VAL_C\nVAL_B = VAL_C\n", encoding="utf-8")
+    (pkg / "c.py").write_text("from .a import VAL_A\nVAL_C = VAL_A\n", encoding="utf-8")
+
+    adjacency = build_import_graph(collect_modules(pkg, tmp_path))
+    frozen_modules = frozenset({"pkg.a", "pkg.b", "pkg.c"})
+    frozen_edges = frozenset(
+        {("pkg.a", "pkg.b"), ("pkg.b", "pkg.c"), ("pkg.c", "pkg.a")}
+    )
+    with pytest.raises(AssertionError) as exc_info:
+        _assert_scc_within_freeze(adjacency, frozen_modules, frozen_edges)
+    message = str(exc_info.value)
+    assert "new SCC modules" not in message
+    assert "('pkg.a', 'pkg.c')" in message
+
+
+def test_cycle_freeze_allows_removing_existing_edge(tmp_path: Path) -> None:
+    """Shrinking an existing SCC or breaking it entirely must remain green."""
+    pkg = tmp_path / "pkg"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "a.py").write_text("from .b import VAL_B\nVAL_A = VAL_B\n", encoding="utf-8")
+    (pkg / "b.py").write_text("from .c import VAL_C\nVAL_B = VAL_C\n", encoding="utf-8")
+    (pkg / "c.py").write_text("VAL_C = 1\n", encoding="utf-8")
+
+    adjacency = build_import_graph(collect_modules(pkg, tmp_path))
+    frozen_modules = frozenset({"pkg.a", "pkg.b", "pkg.c"})
+    frozen_edges = frozenset(
+        {
+            ("pkg.a", "pkg.b"),
+            ("pkg.b", "pkg.c"),
+            ("pkg.c", "pkg.a"),
+            ("pkg.a", "pkg.c"),
+        }
+    )
+    _assert_scc_within_freeze(adjacency, frozen_modules, frozen_edges)
+
+
+def test_services_to_routes_freeze_rejects_new_import_and_allows_shrinking(
+    tmp_path: Path,
+) -> None:
+    """New services -> routes imports must fail; removed frozen imports pass."""
+    pkg = tmp_path / "pkg"
+    services = pkg / "api" / "services"
+    routes = pkg / "api" / "routes"
+    services.mkdir(parents=True)
+    routes.mkdir(parents=True)
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "api" / "__init__.py").write_text("", encoding="utf-8")
+    (services / "__init__.py").write_text("", encoding="utf-8")
+    (routes / "__init__.py").write_text("", encoding="utf-8")
+    (routes / "audit.py").write_text("AUDIT = 1\n", encoding="utf-8")
+    (routes / "views.py").write_text("VIEW = 1\n", encoding="utf-8")
+    (services / "search.py").write_text(
+        "def run():\n    from ..routes.views import VIEW\n    return VIEW\n",
+        encoding="utf-8",
+    )
+
+    modules = collect_modules(pkg, tmp_path)
+    adjacency = build_import_graph(modules)
+    actual = extract_cross_package_edges(
+        adjacency,
+        "pkg.api.services",
+        dst_prefix="pkg.api.routes",
+    )
+    frozen = frozenset(
+        {
+            ("pkg.api.services.search", "pkg.api.routes"),
+            ("pkg.api.services.search", "pkg.api.routes.audit"),
+        }
+    )
+    with pytest.raises(
+        AssertionError,
+        match=r"\('pkg\.api\.services\.search', 'pkg\.api\.routes\.views'\)",
+    ):
+        _assert_edges_within_freeze(actual, frozen, "api.services -> api.routes")
+
+    (services / "search.py").write_text("VALUE = 1\n", encoding="utf-8")
+    shrunk_adjacency = build_import_graph(collect_modules(pkg, tmp_path))
+    shrunk_actual = extract_cross_package_edges(
+        shrunk_adjacency,
+        "pkg.api.services",
+        dst_prefix="pkg.api.routes",
+    )
+    _assert_edges_within_freeze(shrunk_actual, frozen, "api.services -> api.routes")
+    _assert_frozen_entries_valid(
+        modules,
+        frozenset(),
+        frozenset(),
+        frozen,
+        frozenset(),
+        services_prefix="pkg.api.services",
+        routes_prefix="pkg.api.routes",
+        utils_prefix="pkg.utils",
+    )
+
+
+@pytest.mark.parametrize("target_pkg", ["api", "llm", "transcriber"])
+def test_utils_upward_freeze_rejects_new_business_import(
+    tmp_path: Path,
+    target_pkg: str,
+) -> None:
+    """Any new utils -> business-layer lazy import must fail the freeze check."""
+    pkg = tmp_path / "pkg"
+    utils = pkg / "utils"
+    business = pkg / target_pkg
+    utils.mkdir(parents=True)
+    business.mkdir(parents=True)
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (utils / "__init__.py").write_text("", encoding="utf-8")
+    (business / "__init__.py").write_text("", encoding="utf-8")
+    (business / "mod.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (utils / "helper.py").write_text(
+        f"def use():\n    from ..{target_pkg}.mod import VALUE\n    return VALUE\n",
+        encoding="utf-8",
+    )
+
+    adjacency = build_import_graph(collect_modules(pkg, tmp_path))
+    actual = extract_cross_package_edges(
+        adjacency,
+        "pkg.utils",
+        exclude_dst_prefix="pkg.utils",
+    )
+    with pytest.raises(AssertionError) as exc_info:
+        _assert_edges_within_freeze(actual, frozenset(), "utils -> non-utils")
+    assert f"('pkg.utils.helper', 'pkg.{target_pkg}.mod')" in str(exc_info.value)
+
+
+def test_frozen_entry_validation_rejects_dead_or_out_of_scope_entries(
+    tmp_path: Path,
+) -> None:
+    """Dead module names or mis-scoped edges in freeze sets must fail."""
+    pkg = tmp_path / "pkg"
+    services = pkg / "api" / "services"
+    routes = pkg / "api" / "routes"
+    utils = pkg / "utils"
+    services.mkdir(parents=True)
+    routes.mkdir(parents=True)
+    utils.mkdir(parents=True)
+    for init_dir in (pkg, pkg / "api", services, routes, utils):
+        (init_dir / "__init__.py").write_text("", encoding="utf-8")
+    (services / "svc.py").write_text("", encoding="utf-8")
+    (routes / "rt.py").write_text("", encoding="utf-8")
+    (utils / "u1.py").write_text("", encoding="utf-8")
+    (utils / "u2.py").write_text("", encoding="utf-8")
+    modules = collect_modules(pkg, tmp_path)
+    prefixes = {
+        "services_prefix": "pkg.api.services",
+        "routes_prefix": "pkg.api.routes",
+        "utils_prefix": "pkg.utils",
+    }
+
+    with pytest.raises(AssertionError, match="FROZEN_API_CYCLE_MODULES"):
+        _assert_frozen_entries_valid(
+            modules,
+            frozenset({"pkg.api.services.missing"}),
+            frozenset(),
+            frozenset(),
+            frozenset(),
+            **prefixes,
+        )
+
+    with pytest.raises(AssertionError, match="FROZEN_API_CYCLE_EDGES"):
+        _assert_frozen_entries_valid(
+            modules,
+            frozenset({"pkg.api.services.svc"}),
+            frozenset({("pkg.api.services.svc", "pkg.api.routes.rt")}),
+            frozenset(),
+            frozenset(),
+            **prefixes,
+        )
+
+    with pytest.raises(AssertionError, match="FROZEN_SERVICES_TO_ROUTES_EDGES"):
+        _assert_frozen_entries_valid(
+            modules,
+            frozenset(),
+            frozenset(),
+            frozenset({("pkg.api.routes.rt", "pkg.api.services.svc")}),
+            frozenset(),
+            **prefixes,
+        )
+
+    with pytest.raises(AssertionError, match="FROZEN_UTILS_UPWARD_EDGES"):
+        _assert_frozen_entries_valid(
+            modules,
+            frozenset(),
+            frozenset(),
+            frozenset(),
+            frozenset({("pkg.utils.u1", "pkg.utils.u2")}),
+            **prefixes,
+        )
