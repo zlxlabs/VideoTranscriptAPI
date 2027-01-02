@@ -781,39 +781,44 @@ test.describe('real FastAPI + Chromium cross-boundary regression (#422, #438, #4
     await expect(page.locator('.task-row[data-vt="vt-t-shanghai-a"] .task-webhook')).toHaveText('研发通知群');
 
     // Select webhook + search term: actual GET /api/audit/history includes both, URL hides secret webhook
-    await page.locator('#filterWebhook').selectOption(REAL_E2E_WEBHOOK_A);
-    const debounceResPromise = page.waitForResponse((res) => {
-      const u = new URL(res.url());
-      return res.request().method() === 'GET'
-        && u.pathname === '/api/audit/history'
-        && u.searchParams.get('q') === '跨零点搜索目标';
-    });
-    await page.locator('#filterQ').fill('跨零点搜索目标');
-    // Wait for the 500ms #filterQ input debounce request to settle before clicking Search,
-    // because applyFilter() does not clear searchDebounce and would otherwise race with it.
-    expect((await debounceResPromise).status()).toBe(200);
-    await expect(page.locator('.task-row')).toHaveCount(1);
-    const searchReqPromise = page.waitForRequest((req) => {
+    const matchingHistoryRequests: string[] = [];
+    const onSearchRequest = (req: import('@playwright/test').Request) => {
       const u = new URL(req.url());
-      return u.pathname === '/api/audit/history' && u.searchParams.get('q') === '跨零点搜索目标';
-    });
-    const searchResPromise = page.waitForResponse((res) => {
-      const u = new URL(res.url());
-      return res.request().method() === 'GET'
-        && u.pathname === '/api/audit/history'
-        && u.searchParams.get('q') === '跨零点搜索目标';
-    });
-    await page.locator('.filter-actions .btn-primary').click();
-    const [searchReq, searchRes] = await Promise.all([searchReqPromise, searchResPromise]);
-    expect(searchRes.status()).toBe(200);
-    const searchUrl = new URL(searchReq.url());
-    expect(searchUrl.searchParams.get('webhook')).toBe(REAL_E2E_WEBHOOK_A);
-    expect(searchUrl.searchParams.get('q')).toBe('跨零点搜索目标');
-    await expect(page.locator('#filterWebhook')).toHaveValue(REAL_E2E_WEBHOOK_A);
-    expect(page.url()).not.toContain('webhook');
-    expect(page.url()).not.toContain('e2e-alpha-999');
-    await expect(page.locator('.task-row')).toHaveCount(1);
-    await expect(page.locator('.task-row[data-vt="vt-t-shanghai-a"] .task-time')).toHaveText('2026-06-02 00:05');
+      if (req.method() === 'GET' && u.pathname === '/api/audit/history' && u.searchParams.get('q') === '跨零点搜索目标') {
+        matchingHistoryRequests.push(req.url());
+      }
+    };
+    page.on('request', onSearchRequest);
+    try {
+      await page.locator('#filterWebhook').selectOption(REAL_E2E_WEBHOOK_A);
+      await page.locator('#filterQ').fill('跨零点搜索目标');
+      const searchReqPromise = page.waitForRequest((req) => {
+        const u = new URL(req.url());
+        return req.method() === 'GET' && u.pathname === '/api/audit/history' && u.searchParams.get('q') === '跨零点搜索目标';
+      });
+      const searchResPromise = page.waitForResponse((res) => {
+        const u = new URL(res.url());
+        return res.request().method() === 'GET'
+          && u.pathname === '/api/audit/history'
+          && u.searchParams.get('q') === '跨零点搜索目标';
+      });
+      await page.locator('.filter-actions .btn-primary').click();
+      const [searchReq, searchRes] = await Promise.all([searchReqPromise, searchResPromise]);
+      expect(searchRes.status()).toBe(200);
+      const searchUrl = new URL(searchReq.url());
+      expect(searchUrl.searchParams.get('webhook')).toBe(REAL_E2E_WEBHOOK_A);
+      expect(searchUrl.searchParams.get('q')).toBe('跨零点搜索目标');
+      await expect(page.locator('#filterWebhook')).toHaveValue(REAL_E2E_WEBHOOK_A);
+      expect(page.url()).not.toContain('webhook');
+      expect(page.url()).not.toContain('e2e-alpha-999');
+      await expect(page.locator('.task-row')).toHaveCount(1);
+      await expect(page.locator('.task-row[data-vt="vt-t-shanghai-a"] .task-time')).toHaveText('2026-06-02 00:05');
+      // Ensure clicking Search cancelled the pending 500ms #filterQ debounce timer.
+      await page.waitForTimeout(650);
+      expect(matchingHistoryRequests).toHaveLength(1);
+    } finally {
+      page.off('request', onSearchRequest);
+    }
 
     // Asia/Shanghai calendar date filtering for both URL and upload sources
     const resetResPromise = page.waitForResponse((res) => {

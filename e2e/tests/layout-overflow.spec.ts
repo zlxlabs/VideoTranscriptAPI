@@ -313,11 +313,7 @@ for (const width of [1279, 1280, 1366, 1440, 1535, 1536, 1720]) {
       }
       await expectNoHorizontalOverflow(page);
     };
-    // Hover near the top of the collapsed bar so the cursor remains inside the
-    // panel when its height shrinks from wrapped collapsed content (~372px) to
-    // expanded single-line content (~163px). Default center hover drops :hover
-    // and oscillates in floating-toc.css.
-    await toc.hover({ position: { x: 20, y: 30 } });
+    await toc.hover();
     const hovered = await measureContainer(page);
     expect(Math.abs(hovered.left - initial.left)).toBeLessThanOrEqual(1);
     await expect.poll(async () => toc.evaluate((el) => {

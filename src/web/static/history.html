@@ -645,6 +645,7 @@ let currentTimezone = '';
 let currentPageItems = [];
 let filterOptions = { webhooks: [], platforms: [], authors: [] };
 let summaryDebounce = null;
+let searchDebounce = null;
 let tooltipHideTimer = null;
 let summaryVisible  = false;
 let selectedSet = new Set();   // 当前选中的 view_token
@@ -1171,8 +1172,15 @@ document.addEventListener('click', () => {
 });
 
 // ===================== 过滤 =====================
-function applyFilter() { serializeFiltersToURL(); loadHistory(0); }
+function applyFilter() {
+    clearTimeout(searchDebounce);
+    searchDebounce = null;
+    serializeFiltersToURL();
+    loadHistory(0);
+}
 function resetFilter() {
+    clearTimeout(searchDebounce);
+    searchDebounce = null;
     selectedWebhook = '';
     setFilterNotice('');
     document.getElementById('filterSource').value = 'url';
@@ -1749,14 +1757,13 @@ document.addEventListener('DOMContentLoaded', () => {
     const qInput = document.getElementById('filterQ');
     if (!qInput) return;
     qInput.addEventListener('keydown', e => {
-        if (e.key === 'Enter') { clearTimeout(searchDebounce); serializeFiltersToURL(); loadHistory(0); }
+        if (e.key === 'Enter') { clearTimeout(searchDebounce); searchDebounce = null; serializeFiltersToURL(); loadHistory(0); }
     });
     qInput.addEventListener('input', () => {
         clearTimeout(searchDebounce);
         searchDebounce = setTimeout(() => { serializeFiltersToURL(); loadHistory(0); }, 500);
     });
 });
-let searchDebounce = null;
 
 window.addEventListener('storage', event => {
     const storageKeys = authStorage && authStorage.AUTH_STORAGE_KEYS;

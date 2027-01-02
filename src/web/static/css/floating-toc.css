@@ -79,6 +79,14 @@
     display: none;
 }
 
+/* Legacy hover mode keeps inner layout at expanded width while collapsed so
+   wrapping never inflates the collapsed height and drops :hover mid-transition. */
+.floating-toc-container:not(.toc-new) .toc-header,
+.floating-toc-container:not(.toc-new) .toc-content {
+    width: var(--toc-width-expanded);
+    box-sizing: border-box;
+}
+
 /* 指示线样式 */
 .toc-indicator {
     position: absolute;
