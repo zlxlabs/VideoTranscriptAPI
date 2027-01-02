@@ -397,6 +397,104 @@ def test_tikhub_original_audio_conflict_blocks_subtitle_admission(make_downloade
     get.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    "title,audio_language,audio_items,subtitle_items",
+    [
+        (
+            "How the story began",
+            "en",
+            [{"url": "https://audio.example/0.m4a?acont=original", "language": "zh-Hant"}],
+            [
+                {"code": "en", "url": "https://captions.example/0?lang=en"},
+                {"code": "zh-Hant", "url": "https://captions.example/1?lang=zh-Hant"},
+            ],
+        ),
+        (
+            "关于这个故事的中文标题",
+            None,
+            [
+                {"url": "https://audio.example/0.m4a?acont=original", "language": "en"},
+                {"url": "https://audio.example/1.m4a?acont=original", "language": "zh-Hant"},
+            ],
+            [{"code": "zh-Hant", "url": "https://captions.example/0?lang=zh-Hant"}],
+        ),
+    ],
+)
+def test_tikhub_original_audio_conflict_blocks_title_inference_fallback(
+    title, audio_language, audio_items, subtitle_items, make_downloader, monkeypatch
+):
+    downloader = make_downloader()
+    downloader.make_api_request = Mock(return_value={"code": 200, "data": {
+        "title": title,
+        "audio_language": audio_language,
+        "audios": {"items": audio_items},
+        "subtitles": {"items": subtitle_items},
+    }})
+    downloader.ytt_api.list = Mock(return_value=[])
+    get = Mock(side_effect=AssertionError("Conflicting subtitle was downloaded"))
+    monkeypatch.setattr("video_transcript_api.downloaders.youtube.requests.get", get)
+    assert downloader.get_subtitle_result(URL, title=title, description="") is None
+    downloader.make_api_request.assert_called_once()
+    get.assert_not_called()
+
+
+def test_tikhub_original_audio_conflict_cached_blocks_local_ytt_fallback(make_downloader, monkeypatch):
+    downloader = make_downloader()
+    title = "How the story began"
+    downloader.make_api_request = Mock(return_value={"code": 200, "data": {
+        "title": title,
+        "audio_language": "en",
+        "audios": {"items": [
+            {"url": "https://audio.example/0.m4a?acont=original", "language": "zh-Hant"},
+        ]},
+        "subtitles": {"items": [
+            {"code": "en", "url": "https://captions.example/0?lang=en"},
+        ]},
+    }})
+    track = SimpleNamespace(
+        language_code="en",
+        is_generated=False,
+        _url="https://captions.example/0?lang=en",
+        fetch=Mock(side_effect=AssertionError("Conflicting local subtitle was fetched")),
+    )
+    downloader.ytt_api.list = Mock(return_value=[track])
+    get = Mock(side_effect=AssertionError("Conflicting subtitle was downloaded"))
+    monkeypatch.setattr("video_transcript_api.downloaders.youtube.requests.get", get)
+
+    info = downloader.get_video_info(URL)
+    assert info["download_url"] is None
+    assert info["audio_language"] is None
+    assert info["audio_language_conflict"] is True
+    assert downloader.get_subtitle_result(URL, title=title, description="") is None
+    downloader.ytt_api.list.assert_not_called()
+    track.fetch.assert_not_called()
+    get.assert_not_called()
+    downloader.make_api_request.assert_called_once()
+
+
+def test_tikhub_non_conflicting_unknown_audio_keeps_title_inference(make_downloader, monkeypatch):
+    downloader = make_downloader()
+    title = "How the story began"
+    subtitle_url = "https://captions.example/0?lang=en"
+    downloader.make_api_request = Mock(return_value={"code": 200, "data": {
+        "title": title,
+        "audio_language": None,
+        "audios": {"items": [{"url": "https://audio.example/0.m4a"}]},
+        "subtitles": {"items": [{"code": "en", "url": subtitle_url}]},
+    }})
+    downloader.ytt_api.list = Mock(return_value=[])
+    get = Mock(return_value=response(XML))
+    monkeypatch.setattr("video_transcript_api.downloaders.youtube.requests.get", get)
+
+    info = downloader.get_video_info(URL)
+    assert info["audio_language_conflict"] is False
+    result = downloader.get_subtitle_result(URL, title=title, description="")
+    assert result is not None
+    assert result.text == "Provider caption"
+    assert result.metadata["subtitle_decision_reason"] == "script_language_match"
+    get.assert_called_once_with(subtitle_url, timeout=30)
+
+
 def test_lookup_off_never_lists_or_downloads_subtitles(make_downloader):
     downloader = make_downloader("off")
     downloader.ytt_api.list = Mock()
